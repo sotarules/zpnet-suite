@@ -42,7 +42,7 @@ def last_ocxo_windows():
             _last = dict(row[1] or {}) if row else {}
             if row:
                 for key, values in (row[0] or {}).items():
-                    _last[key] = dict(values, at=row[2])
+                    _last[key] = {**_last.get(key, {}), **values, "at": row[2]}
         except Exception:
             logging.exception("Reading last measured OCXO windows")
         _next_read = monotonic() + 5

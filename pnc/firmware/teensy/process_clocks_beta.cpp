@@ -1507,6 +1507,8 @@ static FLASHMEM Payload& clocks_fragment_clocks_payload(
   clocks.add("completed_row_coherent", snapshot.completed_row_coherent);
   clocks.add("completed_pps_sequence", snapshot.completed_pps_sequence);
   clocks.add("instrument_age_seconds", snapshot.instrument_age_seconds);
+  if (snapshot.ocxo1_interval_ns) clocks.add("ocxo1_interval_ns", snapshot.ocxo1_interval_ns);
+  if (snapshot.ocxo2_interval_ns) clocks.add("ocxo2_interval_ns", snapshot.ocxo2_interval_ns);
 
   Payload clockfaces;
   clockfaces.add("gnss_ns", snapshot.instrument_gnss_ns);
@@ -8445,6 +8447,8 @@ static FLASHMEM void clocks_fragment_live_snapshot_fill(
   out.instrument_ocxo1_ns = logical_instrument_ocxo1_ns;
   out.instrument_ocxo2_ns = logical_instrument_ocxo2_ns;
   out.instrument_pps_sequence = instrument.last_pps_sequence;
+  out.ocxo1_interval_ns = instrument.ocxo1_interval_ns;
+  out.ocxo2_interval_ns = instrument.ocxo2_interval_ns;
 
   out.dwt_cycles_per_second = instrument.dwt_cycles_per_second;
   out.dwt_at_pps_vclock = instrument.dwt_at_pps_vclock;

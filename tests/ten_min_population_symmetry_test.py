@@ -74,6 +74,8 @@ def test_photons_bookends():
 
 
 def test_stats():
+    display = {}
+    exec(compile(source("zpnet/shared/display_format.py"), "<display-format>", "exec"), display)
     tree = ast.parse(source("zpnet/stats/core.py"))
     class Last:
         def __init__(self, row): self.row = row
@@ -92,6 +94,9 @@ def test_stats():
                         "snapshot"], {
         "math": math, "FEED_MAX_AGE_S": 4.0,
         "altitude_text": lambda value, signed=False: "---" if value is None else str(value),
+        "last_ocxo_windows": lambda: {},
+        "ocxo_window_text": display["ocxo_window_text"],
+        "ocxo_mean_text": display["ocxo_mean_text"],
         "last_lantern": Last(closed_lantern),
         "last_tempest": Last(closed_tempest),
     })
@@ -101,6 +106,8 @@ def test_stats():
     }, "system_time_utc": "2026-11-27T20:00:00Z"},
         "campaign": {"state": "STARTED", "name": "Now", "start_ppb": {
             "ocxo1": 0.1, "ocxo2": 0.2}, "ppb_bookend_window": "10_min"}}
+    clocks["clocks"]["ocxo_mean_ns"] = {"10_min": {
+        "ocxo1": 999999999.6, "ocxo2": 999999999.5}}
     photons = {"photons": {"stats": {"lap_buckets": {
         "60_sec": {"mean_lap_ns": 5159.0},
         "10_min": {"mean_lap_ns": 5147.5}}}},
@@ -108,7 +115,8 @@ def test_stats():
                      "lap_bookend_window": "10_min"}}
     data = ns["snapshot"](Cache(clocks, photons))
     assert data["lap"] == "5,147.500000"
-    assert data["ocxo1_10"] == "-0.400" and data["ocxo2_10"] == "-0.500"
+    assert data["ocxo1_10"] == "999,999,999.600 (-0.400)"
+    assert data["ocxo2_10"] == "999,999,999.500 (-0.500)"
     assert data["tempest"]["ocxo1"]["end"] == "-0.400"
     assert data["lantern"]["end_lap"] == "5,147.500000"
     assert data["lantern"]["lap_window"] == "10-MIN"
@@ -137,7 +145,7 @@ def test_metrics_html():
     html = source("zpnet/stats/index.html")
     assert "PHOTON LAP · 10-MIN" in html
     assert "OCXO1 · 10-MIN" in html and "OCXO2 · 10-MIN" in html
-    assert "OCXO1 · 60-SEC" not in html
+    assert all(f"OCXO1 · {label}" in html for label in ("60-SEC", "1-HOUR", "24-HOUR"))
     assert html.index('id="ocxo1_10"') < html.index('id="lantern"')
     assert html.index('id="ocxo2_10"') < html.index('id="tempest"')
 

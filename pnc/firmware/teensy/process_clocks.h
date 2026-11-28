@@ -651,6 +651,8 @@ struct clocks_fragment_live_snapshot_t {
   uint64_t instrument_dwt_cycles = 0;
   uint64_t instrument_ocxo1_ns = 0;
   uint64_t instrument_ocxo2_ns = 0;
+  uint64_t ocxo1_interval_ns = 0;
+  uint64_t ocxo2_interval_ns = 0;
   uint32_t instrument_pps_sequence = 0;
 
   // Current PPS/VCLOCK anchoring/calibration required by the live subsystem.

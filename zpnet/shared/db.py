@@ -25,6 +25,7 @@ import sys
 import time
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 
 
@@ -145,6 +146,25 @@ def _connect_db(*, row_dict: bool = False):
         application_name=PG_APPLICATION_NAME,
         options=PG_SESSION_OPTIONS,
     )
+
+
+def truncate_campaign_tables(cur, lock_timeout):
+    """Truncate campaign storage in the caller's recovery-cleanup transaction."""
+    cur.execute("SELECT set_config('lock_timeout', %s, true)", (str(lock_timeout),))
+    # Stabilize the parent before checking for the optional legacy mirror.
+    cur.execute("LOCK TABLE campaign_detail, campaign_master IN ACCESS EXCLUSIVE MODE")
+    cur.execute("""
+        SELECT 1 FROM pg_constraint
+        WHERE contype = 'f' AND confrelid = 'campaign_detail'::regclass
+          AND conrelid = to_regclass('clocks_ocxo_endpoint')
+    """)
+    tables = ["campaign_detail", "campaign_master"]
+    if cur.fetchone():
+        tables.append("clocks_ocxo_endpoint")
+    cur.execute(sql.SQL("TRUNCATE TABLE {} RESTART IDENTITY").format(
+        sql.SQL(", ").join(map(sql.Identifier, tables))
+    ))
+    return tables
 
 
 class DatabaseWorkerSession:

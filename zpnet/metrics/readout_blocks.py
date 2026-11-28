@@ -52,6 +52,7 @@ import time
 from collections import deque
 from fractions import Fraction
 
+from zpnet.shared.ocxo_means import WINDOWS as OCXO_WINDOWS
 from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, send_command
 from zpnet.shared.campaign_endpoints import last_lantern
 from zpnet.shared.ocxo_archive_display import last_ocxo_windows
@@ -1529,15 +1530,26 @@ def _monitor_count(r: dict) -> int:
 
 def _ocxo_window_lines(r, last):
     lines = []
-    windows = (("60-SEC", "60_sec"), ("10-MIN", "10_min"),
-               ("1-HOUR", "60_min"), ("24-HOUR", "24_hour"))
-    lines.extend(["", "      " + "".join(f"{label:>29}" for label, _ in windows)])
-    for lane in ("ocxo1", "ocxo2"):
-        cells = [ocxo_window_text(_field(r, f"ocxo_mean_ns.{key}"),
-                                  last.get(key), lane)
-                 for _, key in windows]
-        lines.append(f"{lane.upper():<6}" + "".join(f"{cell:>29}" for cell in cells))
+    labels = ("60-SEC", "10-MIN", "1-HOUR", "24-HOUR")
+    coverage = r.get("ocxo_measured_seconds") or {}
+    columns = []
+    for label, (key, seconds) in zip(labels, OCXO_WINDOWS):
+        current = _field(r, f"ocxo_mean_ns.{key}")
+        cells = [label, ocxo_window_text(current, last.get(key), "ocxo1"),
+                 ocxo_window_text(current, last.get(key), "ocxo2")]
+        counts = coverage.get(key)
+        for lane in ("ocxo1", "ocxo2"):
+            count = counts.get(lane) if isinstance(counts, dict) else counts
+            cells.append(f"{count:,}/{seconds:,}" if count is not None else "---")
+        width = max(31, *(len(cell) for cell in cells))
+        columns.append(tuple(cell.rjust(width) for cell in cells))
 
+    lines.append("")
+    names = ("", "OCXO1", "OCXO2", "OCXO1", "OCXO2")
+    for index, (name, row) in enumerate(zip(names, zip(*columns))):
+        if index == 3:
+            lines.append("")
+        lines.append(f"{name:<6}  " + "  ".join(row))
     return lines
 
 
@@ -1556,8 +1568,11 @@ def clocks_combined_readout() -> list[str]:
 
     age = _LIVE_CACHE.age_s(CLOCKS_TOPIC)
     if age is not None and age > 4:
-        last = {**(report.get("ocxo_last_measured") or {}), **(report.get("ocxo_mean_ns") or {})}
-        return ["CLOCKS: FEED STALE", *_ocxo_window_lines({}, last or last_ocxo_windows())]
+        last = dict(report.get("ocxo_last_measured") or {})
+        for key, values in (report.get("ocxo_mean_ns") or {}).items():
+            last[key] = {**last.get(key, {}), **values}
+        counts = {"ocxo_measured_seconds": report.get("ocxo_measured_seconds")}
+        return ["CLOCKS: FEED STALE", *_ocxo_window_lines(counts, last or last_ocxo_windows())]
 
     r = report
     state = str(r.get("campaign_state") or ("STARTED" if r.get("campaign_present") else "STOPPED")).upper()

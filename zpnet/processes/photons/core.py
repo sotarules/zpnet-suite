@@ -39,7 +39,7 @@ from zpnet.processes.photons.laser_servo import LaserServo
 from zpnet.processes.photons.thermal_bridge import ThermalBridge
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
 from zpnet.shared.constants import Payload
-from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db
+from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.photons_voltage import (
     NONE_MODEL, NOR9_MODEL, NOR9_ACQUISITION_ID, VOLTAGE_MODELS,
@@ -8618,6 +8618,55 @@ def _startup_adopt_live_producer(
 
 
 
+def _finish_empty_lantern_campaign_at_startup() -> None:
+    """Start an empty database epoch at an ambient boundary of the live producer."""
+    report = _fetch_teensy_recovery_report()
+    if not report["publication_started"] or report["proof_pending"]:
+        return
+
+    deadline = time.monotonic() + PHOTONS_RECOVERY_PROOF_TIMEOUT_S
+    requested = None
+    while report["campaign_state"] != "STOPPED":
+        state, name = report["campaign_state"], report["campaign"]
+        if state == "ACTIVE" and name and requested != name:
+            logging.warning("[photons/startup] empty LANTERN history; ending orphan campaign %r", name)
+            _request_teensy_campaign_command(
+                "STOP", accepted_statuses=TEENSY_CAMPAIGN_STOP_ACCEPTED_STATUSES
+            )
+            requested = name
+        elif state not in {"ACTIVE", "START_PENDING", "FLASH_CUT_PENDING", "STOP_PENDING"} or not name:
+            raise RuntimeError(f"Unexpected orphan LANTERN state: {state!r}, campaign={name!r}")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Orphan LANTERN campaign {name!r} did not reach STOPPED")
+        time.sleep(PHOTONS_RUNTIME_RECOVERY_POLL_S)
+        report = _fetch_teensy_recovery_report()
+        if not report["publication_started"] or report["proof_pending"]:
+            raise RuntimeError("PHOTONS producer changed during orphan campaign stop")
+
+    if report["campaign"]:
+        raise RuntimeError("Stopped PHOTONS producer still reports a campaign name")
+    # Before the workers start, startup owns this FIFO. Consume through one
+    # verified ambient heartbeat so a delayed final row cannot reach persistence.
+    # Subsequent rows stay queued for the ordinary adoption and durable proof.
+    boundary = report["fragment_sequence"]
+    retired = 0
+    while time.monotonic() < deadline:
+        try:
+            row = _fragment_queue.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        retired += 1
+        if row["sequence"] > boundary:
+            _validate_photons_fragment(row)
+            if row.get("campaign") is not None:
+                raise RuntimeError("New LANTERN campaign appeared after the empty-history boundary")
+            logging.info("[photons/startup] empty LANTERN epoch admitted after ambient "
+                         "sequence=%d; retired %d startup rows through this boundary",
+                         row["sequence"], retired)
+            return
+    raise RuntimeError("PHOTONS did not publish an ambient heartbeat after the empty-history boundary")
+
+
 def _perform_phase5_recovery(
     *,
     transport_generation: Optional[int] = None,
@@ -8756,6 +8805,9 @@ def _perform_phase5_recovery(
             transport_generation is not None
             and survival_ingress_barrier_monotonic is not None
         ):
+            if (empty_domain["domain_empty"] and active_master is None
+                    and total_detail_count == 0 and not _state_worker_started.is_set()):
+                _finish_empty_lantern_campaign_at_startup()
             live_fragment, live_age_s, live_received_utc = (
                 _wait_for_current_session_photons_fragment(
                     ingress_barrier_monotonic=float(
@@ -11292,7 +11344,7 @@ def cmd_delete(args: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": result}
 
 
-def cmd_truncate(_: Optional[dict]) -> Dict[str, Any]:
+def cmd_truncate(args: Optional[dict]) -> Dict[str, Any]:
     """Destructively truncate all campaign history, regardless of subsystem type."""
     global _truncate_count
     global _last_maintenance
@@ -11308,9 +11360,7 @@ def cmd_truncate(_: Optional[dict]) -> Dict[str, Any]:
                 with _maintenance_lock:
                     with open_db() as conn:
                         cur = conn.cursor()
-                        cur.execute(
-                            "TRUNCATE TABLE campaign_detail, campaign_master RESTART IDENTITY"
-                        )
+                        tables = truncate_campaign_tables(cur, (args or {}).get("lock_timeout", "30s"))
                         cur.execute(
                             "DELETE FROM config WHERE config_key IN (%s, %s)",
                             ("CLOCKS_RECOVERY", PHOTONS_RECOVERY_CONFIG_KEY),
@@ -11329,7 +11379,7 @@ def cmd_truncate(_: Optional[dict]) -> Dict[str, Any]:
 
     server_args = {
         "source": "PHOTONS.TRUNCATE",
-        "postgres_tables_truncated": ["campaign_detail", "campaign_master"],
+        "postgres_tables_truncated": tables,
         "postgres_identity_restarted": True,
         "ambient_campaign_details_retained": False,
     }
@@ -11344,7 +11394,7 @@ def cmd_truncate(_: Optional[dict]) -> Dict[str, Any]:
     result = {
         "action": "TRUNCATE",
         "at_utc": _utc_now_z(),
-        "tables_truncated": ["campaign_detail", "campaign_master"],
+        "tables_truncated": tables,
         "identity_restarted": True,
         "ambient_campaign_details_retained": False,
         "fragment_ingress_drained": ingress_drained,

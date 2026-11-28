@@ -1865,6 +1865,8 @@ static uint64_t g_instrument_stats_gnss_ns = 0ULL;
 static uint64_t g_instrument_stats_dwt_cycles = 0ULL;
 static uint64_t g_instrument_stats_ocxo1_ns = 0ULL;
 static uint64_t g_instrument_stats_ocxo2_ns = 0ULL;
+static uint64_t g_instrument_ocxo1_interval_ns = 0ULL;
+static uint64_t g_instrument_ocxo2_interval_ns = 0ULL;
 static uint32_t g_instrument_stats_dwt_at_pps_vclock = 0U;
 static uint32_t g_instrument_stats_counter32_at_pps_vclock = 0U;
 static uint32_t g_instrument_stats_dwt_cycles_per_second = 0U;
@@ -2662,6 +2664,8 @@ static bool alpha_instrument_stats_build_committed_locked(
   out.dwt_cycles = g_instrument_stats_dwt_cycles;
   out.ocxo1_ns = g_instrument_stats_ocxo1_ns;
   out.ocxo2_ns = g_instrument_stats_ocxo2_ns;
+  out.ocxo1_interval_ns = g_instrument_ocxo1_interval_ns;
+  out.ocxo2_interval_ns = g_instrument_ocxo2_interval_ns;
   out.dwt_at_pps_vclock = g_instrument_stats_dwt_at_pps_vclock;
   out.counter32_at_pps_vclock = g_instrument_stats_counter32_at_pps_vclock;
   out.dwt_cycles_per_second = g_instrument_stats_dwt_cycles_per_second;
@@ -2877,6 +2881,10 @@ static void alpha_instrument_stats_note_completed_row(
   g_instrument_stats_ocxo1_interval_cycles = ocxo1_cycles;
   g_instrument_stats_ocxo2_interval_cycles = ocxo2_cycles;
 
+  // The row was admitted only after both refined clockfaces matched this PPS.
+  // A seeded lane can have a clockface before its first complete interval.
+  g_instrument_ocxo1_interval_ns = g_ocxo1_pps_counterledger.refined_interval_ns;
+  g_instrument_ocxo2_interval_ns = g_ocxo2_pps_counterledger.refined_interval_ns;
   g_instrument_stats_last_pps_sequence = pps_sequence;
   g_instrument_stats_update_count++;
 
@@ -2954,6 +2962,8 @@ bool clocks_alpha_instrument_stats_restore(
   g_instrument_stats_reset_count = state->reset_count;
   g_instrument_stats_update_count = state->update_count;
   g_instrument_stats_last_pps_sequence = 0U;
+  g_instrument_ocxo1_interval_ns = 0ULL;
+  g_instrument_ocxo2_interval_ns = 0ULL;
   g_instrument_stats_completed_row_coherent = state->valid;
 
   // Clockface continuation is rendered by Beta's campaign-neutral instrument

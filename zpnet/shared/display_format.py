@@ -18,8 +18,8 @@ def ocxo_mean_text(mean):
 
 
 def ocxo_window_text(current, last, lane):
-    if current:
+    if current and lane in current:
         return ocxo_mean_text(current[lane])
-    if last:
+    if last and lane in last:
         return ocxo_mean_text(last[lane]) + " LAST"
     return "---"

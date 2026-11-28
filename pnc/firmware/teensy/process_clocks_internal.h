@@ -1723,6 +1723,8 @@ struct clocks_instrument_stats_snapshot_t {
   uint64_t ocxo1_ns = 0;
   uint64_t ocxo2_ns = 0;
 
+  uint64_t ocxo1_interval_ns = 0;
+  uint64_t ocxo2_interval_ns = 0;
   // Exact selected PPS/VCLOCK edge identity belonging to the same completed
   // Alpha row as the clockfaces above.  The always-on CLOCKS_FRAGMENT feed uses these
   // fields instead of mixing next-row globals into a coherent snapshot.

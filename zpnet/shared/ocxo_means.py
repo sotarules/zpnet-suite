@@ -1,107 +1,140 @@
-"""Full-span OCXO nanoseconds per GNSS second at completed PPS endpoints."""
+"""Trailing means of firmware-measured OCXO intervals at completed GNSS seconds."""
 
-from array import array
+from collections import deque
 from dataclasses import dataclass
-import logging
+from datetime import datetime
+from typing import Optional
+
+WINDOWS = (("60_sec", 60), ("10_min", 600), ("60_min", 3600), ("24_hour", 86400))
+LANES = ("ocxo1", "ocxo2")
 
 
-# Four unsigned 64-bit words per PPS, about 2.64 MiB for a full day.
-HISTORY_SIZE = 86_401
-WINDOWS = (("60_sec", 60), ("10_min", 600), ("60_min", 3600), ("24_hour", 86_400))
+class IntervalWindow:
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.rows = deque()
+        self.sums = [0, 0]
+        self.counts = [0, 0]
+
+    def append(self, row):
+        second, *samples = row
+        while self.rows and self.rows[0][0] <= second - self.seconds:
+            _, *old = self.rows.popleft()
+            for i, ns in enumerate(old):
+                if ns is not None:
+                    self.sums[i] -= ns
+                    self.counts[i] -= 1
+        if any(ns is not None for ns in samples):
+            self.rows.append(row)
+            for i, ns in enumerate(samples):
+                if ns is not None:
+                    self.sums[i] += ns
+                    self.counts[i] += 1
 
 
-class OcxoMeans:
+class IntervalHistory:
     def __init__(self):
-        self.history = array("Q")
-        self.epoch = None
-        self.sequence = 0
+        self.windows = {key: IntervalWindow(seconds) for key, seconds in WINDOWS}
+        self.second = None
+        self.sequence = None
+        self.segment = None
 
-    def observe(self, clocks, archived=None):
-        faces = clocks["clockfaces"]
-        sequence = int(faces["pps_sequence"])
-        epoch = clocks["stats"]["reset_count"]
-        if not self.history or epoch != self.epoch or sequence < self.sequence:
-            self.history = array("Q", [0]) * (4 * HISTORY_SIZE)
-        self.epoch, self.sequence = epoch, sequence
-        slot = 4 * (sequence % HISTORY_SIZE)
-        gnss = int(faces["gnss_ns"])
-        ocxo1 = int(faces["ocxo1_ns"])
-        ocxo2 = int(faces["ocxo2_ns"])
-        self.history[slot:slot + 4] = array("Q", (sequence + 1, gnss, ocxo1, ocxo2))
-        means = {}
-        for window, seconds in WINDOWS:
-            anchor_sequence = sequence - seconds
-            anchor = 4 * (anchor_sequence % HISTORY_SIZE)
-            if anchor_sequence < 0:
-                continue
-            if self.history[anchor] == anchor_sequence + 1:
-                prior = self.history[anchor + 1:anchor + 4]
-            else:
-                prior = (archived or {}).get(anchor_sequence)
-            if prior is not None and gnss - prior[0] == seconds * 1_000_000_000:
-                means[window] = {
-                    "ocxo1": (ocxo1 - prior[1]) / seconds,
-                    "ocxo2": (ocxo2 - prior[2]) / seconds,
-                }
-        return means
+    def append(self, second, sequence, one, two):
+        # Archive rows already carry their assigned PPS second. A duplicate
+        # cannot contribute twice, including at the archive/live handoff.
+        if self.second is not None and second <= self.second:
+            return
+        row = (second, one, two)
+        for window in self.windows.values():
+            window.append(row)
+        self.second, self.sequence = second, sequence
+
+    def observe(self, utc, sequence, one, two, segment=None):
+        if segment is not None:
+            if self.segment is not None and segment != self.segment:
+                self.sequence = None
+            self.segment = segment
+        if self.sequence is None:
+            second = max(utc, self.second + 1) if self.second is not None else utc
+        elif sequence <= self.sequence:
+            return
+        else:
+            # Place the measured second on the PPS timeline. Missing PPS rows
+            # advance the window, but never add a measurement.
+            second = self.second + sequence - self.sequence
+        self.append(second, sequence, one, two)
+
+    def results(self):
+        means, coverage = {}, {}
+        for key, window in self.windows.items():
+            coverage[key] = dict(zip(LANES, window.counts))
+            lanes = {lane: window.sums[i] / window.counts[i]
+                     for i, lane in enumerate(LANES) if window.counts[i]}
+            if lanes:
+                means[key] = lanes
+        return means, coverage
 
 
-@dataclass(frozen=True)
+@dataclass
 class OcxoSource:
-    detail_id: int
-    epoch: int
-    sequence: int
     survived: bool
-    after_id: int
     last: dict
-    anchors: dict
+    segment: Optional[int]
+    history: Optional[IntervalHistory] = None
 
 
 class RecoveredOcxoMeans:
-    def __init__(self, submit):
-        self.submit = submit
-        self.live = OcxoMeans()
+    def __init__(self):
+        self.history = IntervalHistory()
         self.source = None
+        self.restored = False
         self.last = {}
-        self.archive = {}
-        self.pending = None
-        self.next_read = 0
-        self.floor = 0
+        self.pending = deque(maxlen=86401)
 
-    def publish(self, state, source):
+    def publish(self, state, source, startup=False, ingress_utc=None):
         clocks = state["clocks"]
-        seq = int(clocks["clockfaces"]["pps_sequence"])
-        epoch = int(clocks["stats"]["reset_count"])
-        if source is not self.source:
-            self.source = source
-            self.last = dict(source.last)
-            self.floor = source.after_id if source.survived else source.detail_id
+        samples = tuple(clocks.get(lane + "_interval_ns") for lane in LANES)
+        if any(ns is not None and (type(ns) is not int or ns <= 0) for ns in samples):
+            raise ValueError("Malformed OCXO interval in CLOCKS_FRAGMENT")
+        at = ingress_utc or state["published_at_utc"]
+        utc = int(datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp())
+        point = (utc, int(state["sequence"]), *samples)
+
+        if source is not None and source is not self.source:
             if not source.survived:
-                self.live = OcxoMeans()
-            self.archive = dict(source.anchors) if source.survived else {}
-            if self.pending:
-                self.pending.cancel()
-            self.pending = None
-            self.next_read = 0
+                self.pending.clear()
+                self.history = IntervalHistory()
+            self.source = source
+            self.last = {key: dict(value) for key, value in source.last.items()}
+            self.restored = False
+        if source is not None and not self.restored and source.history is not None:
+            self.history = source.history
+            if not source.survived:
+                self.history.sequence = None
+            elif self.history.segment is not None:
+                source.segment = self.history.segment
+            if source.segment is None:
+                source.segment = 0
+            for early in self.pending:
+                self.history.observe(*early, segment=source.segment)
+            self.pending.clear()
+            self.restored = True
 
-        if self.pending and self.pending.done():
-            try:
-                self.archive.update(self.pending.result())
-            except Exception:
-                logging.exception("[clocks] reading durable OCXO endpoints; retrying")
-                self.next_read = seq + 2
-            self.pending = None
-
-        eligible = (source and source.survived and source.epoch == epoch
-                    and source.sequence <= seq <= source.sequence + 86400)
-        if eligible and self.pending is None and seq >= self.next_read:
-            self.archive = {k: v for k, v in self.archive.items()
-                            if any(0 <= k - (seq - n) <= 31 for _, n in WINDOWS)}
-            self.pending = self.submit(source, seq)
-            self.next_read = seq + 16
-        live = self.live.observe(clocks, self.archive if eligible else None)
-        clocks["ocxo_mean_ns"] = live
-        clocks["ocxo_history_after_id"] = self.floor
-        for key, values in live.items():
-            self.last[key] = dict(values, at=state["published_at_utc"])
-        clocks["ocxo_last_measured"] = {k: v for k, v in self.last.items() if k not in live}
+        waiting = (source is None and startup) or (source is not None and not self.restored)
+        if waiting:
+            self.pending.append(point)
+        elif self.pending:
+            self.pending.clear()
+        segment = source.segment if source is not None else (None if startup else 0)
+        self.history.observe(*point, segment=segment)
+        if segment is not None:
+            clocks["ocxo_segment"] = segment
+        clocks["ocxo_sample_second"] = self.history.second
+        means, coverage = ({}, {}) if waiting else self.history.results()
+        clocks["ocxo_mean_ns"] = means
+        clocks["ocxo_measured_seconds"] = coverage
+        for key, lanes in means.items():
+            self.last.setdefault(key, {}).update(lanes, at=at)
+        clocks["ocxo_last_measured"] = {
+            key: dict(value) for key, value in self.last.items()
+            if any(lane in value and lane not in means.get(key, {}) for lane in LANES)}
