@@ -80,6 +80,7 @@ import os
 import queue
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -87,6 +88,7 @@ from fractions import Fraction
 from logging.handlers import RotatingFileHandler
 from typing import Dict, Any, List, Optional, Tuple
 
+from zpnet.shared.ocxo_means import OcxoMeans, OcxoSource, RecoveredOcxoMeans, WINDOWS as OCXO_WINDOWS
 from zpnet.shared.clocks_decay import DecayProfiler, rational, fraction
 
 from zpnet.shared.ad5693r import read_input, write_register
@@ -4107,6 +4109,7 @@ def _ambient_instrument_recovery(regression: Dict[str, Any]) -> None:
             checkpoint,
             source_db_detail_id=source_detail_id,
         )
+        _set_ocxo_history_source(detail, False)
         _arm_holistic_restore_persistence_proof(
             detail,
             preserve_live_pi_control=True,
@@ -8328,9 +8331,13 @@ def _read_latest_recoverable_clocks_state(
 
 def _seed_clocks_from_detail(detail: Dict[str, Any]) -> None:
     """Publish/cache a compact durable CLOCKS seed without its private recovery ring."""
+    _set_ocxo_history_source(detail, False)
     seeded = copy.deepcopy(detail)
     checkpoint = _ppb_restore_checkpoint_from_clocks(_clocks_payload(seeded))
     _clocks_payload(seeded).pop("ppb_restore_checkpoint", None)
+    seed_clocks = _clocks_payload(seeded)
+    seed_clocks["ocxo_mean_ns"] = {}
+    seed_clocks["ocxo_last_measured"] = dict(_ocxo_history_source.last)
     seeded["restored_display_seed"] = True
     seeded["restored_display_seed_at_utc"] = (
         datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -9007,6 +9014,7 @@ def _restore_instrument_from_clocks(
             observed_campaign_name=str(observed_campaign_name or "").strip(),
             observed_campaign_state=str(observed_campaign_state or "").strip().upper(),
         )
+        _set_ocxo_history_source(detail, True)
         return result, verdict
 
     # First ask the dedicated, non-mutating firmware lifecycle surface whether
@@ -10410,7 +10418,7 @@ def _surrender_unresurrectable_alpha_lineage(
                         payload = payload
                             || jsonb_build_object(
                                 'stopped_at', to_jsonb(%s::text),
-                                'end_ppb', payload->'latest_ppb',
+                                'end_mean_ns', payload->'latest_mean_ns', 'end_ppb', payload->'latest_ppb',
                                 'end_altitude_m', payload->'latest_altitude_m',
                                 'continuity_surrendered', true,
                                 'continuity_surrendered_at', to_jsonb(%s::text),
@@ -13249,6 +13257,7 @@ def _tempest_detail_from_state_snapshot(state: Dict[str, Any]) -> Dict[str, Any]
 
     fragment = copy.deepcopy(campaign)
     fragment.pop("adjudication", None)
+    fragment.pop("start_mean_ns", None)
     fragment.pop("start_ppb", None)
     fragment.pop("start_altitude_m", None)
     fragment.pop("ppb_bookend_window", None)
@@ -13355,6 +13364,7 @@ def _recovery_timebase_from_clocks_state(
 
     fragment = copy.deepcopy(campaign)
     fragment.pop("adjudication", None)
+    fragment.pop("start_mean_ns", None)
     fragment.pop("start_ppb", None)
     fragment.pop("start_altitude_m", None)
     fragment.pop("ppb_bookend_window", None)
@@ -14500,7 +14510,8 @@ def _tempest_start_boundary(state, checkpoint, window):
                 and not prior.get("restored_display_seed")
                 and not prior.get("startup_lifetime_unclassified")
                 and _path_get(prior, "clocks.stats.reset_count") == previous_epoch):
-            return _ocxo_bookend(prior, window), _path_get(prior, "gnss.altitude_m")
+            return (_ocxo_bookend(prior, window), _path_get(prior, "gnss.altitude_m"),
+                    _path_get(prior, f"clocks.ocxo_mean_ns.{window}"))
 
     # A missed boundary can retain recoverable frequency evidence in Alpha's
     # ring. Altitude belongs to the missing observation and stays unknown.
@@ -14513,8 +14524,8 @@ def _tempest_start_boundary(state, checkpoint, window):
             {**checkpoint, "current": end}, window_seconds, exact_second_history=True)
         if anchor is not None and end["interval_count"] > anchor["interval_count"]:
             return {lane: _ppb_window_value_from_endpoints(end, anchor, lane)
-                    for lane in ("ocxo1", "ocxo2")}, None
-    return None, None
+                    for lane in ("ocxo1", "ocxo2")}, None, None
+    return None, None, None
 
 
 def _persist_tempest_endpoints(cur, state):
@@ -14524,6 +14535,8 @@ def _persist_tempest_endpoints(cur, state):
         return
     name = _tempest_campaign_name(campaign)
     window = campaign.get("ppb_bookend_window", "60_sec")
+    start_mean = json.dumps(campaign.get("start_mean_ns"))
+    current_mean = json.dumps(_path_get(state, f"clocks.ocxo_mean_ns.{window}"))
     start = json.dumps(campaign.get("start_ppb"))
     current = json.dumps(_ocxo_bookend(state, window))
     start_alt = json.dumps(campaign.get("start_altitude_m"))
@@ -14531,16 +14544,20 @@ def _persist_tempest_endpoints(cur, state):
     cur.execute(
         """
         UPDATE campaign_master
-        SET payload = payload || jsonb_build_object(
+        SET payload = payload || CASE WHEN %s THEN jsonb_build_object(
+                'start_mean_ns', COALESCE(payload->'start_mean_ns', %s::jsonb))
+                ELSE '{}'::jsonb END || jsonb_build_object(
+                'latest_mean_ns', %s::jsonb,
                 'start_ppb', COALESCE(payload->'start_ppb', %s::jsonb),
                 'start_altitude_m', COALESCE(payload->'start_altitude_m', %s::jsonb),
                 'latest_ppb', %s::jsonb, 'latest_altitude_m', %s::jsonb)
             || CASE WHEN active THEN '{}'::jsonb
-                    ELSE jsonb_build_object('end_ppb', %s::jsonb, 'end_altitude_m', %s::jsonb) END
+                    ELSE jsonb_build_object('end_mean_ns', %s::jsonb, 'end_ppb', %s::jsonb, 'end_altitude_m', %s::jsonb) END
         WHERE campaign_type = %s AND campaign = %s
         RETURNING payload->>'flash_cut_from'
         """,
-        (start, start_alt, current, altitude, current, altitude, CAMPAIGN_TYPE_TEMPEST, name),
+        ("start_mean_ns" in campaign, start_mean, current_mean, start, start_alt,
+         current, altitude, current_mean, current, altitude, CAMPAIGN_TYPE_TEMPEST, name),
     )
     # CLOCKS has a private PPS between campaigns. For identical bookend windows
     # the incoming START and outgoing END share the same private boundary.
@@ -14549,10 +14566,10 @@ def _persist_tempest_endpoints(cur, state):
     if master and master[0] and campaign.get("public_count") == 1:
         cur.execute(
             """UPDATE campaign_master SET payload = payload || jsonb_build_object(
-                   'end_ppb', %s::jsonb, 'end_altitude_m', %s::jsonb)
+                   'end_mean_ns', %s::jsonb, 'end_ppb', %s::jsonb, 'end_altitude_m', %s::jsonb)
                WHERE campaign_type = %s AND campaign = %s AND NOT active
                  AND COALESCE(payload->>'ppb_bookend_window', '60_sec') = %s""",
-            (start, start_alt, CAMPAIGN_TYPE_TEMPEST, master[0], window),
+            (start_mean, start, start_alt, CAMPAIGN_TYPE_TEMPEST, master[0], window),
         )
 
 
@@ -15052,6 +15069,81 @@ def _holistic_restore_proof_custody_for_state(
     )
 
 
+# Recovery supplies an immutable source identity. Only the state worker consumes
+# the reader; PostgreSQL never runs under the live state mutation gate.
+_ocxo_reader_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocxo-history")
+_ocxo_history_source = None
+
+
+def _set_ocxo_history_source(detail, survived):
+    global _ocxo_history_source
+    clocks = _clocks_payload(detail)
+    last = dict(clocks.get("ocxo_last_measured") or {})
+    for key, values in (clocks.get("ocxo_mean_ns") or {}).items():
+        last[key] = dict(values, at=detail.get("published_at_utc"))
+    source = OcxoSource(
+        int(detail["_db_detail_id"]), int(clocks["stats"]["reset_count"]),
+        int(clocks["clockfaces"]["pps_sequence"]), survived,
+        int(clocks.get("ocxo_history_after_id", 0)), last, {},
+    )
+
+    # Prime all four windows from the same durable end. This also upgrades
+    # checkpoints written before any of the display fields existed.
+    try:
+        if survived or len(last) < len(OCXO_WINDOWS):
+            source.anchors.update(_read_ocxo_anchors(source, source.sequence))
+        seed = OcxoMeans().observe(clocks, source.anchors)
+        for key, values in seed.items():
+            source.last.setdefault(key, dict(values, at=detail.get("published_at_utc")))
+        if survived:
+            with _clocks_lock:
+                live_seq = _as_int(_latest_clocks.get("sequence"))
+            if live_seq is not None and live_seq > source.sequence + 16:
+                source.anchors.update(_read_ocxo_anchors(source, live_seq))
+    except Exception:
+        logging.exception("[clocks] OCXO archive prime failed; retaining saved measurements")
+    _ocxo_history_source = source
+
+
+def _submit_ocxo_anchors(source, sequence):
+    return _ocxo_reader_pool.submit(_read_ocxo_anchors, source, sequence)
+
+
+def _read_ocxo_anchors(source, sequence):
+    lower_id = max(source.after_id, _alpha_lineage_cutoff_detail_id())
+    # A resurrection starts a new physical count span, even when the restored
+    # statistics epoch number is identical. Never measure across that boundary.
+    for abandoned_after, recovered in _read_clocks_restore_superseded_ranges():
+        if recovered <= source.detail_id:
+            lower_id = max(lower_id, recovered - 1)
+        elif abandoned_after < source.detail_id < recovered:
+            return {}
+    rows = {}
+    with open_db() as conn:
+        conn.execute("SET LOCAL statement_timeout = '2s'")
+        for _, seconds in OCXO_WINDOWS:
+            start = max(0, sequence - seconds)
+            end = min(source.sequence, sequence - seconds + 31)
+            if start > end:
+                continue
+            observations = conn.execute("""
+                SELECT sequence, payload #>> '{clocks,clockfaces,gnss_ns}',
+                       payload #>> '{clocks,clockfaces,ocxo1_ns}',
+                       payload #>> '{clocks,clockfaces,ocxo2_ns}'
+                FROM campaign_detail
+                WHERE campaign_type = 'TEMPEST' AND sequence BETWEEN %s AND %s
+                  AND id > %s AND id <= %s AND payload->>'schema' = 'CLOCKS_V4'
+                  AND payload #>> '{clocks,stats,reset_count}' = %s
+                  AND (payload #>> '{clocks,clockfaces,pps_sequence}')::bigint = sequence
+                  AND NOT (payload @> '{"holistic_restore_superseded":true}'::jsonb)
+                  AND NOT (payload @> '{"startup_lifetime_unclassified":true}'::jsonb)
+                ORDER BY id
+            """, (start, end, lower_id, source.detail_id, str(source.epoch)))
+            for seq, gnss, one, two in observations:
+                rows[int(seq)] = (int(gnss), int(one), int(two))
+    return rows
+
+
 def _clocks_state_loop(active_master=None) -> None:
     """Build and publish CLOCKS_V4 without storage latency stalling the live feed."""
     global _clocks_state_published, _clocks_state_dropped
@@ -15062,6 +15154,9 @@ def _clocks_state_loop(active_master=None) -> None:
     # Seed the frozen boundary before consuming queued rows after a Pi restart.
     saved = active_master["payload"] if active_master else {}
     start_name = active_master["campaign"] if "start_ppb" in saved else None
+    means = RecoveredOcxoMeans(_submit_ocxo_anchors)
+    count_bookends = "start_mean_ns" in saved
+    start_mean = saved.get("start_mean_ns")
     start_ppb = saved.get("start_ppb")
     start_alt = saved.get("start_altitude_m")
     bookend_window = saved.get("ppb_bookend_window", "60_sec")
@@ -15228,6 +15323,10 @@ def _clocks_state_loop(active_master=None) -> None:
                     system_context,
                     mutate_alpha_custody=not preclassification_newborn,
                 )
+                if preclassification_newborn:
+                    means = RecoveredOcxoMeans(_submit_ocxo_anchors)
+                else:
+                    means.publish(state, _ocxo_history_source)
                 campaign = _state_campaign(state)
                 if campaign and not preclassification_newborn:
                     name = _tempest_campaign_name(campaign)
@@ -15244,10 +15343,13 @@ def _clocks_state_loop(active_master=None) -> None:
                             if not new_request and active_master and active_master["campaign"] == name
                             else TEMPEST_PPB_BOOKEND_WINDOW
                         )
-                        start_ppb, start_alt = (
+                        count_bookends = True
+                        start_ppb, start_alt, start_mean = (
                             _tempest_start_boundary(state, ppb_restore_checkpoint, bookend_window)
-                            if campaign.get("public_count") == 1 else (None, None)
+                            if campaign.get("public_count") == 1 else (None, None, None)
                         )
+                    if count_bookends and name == start_name:
+                        campaign["start_mean_ns"] = start_mean
                     campaign["start_ppb"] = start_ppb if name == start_name else None
                     campaign["start_altitude_m"] = start_alt if name == start_name else None
                     campaign["ppb_bookend_window"] = bookend_window
@@ -16358,7 +16460,7 @@ def cmd_start(args: Optional[dict]) -> dict:
             UPDATE campaign_master
             SET active = false,
                 payload = payload || jsonb_build_object(
-                    'stopped_at', to_jsonb(%s::text), 'end_ppb', payload->'latest_ppb',
+                    'stopped_at', to_jsonb(%s::text), 'end_mean_ns', payload->'latest_mean_ns', 'end_ppb', payload->'latest_ppb',
                     'end_altitude_m', payload->'latest_altitude_m')
             WHERE campaign_type = %s
               AND active = true
@@ -16454,7 +16556,7 @@ def cmd_start(args: Optional[dict]) -> dict:
                         """
                         UPDATE campaign_master
                         SET active = true,
-                            payload = payload - 'stopped_at' - 'end_ppb' - 'end_altitude_m'
+                            payload = payload - 'stopped_at' - 'end_mean_ns' - 'end_ppb' - 'end_altitude_m'
                         WHERE campaign_type = %s
                           AND campaign = %s
                         """,
@@ -16549,7 +16651,7 @@ def cmd_stop(_: Optional[dict]) -> dict:
             SET active = false,
                 payload = payload
                     || jsonb_build_object('stopped_at', to_jsonb(%s::text),
-                        'end_ppb', payload->'latest_ppb', 'end_altitude_m', payload->'latest_altitude_m')
+                        'end_mean_ns', payload->'latest_mean_ns', 'end_ppb', payload->'latest_ppb', 'end_altitude_m', payload->'latest_altitude_m')
                     || CASE
                         WHEN payload ? 'report'
                         THEN jsonb_build_object(
@@ -19667,6 +19769,9 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
             "resumed_at": payload.get("resumed_at"),
             "start_altitude_m": payload.get("start_altitude_m"),
             "end_altitude_m": payload.get("end_altitude_m"),
+            "bookend_unit": "ns/s" if "start_mean_ns" in payload else "ppb",
+            "start_mean_ns": payload.get("start_mean_ns"),
+            "end_mean_ns": payload.get("end_mean_ns"),
             "start_ppb": payload.get("start_ppb"),
             "end_ppb": payload.get("end_ppb"),
             "ppb_bookend_window": payload.get("ppb_bookend_window", "60_sec"),

@@ -8,7 +8,8 @@ from pathlib import Path
 
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
-from zpnet.shared.display_format import altitude_text
+from zpnet.shared.ocxo_archive_display import last_ocxo_windows
+from zpnet.shared.display_format import altitude_text, ocxo_mean_text, ocxo_window_text
 
 
 FONT = Path("/usr/share/fonts/truetype/3270/3270-Regular.ttf")
@@ -67,11 +68,21 @@ def tempest_snapshot(clocks):
     result = {"name": campaign["name" if active else "campaign"], "active": active,
               "ppb_window": "10-MIN" if window == "10_min" else "60-SEC",
               **altitude_bookends(campaign, clocks, active)}
+    unit = "ns/s" if "start_mean_ns" in campaign else "ppb"
+    if not active:
+        unit = campaign.get("bookend_unit", "ppb")
+    result["unit"] = unit
+    kind = "mean_ns" if unit == "ns/s" else "ppb"
     for lane in ("ocxo1", "ocxo2"):
-        start = field(campaign, "start_ppb", lane)
-        end = (field(clocks, "clocks", "stats", lane, "ppb_buckets", window)
-               if active else field(campaign, "end_ppb", lane))
-        result[lane] = {"start": number(start, "+.3f"), "end": number(end, "+.3f"),
+        start = field(campaign, "start_" + kind, lane)
+        if active and unit == "ppb":
+            end = field(clocks, "clocks", "stats", lane, "ppb_buckets", window)
+        elif active:
+            end = field(clocks, "clocks", "ocxo_mean_ns", window, lane)
+        else:
+            end = field(campaign, "end_" + kind, lane)
+        result[lane] = {"start": ocxo_mean_text(start) if unit == "ns/s" else number(start, ",.3f"),
+                        "end": ocxo_mean_text(end) if unit == "ns/s" else number(end, ",.3f"),
                         "delta": number(difference(start, end), "+.3f")}
     return result
 
@@ -106,7 +117,10 @@ def snapshot(cache):
     )
     lap = field(photons, "photons", "stats", "lap_buckets", "10_min", "mean_lap_ns")
     high5 = field(photons, "photons", "pd_out", "high5_window") or {}
-    stats = field(clocks, "clocks", "stats")
+    means = field(clocks, "clocks", "ocxo_mean_ns")
+    last = field(clocks, "clocks", "ocxo_last_measured")
+    if not means and not last:
+        last = last_ocxo_windows()
     return {
         "system_time": system_time[11:19] if system_time else None,
         "altitude": altitude_text(field(clocks, "gnss", "altitude_m")),
@@ -116,10 +130,14 @@ def snapshot(cache):
         "lap": number(lap, ",.6f"),
         "high5": number(high5.get("high_mean_mv"), ".3f") if high5.get("sample_count", 0) else None,
         "lantern": lantern_snapshot(photons),
-        "ocxo1": number(field(stats, "ocxo1", "ppb_buckets", "60_sec"), "+.3f"),
-        "ocxo2": number(field(stats, "ocxo2", "ppb_buckets", "60_sec"), "+.3f"),
-        "ocxo1_10": number(field(stats, "ocxo1", "ppb_buckets", "10_min"), "+.3f"),
-        "ocxo2_10": number(field(stats, "ocxo2", "ppb_buckets", "10_min"), "+.3f"),
+        "ocxo1": ocxo_window_text(field(means, "60_sec"), field(last, "60_sec"), "ocxo1"),
+        "ocxo2": ocxo_window_text(field(means, "60_sec"), field(last, "60_sec"), "ocxo2"),
+        "ocxo1_10": ocxo_window_text(field(means, "10_min"), field(last, "10_min"), "ocxo1"),
+        "ocxo2_10": ocxo_window_text(field(means, "10_min"), field(last, "10_min"), "ocxo2"),
+        "ocxo1_hour": ocxo_window_text(field(means, "60_min"), field(last, "60_min"), "ocxo1"),
+        "ocxo2_hour": ocxo_window_text(field(means, "60_min"), field(last, "60_min"), "ocxo2"),
+        "ocxo1_day": ocxo_window_text(field(means, "24_hour"), field(last, "24_hour"), "ocxo1"),
+        "ocxo2_day": ocxo_window_text(field(means, "24_hour"), field(last, "24_hour"), "ocxo2"),
         "tempest": tempest_snapshot(clocks),
         "clocks_live": clocks is not None,
         "photons_live": photons is not None,

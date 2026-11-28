@@ -10,7 +10,7 @@ Data source:
   updating even if an instrument stream stops.
 
 Stats policy:
-  Present producer-authored always-on 60-second LAP and 60-SEC/10-MIN PPB.
+  Present producer-authored always-on 60-second LAP and 60-SEC/10-MIN OCXO means.
   Campaigns delimit observations; start/end readings and altitudes are saved
   bookends in their recorded window. Never substitute campaign means for PPB.
   The rolling PHOTONS tail retains the actual one-second PUBSUB publications.
@@ -22,7 +22,7 @@ Clock row doctrine:
   here because they are not primary TEMPEST science clocks.
   VALUE is the Beta-authored campaign-relative clockface while a campaign is
   active; otherwise it is the canonical always-on instrument clockface.
-  60-SEC and 10-MIN are producer-authored rolling PPB measurements.
+  OCXO 60-SEC and 10-MIN means use full-span instrument clockface counts.
   DAC MEAN remains the separate Pi-recorded actuator population; it never
   resets the running servo.
   CAMP VOLTS derives from that fractional mean at nominal 5 V / 65536 codes.
@@ -53,8 +53,9 @@ from collections import deque
 from fractions import Fraction
 
 from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, send_command
-from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
-from zpnet.shared.display_format import altitude_text as _altitude_text
+from zpnet.shared.campaign_endpoints import last_lantern
+from zpnet.shared.ocxo_archive_display import last_ocxo_windows
+from zpnet.shared.display_format import altitude_text as _altitude_text, ocxo_mean_text, ocxo_window_text
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
     VOLTAGE_MODELS, voltage_adjustment, voltage_window, voltage_window_spec,
@@ -631,10 +632,6 @@ def _ppb_bucket(r: dict, lane: str, bucket: str):
     return _to_float(_freq_value(r, lane, "ppb"))
 
 
-def _ppb_cols_fragment(r: dict, lane: str, width: int, bucket: str = "60_sec") -> str:
-    return _fmt(_ppb_bucket(r, lane, bucket), f">{width}.3f", width)
-
-
 def _welford_value(r: dict, prefix: str, field: str):
     if prefix.endswith("_dac"):
         lane = prefix[:-4]
@@ -689,9 +686,6 @@ def _ns_interval_from_residual(residual_ns):
 def _vclock_interval_ns(r: dict):
     # VCLOCK is the disciplined reference in V4; its nanosecond interval is exact.
     return 1_000_000_000
-
-def _vclock_residual_ns(r: dict):
-    return 0
 
 def _ocxo_interval_ns(r: dict, key: str):
     campaign = r.get("campaign_delta") if isinstance(r.get("campaign_delta"), dict) else {}
@@ -1414,6 +1408,10 @@ def _get_campaign_rows() -> list[dict]:
                        master.payload ->> 'end_altitude_m' AS end_altitude_m,
                        master.payload ->> 'latest_altitude_m' AS latest_altitude_m,
                        master.payload ->> 'ppb_bookend_window' AS ppb_bookend_window,
+                       master.payload -> 'start_mean_ns' AS start_mean_ns,
+                       master.payload -> 'end_mean_ns' AS end_mean_ns,
+                       master.payload -> 'latest_mean_ns' AS latest_mean_ns,
+                       master.payload ? 'start_mean_ns' AS count_bookends,
                        master.payload -> 'start_ppb' AS start_ppb,
                        master.payload -> 'end_ppb' AS end_ppb,
                        master.payload -> 'latest_ppb' AS latest_ppb,
@@ -1438,17 +1436,14 @@ def _campaign_cell(name: str, active: bool, width: int) -> str:
     return f"{label + marker:<{width}}"
 
 
-def _ocxo_ppb_pair(values) -> str:
-    values = values or {}
-    return " / ".join(_sign_float(values.get(lane), 0, 3) for lane in ("ocxo1", "ocxo2"))
-
-
-def _campaign_bookend_cells(start, end, start_alt, end_alt, width, decimals):
+def _campaign_bookend_cells(start, end, start_alt, end_alt, width, decimals, *, counts=False):
     delta = end - start if start is not None and end is not None else None
     altitude_delta = end_alt - start_alt if start_alt is not None and end_alt is not None else None
-    return (f"{_fmt(start, f'>{width},.{decimals}f', width)} "
+    start_text = ocxo_mean_text(start) if counts else _fmt(start, f',.{decimals}f', 0)
+    end_text = ocxo_mean_text(end) if counts else _fmt(end, f',.{decimals}f', 0)
+    return (f"{start_text:>{width}} "
             f"{_altitude_text(start_alt):>18} "
-            f"{_fmt(end, f'>{width},.{decimals}f', width)} "
+            f"{end_text:>{width}} "
             f"{_altitude_text(end_alt):>18} "
             f"{_fmt(delta, f'>+{width},.{decimals}f', width)} "
             f"{_altitude_text(altitude_delta, signed=True):>18}")
@@ -1462,12 +1457,12 @@ def campaigns_readout() -> list[str]:
         return ["\0CAMPAIGNS:ERROR", f"CAMPAIGNS: UNAVAILABLE: {e}"]
 
     newest_identity = str(rows[0].get("id")) if rows else "EMPTY"
-    width = 13
+    width = 28
     lines = [f"\0CAMPAIGN:{newest_identity}",
-             f"{'CAMPAIGN':<18} {'OCXO':<5} {'SEC':>8} {'PPB WIN':>7} "
-             f"{'START PPB':>{width}} {'START ALT':>18} "
-             f"{'END PPB':>{width}} {'END ALT':>18} "
-             f"{'DELTA PPB':>{width}} {'DELTA ALT':>18}"]
+             f"{'CAMPAIGN':<18} {'OCXO':<5} {'SEC':>8} {'WINDOW':>7} {'UNIT':>4} "
+             f"{'START':>{width}} {'START ALT':>18} "
+             f"{'END':>{width}} {'END ALT':>18} "
+             f"{'DELTA':>{width}} {'DELTA ALT':>18}"]
     if not rows:
         return lines + ["", "NO CAMPAIGNS"]
 
@@ -1480,20 +1475,22 @@ def campaigns_readout() -> list[str]:
             name += " [X]"
         start_alt = _to_float(row.get("start_altitude_m"))
         end_alt = _to_float(row.get("latest_altitude_m" if active else "end_altitude_m"))
-        end_ppb = row.get("latest_ppb" if active else "end_ppb") or {}
-        start_ppb = row.get("start_ppb") or {}
+        unit = "ns/s" if row["count_bookends"] else "ppb"
+        kind = "mean_ns" if row["count_bookends"] else "ppb"
+        end_values = row.get(("latest_" if active else "end_") + kind) or {}
+        start_values = row.get("start_" + kind) or {}
         window = row.get("ppb_bookend_window") or "60_sec"
         window_label = "10-MIN" if window == "10_min" else "60-SEC"
         seconds = _to_int(row.get("pps_count"))
         if row_index:
             lines.append("")
         for label, lane in (("OCXO1", "ocxo1"), ("OCXO2", "ocxo2")):
-            start = _to_float(start_ppb.get(lane))
-            end = _to_float(end_ppb.get(lane))
+            start = _to_float(start_values.get(lane))
+            end = _to_float(end_values.get(lane))
             lines.append(
                 f"{_campaign_cell(name, active, 18)} {label:<5} "
-                f"{_fmt(seconds, '>8d', 8)} {window_label:>7} "
-                + _campaign_bookend_cells(start, end, start_alt, end_alt, width, 3)
+                f"{_fmt(seconds, '>8d', 8)} {window_label:>7} {unit:>4} "
+                + _campaign_bookend_cells(start, end, start_alt, end_alt, width, 3, counts=row["count_bookends"])
             )
     return lines
 
@@ -1546,17 +1543,37 @@ def _monitor_count(r: dict) -> int:
 # Combined clocks readout
 # ---------------------------------------------------------------------
 
+def _ocxo_window_lines(r, last):
+    lines = []
+    windows = (("60-SEC", "60_sec"), ("10-MIN", "10_min"),
+               ("1-HOUR", "60_min"), ("24-HOUR", "24_hour"))
+    lines.extend(["", "      " + "".join(f"{label:>29}" for label, _ in windows)])
+    for lane in ("ocxo1", "ocxo2"):
+        cells = [ocxo_window_text(_field(r, f"ocxo_mean_ns.{key}"),
+                                  last.get(key), lane)
+                 for _, key in windows]
+        lines.append(f"{lane.upper():<6}" + "".join(f"{cell:>29}" for cell in cells))
+
+    return lines
+
+
 def clocks_combined_readout() -> list[str]:
     lines = []
 
     try:
         p = _get_pi_clocks_report()
     except Exception:
-        return ["CLOCKS: UNAVAILABLE"]
+        return ["CLOCKS: UNAVAILABLE", *_ocxo_window_lines({}, last_ocxo_windows())]
 
     report = p.get("report") if isinstance(p.get("report"), dict) else p
     if not isinstance(report, dict) or not report:
-        return ["CLOCKS: FEED UNAVAILABLE", "", *feature_status_grid_lines()]
+        return ["CLOCKS: FEED UNAVAILABLE", *_ocxo_window_lines({}, last_ocxo_windows()),
+                "", *feature_status_grid_lines()]
+
+    age = _LIVE_CACHE.age_s(CLOCKS_TOPIC)
+    if age is not None and age > 4:
+        last = {**(report.get("ocxo_last_measured") or {}), **(report.get("ocxo_mean_ns") or {})}
+        return ["CLOCKS: FEED STALE", *_ocxo_window_lines({}, last or last_ocxo_windows())]
 
     r = report
     state = str(r.get("campaign_state") or ("STARTED" if r.get("campaign_present") else "STOPPED")).upper()
@@ -1569,27 +1586,11 @@ def clocks_combined_readout() -> list[str]:
     servo_str = servo_state
     recoverable_str = _recoverable_status(CLOCKS_RECOVERY_CONFIG_KEY)
 
-    if state == "STARTED" or r.get("campaign_present"):
+    active = state == "STARTED"
+    if active:
         identity = f"CAMPAIGN: {campaign}  ELAPSED: {elapsed}"
-        start = _field(r, "campaign_delta.start_ppb") or {}
-        window = _field(r, "campaign_delta.ppb_bookend_window") or "60_sec"
-        window_label = "10-MIN" if window == "10_min" else "60-SEC"
-        delta = {}
-        for lane in ("ocxo1", "ocxo2"):
-            now = _ppb_bucket(r, lane, window)
-            if now is not None and start.get(lane) is not None:
-                delta[lane] = now - start[lane]
-        identity += (f"   OCXO1 / OCXO2   START {window_label} PPB: {_ocxo_ppb_pair(start)}"
-                     f"   START ALT: {_altitude_text(_field(r, 'campaign_delta.start_altitude_m'))}"
-                     f"   DELTA {window_label}: {_ocxo_ppb_pair(delta)}")
     else:
         identity = f"CAMPAIGN: STOPPED  INSTRUMENT: {instrument_elapsed}"
-        last = last_tempest.get()
-        if last:
-            window_label = ("10-MIN" if last.get("ppb_bookend_window") == "10_min"
-                            else "60-SEC")
-            identity += (f"   LAST: {last['campaign']}   END {window_label} PPB: {_ocxo_ppb_pair(last.get('end_ppb'))}"
-                         f"   END ALT: {_altitude_text(last.get('end_altitude_m'))}")
     lines.append(
         identity
         + f"    SERVO: {servo_str}"
@@ -1598,60 +1599,33 @@ def clocks_combined_readout() -> list[str]:
     )
     lines.append("")
 
-    # ── Column widths ──
-    W_NAME  = 6
-    W_VALUE = 20
-    W_PPB_BUCKET = 9
-    W_RES   = 6
-    # ── CLK header ──
-    lines.append(
-        f"{'CLK':<{W_NAME}}"
-        f"{'VALUE':>{W_VALUE}}"
-        f"{'60-SEC':>{W_PPB_BUCKET}}"
-        f"{'10-MIN':>{W_PPB_BUCKET}}"
-        f"{'RES':>{W_RES}}"
-    )
+    lines.append(f"{'CLK':<6}{'NANOSECONDS':>20}")
+    for name in ("GNSS", "VCLOCK"):
+        value = _clockface_value(r, name.lower())
+        lines.append(f"{name:<6}{_comma_int(value, 20)}")
 
-    # ── GNSS (reference nanosecond clock) ──
-    gnss_ns = _clockface_value(r, "gnss")
-    gnss_res = _to_int(_field(r, "gnss.second_residual_ns", "gnss_residual_ns")) or 0
-    lines.append(
-        f"{'GNSS':<{W_NAME}}"
-        f"{_comma_int(gnss_ns, W_VALUE)}"
-        f"{_ppb_cols_fragment(r, 'gnss', W_PPB_BUCKET)}"
-        f"{_ppb_cols_fragment(r, 'gnss', W_PPB_BUCKET, '10_min')}"
-        f"{_sign_int(gnss_res, W_RES)}"
-    )
+    last = r.get("ocxo_last_measured") or {}
+    if not last and not r.get("ocxo_mean_ns"):
+        last = last_ocxo_windows()
+    lines.extend(_ocxo_window_lines(r, last))
 
-    # ── VCLOCK (GNSS-disciplined nanosecond clock) ──
-    vclock_ns  = _clockface_value(r, "vclock")
-    vclock_res = _vclock_residual_ns(r)
-
-    if vclock_res is None:
-        vclock_res = 0
-
-    lines.append(
-        f"{'VCLOCK':<{W_NAME}}"
-        f"{_comma_int(vclock_ns, W_VALUE)}"
-        f"{_ppb_cols_fragment(r, 'vclock', W_PPB_BUCKET)}"
-        f"{_ppb_cols_fragment(r, 'vclock', W_PPB_BUCKET, '10_min')}"
-        f"{_sign_int(vclock_res, W_RES)}"
-    )
-
-    # ── OCXO1, OCXO2 (nanosecond clocks) ──
-    for name, key in [("OCXO1", "ocxo1"), ("OCXO2", "ocxo2")]:
-        ocxo_ns = _clockface_value(r, key)
-        res          = _ocxo_residual_ns(r, key)
-        lines.append(
-            f"{name:<{W_NAME}}"
-            f"{_comma_int(ocxo_ns, W_VALUE)}"
-            f"{_ppb_cols_fragment(r, key, W_PPB_BUCKET)}"
-            f"{_ppb_cols_fragment(r, key, W_PPB_BUCKET, '10_min')}"
-            f"{_sign_int(res, W_RES)}"
-        )
-
-    # GN_RAW and DWT remain available in CLOCKS and focused reports, but are
-    # intentionally omitted from this operator-facing clock table.
+    if active:
+        data = r["campaign_delta"]
+        window = data.get("ppb_bookend_window") or "60_sec"
+        label = "10-MIN" if window == "10_min" else "60-SEC"
+        counts = "start_mean_ns" in data
+        start = data.get("start_mean_ns" if counts else "start_ppb") or {}
+        unit = "ns/s" if counts else "ppb"
+        start_alt = _altitude_text(data.get("start_altitude_m"))
+        lines.extend(["", f"{label:<6}{'START':>29}{'NOW':>29}{'DELTA':>10}  {unit}  START ALT {start_alt}"])
+        for lane in ("ocxo1", "ocxo2"):
+            first = start.get(lane)
+            now = (_field(r, f"ocxo_mean_ns.{window}.{lane}") if counts
+                   else _ppb_bucket(r, lane, window))
+            delta = now - first if now is not None and first is not None else None
+            first_text = ocxo_mean_text(first) if counts else _sign_float(first, 0, 3)
+            now_text = ocxo_mean_text(now) if counts else _sign_float(now, 0, 3)
+            lines.append(f"{lane.upper():<6}{first_text:>29}{now_text:>29}{_sign_float(delta, 10, 3)}")
 
     # ── DAC detail ──
     lines.append("")
