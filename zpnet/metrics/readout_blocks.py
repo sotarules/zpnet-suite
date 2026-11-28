@@ -88,7 +88,7 @@ DAC_MAX_CODE = float(
 FEATURE_GRID_COLUMNS = 4
 FEATURE_GRID_CELL_WIDTH = 39
 
-PPB_BUCKET_KEYS = ("60_sec", "10_min")
+PPB_BUCKET_KEYS = ("60_sec", "10_min", "60_min", "24_hour")
 
 CLOCKS_TOPIC = "CLOCKS"
 PHOTONS_TOPIC = "PHOTONS"
@@ -1227,7 +1227,7 @@ def _photons_highv_mv(pd_out: dict):
 
 
 def photons_temperature_block(snapshot: dict) -> list[str]:
-    """Current sensor and optical-control readings, independent of campaigns."""
+    """Current temperature and environmental sensor readings."""
     environment = snapshot.get("environment") or {}
     rtd = snapshot.get("rtd") or {}
     lines = [f"{'TEMP':<8} {'NOW':>{PHOTONS_MEAN_WIDTH}}"]
@@ -1246,17 +1246,6 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
         if key == "rtd" and temp is not None and math.isfinite(temp) and (temp < 25.0 or temp >= 34.0):
             row = RtdTemperatureWarning(row)
         lines.append(row)
-
-    normalization = snapshot["photons"]["voltage_normalization"]
-    _, voltage_lane, _ = voltage_window_spec(normalization["model_id"])
-    high_window = voltage_window(normalization, snapshot["photons"]["pd_out"])
-    high_now = high_window.get("high_mean_mv") if high_window.get("sample_count", 0) > 0 else None
-    lines.append(f"{'HIGH1':<8} " + observed(_photons_high1_mv(snapshot["photons"]["pd_out"])))
-    lines.append(f"{voltage_lane.upper():<8} " + observed(high_now))
-    lines.append(f"{'HIGHV':<8} " + observed(_photons_highv_mv(snapshot["photons"]["pd_out"])))
-    adj_now = (normalization["adjustment_ns"]
-               if normalization["raw_flight_ns"]["n"] > 0 else None)
-    lines.append(f"{'ADJ':<8} " + _fmt(adj_now, f'>+{PHOTONS_MEAN_WIDTH}.6f', PHOTONS_MEAN_WIDTH))
 
     lines.extend(["", f"{'SENSOR':<12} {'RH(%)':>9} {'BARO(HPA)':>11} {'BARO_ALT':>18}"])
     for key, label in (("pi", "BME280 PI"), ("pd", "BME280 PD"),
@@ -2056,14 +2045,16 @@ def _photons_summary(payload: dict) -> dict:
 
 def _photons_summary_header() -> str:
     return (f"{'SEC':<8} {'60-SEC':>{PHOTONS_MEAN_WIDTH}}"
-            f" {'10-MIN':>{PHOTONS_MEAN_WIDTH}}")
+            f" {'10-MIN':>{PHOTONS_MEAN_WIDTH}} {'1-HOUR':>{PHOTONS_MEAN_WIDTH}}"
+            f" {'24-HOUR':>{PHOTONS_MEAN_WIDTH}}")
 
 
 def _photons_summary_line(summary: dict) -> str:
     buckets = summary["buckets"]
-    return (_fmt(summary["seconds"], 'd', 0).ljust(8) + " "
-            + _fmt(buckets["60_sec"], f'>{PHOTONS_MEAN_WIDTH},.6f', PHOTONS_MEAN_WIDTH)
-            + " " + _fmt(buckets["10_min"], f'>{PHOTONS_MEAN_WIDTH},.6f', PHOTONS_MEAN_WIDTH))
+    cells = [_fmt(summary["seconds"], "d", 0).ljust(8)]
+    cells.extend(_fmt(buckets[key], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH)
+                 for key in PPB_BUCKET_KEYS)
+    return " ".join(cells)
 
 
 def _get_lantern_campaign_summaries() -> list[dict]:
@@ -2088,16 +2079,10 @@ def _get_lantern_campaign_summaries() -> list[dict]:
                    COALESCE(master.payload ->> 'lap_bookend_window', '60_sec')
                        AS lap_bookend_window,
                    master.payload #>> '{report,sequence}' AS last_sequence,
-                   CASE WHEN jsonb_typeof(master.payload -> 'report') = 'object'
-                        THEN jsonb_build_object(
-                       'campaign', jsonb_build_object(
-                           'stats', master.payload #> '{report,campaign_stats}',
-                           'public_count', master.payload #> '{report,campaign_public_count}'
-                       ),
-                       'photons', jsonb_build_object(
-                           'stats', master.payload #> '{report,instrument_stats}'
-                       )
-                   ) END AS last_payload
+                   master.payload #>> '{report,campaign_public_count}' AS seconds,
+                   CASE WHEN master.active THEN
+                       master.payload #> '{report,instrument_stats}'
+                   END AS instrument_stats
             FROM campaign_master AS master
             WHERE master.campaign_type = %s
             ORDER BY master.ts DESC, master.id DESC
@@ -2107,7 +2092,7 @@ def _get_lantern_campaign_summaries() -> list[dict]:
 
     summaries = []
     for row in rows:
-        last_payload = _json_object(row["last_payload"])
+        stats = row["instrument_stats"]
         summaries.append({
             "id": _to_int(row["id"]),
             "campaign": row["campaign"],
@@ -2119,9 +2104,9 @@ def _get_lantern_campaign_summaries() -> list[dict]:
             "end_lap_ns": _to_float(row["end_lap_ns"]),
             "lap_bookend_window": row["lap_bookend_window"],
             "last_sequence": _to_int(row["last_sequence"]),
-            "lap_buckets": (_photons_producer_lap_buckets(last_payload, historical=True)
-                            if row["active"] else {}),
-            "seconds": _to_int((last_payload.get("campaign") or {}).get("public_count")),
+            "lap_buckets": (_photons_producer_lap_buckets({"photons": {"stats": stats}}, historical=True)
+                            if stats is not None else {}),
+            "seconds": _to_int(row["seconds"]),
         })
     return summaries
 
@@ -2219,13 +2204,26 @@ class _PhotonsReadModel:
     def __init__(self):
         self._lock = threading.Lock()
         self._thread = None
-        self._snapshot = (None, None, "LOADING")
-        self._campaigns_requested_until = 0.0
+        self._recoverable = "LOADING"
+        self._campaign_lock = threading.Lock()
+        self._campaign_rows = None
+        self._campaign_error = None
+        self._next_campaign_read = 0.0
 
     def get(self, *, campaigns=False):
+        if campaigns:
+            with self._campaign_lock:
+                if time.monotonic() >= self._next_campaign_read:
+                    try:
+                        self._campaign_rows = _get_lantern_campaign_summaries()
+                        self._campaign_error = None
+                    except Exception as exc:
+                        self._campaign_rows = None
+                        self._campaign_error = str(exc)
+                    self._next_campaign_read = time.monotonic() + 30.0
+                return self._campaign_rows, self._campaign_error, None
+
         with self._lock:
-            if campaigns:
-                self._campaigns_requested_until = time.monotonic() + 10.0
             if self._thread is None:
                 self._thread = threading.Thread(
                     target=self._refresh_loop,
@@ -2233,32 +2231,16 @@ class _PhotonsReadModel:
                     daemon=True,
                 )
                 self._thread.start()
-            return self._snapshot
+            return None, None, self._recoverable
 
     def _refresh_loop(self):
-        next_campaign_refresh = 0.0
-        summaries, campaign_error = None, None
         while True:
-            with self._lock:
-                campaigns_requested = time.monotonic() < self._campaigns_requested_until
-            # The live detail panel gets all science from PUBSUB. Its old
-            # once-per-second all-campaign lateral query was unused work.
-            # Only an open campaign-list panel requests historical summaries.
-            if campaigns_requested and time.monotonic() >= next_campaign_refresh:
-                try:
-                    summaries = _get_lantern_campaign_summaries()
-                    campaign_error = None
-                except Exception as exc:
-                    summaries, campaign_error = None, str(exc)
-                # Back off after failure too; multiple displays must not hammer
-                # a struggling database with immediate retries.
-                next_campaign_refresh = time.monotonic() + 30.0
             try:
                 recoverable = _recoverable_status(PHOTONS_RECOVERY_CONFIG_KEY)
             except Exception as exc:
                 recoverable = f"UNAVAILABLE: {exc}"
             with self._lock:
-                self._snapshot = (summaries, campaign_error, recoverable)
+                self._recoverable = recoverable
             time.sleep(5.0)
 
 
@@ -2331,18 +2313,7 @@ def photons_detail_readout() -> list[str]:
     rolling_rows = _photons_rolling_rows(payloads)
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")
-    if campaign:
-        window = campaign.get("lap_bookend_window", "60_sec")
-        label = "10-MIN" if window == "10_min" else "60-SEC"
-        start = campaign.get("start_lap_ns")
-        lap = summary["buckets"][window]
-        delta = lap - start if lap is not None and start is not None else None
-        line += (f"  START {label} LAP: {_fmt(start, ',.6f', 0)} NS"
-                 f"  START ALT: {_altitude_text(campaign.get('start_altitude_m'))}"
-                 f"  DELTA {label}: {_fmt(delta, '+.6f', 0)} NS")
-        if campaign.get("final"):
-            line += f"  END ALT: {_altitude_text(campaign.get('end_altitude_m'))}"
-    else:
+    if not campaign:
         last = last_lantern.get()
         if last:
             label = ("10-MIN" if last.get("lap_bookend_window") == "10_min"
@@ -2357,10 +2328,24 @@ def photons_detail_readout() -> list[str]:
         if isinstance(normalized, dict):
             line += f"  NORM: {_fmt(normalized.get('mean'), ',.6f', 0)} NS"
     _, voltage_lane, _ = voltage_window_spec(live["photons"]["voltage_normalization"]["model_id"])
-    lines = [line]
-    lines.extend(["", _photons_summary_header(),
-                  _photons_summary_line(summary),
-                  "", *photons_temperature_block(live), "", gnss_line, "",
+    lines = [line, "", _photons_summary_header(), _photons_summary_line(summary)]
+    if campaign:
+        window = campaign.get("lap_bookend_window", "60_sec")
+        label = "10-MIN" if window == "10_min" else "60-SEC"
+        if campaign.get("final"):
+            end = campaign.get("end_lap_ns")
+            end_alt = campaign.get("end_altitude_m")
+        else:
+            end = summary["buckets"][window]
+            end_alt = (live.get("gnss") or {}).get("altitude_m")
+        width = PHOTONS_MEAN_WIDTH
+        lines.extend(["", f"{'CAMP':<8} {'START LAP':>{width}} {'START ALT':>18} "
+                          f"{'END LAP':>{width}} {'END ALT':>18} "
+                          f"{'DELTA LAP':>{width}} {'DELTA ALT':>18}",
+                      f"{label:<8} " + _campaign_bookend_cells(
+                          campaign.get("start_lap_ns"), end, campaign.get("start_altitude_m"),
+                          end_alt, width, 6)])
+    lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
                   f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'LOW':>9} {'HIGH':>9} "
                   f"{'PD N/WIN':>10} {'HIGH1':>9} {voltage_lane.upper():>9} "
                   f" {'HIGHV':>9} {'TARGET mV':>10} {'DAC V':>10} {'ADJ':>12}  ALT"])

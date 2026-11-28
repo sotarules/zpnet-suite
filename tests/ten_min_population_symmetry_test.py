@@ -123,13 +123,15 @@ def test_metrics_html():
     metrics = source("zpnet/metrics/readout_blocks.py")
     tree = ast.parse(metrics)
     ns = isolate(tree, ["_photons_summary_header", "_photons_summary_line"], {
+        "PPB_BUCKET_KEYS": ("60_sec", "10_min", "60_min", "24_hour"),
         "PHOTONS_MEAN_WIDTH": 14,
         "_fmt": lambda value, spec, width: "---" if value is None else format(value, spec),
     })
     assert "60-SEC" in ns["_photons_summary_header"]()
-    assert "10-MIN" in ns["_photons_summary_header"]()
+    assert ns["_photons_summary_header"]().split() == ["SEC", "60-SEC", "10-MIN", "1-HOUR", "24-HOUR"]
     line = ns["_photons_summary_line"]({"seconds": 20, "buckets": {
-        "60_sec": 5148.1, "10_min": 5147.7}})
+        "60_sec": 5148.1, "10_min": 5147.7, "60_min": None, "24_hour": None}})
+    assert line.split()[-2:] == ["---", "---"]
     assert "5,148.100000" in line and "5,147.700000" in line
     assert "LAP WIN" in metrics
     html = source("zpnet/stats/index.html")
@@ -157,7 +159,7 @@ def test_photons_campaign_metrics_decoder():
                 for target in node.targets)
     )
     keys = ast.literal_eval(keys_assignment.value)
-    assert keys == ("60_sec", "10_min"), "PHOTONS decoder must expose both windows"
+    assert keys == ("60_sec", "10_min", "60_min", "24_hour")
 
     live = {
         "sequence": 101,
@@ -167,6 +169,8 @@ def test_photons_campaign_metrics_decoder():
             "lap_buckets": {
                 "60_sec": {"sample_count": 4500, "mean_lap_ns": 5155.123456},
                 "10_min": {"sample_count": 45000, "mean_lap_ns": 5147.456789},
+                "60_min": {"sample_count": 270000, "mean_lap_ns": 5148.1},
+                "24_hour": {"sample_count": 6480000, "mean_lap_ns": 5149.2},
             },
         }},
         "campaign": {
@@ -216,9 +220,11 @@ def test_photons_campaign_metrics_decoder():
                    "_photons_summary_line", "photons_campaigns_readout"], namespace)
 
     decoded = namespace["_photons_producer_lap_buckets"](live)
-    assert decoded == {"60_sec": 5155.123456, "10_min": 5147.456789}
+    assert decoded == {"60_sec": 5155.123456, "10_min": 5147.456789,
+                       "60_min": 5148.1, "24_hour": 5149.2}
     summary = namespace["_photons_summary"](live)
-    assert "5,147.456789" in namespace["_photons_summary_line"](summary)
+    assert namespace["_photons_summary_line"](summary).split() == [
+        "12", "5,155.123456", "5,147.456789", "5,148.100000", "5,149.200000"]
 
     # Historic 60-SEC-only instrument images have no 10-MIN testimony. Keep
     # the missing window empty rather than inventing or copying measurements.
@@ -229,7 +235,8 @@ def test_photons_campaign_metrics_decoder():
         },
     }}}
     assert namespace["_photons_producer_lap_buckets"](
-        historical, historical=True) == {"60_sec": 5147.9, "10_min": None}
+        historical, historical=True) == {
+            "60_sec": 5147.9, "10_min": None, "60_min": None, "24_hour": None}
 
     campaign_lines = namespace["photons_campaigns_readout"]()
     assert "10-MIN" in "\n".join(campaign_lines)
