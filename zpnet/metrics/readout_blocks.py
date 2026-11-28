@@ -318,6 +318,7 @@ def _get_pi_clocks_report() -> dict:
     public_count = _to_int(campaign.get("public_count"))
     state = str(campaign.get("state") or "STOPPED").upper()
 
+    report["gnss_altitude_m"] = (root.get("gnss") or {}).get("altitude_m")
     report["campaign_delta"] = campaign
     report["campaign_present"] = bool(campaign) and state != "STOPPED"
     report["campaign_state"] = state
@@ -960,10 +961,6 @@ def _decay_fraction(value: dict | None) -> Fraction:
     return Fraction(value["numerator"], value["denominator"]) if value is not None else Fraction(0)
 
 
-def _decay_profile_state(decay: dict | None) -> str:
-    return ("ON" if decay["profile_enabled"] else "OFF") if decay is not None else "---"
-
-
 def _decay_rate_cell(
     decay: dict | None, lane: str, width: int, *, candidate: bool = False,
 ) -> str:
@@ -1155,6 +1152,7 @@ def status_header() -> str:
         pi_temperature = _header_temperature(s.get("pi", {}).get("cpu_temp_c"), 1)
         teensy_temperature = _header_temperature(teensy.get("cpu_temp_c"), 1)
 
+        altitude = _altitude_text(_path_get(s, "gnss.altitude_m"))
         bat_v = "?"
         power = s.get("power", {})
         for bus_key, devices in power.items():
@@ -1167,7 +1165,7 @@ def status_header() -> str:
                         bat_v = f"{volts:.2f}V"
 
         return (f" NET: {net}  BAT: {bat_v}"
-                f"  PI: {pi_temperature}  TEENSY: {teensy_temperature}")
+                f"  PI: {pi_temperature}  TEENSY: {teensy_temperature}  ALT: {altitude}")
     except Exception:
         return " STATUS: UNAVAILABLE"
 
@@ -1177,11 +1175,10 @@ def environment_sensor_block(snapshot: dict) -> list[str]:
 
     These are observed SYSTEM sensor values, not normalized or synthetic
     temperatures. The three BME280 channels carry humidity, pressure and
-    barometric altitude; the fiber-pad MAX31865 is temperature-only. Missing
-    observations retain their source status without inventing environmental data.
+    barometric altitude; the fiber-pad MAX31865 is temperature-only.
     """
     environment = snapshot.get("environment") or {}
-    columns = (f"{'SENSOR':<12} {'STATE':<12} {'TEMP(C)':>10}"
+    columns = (f"{'SENSOR':<12} {'TEMP(C)':>10}"
                f" {'RH(%)':>9} {'BARO(hPa)':>11} {'BARO_ALT':>18}")
     lines = [columns]
 
@@ -1192,10 +1189,9 @@ def environment_sensor_block(snapshot: dict) -> list[str]:
     for key, label in (("pi", "BME280 PI"), ("pd", "BME280 PD"),
                        ("out", "BME280 OUT")):
         reading = environment.get(key) or {}
-        state = str(reading.get("status") or "INITIALIZING")
-        active = state == "OK"
+        active = reading.get("status") == "OK"
         lines.append(
-            f"{label:<12} {state:<12}"
+            f"{label:<12}"
             + f" {fmt(reading.get('temperature_c') if active else None, 4, 10)}"
             + f" {fmt(reading.get('humidity_pct') if active else None, 2, 9)}"
             + f" {fmt(reading.get('pressure_hpa') if active else None, 2, 11)}"
@@ -1203,10 +1199,9 @@ def environment_sensor_block(snapshot: dict) -> list[str]:
         )
 
     rtd = snapshot.get("rtd") or {}
-    state = str(rtd.get("status") or "INITIALIZING")
-    lines.append(f"{'MAX31865':<12} {state:<12}"
-                 + f" {fmt(rtd.get('temperature_c') if state == 'OK' else None, 4, 10)}"
-                 + f" {'---':>9} {'---':>11} {'---':>18}")
+    temperature = _to_float(rtd.get("temperature_c")) if rtd.get("status") == "OK" else None
+    row = f"{'MAX31865':<12}"
+    lines.append(row if temperature is None else f"{row} {temperature:>10.4f}")
     return lines
 
 
@@ -1594,7 +1589,6 @@ def clocks_combined_readout() -> list[str]:
     lines.append(
         identity
         + f"    SERVO: {servo_str}"
-        + f"    DECAY_PROFILE: {_decay_profile_state(r.get('decay'))}"
         + f"    RECOVERABLE: {recoverable_str}"
     )
     lines.append("")
@@ -1612,12 +1606,13 @@ def clocks_combined_readout() -> list[str]:
     if active:
         data = r["campaign_delta"]
         window = data.get("ppb_bookend_window") or "60_sec"
-        label = "10-MIN" if window == "10_min" else "60-SEC"
         counts = "start_mean_ns" in data
         start = data.get("start_mean_ns" if counts else "start_ppb") or {}
-        unit = "ns/s" if counts else "ppb"
-        start_alt = _altitude_text(data.get("start_altitude_m"))
-        lines.extend(["", f"{label:<6}{'START':>29}{'NOW':>29}{'DELTA':>10}  {unit}  START ALT {start_alt}"])
+        start_alt = _to_float(data.get("start_altitude_m"))
+        end_alt = _to_float(r.get("gnss_altitude_m"))
+        delta_alt = end_alt - start_alt if start_alt is not None and end_alt is not None else None
+        lines.extend(["", f"{'CAMP':<6}{'START':>29} {'START ALT':>18}"
+                          f"{'NOW':>29} {'END ALT':>18}{'DELTA':>10} {'DELTA ALT':>18}"])
         for lane in ("ocxo1", "ocxo2"):
             first = start.get(lane)
             now = (_field(r, f"ocxo_mean_ns.{window}.{lane}") if counts
@@ -1625,7 +1620,9 @@ def clocks_combined_readout() -> list[str]:
             delta = now - first if now is not None and first is not None else None
             first_text = ocxo_mean_text(first) if counts else _sign_float(first, 0, 3)
             now_text = ocxo_mean_text(now) if counts else _sign_float(now, 0, 3)
-            lines.append(f"{lane.upper():<6}{first_text:>29}{now_text:>29}{_sign_float(delta, 10, 3)}")
+            lines.append(f"{lane.upper():<6}{first_text:>29} {_altitude_text(start_alt):>18}"
+                         f"{now_text:>29} {_altitude_text(end_alt):>18}{_sign_float(delta, 10, 3)}"
+                         f" {_altitude_text(delta_alt, signed=True):>18}")
 
     # ── DAC detail ──
     lines.append("")
