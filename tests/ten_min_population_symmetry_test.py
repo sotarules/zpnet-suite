@@ -97,6 +97,7 @@ def test_stats():
         "last_ocxo_windows": lambda: {},
         "ocxo_window_text": display["ocxo_window_text"],
         "ocxo_mean_text": display["ocxo_mean_text"],
+        "ocxo_ratio_text": display["ocxo_ratio_text"],
         "last_lantern": Last(closed_lantern),
         "last_tempest": Last(closed_tempest),
     })
@@ -108,6 +109,7 @@ def test_stats():
             "ocxo1": 0.1, "ocxo2": 0.2}, "ppb_bookend_window": "10_min"}}
     clocks["clocks"]["ocxo_mean_ns"] = {"10_min": {
         "ocxo1": 999999999.6, "ocxo2": 999999999.5}}
+    clocks["campaign"]["ratio"] = {"n": 86400, "ocxo1_ppb": 0.001157407, "ocxo2_ppb": -0.001157407}
     photons = {"photons": {"stats": {"lap_buckets": {
         "60_sec": {"mean_lap_ns": 5159.0},
         "10_min": {"mean_lap_ns": 5147.5}}}},
@@ -118,10 +120,13 @@ def test_stats():
     assert data["ocxo1_10"] == "999,999,999.600 (-0.400)"
     assert data["ocxo2_10"] == "999,999,999.500 (-0.500)"
     assert data["tempest"]["ocxo1"]["end"] == "-0.400"
+    assert data["tempest"]["ocxo1"]["ratio"] == "+0.001157 ppb (n=86,400)"
+    assert data["tempest"]["ocxo2"]["ratio"] == "-0.001157 ppb (n=86,400)"
     assert data["lantern"]["end_lap"] == "5,147.500000"
     assert data["lantern"]["lap_window"] == "10-MIN"
     past = ns["snapshot"](Cache(None, None))
     assert past["tempest"]["name"] == "Previous"
+    assert past["tempest"]["ocxo1"]["ratio"] == "---"
     assert past["lantern"]["name"] == "Previous"
     assert past["lantern"]["lap_window"] == "60-SEC"
     assert past["lap"] is None and not past["photons_live"]

@@ -16,7 +16,7 @@ Controls:
 
 Display layout:
   Row 0   — White status title; ``* `` prefix indicates display lock
-  Row 1   — Blank
+  Row 1   — Status overflow on narrow terminals
   Row 2+  — Readout content; the body itself supplies section spacing
 
 When unlocked, cycles through readouts on a fixed cadence.
@@ -191,11 +191,6 @@ def _main(stdscr: curses.window) -> None:
         readout_name = readout.name
 
         try:
-            header = status_header()
-        except Exception:
-            header = " STATUS: ERROR"
-
-        try:
             lines = readout.render()
         except Exception as e:
             lines = [f"ERROR: {e}"]
@@ -228,14 +223,17 @@ def _main(stdscr: curses.window) -> None:
         # Row 0 — white status title. Match the dashboard convention: the
         # title itself carries the lock state as a leading ``* `` marker.
         title_prefix = "* " if locked else ""
-        header_text = title_prefix + header.lstrip()
         try:
-            stdscr.addstr(0, 0, header_text[:max_x - 1], COLOR_HEADER)
+            header = status_header(max_x - 1 - len(title_prefix))
+        except Exception:
+            header = "STATUS: ERROR"
+        try:
+            for row, text in enumerate((title_prefix + header.lstrip()).splitlines()):
+                stdscr.addstr(row, 0, text[:max_x - 1], COLOR_HEADER)
         except curses.error:
             pass
 
-        # Row 1 remains blank. Page names and horizontal rules are deliberately
-        # absent; the body content identifies the active readout.
+        # The body starts on row 2 in both header layouts.
         visible_lines = lines[scroll_offset:scroll_offset + body_height]
         if readout_name == "PHOTONS":
             visible_lines = _photons_visible_lines(lines, body_height)

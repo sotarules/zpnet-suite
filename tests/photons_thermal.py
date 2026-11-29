@@ -59,7 +59,7 @@ SCHEMA = "PHOTONS_V1"
 MIN_FIT = 3
 VERSION = "2026-10-27.1"
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, THERMAL_MODELS, VOLTAGE_MODELS,
+    HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, THERMAL_MODELS, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment, voltage_coefficient_fields, voltage_window,
 )
 
@@ -129,6 +129,8 @@ class Sample:
     raw_source: str = "LEGACY"
     applied_temperature: Optional[float] = None
     correction_age_ms: Optional[int] = None
+    lagged_temperature_c: Optional[float] = None
+    warm_weight_permille: Optional[int] = None
     sensor_temperatures: Tuple[Tuple[str, float], ...] = ()
     adc_count: Optional[int] = None
     adc_sum: Optional[int] = None
@@ -259,6 +261,7 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
     normalization_id = None
     correction_fs = 0
     applied_temperature = correction_age_ms = None
+    lagged_temperature_c = warm_weight_permille = None
     policy = p.get("normalization")
     fields = ("normalization_id", "normalization_correction_fs",
               "normalization_temperature_micro_c", "normalization_update_age_ms")
@@ -328,6 +331,9 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
             if firmware["model_id"] in THERMAL_MODELS:
                 applied_temperature = number(firmware["temperature_c"])
                 correction_age_ms = integer(firmware["temperature_age_ms"])
+            if firmware["model_id"] == NOR10_MODEL:
+                lagged_temperature_c = number(firmware["lagged_temperature_c"])
+                warm_weight_permille = firmware["warm_weight_permille"]
             raw_source = ("DIRECT_RAW" if firmware["model_id"] == "NONE"
                           else "DIRECT_RAW_FIRMWARE_NORMALIZED")
         else:
@@ -380,6 +386,7 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
         canonical_ns=canonical_ns, normalization_id=normalization_id,
         correction_ns=correction_ns, raw_source=raw_source, applied_temperature=applied_temperature,
         correction_age_ms=correction_age_ms, sensor_temperatures=tuple(readings.items()),
+        lagged_temperature_c=lagged_temperature_c, warm_weight_permille=warm_weight_permille,
         adc_count=adc_count, adc_sum=adc_sum, adc_squares=adc_squares,
         fragment_elapsed_ms=elapsed_ms,
     ), "used"
@@ -495,10 +502,12 @@ def collect(rows: Iterable[Tuple[int, Dict[str, Any]]], args: argparse.Namespace
             if same_generation and repeated_receipt and identity == previous_identity:
                 if (sample.lap_ns, sample.canonical_ns, sample.correction_ns,
                     sample.applied_temperature, sample.correction_age_ms, sample.races, sample.signature,
+                    sample.lagged_temperature_c, sample.warm_weight_permille,
                     sample.adc_count, sample.adc_sum, sample.adc_squares,
                     sample.fragment_elapsed_ms) != (
                     prev.lap_ns, prev.canonical_ns, prev.correction_ns,
                     prev.applied_temperature, prev.correction_age_ms, prev.races, prev.signature,
+                    prev.lagged_temperature_c, prev.warm_weight_permille,
                     prev.adc_count, prev.adc_sum, prev.adc_squares,
                     prev.fragment_elapsed_ms):
                     raise ValueError(f"row {row_id}: repeated fragment has conflicting science/settings")
@@ -755,6 +764,10 @@ def deployed_comparison(samples, points, canonical_points, sensor):
     """Describe the installed correction even when there is too little data to fit."""
     print('\n  DEPLOYED NORMALIZATION (same observations; no refitting)')
     print(f'  Normalization identity: {samples[0].normalization_id}')
+    if samples[0].normalization_id == NOR10_MODEL:
+        warm = sum(s.warm_weight_permille == 1000 for s in samples)
+        stand_in = sum(s.warm_weight_permille == 0 for s in samples)
+        print(f'  Applied NOR10 fragments: warm={warm:,} stand-in={stand_in:,} blend={len(samples)-warm-stand_in:,}')
     source = samples[0].raw_source
     legacy = source == 'LEGACY_RECONSTRUCTED'
     if source == 'DIRECT_RAW_FIRMWARE_NORMALIZED':
@@ -1059,7 +1072,7 @@ def main(argv):
     if args.sensor in ('compare', 'compare-legacy'):
         print(f'Comparison requires all {len(SENSORS if args.sensor == "compare" else LEGACY_SENSORS)} predictors on every retained row; blocks and time splits are shared.')
         print('Sensor-specific degree/lag choices use development folds only. Final-test ranking is exploratory.')
-    print('Rows with measurement.raw_flight_ns use the recorded raw timing population, including temperature-corrected NOR8, NOR9, and NOR9.1.')
+    print('Rows with measurement.raw_flight_ns use the recorded raw timing population, including the thermal normalization models.')
     print('Legacy thermal rows reconstruct raw LAP from their recorded uniform offsets.')
     if args.sensor == 'high':
         print('HIGH: exact per-fragment ADC sums/counts from photons.pd_out; nominal 3300 mV / 4095 counts.')

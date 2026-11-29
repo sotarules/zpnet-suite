@@ -16,6 +16,7 @@
 #pragma once
 
 #include "timepop.h"
+#include "clocks_ratio.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -1015,6 +1016,7 @@ void interrupt_integrity_note_counter32(interrupt_subscriber_kind_t kind,
 static constexpr int32_t VCLOCK_EPOCH_TICK_OFFSET = -2;
 
 struct pps_t {
+  clocks_ratio_sample_t ratio{};
   uint32_t sequence          = 0;
 
   uint32_t dwt_at_edge       = 0;
@@ -1118,6 +1120,7 @@ struct pps_edge_snapshot_t {
 
   uint32_t physical_pps_dwt_raw_at_edge        = 0;   // carries pps.dwt_at_edge
   uint32_t physical_pps_dwt_normalized_at_edge = 0;   // carries pps.dwt_at_edge
+  clocks_ratio_sample_t ratio{};
   uint32_t physical_pps_counter32_at_read      = 0;
   uint16_t physical_pps_ch3_at_read            = 0;
 

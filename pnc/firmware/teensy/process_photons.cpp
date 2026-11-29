@@ -41,7 +41,7 @@ static constexpr uint64_t PHOTONS_FRAGMENT_PERIOD_NS = 1000000000ULL;
 static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 
 // Each correction law owns a distinct epoch for corrected LAP populations.
-static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E392E31UL; // 'N9.1'
+static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E4F3130UL; // 'NO10'
 
 
 // i.MX RT1062 RAM2 is write-back cached in 32-byte lines.  PHOTONS places only
@@ -2097,22 +2097,20 @@ static FLASHMEM void photons_envelope_finish(const photons_race_batch_t& batch,
 }
 
 
-// NOR8: None1 five-minute synthetic-temperature candidate, 2026-11-10.
-// Frozen earlier-data fit; later prediction RMS 1.120396 -> 0.186989 ns.
-// Sensor choice is exploratory; confirm cooling and new campaigns.
-// ADJ = -0.848958168665 * (T - 31.532819436) ns, no fitted intercept.
-// T is SYSTEM's unchanged two-sensor/30-sample synthetic mean.
-// HIGH1 supplies the independent Pi laser servo and voltage diagnostics.
-// These frozen zero coefficients preserve the existing witness schema only;
-// no voltage-dependent timing arithmetic is executed. Voltage FACT = 0.
-// NOR9.1 extends the NOR9 RTD slope past 33.26 C. Its original onset and
-// SYSTEM's 30-sample RTD mean still apply. Both temperatures share one fragment lease.
+// NOR10 prototype uses the Overnight1 warming fit. Cooling provisionally
+// retains the NOR9.1 synthetic and uncapped RTD correction. The Pi supplies
+// the lagged observation and the blend weight in the same lease as the two
+// current means. HIGH1 remains the independent amplitude-servo input.
 static constexpr uint32_t PHOTONS_TEMPERATURE_MODEL_ID = 1697807025U;
 static constexpr Double PHOTONS_TEMPERATURE_REFERENCE_C = 31.532819436_D;
 static constexpr Double PHOTONS_TEMPERATURE_SLOPE_NS_PER_C = 0.848958168665_D;
 static constexpr Double PHOTONS_RTD_REFERENCE_C = 32.8_D;
 static constexpr Double PHOTONS_RTD_SLOPE_NS_PER_C = 4.9_D;
 static constexpr uint32_t PHOTONS_RTD_WINDOW_SAMPLES = 30U;
+static constexpr Double PHOTONS_WARM_REFERENCE_C = 32.7_D;
+static constexpr Double PHOTONS_WARM_SLOPE_NS_PER_C = 4.11_D;
+static constexpr Double PHOTONS_WARM_OFFSET_NS = -2.176_D;
+static constexpr uint32_t PHOTONS_THERMAL_LAG_S = 180U;
 // Foreground-owned input lease. A probe ties expiry to the Teensy's clock, so
 // a delayed serial command cannot make an old Pi sample fresh on arrival.
 static uint32_t g_thermal_probe = 0U;
@@ -2123,10 +2121,14 @@ static uint32_t g_thermal_deadline_ms = 0U;
 static uint32_t g_thermal_age_ms = 0U;
 static Double g_thermal_c = 0_D;
 static Double g_thermal_rtd_c = 0_D;
+static Double g_thermal_lagged_c = 0_D;
+static uint32_t g_thermal_warm_weight_permille = 0U;
 static uint32_t g_batch_thermal_sequence = 0U;
 static uint32_t g_batch_thermal_age_ms = 0U;
 static Double g_batch_thermal_c = 0_D;
 static Double g_batch_thermal_rtd_c = 0_D;
+static Double g_batch_thermal_lagged_c = 0_D;
+static uint32_t g_batch_thermal_warm_weight_permille = 0U;
 static bool g_thermal_fragment_start = true;
 
 static bool photons_thermal_ready() {
@@ -2144,6 +2146,8 @@ static bool photons_thermal_latch() {
     g_batch_thermal_sequence = g_thermal_sequence;
     g_batch_thermal_c = g_thermal_c;
     g_batch_thermal_rtd_c = g_thermal_rtd_c;
+    g_batch_thermal_lagged_c = g_thermal_lagged_c;
+    g_batch_thermal_warm_weight_permille = g_thermal_warm_weight_permille;
     g_batch_thermal_age_ms = g_thermal_age_ms + (now - g_thermal_received_ms);
   }
   return true;
@@ -2163,13 +2167,18 @@ photons_voltage_normalization(const photons_pd_out_batch_t& batch) {
     n.temperature_age_ms = g_batch_thermal_age_ms;
     n.temperature_c = g_batch_thermal_c;
     n.rtd_temperature_c = g_batch_thermal_rtd_c;
+    n.lagged_temperature_c = g_batch_thermal_lagged_c;
+    n.warm_weight_permille = g_batch_thermal_warm_weight_permille;
   }
   if (n.temperature_sequence != 0U) {
     Double excess = n.rtd_temperature_c - PHOTONS_RTD_REFERENCE_C;
     if (excess < 0_D) excess = 0_D;
-    n.adjustment_ns = -PHOTONS_TEMPERATURE_SLOPE_NS_PER_C *
+    const Double cool = -PHOTONS_TEMPERATURE_SLOPE_NS_PER_C *
         (n.temperature_c - PHOTONS_TEMPERATURE_REFERENCE_C) -
         PHOTONS_RTD_SLOPE_NS_PER_C * excess;
+    const Double warm = PHOTONS_WARM_OFFSET_NS - PHOTONS_WARM_SLOPE_NS_PER_C *
+        (n.lagged_temperature_c - PHOTONS_WARM_REFERENCE_C);
+    n.adjustment_ns = cool + (Double(n.warm_weight_permille) / 1000_D) * (warm - cool);
   }
   n.adc_sample_count = batch.sample_count; // Independent current-fragment ADC custody.
   return n;
@@ -4509,7 +4518,7 @@ static Payload& photons_fragment_payload(
   instrument.add_object("race", race);
   race.clear();
   voltage_normalization.add("schema", "PHOTONS_VOLTAGE_NORMALIZATION_V1");
-  voltage_normalization.add("model_id", "SYNTHETIC_TEMPERATURE_RTD_UNCAPPED_V1");
+  voltage_normalization.add("model_id", "SYNTHETIC_TEMPERATURE_DIRECTIONAL_V1");
   voltage_normalization.add("temperature_model_id", PHOTONS_TEMPERATURE_MODEL_ID);
   voltage_normalization.add("reference_temperature_c", toScientificDecimal(PHOTONS_TEMPERATURE_REFERENCE_C));
   voltage_normalization.add("slope_ns_per_c", toScientificDecimal(PHOTONS_TEMPERATURE_SLOPE_NS_PER_C));
@@ -4520,6 +4529,12 @@ static Payload& photons_fragment_payload(
   voltage_normalization.add("rtd_reference_temperature_c", toScientificDecimal(PHOTONS_RTD_REFERENCE_C));
   voltage_normalization.add("rtd_slope_ns_per_c", toScientificDecimal(PHOTONS_RTD_SLOPE_NS_PER_C));
   voltage_normalization.add("rtd_window_samples", PHOTONS_RTD_WINDOW_SAMPLES);
+  voltage_normalization.add("warm_reference_temperature_c", toScientificDecimal(PHOTONS_WARM_REFERENCE_C));
+  voltage_normalization.add("warm_slope_ns_per_c", toScientificDecimal(PHOTONS_WARM_SLOPE_NS_PER_C));
+  voltage_normalization.add("warm_offset_ns", toScientificDecimal(PHOTONS_WARM_OFFSET_NS));
+  voltage_normalization.add("thermal_lag_s", PHOTONS_THERMAL_LAG_S);
+  voltage_normalization.add("lagged_temperature_c", toScientificDecimal(f.voltage_normalization.lagged_temperature_c));
+  voltage_normalization.add("warm_weight_permille", f.voltage_normalization.warm_weight_permille);
   voltage_normalization.add("application", "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN");
   voltage_normalization.add("voltage_source", "PD_OUT_HIGH1_MV");
   voltage_normalization.add("adc_sample_count", f.voltage_normalization.adc_sample_count);
@@ -7849,16 +7864,19 @@ static FLASHMEM Payload cmd_thermal_probe(const Payload&) {
 
 static FLASHMEM Payload cmd_thermal_update(const Payload& args) {
   const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
-  uint32_t probe=0U, lease=0U, model=0U;
-  Double temperature, rtd_temperature;
+  uint32_t probe=0U, lease=0U, model=0U, warm_weight_permille=0U;
+  Double temperature, rtd_temperature, lagged_temperature;
   Payload p;
   if (!args.tryGetUInt("probe", probe) || probe != g_thermal_probe || probe == 0U ||
       !args.tryGetUInt("lease_ms", lease) || lease > 3000U ||
       !args.tryGetUInt("temperature_model_id", model) || model != PHOTONS_TEMPERATURE_MODEL_ID ||
       !photons_recovery_get_double(args, "temperature_c", temperature) ||
       !photons_recovery_get_double(args, "rtd_temperature_c", rtd_temperature) ||
+      !photons_recovery_get_double(args, "lagged_temperature_c", lagged_temperature) ||
+      !args.tryGetUInt("warm_weight_permille", warm_weight_permille) || warm_weight_permille > 1000U ||
       temperature < -100_D || temperature > 150_D ||
-      rtd_temperature < -100_D || rtd_temperature > 150_D) {
+      rtd_temperature < -100_D || rtd_temperature > 150_D ||
+      lagged_temperature < -100_D || lagged_temperature > 150_D) {
     p.add("status", "thermal_update_rejected");
     return p;
   }
@@ -7873,6 +7891,8 @@ static FLASHMEM Payload cmd_thermal_update(const Payload& args) {
     g_thermal_sequence = sequence;
     g_thermal_c = temperature;
     g_thermal_rtd_c = rtd_temperature;
+    g_thermal_lagged_c = lagged_temperature;
+    g_thermal_warm_weight_permille = warm_weight_permille;
     g_thermal_received_ms = now;
     g_thermal_deadline_ms = g_thermal_probe_ms + lease;
     g_thermal_age_ms = 3000U - lease + elapsed;

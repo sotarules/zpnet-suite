@@ -59,7 +59,7 @@ from zpnet.shared.ocxo_archive_display import last_ocxo_windows
 from zpnet.shared.display_format import altitude_text as _altitude_text, ocxo_mean_text, ocxo_window_text
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR9_1_MODEL, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
+    HIGH1_VOLTAGE_SOURCE, NOR9_1_MODEL, NOR10_MODEL, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -944,7 +944,7 @@ def _campaign_dac_values(recording: dict | None, lane: str):
     return mean, volts, n, first
 
 
-def _dac_fixed_cell(value: Fraction | None, decimals: int, width: int, *, signed=False) -> str:
+def _fixed_fraction_cell(value: Fraction | None, decimals: int, width: int, *, signed=False) -> str:
     """Round once, ties-to-even, using integer arithmetic through rendering."""
     if value is None:
         return f"{'---':>{width}}"
@@ -974,7 +974,7 @@ def _decay_rate_cell(
             encoded = decay["slope_codes_per_second"][lane]
         if encoded is not None:
             rate = _decay_fraction(encoded) * DAC_REPORT_VOLTS_PER_CODE * 1_000_000_000
-    return _dac_fixed_cell(rate, 6, width, signed=True)
+    return _fixed_fraction_cell(rate, 6, width, signed=True)
 
 
 def _campaign_decay_mean(recording: dict | None, lane: str) -> Fraction:
@@ -1009,10 +1009,10 @@ def _dac_mean_voltage_cells(
                 delta_code - (mean_correction - base_correction)
             )
     return [
-        _dac_fixed_cell(mean_v, 9, width),
-        _dac_fixed_cell(base_v, 9, width),
-        _dac_fixed_cell(delta_v, 9, width, signed=True),
-        _dac_fixed_cell(delta_ppb, 6, width, signed=True),
+        _fixed_fraction_cell(mean_v, 9, width),
+        _fixed_fraction_cell(base_v, 9, width),
+        _fixed_fraction_cell(delta_v, 9, width, signed=True),
+        _fixed_fraction_cell(delta_ppb, 6, width, signed=True),
     ]
 
 
@@ -1042,7 +1042,7 @@ def _dac_detail_lines(r: dict, campaign_dac: dict | None) -> list[str]:
         mean = camp_mean if use_campaign else system_mean
         target = _dac_current_value(r, key)
         vout = Fraction(str(target)) * DAC_REPORT_VOLTS_PER_CODE if target is not None else None
-        cells = [_dac_fixed_cell(vout, 9, W_NUMBER)]
+        cells = [_fixed_fraction_cell(vout, 9, W_NUMBER)]
         if use_campaign:
             correction = _campaign_decay_mean(campaign_dac, key)
         else:
@@ -1144,8 +1144,8 @@ def _header_temperature(value, digits: int = 2) -> str:
     return f"{temperature:.{digits}f}°C"
 
 
-def status_header() -> str:
-    """Compact operational title bar; scientific sensor detail lives in both views."""
+def status_header(width: int | None = None) -> str:
+    """Show both CLOCKS timestamps and independent system telemetry on every panel."""
     try:
         s = _HEADER_PI.get()
         teensy = _HEADER_TEENSY.get()
@@ -1165,8 +1165,18 @@ def status_header() -> str:
                     if volts is not None:
                         bat_v = f"{volts:.2f}V"
 
-        return (f" NET: {net}  BAT: {bat_v}"
-                f"  PI: {pi_temperature}  TEENSY: {teensy_temperature}  ALT: {altitude}")
+        telemetry = (f"NET: {net}  BAT: {bat_v}  PI: {pi_temperature}"
+                     f"  TEENSY: {teensy_temperature}  ALT: {altitude}")
+        age = _LIVE_CACHE.age_s(CLOCKS_TOPIC)
+        report = {} if age is not None and age > 4 else _get_pi_clocks_report()
+        gnss = report.get("gnss_time_utc") or _field(report, "time.gnss", default="---")
+        system = (report.get("system_time_utc") or report.get("published_at_utc")
+                  or _field(report, "time.system", default="---"))
+        times = f"GNSS: {gnss}  SYSTEM: {system}"
+        header = f"{times}  {telemetry}"
+        if width is not None and len(header) > width:
+            return f"{times}\n{telemetry}"
+        return header
     except Exception:
         return " STATUS: UNAVAILABLE"
 
@@ -1385,6 +1395,7 @@ def _get_campaign_rows() -> list[dict]:
                        master.payload -> 'start_ppb' AS start_ppb,
                        master.payload -> 'end_ppb' AS end_ppb,
                        master.payload -> 'latest_ppb' AS latest_ppb,
+                       master.payload -> 'ratio' AS ratio,
                        master.payload ? 'report' AS report_present,
                        (master.payload #>> '{report,science_eligible}')::boolean AS viable,
                        master.payload #>> '{report,public_count}' AS pps_count
@@ -1406,17 +1417,42 @@ def _campaign_cell(name: str, active: bool, width: int) -> str:
     return f"{label + marker:<{width}}"
 
 
-def _campaign_bookend_cells(start, end, start_alt, end_alt, width, decimals, *, counts=False):
+def _campaign_bookend_values(start, end, start_alt, end_alt, decimals, *, counts=False):
     delta = end - start if start is not None and end is not None else None
     altitude_delta = end_alt - start_alt if start_alt is not None and end_alt is not None else None
     start_text = ocxo_mean_text(start) if counts else _fmt(start, f',.{decimals}f', 0)
     end_text = ocxo_mean_text(end) if counts else _fmt(end, f',.{decimals}f', 0)
-    return (f"{start_text:>{width}} "
-            f"{_altitude_text(start_alt):>18} "
-            f"{end_text:>{width}} "
-            f"{_altitude_text(end_alt):>18} "
-            f"{_fmt(delta, f'>+{width},.{decimals}f', width)} "
-            f"{_altitude_text(altitude_delta, signed=True):>18}")
+    return (start_text, _altitude_text(start_alt), end_text, _altitude_text(end_alt),
+            _fmt(delta, f'+,.{decimals}f', 0), _altitude_text(altitude_delta, signed=True))
+
+
+def _campaign_bookend_cells(start, end, start_alt, end_alt, width, decimals):
+    cells = _campaign_bookend_values(start, end, start_alt, end_alt, decimals)
+    return " ".join(cell.rjust(w) for cell, w in zip(cells, (width, 18, width, 18, width, 18)))
+
+
+def _campaign_ratio_values(ratio, lane):
+    if ratio is None:
+        return "---", "---", "---"
+    vclock_ns = ratio["gnss_ns"]
+    tau = Fraction(ratio[lane + "_ns"], vclock_ns) if vclock_ns else None
+    tau_text = _fixed_fraction_cell(tau, 15, 0)
+    return tau_text, _sign_float(ratio[lane + "_ppb"], 0, 6), f"{ratio['n']:,}"
+
+
+def _campaign_ratio_lines(ratio):
+    vclock_ns = ratio["gnss_ns"]  # Physical VCLOCK counter driven by GNSS 10 MHz.
+    lanes = ("ocxo1", "ocxo2")
+    ocxo_width = max(len("OCXO ns"), *(len(f"{ratio[lane + '_ns']:,}") for lane in lanes))
+    ref_width = max(len("VCLOCK ns"), len(f"{vclock_ns:,}"))
+    lines = [f"{'RATIO':<5} {'OCXO ns':>{ocxo_width}}/{'VCLOCK ns':>{ref_width}} "
+             f"{'TAU':>17} {'PPB':>10} {'n':>6}"]
+    for lane in lanes:
+        ocxo_ns = ratio[lane + "_ns"]
+        tau, ppb, n = _campaign_ratio_values(ratio, lane)
+        lines.append(f"{lane.upper():<5} {ocxo_ns:>{ocxo_width},}/{vclock_ns:>{ref_width},} "
+                     f"{tau:>17} {ppb:>10} {n:>6}")
+    return lines
 
 
 def campaigns_readout() -> list[str]:
@@ -1427,16 +1463,11 @@ def campaigns_readout() -> list[str]:
         return ["\0CAMPAIGNS:ERROR", f"CAMPAIGNS: UNAVAILABLE: {e}"]
 
     newest_identity = str(rows[0].get("id")) if rows else "EMPTY"
-    width = 28
-    lines = [f"\0CAMPAIGN:{newest_identity}",
-             f"{'CAMPAIGN':<18} {'OCXO':<5} {'SEC':>8} {'WINDOW':>7} {'UNIT':>4} "
-             f"{'START':>{width}} {'START ALT':>18} "
-             f"{'END':>{width}} {'END ALT':>18} "
-             f"{'DELTA':>{width}} {'DELTA ALT':>18}"]
-    if not rows:
-        return lines + ["", "NO CAMPAIGNS"]
+    header = ("CAMPAIGN", "OCXO", "SEC", "WINDOW", "UNIT", "START", "START ALT",
+              "END", "END ALT", "DELTA", "DELTA ALT", "TAU", "PPB", "N")
+    table = [header]
 
-    for row_index, row in enumerate(rows):
+    for row in rows:
         active = bool(row.get("active"))
         name = str(row.get("campaign") or "?")
         if not row.get("report_present"):
@@ -1452,16 +1483,24 @@ def campaigns_readout() -> list[str]:
         window = row.get("ppb_bookend_window") or "60_sec"
         window_label = "10-MIN" if window == "10_min" else "60-SEC"
         seconds = _to_int(row.get("pps_count"))
-        if row_index:
-            lines.append("")
+        campaign_label = _campaign_cell(name, active, 18).rstrip()
+        ratio = row.get("ratio") if active else None
         for label, lane in (("OCXO1", "ocxo1"), ("OCXO2", "ocxo2")):
             start = _to_float(start_values.get(lane))
             end = _to_float(end_values.get(lane))
-            lines.append(
-                f"{_campaign_cell(name, active, 18)} {label:<5} "
-                f"{_fmt(seconds, '>8d', 8)} {window_label:>7} {unit:>4} "
-                + _campaign_bookend_cells(start, end, start_alt, end_alt, width, 3, counts=row["count_bookends"])
-            )
+            bookends = _campaign_bookend_values(start, end, start_alt, end_alt, 3, counts=row["count_bookends"])
+            table.append((campaign_label, label, _fmt(seconds, "d", 0), window_label, unit,
+                          *bookends, *_campaign_ratio_values(ratio, lane)))
+
+    widths = [max(map(len, column)) for column in zip(*table)]
+    lines = [f"\0CAMPAIGN:{newest_identity}"]
+    for index, cells in enumerate(table):
+        if index > 1 and index % 2 == 1:
+            lines.append("")  # Separate campaigns while keeping their OCXO rows together.
+        lines.append(" ".join(cell.ljust(width) if col < 2 else cell.rjust(width)
+                              for col, (cell, width) in enumerate(zip(cells, widths))))
+    if not rows:
+        lines.extend(["", "NO CAMPAIGNS"])
     return lines
 
 
@@ -1612,6 +1651,8 @@ def clocks_combined_readout() -> list[str]:
             lines.append(f"{lane.upper():<6}{first_text:>29} {_altitude_text(start_alt):>18}"
                          f"{now_text:>29} {_altitude_text(end_alt):>18}{_sign_float(delta, 10, 3)}"
                          f" {_altitude_text(delta_alt, signed=True):>18}")
+        if data.get("ratio") is not None:
+            lines.extend(["", *_campaign_ratio_lines(data["ratio"])])
 
     # ── DAC detail ──
     lines.append("")
@@ -1619,12 +1660,6 @@ def clocks_combined_readout() -> list[str]:
         _get_campaign_dac_recording(campaign) if r.get("campaign_present") else None
     )
     lines.extend(_dac_detail_lines(r, campaign_dac))
-    lines.append("")
-
-    # ── Time ──
-    gnss_time = r.get("gnss_time_utc") or _field(r, "time.gnss", default="---")
-    system_time = r.get("system_time_utc") or r.get("published_at_utc") or _field(r, "time.system", default="---")
-    lines.append(f"TIME  GNSS: {gnss_time}    SYSTEM: {system_time}")
     lines.append("")
 
     # ── Raw cycle static prediction ──
@@ -2298,9 +2333,23 @@ def photons_detail_readout() -> list[str]:
         name += " [FINAL]"
 
     # Only the campaign name retains its operator-selected capitalization.
-    model_id = live["photons"]["voltage_normalization"]["model_id"]
-    normalization = ("NOR9.1" if model_id == NOR9_1_MODEL
-                     else VOLTAGE_MODELS[model_id][0].to_bytes(4, "big").decode("ascii"))
+    witness = live["photons"]["voltage_normalization"]
+    model_id = witness["model_id"]
+    if model_id == NOR10_MODEL:
+        if not witness["temperature_sequence"]:
+            normalization = "NOR10 (NO THERMAL INPUT)"
+        else:
+            weight = witness["warm_weight_permille"]
+            if weight == 0:
+                normalization = "NOR10 (NOR9.1 STAND-IN)"
+            elif weight == 1000:
+                normalization = "NOR10 (WARM)"
+            else:
+                normalization = f"NOR10 (WARM {weight / 10:.1f}%)"
+    elif model_id == NOR9_1_MODEL:
+        normalization = "NOR9.1"
+    else:
+        normalization = VOLTAGE_MODELS[model_id][0].to_bytes(4, "big").decode("ascii")
     rolling_rows = _photons_rolling_rows(payloads)
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")

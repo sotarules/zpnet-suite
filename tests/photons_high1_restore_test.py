@@ -1,9 +1,9 @@
-"""Exercise HIGH1 checkpoint recovery and the bounded-to-uncapped epoch cutover."""
+"""Exercise HIGH1 checkpoint recovery and the NOR9.1-to-NOR10 acquisition cutover."""
 import sys
 from unittest.mock import patch
 
 from zpnet.processes.photons import core
-from zpnet.shared.photons_voltage import NOR9_ACQUISITION_ID
+from zpnet.shared.photons_voltage import NOR9_1_ACQUISITION_ID
 
 
 def current_row(sequence, count):
@@ -16,7 +16,7 @@ def current_row(sequence, count):
         "sequence": sequence, "campaign": {"campaign_id": 12, "campaign": "Field", "public_count": sequence},
         "photons": {"stats": {"acquisition_id": core.ACQUISITION_ID, "reset_count": 7, "update_count": sequence},
                     "pd_out": pd, "voltage_normalization": {
-                        "model_id": core.NOR9_1_MODEL, "voltage_source": "PD_OUT_HIGH1_MV",
+                        "model_id": core.NOR10_MODEL, "voltage_source": "PD_OUT_HIGH1_MV",
                         "adc_sample_count": count, "high_mv": mean_mv, "raw_flight_ns": {"n": count},
                         "adjustment_ns": -1.25 if count else 0.}},
     }
@@ -41,16 +41,16 @@ def test_continue_high1():
 
 
 def test_cutover_old_campaign():
-    old = {"canonical": {"photons": {"stats": {"acquisition_id": NOR9_ACQUISITION_ID}}}}
+    old = {"canonical": {"photons": {"stats": {"acquisition_id": NOR9_1_ACQUISITION_ID}}}}
     master = {"campaign": "Overnight1"}
-    migration = {"from_acquisition_id": NOR9_ACQUISITION_ID,
+    migration = {"from_acquisition_id": NOR9_1_ACQUISITION_ID,
                  "acquisition_id": core.ACQUISITION_ID, "historical_detail_rows_preserved": 12}
     held = {"publication_started": False, "staging_active": False}
     with (patch.object(core, "_read_photons_recovery_config", return_value=old),
           patch.object(core, "_load_active_lantern_master", return_value=master),
           patch.object(core, "_acquisition_epoch_migration", return_value=migration),
           patch.object(core, "_fetch_teensy_recovery_report", side_effect=[
-              dict(held, acquisition_id=NOR9_ACQUISITION_ID), dict(held, acquisition_id=core.ACQUISITION_ID)]),
+              dict(held, acquisition_id=NOR9_1_ACQUISITION_ID), dict(held, acquisition_id=core.ACQUISITION_ID)]),
           patch.object(core, "_fetch_teensy_bringup_report", return_value={}),
           patch.object(core, "_startup_activate_detector_for_heartbeat"),
           patch.object(core, "_close_lantern_for_acquisition") as close,
@@ -71,7 +71,7 @@ def test_cutover_old_campaign():
 def main(_argv):
     test_continue_high1()
     test_cutover_old_campaign()
-    print("PHOTONS HIGH1 checkpoint recovery and NOR9.1 acquisition cutover PASS")
+    print("PHOTONS HIGH1 checkpoint recovery and NOR10 acquisition cutover PASS")
     return 0
 
 

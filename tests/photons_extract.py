@@ -19,7 +19,7 @@ import tempfile
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments
 
-VERSION = '2026-11-29.1'
+VERSION = '2026-11-29.2'
 FIELDS = [
     'detail_id', 'published_at_utc', 'sequence', 'reset_count', 'update_count',
     'recovery_generation', 'anchor_pps_count', 'context_id', 'recovery_receipt_present',
@@ -37,6 +37,7 @@ FIELDS = [
     # Exact producer-latched inputs; older rows have no RTD correction input.
     'applied_synthetic_c', 'applied_rtd_c', 'applied_temperature_age_ms',
     'voltage_source', 'high1_mv',
+    'lagged_temperature_c', 'warm_weight_permille',
 ]
 SENSORS = ['synthetic', 'bme280', 'bme280_receiver', 'bme280_out', 'max31865']
 
@@ -182,6 +183,7 @@ def extract(args, rows, thermal, witness, output):
                 observed.applied_temperature_c, observed.applied_rtd_temperature_c,
                 ph['voltage_normalization'].get('temperature_age_ms'),
                 observed.voltage_source, ph['pd_out'].get('high1_mv'),
+                observed.lagged_temperature_c, observed.warm_weight_permille,
             ])
             counts['exported'] += 1
             if window is not None:

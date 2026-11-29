@@ -257,12 +257,14 @@ struct photons_fragment_voltage_normalization_snapshot_t {
   uint64_t adc_sample_count = 0ULL;
   Double high_mv = 0_D;
   Double adjustment_ns = 0_D;
-  // Capture both Pi-owned temperature means once per acquisition batch.
-  // The shared age is the conservative age of the oldest input.
+  // Latch one thermal update at the first launch. Its freshness lease covers
+  // the current sensor means; the lagged input is deliberately historical.
   uint32_t temperature_sequence = 0U;
   uint32_t temperature_age_ms = 0U;
   Double temperature_c = 0_D;
   Double rtd_temperature_c = 0_D;
+  Double lagged_temperature_c = 0_D;
+  uint32_t warm_weight_permille = 0U;
   photons_fragment_welford_snapshot_t raw_flight_ns{};
   photons_fragment_welford_snapshot_t published_flight_ns{};
 };

@@ -9,7 +9,7 @@ from pathlib import Path
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.ocxo_archive_display import last_ocxo_windows
-from zpnet.shared.display_format import altitude_text, ocxo_mean_text, ocxo_window_text
+from zpnet.shared.display_format import altitude_text, ocxo_mean_text, ocxo_ratio_text, ocxo_window_text
 
 
 FONT = Path("/usr/share/fonts/truetype/3270/3270-Regular.ttf")
@@ -83,7 +83,8 @@ def tempest_snapshot(clocks):
             end = field(campaign, "end_" + kind, lane)
         result[lane] = {"start": ocxo_mean_text(start) if unit == "ns/s" else number(start, ",.3f"),
                         "end": ocxo_mean_text(end) if unit == "ns/s" else number(end, ",.3f"),
-                        "delta": number(difference(start, end), "+.3f")}
+                        "delta": number(difference(start, end), "+.3f"),
+                        "ratio": ocxo_ratio_text(campaign.get("ratio"), lane)}
     return result
 
 

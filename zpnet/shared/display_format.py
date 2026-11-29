@@ -23,3 +23,12 @@ def ocxo_window_text(current, last, lane):
     if last and lane in last:
         return ocxo_mean_text(last[lane]) + " LAST"
     return "---"
+
+
+def ocxo_ratio_text(ratio, lane):
+    """Format the campaign's raw count ratio and completed PPS intervals."""
+    if ratio is None:
+        return "---"
+    value = ratio[lane + "_ppb"]
+    reading = "---" if value is None else f"{value:+.6f} ppb"
+    return f"{reading} (n={ratio['n']:,})"

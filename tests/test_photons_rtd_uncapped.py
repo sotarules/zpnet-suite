@@ -17,7 +17,7 @@ class RtdCorrectionTest(TestCase):
     def test_signed_offset_with_synthetic_and_rtd_terms(self):
         # RTD expectations are independently tabulated in ns. Both revisions
         # still subtract the frozen synthetic term when RTD is below onset.
-        for model in voltage.RTD_MODELS:
+        for model in (voltage.NOR9_MODEL, voltage.NOR9_1_MODEL):
             witness = rtd_witness(model)
             witness["temperature_c"] = voltage.THERMAL_REFERENCE_C + 1.0
             for temp_c, old_ns, new_ns in (

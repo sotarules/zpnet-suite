@@ -399,6 +399,7 @@ static inline uint32_t pps_dwt_from_isr_entry_raw(
 // ============================================================================
 
 struct snapshot_store_t {
+  clocks_ratio_sample_t ratio{};
   volatile uint32_t seq = 0;
   volatile uint32_t pps_sequence = 0;
   volatile uint32_t pps_dwt_at_edge = 0;
@@ -415,6 +416,7 @@ static snapshot_store_t g_store{};
 static void store_publish(const pps_t& pps, const pps_vclock_t& pvc) {
   g_store.seq++;
   dmb_barrier();
+  g_store.ratio = pps.ratio;
   g_store.pps_sequence = pps.sequence;
   g_store.pps_dwt_at_edge = pps.dwt_at_edge;
   g_store.pps_counter32_at_edge = pps.counter32_at_edge;
@@ -432,6 +434,7 @@ static bool store_load(pps_t& pps, pps_vclock_t& pvc) {
     const uint32_t seq1 = g_store.seq;
     if (seq1 & 1U) continue;
     dmb_barrier();
+    pps.ratio = g_store.ratio;
     pps.sequence = g_store.pps_sequence;
     pps.dwt_at_edge = g_store.pps_dwt_at_edge;
     pps.counter32_at_edge = g_store.pps_counter32_at_edge;
@@ -3324,6 +3327,7 @@ struct ocxo_capture_packet_t {
 };
 
 struct pps_capture_packet_t {
+  clocks_ratio_sample_t ratio{};
   uint32_t sequence = 0;
   uint32_t isr_entry_dwt_raw = 0;
   interrupt_arrival_capture_t arrival{};
@@ -4660,11 +4664,11 @@ static uint32_t capture_ring_pending(
 }
 
 template <typename T, uint32_t N>
-static bool capture_ring_push_isr(
+static inline T* capture_ring_acquire_isr(
     interrupt_capture_ring_t<T, N>& ring,
     interrupt_handoff_source_diag_t& diag,
-    T packet) {
-  const uint32_t head = ring.head;
+    uint32_t& head) {
+  head = ring.head;
   dmb_barrier();
   const uint32_t tail = ring.tail;
   // Acquire continuation's release before reusing its former slot.
@@ -4673,12 +4677,28 @@ static bool capture_ring_push_isr(
     // The overrun count is the one anomaly fact that cannot be reconstructed
     // after a packet fails to enter custody.  Recovery itself runs at Priority 32.
     diag.overrun_count++;
-    return false;
+    return nullptr;
   }
-  packet.sequence = interrupt_capture_sequence_next_isr();
-  ring.items[head % N] = packet;
+  return &ring.items[head % N];
+}
+
+template <typename T, uint32_t N>
+static inline void capture_ring_commit_isr(interrupt_capture_ring_t<T, N>& ring,
+                                          uint32_t head) {
   dmb_barrier();
   ring.head = head + 1U;
+}
+
+template <typename T, uint32_t N>
+static bool capture_ring_push_isr(interrupt_capture_ring_t<T, N>& ring,
+                                  interrupt_handoff_source_diag_t& diag,
+                                  T packet) {
+  uint32_t head;
+  T* slot = capture_ring_acquire_isr(ring, diag, head);
+  if (!slot) return false;
+  packet.sequence = interrupt_capture_sequence_next_isr();
+  *slot = packet;
+  capture_ring_commit_isr(ring, head);
   return true;
 }
 
@@ -5429,6 +5449,7 @@ static void process_pps_packet(const pps_capture_packet_t& packet) {
       g_pps_interrupt_delay);
 
   pps_t pps{};
+  pps.ratio = packet.ratio;
   pps.sequence = ++g_pps_gpio_heartbeat.edge_count;
   pps.dwt_at_edge = pps_dwt_from_isr_entry_raw(packet.isr_entry_dwt_raw);
   pps.counter32_at_edge =
@@ -5857,6 +5878,52 @@ qtimer1_service_ch2_flag_priority16(uint32_t isr_entry_dwt_raw,
   return true;
 }
 
+// The three physical low words wrap every 6.5536 ms. The 1 ms VCLOCK
+// heartbeat extends them independently of SmartZero and the event ledgers.
+// Priority 0 can preempt this writer at any instruction; publish the inactive
+// slot with one aligned store so PPS never waits on the interrupted heartbeat.
+struct ratio_heartbeat_t {
+  uint64_t vclock_ticks = 0;
+  uint64_t ocxo1_ticks = 0;
+  uint64_t ocxo2_ticks = 0;
+  uint32_t dwt = 0;
+  uint32_t ms = 0;
+  uint32_t generation = 0;
+};
+
+static ratio_heartbeat_t g_ratio_heartbeats[2]{};
+static uint32_t g_ratio_heartbeat_slot = 0;
+static uint32_t g_ratio_pps_sequence = 0;
+
+static inline bool ratio_heartbeat_fresh(const ratio_heartbeat_t& anchor) {
+  // Milliseconds cover a full DWT wrap. Neither time source supplies ticks.
+  return anchor.generation != 0U && millis() - anchor.ms < 5U &&
+         ARM_DWT_CYCCNT - anchor.dwt < F_CPU_ACTUAL / 200U;
+}
+
+static void ratio_tend_heartbeat() {
+  const uint32_t slot = __atomic_load_n(&g_ratio_heartbeat_slot, __ATOMIC_RELAXED);
+  const ratio_heartbeat_t& prior = g_ratio_heartbeats[slot];
+  ratio_heartbeat_t& next = g_ratio_heartbeats[slot ^ 1U];
+  next.ms = millis();
+  next.dwt = ARM_DWT_CYCCNT;
+  const uint16_t vclock = qtimer1_ch0_counter_now();
+  const uint16_t ocxo1 = IMXRT_TMR2.CH[QTIMER2_OCXO1_CH].CNTR;
+  const uint16_t ocxo2 = IMXRT_TMR3.CH[QTIMER3_OCXO2_CH].CNTR;
+  if (ratio_heartbeat_fresh(prior)) {
+    next.vclock_ticks = clocks_ratio_extend(prior.vclock_ticks, vclock);
+    next.ocxo1_ticks = clocks_ratio_extend(prior.ocxo1_ticks, ocxo1);
+    next.ocxo2_ticks = clocks_ratio_extend(prior.ocxo2_ticks, ocxo2);
+    next.generation = prior.generation;
+  } else {
+    next.vclock_ticks = vclock;
+    next.ocxo1_ticks = ocxo1;
+    next.ocxo2_ticks = ocxo2;
+    next.generation = prior.generation + 1U;
+  }
+  __atomic_store_n(&g_ratio_heartbeat_slot, slot ^ 1U, __ATOMIC_RELEASE);
+}
+
 static void qtimer1_isr(void) {
   const uint32_t isr_entry_dwt_raw = ARM_DWT_CYCCNT;
   interrupt_isr_diag_enter(
@@ -5895,6 +5962,9 @@ static void qtimer1_isr(void) {
   }
   if (handoff_needed) {
     interrupt_handoff_request_isr(isr_entry_dwt_raw);
+  }
+  if (!OCXO1_DISABLED && !OCXO2_DISABLED && (vclock_csctrl & TMR_CSCTRL_TCF1)) {
+    ratio_tend_heartbeat();
   }
   interrupt_isr_diag_exit(
       g_interrupt_priority_runtime.qtimer1, isr_entry_dwt_raw);
@@ -6059,24 +6129,40 @@ static void process_interrupt_gpio6789_irq(
   g_pps_relay_countdown_cells = PPS_RELAY_OFF_CELLS;
   g_pps_relay_assert_count++;
 
-  // Every member is assigned explicitly; avoid a compiler-generated packet
-  // memset in the sovereign Priority-0 capture path.
-  pps_capture_packet_t packet;
-  packet.sequence = 0U;
-  packet.isr_entry_dwt_raw = isr_entry_dwt_raw;
-  packet.arrival = arrival;
-  packet.vclock_hardware16 = vclock_hardware16;
-  packet.ocxo1_hardware16 = ocxo1_hardware16;
-  packet.ocxo2_hardware16 = ocxo2_hardware16;
-  packet.ocxo1_valid = ocxo1_valid;
-  packet.ocxo2_valid = ocxo2_valid;
-  if (capture_ring_push_isr(g_pps_capture_ring,
-                                  g_handoff_pps,
-                                  packet)) {
-    interrupt_handoff_request_isr(isr_entry_dwt_raw);
-  } else {
+  const uint32_t physical_pps = ++g_ratio_pps_sequence;
+  uint32_t head;
+  pps_capture_packet_t* packet = capture_ring_acquire_isr(
+      g_pps_capture_ring, g_handoff_pps, head);
+  if (!packet) {
     g_gpio_miss_count++;
+    return;
   }
+
+  // Fill the ring slot directly to keep the priority-0 path free of packet copies.
+  packet->sequence = interrupt_capture_sequence_next_isr();
+  packet->isr_entry_dwt_raw = isr_entry_dwt_raw;
+  packet->arrival = arrival;
+  packet->vclock_hardware16 = vclock_hardware16;
+  packet->ocxo1_hardware16 = ocxo1_hardware16;
+  packet->ocxo2_hardware16 = ocxo2_hardware16;
+  packet->ocxo1_valid = ocxo1_valid;
+  packet->ocxo2_valid = ocxo2_valid;
+  packet->ratio.sequence = physical_pps;
+  packet->ratio.generation = 0U;
+
+  const uint32_t slot = __atomic_load_n(&g_ratio_heartbeat_slot, __ATOMIC_ACQUIRE);
+  const ratio_heartbeat_t& anchor = g_ratio_heartbeats[slot];
+  if (ocxo1_valid && ocxo2_valid && ratio_heartbeat_fresh(anchor)) {
+    packet->ratio.generation = anchor.generation;
+    packet->ratio.counts.gnss_ns =
+        100ULL * clocks_ratio_extend(anchor.vclock_ticks, vclock_hardware16);
+    packet->ratio.counts.ocxo1_ns =
+        100ULL * clocks_ratio_extend(anchor.ocxo1_ticks, ocxo1_hardware16);
+    packet->ratio.counts.ocxo2_ns =
+        100ULL * clocks_ratio_extend(anchor.ocxo2_ticks, ocxo2_hardware16);
+  }
+  capture_ring_commit_isr(g_pps_capture_ring, head);
+  interrupt_handoff_request_isr(isr_entry_dwt_raw);
 }
 
 void process_interrupt_gpio6789_irq(uint32_t isr_entry_dwt_raw) {
@@ -6279,6 +6365,7 @@ bool interrupt_last_pps_edge(pps_edge_snapshot_t* out) {
   out->gnss_ns_at_edge = -1;
   out->physical_pps_dwt_raw_at_edge = pps.dwt_at_edge;
   out->physical_pps_dwt_normalized_at_edge = pps.dwt_at_edge;
+  if (pps.sequence == pvc.sequence) out->ratio = pps.ratio;
   out->physical_pps_counter32_at_read = pps.counter32_at_edge;
   out->physical_pps_ch3_at_read = pps.ch3_at_edge;
   const interrupt_delay_baseline_runtime_t* pps_delay_runtime =

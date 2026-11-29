@@ -13201,6 +13201,14 @@ def _project_clocks_recovery_snapshot(
         else 1.0
     )
 
+    # A recovery gap contributes no physical RATIO intervals or counts. Firmware
+    # reanchors the saved totals at the first PPS of the resumed recording.
+    ratio_args = {}
+    ratio = snapshot["last_frag"].get("ratio")
+    if ratio is not None:
+        ratio_args = {f"ratio_{key}": str(ratio[key])
+                      for key in ("n", "gnss_ns", "ocxo1_ns", "ocxo2_ns")}
+
     return {
         "schema": CLOCKS_RECOVERY_DESIRED_STATE_SCHEMA,
         "source": copy.deepcopy(snapshot),
@@ -13232,6 +13240,7 @@ def _project_clocks_recovery_snapshot(
             "gnss_ns": str(int(projected_gnss_ns)),
             "ocxo1_ns": str(int(projected_ocxo1_ns)),
             "ocxo2_ns": str(int(projected_ocxo2_ns)),
+            **ratio_args,
         },
     }
 
@@ -14321,6 +14330,17 @@ def _validate_clocks_fragment_v4(
     return int(sequence), teensy_clocks
 
 
+def _tempest_ratio(raw):
+    """Retain the physical elapsed counts and express each OCXO excess in PPB."""
+    gnss_ns = raw["gnss_ns"]
+    result = dict(raw)
+    for lane in ("ocxo1", "ocxo2"):
+        excess_ns = raw[f"{lane}_ns"] - gnss_ns
+        result[f"{lane}_ppb"] = (excess_ns * NS_PER_SECOND / gnss_ns
+                                 if gnss_ns else None)
+    return result
+
+
 def _build_canonical_clocks_state(
     clocks_fragment: Dict[str, Any],
     system_context: Dict[str, Any],
@@ -14444,6 +14464,8 @@ def _build_canonical_clocks_state(
     if isinstance(campaign, dict):
         # The raw firmware delta is persisted exactly once at top level.
         state["campaign"] = copy.deepcopy(campaign)
+        if "ratio" in campaign:
+            state["campaign"]["ratio"] = _tempest_ratio(campaign["ratio"])
 
     if ppb_restore_checkpoint is None:
         raise RuntimeError("canonical CLOCKS row did not produce recovery custody")
@@ -14542,6 +14564,8 @@ def _persist_tempest_endpoints(cur, state):
     # An unavailable mean must not erase the last measured campaign endpoint.
     measured = ({"latest_mean_ns": lanes, "latest_mean_at_utc": state["published_at_utc"]}
                 if lanes else {})
+    if "ratio" in campaign:
+        measured["ratio"] = campaign["ratio"]
     finished = ({"end_mean_ns": lanes, "end_mean_at_utc": state["published_at_utc"]}
                 if lanes else {})
     start = json.dumps(campaign.get("start_ppb"))
@@ -19770,6 +19794,7 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
             "start_ppb": payload.get("start_ppb"),
             "end_ppb": payload.get("end_ppb"),
             "ppb_bookend_window": payload.get("ppb_bookend_window", "60_sec"),
+            "ratio": payload.get("ratio"),
             "location": payload.get("location"),
             "public_count": report.get("public_count"),
             "sequence": report.get("sequence"),

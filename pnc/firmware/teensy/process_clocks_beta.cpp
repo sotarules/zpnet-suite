@@ -167,6 +167,8 @@ volatile clocks_campaign_state_t campaign_state =
 
 char     campaign_name[64] = {0};
 uint64_t campaign_seconds  = 0;
+static clocks_campaign_ratio_t g_campaign_ratio{};
+static clocks_ratio_totals_t g_restore_ratio{};
 
 volatile bool request_start   = false;
 volatile bool request_stop    = false;
@@ -1649,6 +1651,15 @@ static FLASHMEM Payload& clocks_fragment_campaign_payload(
   clockfaces.add("ocxo2_ns", snapshot.ocxo2_ns);
   campaign.add_object("clockfaces", clockfaces);
 
+  {
+    Payload ratio;
+    ratio.add("n", snapshot.ratio.n);
+    ratio.add("gnss_ns", snapshot.ratio.elapsed.gnss_ns);
+    ratio.add("ocxo1_ns", snapshot.ratio.elapsed.ocxo1_ns);
+    ratio.add("ocxo2_ns", snapshot.ratio.elapsed.ocxo2_ns);
+    campaign.add_object("ratio", ratio);
+  }
+
   Payload status;
   status.add("timeline_valid", snapshot.timeline_valid);
   status.add("ocxo_clockface_valid", snapshot.ocxo_clockface_valid);
@@ -2572,6 +2583,16 @@ static bool restore_get_u64(const Payload& args, const char* key,
                             uint64_t& out, bool required = true) {
   if (!args.has(key)) return !required;
   return args.tryGetUInt64(key, out);
+}
+
+// Older campaign records have no raw-count measurement to restore.
+static bool restore_campaign_ratio(const Payload& args, clocks_ratio_totals_t& ratio) {
+  if (!args.has("ratio_n") && !args.has("ratio_gnss_ns") &&
+      !args.has("ratio_ocxo1_ns") && !args.has("ratio_ocxo2_ns")) return true;
+  return restore_get_u64(args, "ratio_n", ratio.n) &&
+         restore_get_u64(args, "ratio_gnss_ns", ratio.elapsed.gnss_ns) &&
+         restore_get_u64(args, "ratio_ocxo1_ns", ratio.elapsed.ocxo1_ns) &&
+         restore_get_u64(args, "ratio_ocxo2_ns", ratio.elapsed.ocxo2_ns);
 }
 
 static bool restore_get_u32(const Payload& args, const char* key,
@@ -8151,6 +8172,7 @@ static void campaign_accounting_reset_common() {
   // Beta-local recording/accounting reset only. Instrument statistics survive
   // every campaign boundary.
   campaign_seconds = 0;
+  g_campaign_ratio = clocks_campaign_ratio_t{};
 
   dwt_cycle_count_total = 0;
   gnss_raw_64           = 0;
@@ -8608,6 +8630,8 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     ocxo1_measured_gnss_ticks_64 = recover_ocxo1_ns / 100ULL;
     ocxo2_measured_gnss_ticks_64 = recover_ocxo2_ns / 100ULL;
     campaign_seconds = recover_gnss_ns / CLOCKS_BETA_NS_PER_SECOND;
+    g_campaign_ratio = clocks_campaign_ratio_t{};
+    g_campaign_ratio.totals = g_restore_ratio;
 
     pps_interval_residuals_reset();
     campaign_public_offsets_reset_for_projected_resume();
@@ -8674,6 +8698,8 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     ocxo2_measured_gnss_ticks_64        = recover_ocxo2_ns / 100ull;
 
     campaign_seconds = recover_gnss_ns / 1000000000ull;
+    g_campaign_ratio = clocks_campaign_ratio_t{};
+    g_campaign_ratio.totals = g_restore_ratio;
 
     // Rebase only Beta's campaign presentation onto the genuinely new Alpha epoch.
     campaign_public_offsets_reset_for_projected_resume();
@@ -8860,6 +8886,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     return;
   }
 
+  g_campaign_ratio.observe(pps_vclock_edge_forensics.ratio);
   g_campaign_record_candidate_count++;
   campaign_record_stage(CAMPAIGN_RECORD_STAGE_CANDIDATE);
 
@@ -9185,6 +9212,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
                            sizeof(record.campaign_state),
                            clocks_campaign_state_name(campaign_state));
   record.public_count = public_count;
+  record.ratio = g_campaign_ratio.totals;
   record.gnss_ns = public_gnss_ns;
   clocks_fragment_copy_text(record.disposition,
                            sizeof(record.disposition),
@@ -9706,6 +9734,14 @@ static FLASHMEM Payload cmd_rearm(const Payload& args) {
     g_rearm_reject_count++;
     return err;
   }
+
+  clocks_ratio_totals_t ratio{};
+  if (!restore_campaign_ratio(args, ratio)) {
+    Payload err;
+    err.add("error", "incomplete or malformed RATIO restore totals");
+    return err;
+  }
+  g_restore_ratio = ratio;
 
   recover_dwt_ns = dwt_ns;
   recover_gnss_ns = gnss_ns;
@@ -10405,6 +10441,14 @@ static FLASHMEM Payload cmd_recover(const Payload& args) {
     p.add("campaign_state", clocks_campaign_state_name(campaign_state));
     return p;
   }
+
+  clocks_ratio_totals_t ratio{};
+  if (!restore_campaign_ratio(args, ratio)) {
+    Payload err;
+    err.add("error", "incomplete or malformed RATIO restore totals");
+    return err;
+  }
+  g_restore_ratio = ratio;
 
   g_recover_last_campaign_supplied = campaign_supplied;
   if (campaign_supplied) {

@@ -9,8 +9,8 @@ NOR9.1 records the fragment HIGH1 mean. Historical witnesses retain their
 recorded amplitude source.
 NOR8 uses the recorded synthetic temperature with a frozen linear correction.
 NOR9 retains NOR8 and adds a bounded residual correction on the recorded RTD mean.
-NOR9.1 continues the same RTD slope above 33.26 C. Model identity selects
-the correction contract within the V1 schema.
+NOR9.1 continues the same RTD slope above 33.26 C. NOR10 blends its provisional
+NOR9.1 cooling branch with a warming fit on lagged synthetic temperature.
 """
 import math
 
@@ -22,10 +22,12 @@ NONE_MODEL = "NONE"
 THERMAL_MODEL = "SYNTHETIC_TEMPERATURE_LINEAR_V1"  # historical NOR8
 NOR9_MODEL = "SYNTHETIC_TEMPERATURE_RTD_BOUNDED_V1"
 NOR9_1_MODEL = "SYNTHETIC_TEMPERATURE_RTD_UNCAPPED_V1"
+NOR10_MODEL = "SYNTHETIC_TEMPERATURE_DIRECTIONAL_V1"
 HIGH1_VOLTAGE_SOURCE = "PD_OUT_HIGH1_MV"
 NOR9_ACQUISITION_ID = 0x4E4F5239
 NOR9_1_ACQUISITION_ID = 0x4E392E31  # ASCII N9.1
-RTD_MODELS = (NOR9_MODEL, NOR9_1_MODEL)
+NOR10_ACQUISITION_ID = 0x4E4F3130  # ASCII NO10
+RTD_MODELS = (NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL)
 THERMAL_MODELS = (THERMAL_MODEL, *RTD_MODELS)
 THERMAL_TEMPERATURE_MODEL_ID = 1697807025
 THERMAL_REFERENCE_C = 31.532819436
@@ -34,6 +36,14 @@ NOR9_RTD_REFERENCE_C = 32.8
 NOR9_RTD_SPAN_C = 0.46
 NOR9_RTD_SLOPE_NS_PER_C = 4.9
 NOR9_RTD_WINDOW_SAMPLES = 30
+# Overnight1 before the HIGH1-only flash, 2026-11-29. Estimate the slope
+# within four warming periods (34 five-minute bins), then round to 4.11.
+# The offset aligns the median warm correction with NOR9.1 on those bins.
+# Seven later warming bins were held out. Cooling uses the NOR9.1 law.
+NOR10_THERMAL_LAG_S = 180
+NOR10_WARM_REFERENCE_C = 32.7
+NOR10_WARM_SLOPE_NS_PER_C = 4.11
+NOR10_WARM_OFFSET_NS = -2.176
 QUADRATIC_MODELS = (QUADRATIC_MODEL, HIGH5_MODEL, SERVO_MODEL, SERVO_LINEAR_MODEL, NONE_MODEL, *THERMAL_MODELS)
 VOLTAGE_MODELS = {
     "PD200T_HIGH_LINEAR_V1": (0x4E4F5231, "FRAGMENT_HIGH_MV"),
@@ -46,6 +56,7 @@ VOLTAGE_MODELS = {
     THERMAL_MODEL: (0x4E4F5238, "PD_OUT_HIGH5_MV"),  # HIGH5 diagnostic only
     NOR9_MODEL: (NOR9_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NOR9_1_MODEL: (NOR9_1_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
+    NOR10_MODEL: (NOR10_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NONE_MODEL: (0x4E4F4E45, "PD_OUT_HIGH5_MV"),  # ASCII NONE; distinct raw epoch
 }
 QUADRATIC_COEFFICIENTS = {
@@ -103,7 +114,8 @@ FROZEN_QUADRATICS = {QUADRATIC_MODEL: QUADRATIC_COEFFICIENTS,
                      NONE_MODEL: NONE_COEFFICIENTS,
                      THERMAL_MODEL: NONE_COEFFICIENTS,
                      NOR9_MODEL: NONE_COEFFICIENTS,
-                     NOR9_1_MODEL: NONE_COEFFICIENTS}
+                     NOR9_1_MODEL: NONE_COEFFICIENTS,
+                     NOR10_MODEL: NONE_COEFFICIENTS}
 VOLTAGE_WINDOWS = {
     "PD_OUT_HIGH60_MV": ("high_window", "high60", 60000),
     "PD_OUT_HIGH5_MV": ("high5_window", "high5", 5000),
@@ -183,6 +195,9 @@ def voltage_coefficient_fields(model_id):
             if model_id == NOR9_MODEL:
                 fields += ("rtd_span_c",)
             fields += ("rtd_slope_ns_per_c", "rtd_window_samples")
+        if model_id == NOR10_MODEL:
+            fields += ("warm_reference_temperature_c", "warm_slope_ns_per_c",
+                       "warm_offset_ns", "thermal_lag_s")
         return fields
     return fields + (("offset_ns", "quadratic_ns_per_mv2")
                      if model_id in QUADRATIC_MODELS else ())
@@ -210,7 +225,13 @@ def voltage_coefficients(witness):
             if float(witness["rtd_span_c"]) != NOR9_RTD_SPAN_C:
                 raise ValueError("NOR9 RTD temperature span mismatch")
         elif "rtd_span_c" in witness:
-            raise ValueError("NOR9.1 cannot carry an RTD correction ceiling")
+            raise ValueError("uncapped RTD model carries a correction ceiling")
+    if model == NOR10_MODEL:
+        if (witness["thermal_lag_s"] != NOR10_THERMAL_LAG_S
+                or float(witness["warm_reference_temperature_c"]) != NOR10_WARM_REFERENCE_C
+                or float(witness["warm_slope_ns_per_c"]) != NOR10_WARM_SLOPE_NS_PER_C
+                or float(witness["warm_offset_ns"]) != NOR10_WARM_OFFSET_NS):
+            raise ValueError("NOR10 warming calibration mismatch")
     values = {key: float(witness[key]) for key in fields}
     if not all(math.isfinite(value) for value in values.values()):
         raise ValueError("PHOTONS voltage coefficients must be finite")
@@ -248,6 +269,13 @@ def voltage_adjustment(witness, voltage_mv):
             if model == NOR9_MODEL:
                 excess = min(excess, NOR9_RTD_SPAN_C)
             adjustment -= NOR9_RTD_SLOPE_NS_PER_C * excess
+        if model == NOR10_MODEL:
+            lagged = float(witness["lagged_temperature_c"])
+            weight = witness["warm_weight_permille"]
+            if not -100 <= lagged <= 150 or type(weight) is not int or not 0 <= weight <= 1000:
+                raise ValueError("NOR10 recorded thermal direction inputs are outside their contract")
+            warm = NOR10_WARM_OFFSET_NS - NOR10_WARM_SLOPE_NS_PER_C * (lagged - NOR10_WARM_REFERENCE_C)
+            adjustment += (warm - adjustment) * weight / 1000
         return adjustment
     x = float(voltage_mv) - reference
     result = offset + x * (slope + quadratic * x)

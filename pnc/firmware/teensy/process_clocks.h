@@ -1,6 +1,7 @@
 #pragma once
 
 #include "double.h"
+#include "clocks_ratio.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "process.h"
@@ -637,6 +638,7 @@ struct clocks_fragment_campaign_snapshot_t {
   clocks_fragment_clock_candidates_snapshot_t ocxo2_clock_candidates{};
   clocks_fragment_science_snapshot_t ocxo2_science{};
   clocks_fragment_campaign_stats_snapshot_t stats{};
+  clocks_ratio_totals_t ratio{};
 };
 
 struct clocks_fragment_live_snapshot_t {

@@ -1,8 +1,8 @@
 """ZPNet PHOTONS: Teensy acquisition/normalization and durable Pi witnesses.
 
 The Teensy owns physical races, science admission, GNSS projection, HIGH1
-statistics, campaign boundaries and recovery. NOR9.1 retains NOR9's synthetic
-temperature residual and extends its MAX31865 slope above the 32.8 °C knee.
+statistics, campaign boundaries and recovery. NOR10 blends an Overnight1 warming fit
+with NOR9.1 as its provisional cooling correction.
 The Pi laser servo uses the HIGH1 fragment mean as its amplitude feedback.
 
 The Pi preserves the instrument subtree, validates the recorded correction,
@@ -42,7 +42,7 @@ from zpnet.shared.constants import Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR9_1_MODEL, NOR9_1_ACQUISITION_ID, VOLTAGE_MODELS,
+    HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR10_ACQUISITION_ID, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment, voltage_coefficient_fields,
 )
 
@@ -58,7 +58,7 @@ _laser_servo = LaserServo(_laser_dac)
 _laser_feedback_lock = threading.Lock()
 _latest_laser_feedback = None
 
-ACQUISITION_ID = NOR9_1_ACQUISITION_ID
+ACQUISITION_ID = NOR10_ACQUISITION_ID
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {
     "pi": (("environment", "pi"), "PI.I2C1.BME280.0x76"),
@@ -658,7 +658,7 @@ class StabilityAccumulator:
 TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
 TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "high1", "adjustment")
 HIGH1_SOURCE = "TEENSY.PHOTONS.PD_OUT.HIGH1"
-ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR9_1_MODEL
+ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR10_MODEL
 # Each producer second contributes its sampled HIGH1 and, for accepted races,
 # the actual thermal adjustment applied by the firmware.
 SENSOR_UNITS = {name: {"high1": "mV", "adjustment": "ns"}.get(name, "C")
@@ -1068,11 +1068,11 @@ class TemperatureAccumulator:
             sources = state.get("sensor_sources")
             if stats["acquisition_id"] == ACQUISITION_ID:
                 if canonical["photons"]["voltage_normalization"]["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
-                    raise ValueError("NOR9.1 requires a HIGH1 checkpoint")
+                    raise ValueError("NOR10 requires a HIGH1 checkpoint")
                 for lane, source in (("high1", HIGH1_SOURCE), ("adjustment", ADJUSTMENT_SOURCE)):
                     if (sources is None or sources.get(lane) != source or rolling_checkpoint is None
                             or rolling_checkpoint["sensor_sources"].get(lane) != source):
-                        raise ValueError(f"NOR9.1 checkpoint lost its {lane} population custody")
+                        raise ValueError(f"NOR10 checkpoint lost its {lane} population custody")
             current_sources = _sensor_sources()
             old_names = list(state["total"])
             old_sources = sources or {name: ("PI.I2C2.BME280.0x77" if name == "otdr"
