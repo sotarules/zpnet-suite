@@ -2,8 +2,8 @@
 
 Usage: zt photons_multi_fit HeatCool3 HeatCool4 [--block-seconds 300]
 Fits linear, quadratic, and cubic raw-LAP response using the exact persisted
-recorded HIGH1 fragment or historical HIGH5/HIGH60 window. NOR9 uses temperature
-for timing; its voltage field is a diagnostic predictor for this regression.
+HIGH1 fragment or historical HIGH5/HIGH60 window. NOR9 and NOR9.1 use
+temperature for timing. Their voltage field is a diagnostic predictor here.
 
 One campaign: fit the first 70% of usable blocks and compare frozen candidates
 on the final 30%, separated by omitted blocks to clear the voltage window.

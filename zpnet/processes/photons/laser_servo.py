@@ -10,7 +10,7 @@ Startup retains the powered DAC input code across Pi-only process restarts;
 only a zero-scale, physically reset DAC is commissioned at 1.4 V.
 Automatic mode is volatile and starts enabled by default. STOP campaign does
 not stop this instrument controller; SERVO_STOP holds the last DAC setting.
-NOR9 temperature normalization is independent of the amplitude controller.
+Temperature normalization is independent of the amplitude controller.
 """
 
 import copy

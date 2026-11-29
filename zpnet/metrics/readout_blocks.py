@@ -59,7 +59,7 @@ from zpnet.shared.ocxo_archive_display import last_ocxo_windows
 from zpnet.shared.display_format import altitude_text as _altitude_text, ocxo_mean_text, ocxo_window_text
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
+    HIGH1_VOLTAGE_SOURCE, NOR9_1_MODEL, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -2299,7 +2299,8 @@ def photons_detail_readout() -> list[str]:
 
     # Only the campaign name retains its operator-selected capitalization.
     model_id = live["photons"]["voltage_normalization"]["model_id"]
-    normalization = VOLTAGE_MODELS[model_id][0].to_bytes(4, "big").decode("ascii")
+    normalization = ("NOR9.1" if model_id == NOR9_1_MODEL
+                     else VOLTAGE_MODELS[model_id][0].to_bytes(4, "big").decode("ascii"))
     rolling_rows = _photons_rolling_rows(payloads)
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")

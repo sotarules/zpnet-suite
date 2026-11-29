@@ -257,7 +257,7 @@ struct photons_fragment_voltage_normalization_snapshot_t {
   uint64_t adc_sample_count = 0ULL;
   Double high_mv = 0_D;
   Double adjustment_ns = 0_D;
-  // NOR9 captures both Pi-owned temperature means once per acquisition batch.
+  // Capture both Pi-owned temperature means once per acquisition batch.
   // The shared age is the conservative age of the oldest input.
   uint32_t temperature_sequence = 0U;
   uint32_t temperature_age_ms = 0U;

@@ -40,10 +40,8 @@
 static constexpr uint64_t PHOTONS_FRAGMENT_PERIOD_NS = 1000000000ULL;
 static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 
-// NOR9 starts fresh temperature-corrected numerator/Welford/Better-Buckets custody.
-// Corrected NOR populations cannot be restored into this acquisition epoch.
-// GNSS projection and science admission remain part of the measurement.
-static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E4F5239UL; // 'NOR9'
+// Each correction law owns a distinct epoch for corrected LAP populations.
+static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E392E31UL; // 'N9.1'
 
 
 // i.MX RT1062 RAM2 is write-back cached in 32-byte lines.  PHOTONS places only
@@ -2107,15 +2105,12 @@ static FLASHMEM void photons_envelope_finish(const photons_race_batch_t& batch,
 // HIGH1 supplies the independent Pi laser servo and voltage diagnostics.
 // These frozen zero coefficients preserve the existing witness schema only;
 // no voltage-dependent timing arithmetic is executed. Voltage FACT = 0.
-// NOR9 retains NOR8 and adds bounded MAX31865 compensation fitted on Minute1
-// (2026-11-26), cross-checked on PeninsulaHot1. The predictor is SYSTEM's
-// existing 30-sample RTD mean. Both temperatures share one fragment lease.
-// Match the frozen NOR9 contract in photons_voltage.py.
+// NOR9.1 extends the NOR9 RTD slope past 33.26 C. Its original onset and
+// SYSTEM's 30-sample RTD mean still apply. Both temperatures share one fragment lease.
 static constexpr uint32_t PHOTONS_TEMPERATURE_MODEL_ID = 1697807025U;
 static constexpr Double PHOTONS_TEMPERATURE_REFERENCE_C = 31.532819436_D;
 static constexpr Double PHOTONS_TEMPERATURE_SLOPE_NS_PER_C = 0.848958168665_D;
 static constexpr Double PHOTONS_RTD_REFERENCE_C = 32.8_D;
-static constexpr Double PHOTONS_RTD_SPAN_C = 0.46_D;
 static constexpr Double PHOTONS_RTD_SLOPE_NS_PER_C = 4.9_D;
 static constexpr uint32_t PHOTONS_RTD_WINDOW_SAMPLES = 30U;
 // Foreground-owned input lease. A probe ties expiry to the Teensy's clock, so
@@ -2172,7 +2167,6 @@ photons_voltage_normalization(const photons_pd_out_batch_t& batch) {
   if (n.temperature_sequence != 0U) {
     Double excess = n.rtd_temperature_c - PHOTONS_RTD_REFERENCE_C;
     if (excess < 0_D) excess = 0_D;
-    if (excess > PHOTONS_RTD_SPAN_C) excess = PHOTONS_RTD_SPAN_C;
     n.adjustment_ns = -PHOTONS_TEMPERATURE_SLOPE_NS_PER_C *
         (n.temperature_c - PHOTONS_TEMPERATURE_REFERENCE_C) -
         PHOTONS_RTD_SLOPE_NS_PER_C * excess;
@@ -4515,7 +4509,7 @@ static Payload& photons_fragment_payload(
   instrument.add_object("race", race);
   race.clear();
   voltage_normalization.add("schema", "PHOTONS_VOLTAGE_NORMALIZATION_V1");
-  voltage_normalization.add("model_id", "SYNTHETIC_TEMPERATURE_RTD_BOUNDED_V1");
+  voltage_normalization.add("model_id", "SYNTHETIC_TEMPERATURE_RTD_UNCAPPED_V1");
   voltage_normalization.add("temperature_model_id", PHOTONS_TEMPERATURE_MODEL_ID);
   voltage_normalization.add("reference_temperature_c", toScientificDecimal(PHOTONS_TEMPERATURE_REFERENCE_C));
   voltage_normalization.add("slope_ns_per_c", toScientificDecimal(PHOTONS_TEMPERATURE_SLOPE_NS_PER_C));
@@ -4524,7 +4518,6 @@ static Payload& photons_fragment_payload(
   voltage_normalization.add("temperature_c", toScientificDecimal(f.voltage_normalization.temperature_c));
   voltage_normalization.add("rtd_temperature_c", toScientificDecimal(f.voltage_normalization.rtd_temperature_c));
   voltage_normalization.add("rtd_reference_temperature_c", toScientificDecimal(PHOTONS_RTD_REFERENCE_C));
-  voltage_normalization.add("rtd_span_c", toScientificDecimal(PHOTONS_RTD_SPAN_C));
   voltage_normalization.add("rtd_slope_ns_per_c", toScientificDecimal(PHOTONS_RTD_SLOPE_NS_PER_C));
   voltage_normalization.add("rtd_window_samples", PHOTONS_RTD_WINDOW_SAMPLES);
   voltage_normalization.add("application", "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN");
@@ -7838,7 +7831,7 @@ static FLASHMEM Payload cmd_off(const Payload& /*args*/) {
 // Registration
 // ============================================================================
 
-// NOR9 transport is separate from lifecycle/recovery. It cannot mutate counts,
+// Thermal transport is separate from lifecycle/recovery. It cannot mutate counts,
 // campaigns or already-latched correction inputs. No model/coefficients supplied
 // by an operator can alter the frozen firmware calibration.
 static FLASHMEM Payload cmd_thermal_probe(const Payload&) {

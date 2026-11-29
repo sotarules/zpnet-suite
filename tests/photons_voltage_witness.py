@@ -9,9 +9,9 @@ Reads latest persisted LANTERN/PHOTONS_V1 campaign_detail rows, including
 campaign-less observations. Does not listen to PUBSUB, invoke firmware RPC,
 change database records, or change the model. NOR2–NOR4 use persisted HIGH60; NOR5/NOR6/NOR7 use the exact Teensy HIGH5 predictor
 persisted at photons.pd_out.high5_window.high_mean_mv.
-NOR8 checks its recorded synthetic temperature; NOR9 also checks the RTD mean.
-Current NOR9 records use the completed fragment HIGH1 measurement. Earlier
-NOR9 records retain their original HIGH5 diagnostic population.
+NOR8 uses the recorded synthetic temperature. NOR9 and NOR9.1 also use the RTD
+mean. NOR9 caps the RTD term. NOR9.1 extends the same slope above the knee
+without an upper limit. Earlier NOR9 records may carry a HIGH5 diagnostic.
 NOR1 historical fragment-HIGH witnesses remain readable as a distinct epoch.
 
 Reconstructs the linear-model correction from the persisted firmware identity,
@@ -38,7 +38,7 @@ VERSION = '2026-11-10.1'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
-    NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, HIGH1_VOLTAGE_SOURCE,
+    NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, RTD_MODELS, HIGH1_VOLTAGE_SOURCE,
     VOLTAGE_MODELS, VOLTAGE_WINDOWS,
     fragment_high1, voltage_adjustment, voltage_local_slope, voltage_coefficient_fields, voltage_window,
 )
@@ -64,6 +64,7 @@ MODEL_FIT_RANGES_MV = {
     NONE_MODEL: None,
     THERMAL_MODEL: None,
     NOR9_MODEL: None,
+    NOR9_1_MODEL: None,
 }
 # The Teensy carries sixteen significant decimal digits; these tolerances
 # cover representation rounding, not unmodeled physical measurement noise.
@@ -279,7 +280,7 @@ def parse_row(row_id, campaign, payload):
         id=row_id, sequence=int(payload['sequence']), reset=int(stats['reset_count']),
         campaign=campaign, model=str(fw['model_id']), voltage_mv=voltage,
         applied_temperature_c=(float(fw['temperature_c']) if fw['model_id'] in THERMAL_MODELS else None),
-        applied_rtd_temperature_c=(float(fw['rtd_temperature_c']) if fw['model_id'] == NOR9_MODEL else None),
+        applied_rtd_temperature_c=(float(fw['rtd_temperature_c']) if fw['model_id'] in RTD_MODELS else None),
         voltage_source=source, window_n=window_n,
         window_elapsed_ms=window_elapsed_ms, window_complete=complete,
         slope_ns_per_mv=slope,
@@ -354,9 +355,9 @@ def print_report(args, rows, older, failures):
     print(f'PHOTONS VOLTAGE NORMALIZATION WITNESS {VERSION}')
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
-    print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9 voltage diagnostic follows the recorded source; Teensy owns publication')
-    print('Current NOR9 voltage is the completed fragment HIGH1 mean; archived rows use their recorded source.')
-    print('Fit ranges are model-specific block-mean ranges; NOR4/NOR5 use development data only (approximate); NOR6/NONE/NOR8/NOR9 have no fitted voltage range.')
+    print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; Teensy owns publication')
+    print('NOR9.1 uses the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
+    print('Fit ranges are model-specific block-mean ranges; NOR4/NOR5 use development data only (approximate); NOR6/NONE/NOR8/NOR9/NOR9.1 have no fitted voltage range.')
     print(f'Rows: normalized={len(rows)}; older/unmodeled={older}; closure_errors={len(failures)}')
     for ident, why in failures[:20]:
         print(f'  FAIL id={ident}: {why}')
@@ -380,7 +381,7 @@ def print_report(args, rows, older, failures):
         if group[0].model in THERMAL_MODELS:
             temperatures = [r.applied_temperature_c for r in group]
             print(f'  Applied synthetic: {min(temperatures):.6f} .. {max(temperatures):.6f} C')
-            if group[0].model == NOR9_MODEL:
+            if group[0].model in RTD_MODELS:
                 rtds = [r.applied_rtd_temperature_c for r in group]
                 print(f'  Applied RTD:       {min(rtds):.6f} .. {max(rtds):.6f} C')
             print('  Thermal uncertainty is not estimated by the ADC voltage SE below.')
