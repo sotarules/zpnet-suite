@@ -1,9 +1,9 @@
 """ZPNet PHOTONS: Teensy acquisition/normalization and durable Pi witnesses.
 
-The Teensy owns physical races, science admission, GNSS projection, HIGH5
+The Teensy owns physical races, science admission, GNSS projection, HIGH1
 statistics, campaign boundaries and recovery. NOR9 retains NOR8's frozen
 synthetic-temperature residual and adds bounded MAX31865 compensation.
-The independent Pi laser servo still controls HIGH5; it never targets flight time.
+The Pi laser servo uses the HIGH1 fragment mean as its amplitude feedback.
 
 The Pi preserves the instrument subtree, validates the recorded correction,
 adds thermal witnesses and actual-ADJ populations, and persists canonical
@@ -42,8 +42,8 @@ from zpnet.shared.constants import Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.photons_voltage import (
-    NONE_MODEL, NOR9_MODEL, NOR9_ACQUISITION_ID, VOLTAGE_MODELS,
-    voltage_adjustment, voltage_coefficient_fields, voltage_window,
+    HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR9_MODEL, NOR9_ACQUISITION_ID, VOLTAGE_MODELS,
+    fragment_high1, voltage_adjustment, voltage_coefficient_fields,
 )
 
 
@@ -299,16 +299,9 @@ class Normalizer:
             if VOLTAGE_MODELS[firmware["model_id"]][0] != ACQUISITION_ID:
                 raise ValueError("PHOTONS voltage model/acquisition identity mismatch")
             expected = voltage_adjustment(firmware, firmware["high_mv"])
-            window = voltage_window(firmware, photons["pd_out"])
-            if window["sample_count"]:
-                if (not math.isclose(float(firmware["high_mv"]), float(window["high_mean_mv"]),
-                                     rel_tol=0.0, abs_tol=1e-6)
-                        or not math.isclose(float(firmware["adjustment_ns"]), expected,
-                                            rel_tol=0.0, abs_tol=1e-6)):
-                    raise ValueError("PHOTONS firmware HIGH5 polynomial does not close")
-            elif (firmware["raw_flight_ns"]["n"] or float(firmware["high_mv"]) != 0.0
-                  or float(firmware["adjustment_ns"]) != 0.0):
-                raise ValueError("empty HIGH5 population cannot support a correction")
+            fragment_high1(firmware, photons["pd_out"])
+            if not math.isclose(float(firmware["adjustment_ns"]), expected, rel_tol=0.0, abs_tol=1e-6):
+                raise ValueError("PHOTONS firmware NOR9 temperature correction does not close")
         raw = copy.deepcopy(firmware["raw_flight_ns"] if firmware is not None
                             else photons["race"]["flight_ns"])
         thermal = self.history.observe(state)
@@ -660,19 +653,16 @@ class StabilityAccumulator:
                 "checkpoint": copy.deepcopy(s)}
 
 # ======================================================================
-# PHOTONS: Temperature / HIGH60 / HIGH5 / applied-ADJ populations and JSON continuation
+# PHOTONS: Temperature / HIGH1 / applied-ADJ populations and JSON continuation
 # ======================================================================
 
 TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
-TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "high60", "high5", "adjustment")
-HIGH60_SOURCE = "TEENSY.PHOTONS.PD_OUT.HIGH60"
-HIGH5_SOURCE = "TEENSY.PHOTONS.PD_OUT.HIGH5"
+TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "high1", "adjustment")
+HIGH1_SOURCE = "TEENSY.PHOTONS.PD_OUT.HIGH1"
 ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR9_MODEL
-# Native units: Celsius for probes, millivolts for both HIGH windows, nanoseconds for ADJ. One
-# observation per producer second, including the firmware's window warmup.
-# ADJ observes the actual applied offset once per nonempty accepted fragment.
-# It has the same time grid as the voltage windows, not the race-weighted LAP population.
-SENSOR_UNITS = {name: {"high60": "mV", "high5": "mV", "adjustment": "ns"}.get(name, "C")
+# Each producer second contributes its sampled HIGH1 and, for accepted races,
+# the actual thermal adjustment applied by the firmware.
+SENSOR_UNITS = {name: {"high1": "mV", "adjustment": "ns"}.get(name, "C")
                 for name in TEMPERATURE_SENSORS}
 TEMPERATURE_WINDOWS = (600, 3600, 28800, 86400)
 SHORT_LIMIT = 600
@@ -683,10 +673,10 @@ MISSING = -(1 << 31)
 
 def _sensor_sources():
     return {**{name: source for name, (_path, source) in THERMAL_SENSOR_PATHS.items()},
-            "high60": HIGH60_SOURCE, "high5": HIGH5_SOURCE, "adjustment": ADJUSTMENT_SOURCE}
+            "high1": HIGH1_SOURCE, "adjustment": ADJUSTMENT_SOURCE}
 
 
-def _current_names(values, saved_sources=None, *, new_high60=None, new_high5=None, new_adjustment=None):
+def _current_names(values, saved_sources=None, *, new_high1=None, new_adjustment=None):
     """Project durable hardware identity onto today's readout names.
 
     Old images precede the explicit source map. Their four physical lanes are
@@ -698,32 +688,26 @@ def _current_names(values, saved_sources=None, *, new_high60=None, new_high5=Non
                          "pd": "PI.I2C1.BME280.0x77",
                          "out" if "out" in values else "otdr": "PI.I2C2.BME280.0x77",
                          "rtd": "TEENSY.SPI1.MAX31865"}
-    by_source = {source: values[name] for name, source in saved_sources.items()}
-    # Older checkpoints never accumulated HIGH60. Adopt an empty lane without
-    # altering any physical sensor's saved arithmetic or coverage counters.
-    if HIGH60_SOURCE not in by_source:
-        by_source[HIGH60_SOURCE] = new_high60
-    # HIGH5 did not exist in older epochs; never relabel HIGH60 observations.
-    if HIGH5_SOURCE not in by_source:
-        by_source[HIGH5_SOURCE] = new_high5
-    # Pre-NOR4 images never stored actual adjustment populations. Preserve
-    # their absence; never apply the new polynomial to historical HIGH60 means.
-    if ADJUSTMENT_SOURCE not in by_source:
-        by_source[ADJUSTMENT_SOURCE] = new_adjustment
+    current = _sensor_sources().values()
+    by_source = {source: values[name] for name, source in saved_sources.items() if source in current}
+    # Archived windows never counted fragment HIGH1. Its lane begins empty
+    # while physical temperatures and same-model adjustments carry forward.
+    by_source.setdefault(HIGH1_SOURCE, new_high1)
+    by_source.setdefault(ADJUSTMENT_SOURCE, new_adjustment)
     return {name: copy.deepcopy(by_source[source])
             for name, source in _sensor_sources().items()}
 
 
 def _sum_key(name):
-    return {"high60": "sum_nanovolt", "high5": "sum_nanovolt", "adjustment": "sum_femtosecond"}.get(name, "sum_microdegree_c")
+    return {"high1": "sum_nanovolt", "adjustment": "sum_femtosecond"}.get(name, "sum_microdegree_c")
 
 
 def _mean_key(name):
-    return {"high60": "mean_mv", "high5": "mean_mv", "adjustment": "mean_ns"}.get(name, "mean_c")
+    return {"high1": "mean_mv", "adjustment": "mean_ns"}.get(name, "mean_c")
 
 
 def _sd_key(name):
-    return {"high60": "sd_mv", "high5": "sd_mv", "adjustment": "sd_ns"}.get(name, "sd_c")
+    return {"high1": "sd_mv", "adjustment": "sd_ns"}.get(name, "sd_c")
 
 
 def _minute_json(minute, sensors=TEMPERATURE_SENSORS):
@@ -740,8 +724,7 @@ def _minute_from_json(minute, sources):
     if minute is None:
         return None
     values = _current_names(minute["sensors"], sources,
-                            new_high60={"n": 0, "sum_nanovolt": 0},
-                            new_high5={"n": 0, "sum_nanovolt": 0},
+                            new_high1={"n": 0, "sum_nanovolt": 0},
                             new_adjustment={"n": 0, "sum_femtosecond": 0})
     return {"index": minute["index"], "slots": minute["slots"],
             "gaps": minute["gaps"],
@@ -789,7 +772,7 @@ def _read_legacy_rolling(image):
                                if name in THERMAL_SENSOR_PATHS},
             "seconds": seconds, "minutes": minutes[:nm],
             "open_minute": minutes[nm] if no else None,
-            "short_population": _current_names(image["short_population"], new_high60=_empty(), new_high5=_empty(), new_adjustment=_empty()),
+            "short_population": _current_names(image["short_population"], new_high1=_empty(), new_adjustment=_empty()),
             "short_gaps": image["short_gaps"]}
 
 
@@ -801,8 +784,8 @@ def _quantized(values):
             out.append(MISSING)
             continue
         q = round(float(value) * TEMPERATURE_SCALE)
-        # Both voltage windows use nanovolts; applied ADJ uses signed femtoseconds.
-        bits = 64 if name in ("high60", "high5", "adjustment") else 32
+        # HIGH1 uses nanovolts; applied ADJ uses signed femtoseconds.
+        bits = 64 if name in ("high1", "adjustment") else 32
         if q == MISSING or not -(1 << (bits - 1)) < q <= (1 << (bits - 1)) - 1:
             raise ValueError(f"PHOTONS {name} reading exceeds the bounded rolling representation")
         out.append(q)
@@ -1020,8 +1003,7 @@ class TemperatureAccumulator:
                              "gap": bool(gap),
                              "temperature_c": {name: value for name, value in _temperatures(q).items()
                                                if name in THERMAL_SENSOR_PATHS},
-                             "high60_mv": _temperatures(q)["high60"],
-                             "high5_mv": _temperatures(q)["high5"],
+                             "high1_mv": _temperatures(q)["high1"],
                              "adjustment_ns": _temperatures(q)["adjustment"]}
                             for sequence, update_count, gap, q in self.second_tail],
                 "minutes": [_minute_json(minute) for minute in self.minutes],
@@ -1039,10 +1021,8 @@ class TemperatureAccumulator:
         self.short = _Window(SHORT_LIMIT)
         for entry in image["seconds"]:
             readings = dict(entry["temperature_c"])
-            if HIGH60_SOURCE in sources.values():
-                readings["high60"] = entry["high60_mv"]
-            if HIGH5_SOURCE in sources.values():
-                readings["high5"] = entry["high5_mv"]
+            if HIGH1_SOURCE in sources.values():
+                readings["high1"] = entry["high1_mv"]
             if ADJUSTMENT_SOURCE in sources.values():
                 readings["adjustment"] = entry["adjustment_ns"]
             values = _current_names(readings, sources)
@@ -1050,7 +1030,7 @@ class TemperatureAccumulator:
             self.second_tail.append((sequence, update_count, int(gap), _quantized(values)))
             self.short.entries.append((sequence, values, bool(gap)))
         self.short.populations = _current_names(image["short_population"], sources,
-                                                new_high60=_empty(), new_high5=_empty(), new_adjustment=_empty())
+                                                new_high1=_empty(), new_adjustment=_empty())
         self.short.gaps = image["short_gaps"]
         self.minutes = deque((_minute_from_json(m, sources) for m in image["minutes"]),
                              maxlen=MINUTE_LIMIT)
@@ -1088,29 +1068,35 @@ class TemperatureAccumulator:
                 rolling_checkpoint = embedded
             sources = state.get("sensor_sources")
             if stats["acquisition_id"] == ACQUISITION_ID:
-                if (sources is None or sources.get("high5") != HIGH5_SOURCE
-                        or rolling_checkpoint is None
-                        or rolling_checkpoint["sensor_sources"].get("high5") != HIGH5_SOURCE):
-                    raise ValueError("NOR9 checkpoint lost its HIGH5 population custody")
+                # The acquisition ID spans both NOR9 witness formats. Check
+                # the saved source before projecting onto current sensor lanes.
+                witness = canonical["photons"]["voltage_normalization"]
+                if witness["voltage_source"] == HIGH1_VOLTAGE_SOURCE:
+                    lane, source = "high1", HIGH1_SOURCE
+                elif witness["voltage_source"] == "PD_OUT_HIGH5_MV":
+                    lane, source = "high5", "TEENSY.PHOTONS.PD_OUT.HIGH5"
+                else:
+                    raise ValueError("unknown NOR9 checkpoint voltage source")
+                if (sources is None or sources.get(lane) != source or rolling_checkpoint is None
+                        or rolling_checkpoint["sensor_sources"].get(lane) != source):
+                    raise ValueError(f"NOR9 checkpoint lost its {lane.upper()} population custody")
                 if sources.get("adjustment") != ADJUSTMENT_SOURCE:
                     raise ValueError("NOR9 checkpoint lost its adjustment population")
                 if (rolling_checkpoint is None or
                         rolling_checkpoint["sensor_sources"].get("adjustment") != ADJUSTMENT_SOURCE):
                     raise ValueError("NOR9 checkpoint lost its adjustment rolling custody")
-            labels = state.setdefault("sensor_label_history", {})
+            current_sources = _sensor_sources()
             old_names = list(state["total"])
             old_sources = sources or {name: ("PI.I2C2.BME280.0x77" if name == "otdr"
-                                            else _sensor_sources()[name]) for name in old_names}
-            for name, source in old_sources.items():
+                                            else current_sources[name]) for name in old_names}
+            labels = state.get("sensor_label_history", {})
+            for name, source in (*old_sources.items(), *current_sources.items()):
                 names = labels.setdefault(source, [])
                 if name not in names:
                     names.append(name)
-            for name, source in _sensor_sources().items():
-                names = labels.setdefault(source, [])
-                if name not in names:
-                    names.append(name)
-            state["total"] = _current_names(state["total"], sources, new_high60=_empty(), new_high5=_empty(), new_adjustment=_empty())
-            state["camp"] = _current_names(state["camp"], sources, new_high60=_empty(), new_high5=_empty(), new_adjustment=_empty())
+            state["sensor_label_history"] = {source: labels[source] for source in current_sources.values()}
+            state["total"] = _current_names(state["total"], sources, new_high1=_empty(), new_adjustment=_empty())
+            state["camp"] = _current_names(state["camp"], sources, new_high1=_empty(), new_adjustment=_empty())
             state["sensor_sources"] = _sensor_sources()
             self.state = state
         else:
@@ -1147,22 +1133,13 @@ class TemperatureAccumulator:
         campaign_id = campaign.get("campaign_id")
         public_count = campaign.get("public_count")
         values = _observations(canonical.get("environment") or {}, canonical.get("rtd") or {})
-        high_window = canonical["photons"]["pd_out"]["high_window"]
-        values["high60"] = (high_window["high_mean_mv"]
-                            if high_window["sample_count"] > 0 else None)
         normalization = canonical["photons"]["voltage_normalization"]
-        high5_window = voltage_window(normalization, canonical["photons"]["pd_out"])
-        values["high5"] = (high5_window["high_mean_mv"]
-                           if high5_window["sample_count"] > 0 else None)
-        if normalization["model_id"] != NOR9_MODEL:
-            raise ValueError("adjustment population requires the NOR9 model epoch")
+        values["high1"] = fragment_high1(normalization, canonical["photons"]["pd_out"])
         adjustment = float(normalization["adjustment_ns"])
         if not math.isfinite(adjustment):
             raise ValueError("PHOTONS applied adjustment must be finite")
         values["adjustment"] = (adjustment
                                  if normalization["raw_flight_ns"]["n"] > 0 else None)
-        # This is the already sample-weighted firmware voltage, observed once
-        # per second. Do not weight overlapping voltage windows a second time.
         if campaign_id is not None and (not isinstance(public_count, int) or public_count <= 0):
             raise ValueError("invalid PHOTONS temperature campaign public count")
         s = self.state
@@ -5271,45 +5248,11 @@ def _pd_sample_moments(n, total, squares, scale):
             "sd": sd, "se": sd / math.sqrt(n) if sd is not None else None}
 
 
-def _pd_low_high_window(window, scale):
-    """Witness the producer's exact rolling population; never smooth again."""
-    if window["schema"] != "PHOTONS_LOW_HIGH_WINDOW_V1":
-        raise ValueError("unsupported LOW/HIGH moving window schema")
-    count, target, maximum, generation, total = (
-        window[key] for key in ("count", "target_laps", "max_laps", "generation", "paired_total"))
-    if (any(type(v) is not int for v in (count, target, maximum, generation, total))
-            or not 1 <= target <= maximum or generation <= 0 or total < 0
-            or count != min(total, target)):
-        raise ValueError("LOW/HIGH moving window population is inconsistent")
-    out = {key: window[key] for key in
-           ("schema", "target_laps", "max_laps", "count", "generation", "paired_total", "low_lead_ns")}
-    for name in ("low", "high", "delta"):
-        moment = window[name + "_counts"]
-        stats = _pd_sample_moments(count, moment["sum"], moment["squares"], scale)
-        if count:
-            mean = window[name + "_mean_mv"]
-            if not math.isfinite(mean) or abs(mean - stats["mean"]) > 1e-6:
-                raise ValueError("LOW/HIGH moving mean differs from exact moments")
-            stats["mean"] = mean  # The same rounded producer value travels to Metrics.
-        out[name] = stats
-    if window["delta_counts"]["sum"] != (
-            window["high_counts"]["sum"] - window["low_counts"]["sum"]):
-        raise ValueError("LOW/HIGH moving delta does not reconcile")
-    if count:
-        age = window["last_pair_age_ms"]
-        if (type(age) is not int or not 0 <= age <= 0xffffffff
-                or age != ((window["observed_at_ms"] - window["last_pair_at_ms"]) & 0xffffffff)
-                or type(window["last_launch_id"]) is not int or window["last_launch_id"] <= 0):
-            raise ValueError("LOW/HIGH moving window endpoint is inconsistent")
-        out.update(last_launch_id=window["last_launch_id"], last_pair_age_ms=age)
-    return out
-
-
 def _pd_out_statistics(instrument):
     """Interpret each fragment independently; never alter recovery or correction."""
     pd = instrument["pd_out"]
     scale = 3300.0 / 4095.0  # nominal reference, not an ADC calibration
-    result = {
+    return {
         "schema": "PI_PD_OUT_STATISTICS_V1",
         "fragment_elapsed_ms": instrument["fragment_elapsed_ms"],
         "voltage_units": "mV", "reference": "NOMINAL_3300_MV",
@@ -5317,60 +5260,6 @@ def _pd_out_statistics(instrument):
         "high": _pd_sample_moments(pd["sample_count"], pd["high_sum_counts"],
                                    pd["high_sum_squares_counts"], scale),
     }
-    witness = pd.get("low_high")
-    if witness is None:
-        return result  # pre-witness firmware has no LOW population
-    if witness["schema"] != "PHOTONS_LOW_HIGH_WITNESS_V1":
-        raise ValueError("unsupported LOW/HIGH witness schema")
-    n = witness["paired_count"]
-    outcomes = witness["outcomes"]
-    if (any(type(v) is not int or v < 0 for v in outcomes.values())
-            or sum(outcomes.values()) != witness["attempts"]
-            or outcomes["PAIRED"] != n
-            or not 0 <= n <= witness["low_samples"] <= witness["attempts"]):
-        raise ValueError("LOW/HIGH witness populations do not reconcile")
-    cps = witness["dwt_cycles_per_second"]
-    if type(cps) is not int or cps <= 0:
-        raise ValueError("LOW/HIGH DWT frequency must be positive")
-    result["low"] = _pd_sample_moments(
-        witness["low_samples"], witness["low_sum_counts"],
-        witness["low_sum_squares_counts"], scale)
-    paired = {}
-    names = (("low", "low_counts", scale), ("high", "high_counts", scale),
-             ("delta", "delta_counts", scale),
-             ("raw_ns", "raw_cycles", 1e9 / cps),
-             ("low_lead_ns", "low_lead_cycles", 1e9 / cps),
-             ("prediction_error_ns", "prediction_error_cycles", 1e9 / cps),
-             ("high_delay_ns", "high_delay_cycles", 1e9 / cps),
-             ("low_read_after_trigger_ns", "low_read_after_trigger_cycles", 1e9 / cps),
-             ("low_trigger_lateness_ns", "low_trigger_lateness_cycles", 1e9 / cps),
-             ("high_read_after_trigger_ns", "high_read_after_trigger_cycles", 1e9 / cps))
-    for name, key, factor in names:
-        moment = witness[key]
-        stats = _pd_sample_moments(n, moment["sum"], moment["squares"], factor)
-        if n:
-            if not moment["min"] * n <= moment["sum"] <= moment["max"] * n:
-                raise ValueError("LOW/HIGH moment range is inconsistent")
-            stats.update(min=moment["min"] * factor, max=moment["max"] * factor)
-        paired[name] = stats
-    if witness["delta_counts"]["sum"] != (
-            witness["high_counts"]["sum"] - witness["low_counts"]["sum"]):
-        raise ValueError("LOW/HIGH paired delta does not reconcile")
-    raw = witness["raw_cycles"]
-    for name in ("low", "high"):
-        volts = witness[name + "_counts"]
-        covariance = n * witness[name + "_raw_cross"] - volts["sum"] * raw["sum"]
-        denominator = ((n * volts["squares"] - volts["sum"] ** 2)
-                       * (n * raw["squares"] - raw["sum"] ** 2))
-        if covariance * covariance > denominator:
-            raise ValueError("LOW/HIGH paired cross moment is inconsistent")
-        paired[name + "_raw_correlation"] = (
-            covariance / math.sqrt(denominator) if denominator else None)
-    result.update(paired=paired, attempts=witness["attempts"],
-                  paired_count=n, outcomes=copy.deepcopy(outcomes))
-    if "window" in witness:
-        result["moving"] = _pd_low_high_window(witness["window"], scale)
-    return result
 
 
 def _make_photons(
@@ -12902,9 +12791,7 @@ def _laser_servo_loop():
                 witness = instrument["voltage_normalization"]
                 if VOLTAGE_MODELS[witness["model_id"]][0] != ACQUISITION_ID:
                     raise ValueError("servo feedback acquisition identity mismatch")
-                window = voltage_window(witness, instrument["pd_out"])
-                if window["target_ms"] != 5000:
-                    raise ValueError("servo requires the producer HIGH5 window")
+                high1 = fragment_high1(witness, instrument["pd_out"])
                 feedback = {
                     "source": "VALIDATED_LIVE_FRAGMENT",
                     "sequence": sequence,
@@ -12912,12 +12799,7 @@ def _laser_servo_loop():
                     "received_monotonic": fragment["_pi_ingress"]["monotonic"],
                     "fragment_received_at_utc": fragment["_pi_ingress"]["utc"],
                     "snapshot_ok": _require_bool(instrument["snapshot_ok"], "servo.snapshot_ok"),
-                    # Original first ADC sample, exactly one completed fragment.
-                    # HIGH5 remains the NOR9 witness and sweep-scoring window.
-                    "high1_mv": instrument["pd_out"].get("high1_mv"),
-                    "high1_n": instrument["pd_out"]["sample_count"],
-                    "high5": copy.deepcopy(window),
-                    "high60": copy.deepcopy(instrument["pd_out"]["high_window"]),
+                    "high1_mv": high1, "high1_n": instrument["pd_out"]["sample_count"],
                 }
                 with _laser_feedback_lock:
                     _latest_laser_feedback = feedback
@@ -12972,7 +12854,7 @@ def _laser_feedback_snapshot():
 
 
 def _laser_canonical_feedback_snapshot():
-    """Latest accepted producer windows, not a reconstructed Pi filter."""
+    """Latest accepted fragment and its measured amplitude for sweep scoring."""
     with _state_lock:
         if _latest_photons is None:
             return None
@@ -12986,16 +12868,14 @@ def _laser_canonical_feedback_snapshot():
             "age_seconds": (time.monotonic() - _latest_photons_ingress_monotonic
                             if _latest_photons_ingress_monotonic is not None else None),
             "fragment_received_at_utc": row["context_timing"]["fragment_received_at_utc"],
-            "high5": copy.deepcopy(pd["high5_window"]),
-            "high60": copy.deepcopy(pd["high_window"]),
+            "high1_mv": pd.get("high1_mv"), "high1_n": pd["sample_count"],
+            "fragment_elapsed_ms": row["photons"]["fragment_elapsed_ms"],
             # Sweep diagnostics consume already-accepted canonical evidence;
             # they never reconstruct RAW from a candidate normalization model.
             "raw_flight_ns": copy.deepcopy(row["measurement"]["raw_flight_ns"]),
             "published_flight_ns": copy.deepcopy(row["measurement"]["normalized_flight_ns"]),
             "snapshot_ok": row["photons"]["snapshot_ok"],
             "acquisition_signature": copy.deepcopy(row["measurement"]["acquisition_signature"]),
-            "high_fragment_mv": (pd["high_sum_counts"] / pd["sample_count"] * 3300 / 4095
-                                 if pd["sample_count"] else None),
             "fragment_period_ns": row["photons"]["fragment_period_ns"],
             "temperatures_c": _observations(row.get("environment", {}), row.get("rtd", {})),
             "dac_witness": copy.deepcopy(row.get("laser_dac")),

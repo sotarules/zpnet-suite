@@ -58,20 +58,6 @@ static_assert((PHOTONS_RAM2_CACHE_LINE_BYTES %
                Payload::FIXED_STORAGE_ALIGNMENT) == 0U,
               "PHOTONS RAM2 alignment must satisfy Payload fixed storage");
 
-// Interim 1 kHz race handoff. 2048 entries provide a little over two seconds
-// of worst-case headroom when every cadence cell completes. The future fast
-// switch will require a batch sufficient-statistics path rather than scaling
-// this raw ring. Overflow is explicit science data loss and remains fatal to
-// the current statistical/campaign custody.
-static constexpr uint32_t PHOTONS_LAP_RING_CAPACITY = 2048U;
-static constexpr uint32_t PHOTONS_LAP_RING_MASK =
-    PHOTONS_LAP_RING_CAPACITY - 1U;
-static_assert((PHOTONS_LAP_RING_CAPACITY &
-               (PHOTONS_LAP_RING_CAPACITY - 1U)) == 0U,
-              "PHOTONS lap ring capacity must be a power of two");
-
-static constexpr uint64_t PHOTONS_PROJECTION_MAX_AGE_NS = 3000000000ULL;
-
 // Science admission is structural, not aesthetic.  Mirror CLOCKS philosophy:
 // ordinary timing variation remains science; only truly exceptional interval
 // injuries are excluded.  Use a deliberately broad +/-10% gate around the
@@ -385,24 +371,6 @@ struct photons_projection_anchor_value_t {
 };
 
 
-struct photons_raw_lap_record_t {
-  uint32_t start_dwt = 0U;
-  uint32_t end_dwt = 0U;
-  uint32_t raw_cycles = 0U;
-  uint32_t pps_sequence = 0U;
-
-  bool anchor_valid = false;
-  uint32_t anchor_dwt_at_pps_vclock = 0U;
-  uint32_t anchor_dwt_cycles_per_second = 0U;
-  uint32_t anchor_pps_count = 0U;
-};
-
-static_assert(
-    sizeof(photons_raw_lap_record_t) * PHOTONS_LAP_RING_CAPACITY <=
-        64U * 1024U,
-    "PHOTONS raw-lap bring-up ring exceeds 64 KiB RAM2 budget");
-
-
 struct photons_welford_state_t {
   uint64_t n = 0ULL;
   Double mean = 0_D;
@@ -428,31 +396,13 @@ static_assert(
     "PHOTONS Better-Buckets history exceeds 64 KiB RAM2 budget");
 
 
-struct photons_lap_science_candidate_t {
-  bool valid = false;
-  uint64_t candidate_index = 0ULL;
-  uint32_t pps_sequence = 0U;
-  uint32_t raw_cycles = 0U;
-  uint64_t lap_gnss_ns = 0ULL;
-};
-
-
 static photons_projection_anchor_cache_t g_projection_anchor_cache{};
-alignas(PHOTONS_RAM2_CACHE_LINE_BYTES)
-static photons_raw_lap_record_t
-    g_raw_lap_ring[PHOTONS_LAP_RING_CAPACITY] DMAMEM = {};
-static volatile uint32_t g_raw_lap_ring_write = 0U;
-static volatile uint32_t g_raw_lap_ring_read = 0U;
-static volatile uint32_t g_raw_lap_ring_overflow_count = 0U;
-static volatile bool g_raw_lap_ring_data_loss = false;
-
 static photons_fragment_raw_cycles_snapshot_t g_raw_cycles_state{};
 static photons_fragment_projection_snapshot_t g_projection_state{};
 // Runtime exclusion authority lives only in exclusion_reasons + Welford witnesses.
 // excluded.count/count_this_fragment are left non-authoritative here and materialized
 // only into immutable publication/report snapshots.
 static photons_lap_science_snapshot_t g_photons_lap_science_state{};
-static photons_lap_science_candidate_t g_photons_lap_science_seed_pending{};
 
 // Accepted projected-lap time remains the canonical science population used by
 // fragment.stats.  The parallel raw-cycle and excluded populations are courtroom
@@ -1412,14 +1362,10 @@ static void photons_instrument_statistics_reset_commit(void) {
   photons_ppb_windows_seed_origin();
 
   // Statistical/court epoch only: priority-0 capture and monotonic campaign
-  // custody stay live.  Clear sticky statistical-loss state so the new epoch can
-  // become valid if custody is healthy from this boundary forward.
+  // custody stay live.
   g_raw_cycles_state = photons_fragment_raw_cycles_snapshot_t{};
   g_projection_state = photons_fragment_projection_snapshot_t{};
   g_photons_lap_science_state = photons_lap_science_snapshot_t{};
-  g_photons_lap_science_seed_pending = photons_lap_science_candidate_t{};
-  g_raw_lap_ring_overflow_count = 0U;
-  g_raw_lap_ring_data_loss = false;
   g_previous_fragment_mean_cycles_valid = false;
   g_previous_fragment_mean_cycles = 0_D;
   g_photons_stats_reset_pending = false;
@@ -1570,60 +1516,6 @@ static bool photons_projection_anchor_snapshot(
 }
 
 
-
-static bool photons_project_raw_lap(
-    const photons_raw_lap_record_t& record,
-    uint64_t& start_gnss_ns,
-    uint64_t& end_gnss_ns,
-    uint64_t& lap_gnss_ns) {
-  start_gnss_ns = 0ULL;
-  end_gnss_ns = 0ULL;
-  lap_gnss_ns = 0ULL;
-
-  if (!record.anchor_valid ||
-      record.anchor_pps_count == 0U ||
-      record.anchor_dwt_cycles_per_second == 0U) {
-    return false;
-  }
-
-  const uint32_t cps = record.anchor_dwt_cycles_per_second;
-  const uint32_t start_elapsed =
-      record.start_dwt - record.anchor_dwt_at_pps_vclock;
-  const uint32_t end_elapsed =
-      record.end_dwt - record.anchor_dwt_at_pps_vclock;
-
-  const uint64_t max_age_cycles =
-      ((uint64_t)cps * PHOTONS_PROJECTION_MAX_AGE_NS +
-       PHOTONS_NS_PER_SECOND - 1ULL) /
-      PHOTONS_NS_PER_SECOND;
-
-  if ((uint64_t)start_elapsed > max_age_cycles ||
-      (uint64_t)end_elapsed > max_age_cycles) {
-    return false;
-  }
-
-  const uint64_t base_gnss_ns =
-      (uint64_t)(record.anchor_pps_count - 1U) *
-      PHOTONS_NS_PER_SECOND;
-
-  const uint64_t start_offset_ns =
-      ((uint64_t)start_elapsed * PHOTONS_NS_PER_SECOND +
-       (uint64_t)cps / 2ULL) /
-      (uint64_t)cps;
-  const uint64_t end_offset_ns =
-      ((uint64_t)end_elapsed * PHOTONS_NS_PER_SECOND +
-       (uint64_t)cps / 2ULL) /
-      (uint64_t)cps;
-
-  start_gnss_ns = base_gnss_ns + start_offset_ns;
-  end_gnss_ns = base_gnss_ns + end_offset_ns;
-  if (end_gnss_ns < start_gnss_ns) return false;
-
-  lap_gnss_ns = end_gnss_ns - start_gnss_ns;
-  return lap_gnss_ns != 0ULL;
-}
-
-
 static const char* photons_lap_science_disposition_name(uint8_t id) {
   switch ((photons_lap_science_disposition_t)id) {
     case photons_lap_science_disposition_t::ACCEPT:
@@ -1663,123 +1555,11 @@ static uint32_t photons_lap_science_gate_cycles(uint32_t prediction_cycles) {
 }
 
 
-static int32_t photons_lap_science_signed_delta(uint32_t observed,
-                                            uint32_t predicted) {
-  const int64_t delta = (int64_t)(uint64_t)observed -
-                        (int64_t)(uint64_t)predicted;
-  if (delta > 2147483647LL) return 2147483647;
-  if (delta < -2147483647LL - 1LL) return (-2147483647 - 1);
-  return (int32_t)delta;
-}
-
-
 static uint64_t photons_lap_science_abs_delta(uint32_t observed,
                                           uint32_t predicted) {
   return (observed >= predicted)
       ? (uint64_t)(observed - predicted)
       : (uint64_t)(predicted - observed);
-}
-
-
-static void photons_lap_science_note_last(
-    const photons_lap_science_candidate_t& candidate,
-    photons_lap_science_disposition_t disposition,
-    photons_lap_science_exclusion_reason_t reason,
-    bool projection_valid,
-    uint32_t prediction_cycles,
-    int32_t residual_cycles,
-    uint32_t gate_cycles) {
-  g_photons_lap_science_state.last_candidate_index = candidate.candidate_index;
-  g_photons_lap_science_state.last_disposition_id = (uint8_t)disposition;
-  g_photons_lap_science_state.last_reason_code = (uint16_t)reason;
-  g_photons_lap_science_state.last_projection_valid = projection_valid;
-  g_photons_lap_science_state.last_pps_sequence = candidate.pps_sequence;
-  g_photons_lap_science_state.last_observed_cycles = candidate.raw_cycles;
-  g_photons_lap_science_state.last_prediction_cycles = prediction_cycles;
-  g_photons_lap_science_state.last_residual_cycles = residual_cycles;
-  g_photons_lap_science_state.last_gate_cycles = gate_cycles;
-  g_photons_lap_science_state.last_lap_gnss_ns =
-      projection_valid ? candidate.lap_gnss_ns : 0ULL;
-}
-
-
-static void photons_lap_science_refresh_seed_snapshot(void) {
-  g_photons_lap_science_state.seed_pending = g_photons_lap_science_seed_pending.valid;
-  g_photons_lap_science_state.seed_pending_count =
-      g_photons_lap_science_seed_pending.valid ? 1U : 0U;
-  g_photons_lap_science_state.seed_pending_candidate_index =
-      g_photons_lap_science_seed_pending.valid
-          ? g_photons_lap_science_seed_pending.candidate_index
-          : 0ULL;
-  g_photons_lap_science_state.seed_pending_raw_cycles =
-      g_photons_lap_science_seed_pending.valid
-          ? g_photons_lap_science_seed_pending.raw_cycles
-          : 0U;
-  g_photons_lap_science_state.seed_pending_lap_gnss_ns =
-      g_photons_lap_science_seed_pending.valid
-          ? g_photons_lap_science_seed_pending.lap_gnss_ns
-          : 0ULL;
-}
-
-
-static void photons_lap_science_accept(
-    const photons_lap_science_candidate_t& candidate,
-    uint32_t prediction_cycles,
-    int32_t residual_cycles,
-    uint32_t gate_cycles) {
-  g_photons_lap_science_state.accepted.count++;
-  g_photons_lap_science_state.accepted.count_this_fragment++;
-  g_photons_lap_science_state.reject_streak = 0U;
-
-  photons_welford_update(
-      g_accepted_raw_cycles_welford, (Double)candidate.raw_cycles);
-  const Double raw_ns = (Double)candidate.lap_gnss_ns;
-  const uint64_t total_ns = candidate.lap_gnss_ns;
-  g_total_lap_gnss_ns += total_ns;
-  photons_welford_update(g_lap_time_welford, raw_ns);
-  g_photons_custody_lap_count++;
-  g_photons_custody_total_lap_gnss_ns += total_ns;
-
-  g_photons_lap_science_state.predictor_valid = true;
-  g_photons_lap_science_state.predictor_cycles = candidate.raw_cycles;
-  g_photons_lap_science_state.gate_cycles =
-      photons_lap_science_gate_cycles(candidate.raw_cycles);
-
-  photons_lap_science_note_last(
-      candidate,
-      photons_lap_science_disposition_t::ACCEPT,
-      photons_lap_science_exclusion_reason_t::NONE,
-      true,
-      prediction_cycles,
-      residual_cycles,
-      gate_cycles);
-}
-
-
-static void photons_lap_science_count_exclusion_reason(
-    photons_lap_science_exclusion_reason_t reason) {
-  switch (reason) {
-    case photons_lap_science_exclusion_reason_t::PROJECTION_INVALID:
-      g_photons_lap_science_state.exclusion_reasons.projection_invalid++;
-      g_photons_lap_science_state.exclusion_reasons.projection_invalid_this_fragment++;
-      return;
-    case photons_lap_science_exclusion_reason_t::SEED_DISAGREEMENT:
-      g_photons_lap_science_state.exclusion_reasons.seed_disagreement++;
-      g_photons_lap_science_state.exclusion_reasons.seed_disagreement_this_fragment++;
-      return;
-    case photons_lap_science_exclusion_reason_t::RAW_CYCLE_EXCURSION:
-      g_photons_lap_science_state.exclusion_reasons.raw_cycle_excursion++;
-      g_photons_lap_science_state.exclusion_reasons.raw_cycle_excursion_this_fragment++;
-      return;
-    case photons_lap_science_exclusion_reason_t::ISR_DELAY:
-      g_photons_lap_science_state.exclusion_reasons.isr_delay++;
-      g_photons_lap_science_state.exclusion_reasons.isr_delay_this_fragment++;
-      return;
-    case photons_lap_science_exclusion_reason_t::NONE:
-    default:
-      // Exclusion without an authored reason is a courtroom integrity failure.
-      __builtin_trap();
-  }
 }
 
 
@@ -1849,117 +1629,6 @@ static void photons_lap_science_materialize_derived_exclusion_counts(
   science.excluded.count_this_fragment =
       photons_lap_science_excluded_this_fragment_from_reasons(
           science.exclusion_reasons);
-}
-
-
-static void photons_lap_science_exclude(
-    const photons_lap_science_candidate_t& candidate,
-    photons_lap_science_exclusion_reason_t reason,
-    bool projection_valid,
-    uint32_t prediction_cycles,
-    int32_t residual_cycles,
-    uint32_t gate_cycles) {
-  // The reason ledger is the sole exclusion-population authority.  Do not
-  // maintain a parallel aggregate counter here; it is derived at snapshot time.
-  photons_lap_science_count_exclusion_reason(reason);
-
-  photons_welford_update(
-      g_excluded_raw_cycles_welford, (Double)candidate.raw_cycles);
-  if (projection_valid) {
-    photons_welford_update(
-        g_excluded_lap_time_welford, (Double)candidate.lap_gnss_ns);
-  }
-
-  g_photons_lap_science_state.reject_streak++;
-  if (g_photons_lap_science_state.reject_streak > g_photons_lap_science_state.max_reject_streak) {
-    g_photons_lap_science_state.max_reject_streak = g_photons_lap_science_state.reject_streak;
-  }
-
-  photons_lap_science_note_last(
-      candidate,
-      photons_lap_science_disposition_t::SCIENCE_EXCLUDE,
-      reason,
-      projection_valid,
-      prediction_cycles,
-      residual_cycles,
-      gate_cycles);
-}
-
-
-static void photons_lap_science_projected_candidate(
-    const photons_lap_science_candidate_t& candidate) {
-  if (!g_photons_lap_science_state.predictor_valid) {
-    if (!g_photons_lap_science_seed_pending.valid) {
-      g_photons_lap_science_seed_pending = candidate;
-      photons_lap_science_refresh_seed_snapshot();
-      return;
-    }
-
-    const uint32_t prediction = g_photons_lap_science_seed_pending.raw_cycles;
-    const uint32_t gate = photons_lap_science_gate_cycles(prediction);
-    const int32_t residual =
-        photons_lap_science_signed_delta(candidate.raw_cycles, prediction);
-    const bool agrees =
-        photons_lap_science_abs_delta(candidate.raw_cycles, prediction) <=
-        (uint64_t)gate;
-
-    if (agrees) {
-      const photons_lap_science_candidate_t seed = g_photons_lap_science_seed_pending;
-      g_photons_lap_science_seed_pending = photons_lap_science_candidate_t{};
-      photons_lap_science_refresh_seed_snapshot();
-
-      // The agreeing pair jointly establishes lineage.  Both projected laps
-      // become science observations; the second becomes the carry-forward
-      // static predictor for the next candidate.
-      photons_lap_science_accept(seed, 0U, 0, 0U);
-      photons_lap_science_accept(candidate, prediction, residual, gate);
-      return;
-    }
-
-    // Neither member of a disagreeing seed pair is privileged.  Preserve both
-    // as explicit exclusions and restart acquisition from the next candidate.
-    const photons_lap_science_candidate_t seed = g_photons_lap_science_seed_pending;
-    g_photons_lap_science_seed_pending = photons_lap_science_candidate_t{};
-    photons_lap_science_refresh_seed_snapshot();
-
-    photons_lap_science_exclude(
-        seed,
-        photons_lap_science_exclusion_reason_t::SEED_DISAGREEMENT,
-        true,
-        candidate.raw_cycles,
-        photons_lap_science_signed_delta(seed.raw_cycles,
-                                     candidate.raw_cycles),
-        photons_lap_science_gate_cycles(candidate.raw_cycles));
-    photons_lap_science_exclude(
-        candidate,
-        photons_lap_science_exclusion_reason_t::SEED_DISAGREEMENT,
-        true,
-        prediction,
-        residual,
-        gate);
-    return;
-  }
-
-  const uint32_t prediction = g_photons_lap_science_state.predictor_cycles;
-  const uint32_t gate = photons_lap_science_gate_cycles(prediction);
-  const int32_t residual =
-      photons_lap_science_signed_delta(candidate.raw_cycles, prediction);
-
-  if (photons_lap_science_abs_delta(candidate.raw_cycles, prediction) <=
-      (uint64_t)gate) {
-    photons_lap_science_accept(candidate, prediction, residual, gate);
-    return;
-  }
-
-  // Rejected observations never advance the predictor, so a single excursion
-  // cannot poison the reference used to adjudicate the next physical lap.
-  photons_lap_science_exclude(
-      candidate,
-      photons_lap_science_exclusion_reason_t::RAW_CYCLE_EXCURSION,
-      true,
-      prediction,
-      residual,
-      gate);
 }
 
 
@@ -2099,7 +1768,7 @@ static void photons_envelope_observe(uint32_t raw_cycles,
     h.origin_cycles = center > PHOTONS_ENVELOPE_BINS / 2U
         ? center - PHOTONS_ENVELOPE_BINS / 2U : 0U;
   }
-  // Same fragment count bound as photons_drain_raw_laps(). No bin may wrap.
+  // Same fragment count bound as photons_drain_race_batch(). No bin may wrap.
   if (h.count == UINT32_MAX) __builtin_trap();
   ++h.count;
   if (raw_cycles < h.origin_cycles) {
@@ -2435,7 +2104,7 @@ static FLASHMEM void photons_envelope_finish(const photons_race_batch_t& batch,
 // Sensor choice is exploratory; confirm cooling and new campaigns.
 // ADJ = -0.848958168665 * (T - 31.532819436) ns, no fitted intercept.
 // T is SYSTEM's unchanged two-sensor/30-sample synthetic mean.
-// HIGH5 remains available to the independent Pi laser servo and reports.
+// HIGH1 supplies the independent Pi laser servo and voltage diagnostics.
 // These frozen zero coefficients preserve the existing witness schema only;
 // no voltage-dependent timing arithmetic is executed. Voltage FACT = 0.
 // NOR9 retains NOR8 and adds bounded MAX31865 compensation fitted on Minute1
@@ -2490,17 +2159,11 @@ static constexpr Double PHOTONS_HIGH_OFFSET_NS = 0_D;
 static constexpr Double PHOTONS_HIGH_SLOPE_NS_PER_MV = 0_D;
 static constexpr Double PHOTONS_HIGH_QUADRATIC_NS_PER_MV2 = 0_D;
 
-// Shared exact ADC conversion for both published windows and the HIGH5 correction.
-static Double photons_window_mean_mv(const photons_pd_out_window_t& window) {
-  if (window.sample_count == 0ULL) __builtin_trap();
-  return (Double(window.high_sum) * 3300_D) /
-         (Double(window.sample_count) * 4095_D);
-}
-
 static photons_fragment_voltage_normalization_snapshot_t
 photons_voltage_normalization(const photons_pd_out_batch_t& batch) {
   photons_fragment_voltage_normalization_snapshot_t n{};
   if (batch.sample_count != 0ULL) {
+    n.high_mv = (Double(batch.high_sum) / Double(batch.sample_count)) * 3300_D / 4095_D;
     n.temperature_sequence = g_batch_thermal_sequence;
     n.temperature_age_ms = g_batch_thermal_age_ms;
     n.temperature_c = g_batch_thermal_c;
@@ -2515,19 +2178,6 @@ photons_voltage_normalization(const photons_pd_out_batch_t& batch) {
         PHOTONS_RTD_SLOPE_NS_PER_C * excess;
   }
   n.adc_sample_count = batch.sample_count; // Independent current-fragment ADC custody.
-  const auto& window = batch.high5_window; // Exactly the HIGH5_MV Metrics source.
-  if (window.sample_count < batch.sample_count) __builtin_trap();
-  if (window.sample_count != 0ULL && window.fragments == 0U) __builtin_trap();
-  n.high5_sample_count = window.sample_count;
-  n.high5_elapsed_ms = window.elapsed_ms;
-  n.high5_fragments = window.fragments;
-  n.high5_complete = window.elapsed_ms >= PHOTONS_PD_OUT_HIGH5_WINDOW_MS;
-  if (window.sample_count != 0ULL) {
-    // During the initial <5 s the identical HIGH5 witness is partial;
-    // document its maturity rather than silently substituting fragment HIGH.
-    n.high_mv = photons_window_mean_mv(window);
-    // HIGH5 is a servo/diagnostic witness; it never controls NOR9 timing.
-  }
   return n;
 }
 
@@ -2542,7 +2192,7 @@ struct photons_fragment_drain_result_t {
   photons_fragment_voltage_normalization_snapshot_t normalization{};
 };
 
-static FLASHMEM photons_fragment_drain_result_t photons_drain_raw_laps(
+static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
     const photons_pd_out_batch_t& pd_out_batch) {
   photons_foreground_owner_assert(photons_foreground_owner_t::FRAGMENT);
   photons_fragment_drain_result_t result{};
@@ -2570,10 +2220,7 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_raw_laps(
   photons_envelope_finish(race_batch, race_cps, g_fragment_sequence + 1U);
 
   if (race_batch.accepted_count != 0ULL) {
-    // Preserve current-fragment acquisition integrity AND require the exact
-    // producer-owned HIGH5 predictor; never fall back to fragment HIGH.
-    if (pd_out_batch.sample_count == 0ULL ||
-        pd_out_batch.high5_window.sample_count == 0ULL) __builtin_trap();
+    if (pd_out_batch.sample_count == 0ULL) __builtin_trap();
     const uint32_t cps = race_cps;
     if (cps == 0U) __builtin_trap();
     const Double n = (Double)race_batch.accepted_count;
@@ -2671,13 +2318,11 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_raw_laps(
       g_photons_race_foreground.reference_cycles;
   g_photons_lap_science_state.gate_cycles =
       g_photons_race_foreground.reference_gate_cycles;
-  g_photons_lap_science_state.seed_pending = false;
-  g_photons_lap_science_state.seed_pending_count = 0U;
 
-  result.raw_laps += (uint32_t)race_finalized;
-  result.projected_laps += (uint32_t)race_batch.accepted_count;
-  result.total_cycles += race_batch.accepted_sum_cycles +
-                         race_batch.rejected_sum_cycles;
+  result.raw_laps = (uint32_t)race_finalized;
+  result.projected_laps = (uint32_t)race_batch.accepted_count;
+  result.total_cycles = race_batch.accepted_sum_cycles +
+                        race_batch.rejected_sum_cycles;
   if (race_batch.accepted_min_cycles != 0U) result.min_cycles = race_batch.accepted_min_cycles;
   if (race_batch.rejected_min_cycles != 0U &&
       (result.min_cycles == 0U || race_batch.rejected_min_cycles < result.min_cycles)) {
@@ -2688,100 +2333,6 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_raw_laps(
   }
   if (race_batch.rejected_max_cycles > result.max_cycles) {
     result.max_cycles = race_batch.rejected_max_cycles;
-  }
-
-  photons_memory_barrier();
-  const uint32_t write_snapshot = g_raw_lap_ring_write;
-
-  while (g_raw_lap_ring_read != write_snapshot) {
-    photons_memory_barrier();
-    const photons_raw_lap_record_t record =
-        g_raw_lap_ring[g_raw_lap_ring_read];
-    g_raw_lap_ring_read =
-        (g_raw_lap_ring_read + 1U) & PHOTONS_LAP_RING_MASK;
-
-    result.raw_laps++;
-    result.total_cycles += (uint64_t)record.raw_cycles;
-    if (result.min_cycles == 0U || record.raw_cycles < result.min_cycles) {
-      result.min_cycles = record.raw_cycles;
-    }
-    if (record.raw_cycles > result.max_cycles) {
-      result.max_cycles = record.raw_cycles;
-    }
-
-    g_raw_cycles_state.completed_lap_count++;
-    if (g_raw_cycles_state.completed_lap_count > 1ULL) {
-      g_raw_cycles_state.static_prediction_valid = true;
-      g_raw_cycles_state.previous_observed_cycles =
-          g_raw_cycles_state.observed_cycles;
-      g_raw_cycles_state.static_prediction_cycles =
-          g_raw_cycles_state.previous_observed_cycles;
-      g_raw_cycles_state.observed_cycles = record.raw_cycles;
-      g_raw_cycles_state.static_residual_cycles =
-          (int32_t)((int64_t)record.raw_cycles -
-                    (int64_t)g_raw_cycles_state.static_prediction_cycles);
-    } else {
-      g_raw_cycles_state.static_prediction_valid = false;
-      g_raw_cycles_state.previous_observed_cycles = 0U;
-      g_raw_cycles_state.static_prediction_cycles = 0U;
-      g_raw_cycles_state.observed_cycles = record.raw_cycles;
-      g_raw_cycles_state.static_residual_cycles = 0;
-    }
-
-    g_projection_state.attempt_count++;
-    g_photons_lap_science_state.candidate_count++;
-    g_photons_lap_science_state.candidates_this_fragment++;
-    photons_lap_science_candidate_t science_candidate{};
-    science_candidate.valid = true;
-    science_candidate.candidate_index = g_photons_lap_science_state.candidate_count;
-    science_candidate.pps_sequence = record.pps_sequence;
-    science_candidate.raw_cycles = record.raw_cycles;
-
-    uint64_t start_gnss_ns = 0ULL;
-    uint64_t end_gnss_ns = 0ULL;
-    uint64_t lap_gnss_ns = 0ULL;
-    if (!photons_project_raw_lap(
-            record, start_gnss_ns, end_gnss_ns, lap_gnss_ns)) {
-      g_projection_state.reject_count++;
-      photons_lap_science_exclude(
-          science_candidate,
-          photons_lap_science_exclusion_reason_t::PROJECTION_INVALID,
-          false,
-          g_photons_lap_science_state.predictor_valid
-              ? g_photons_lap_science_state.predictor_cycles
-              : 0U,
-          0,
-          g_photons_lap_science_state.predictor_valid
-              ? photons_lap_science_gate_cycles(
-                    g_photons_lap_science_state.predictor_cycles)
-              : 0U);
-      continue;
-    }
-
-    g_projection_state.success_count++;
-    g_projection_state.last_valid = true;
-    g_projection_state.last_pps_sequence = record.pps_sequence;
-    g_projection_state.last_start_dwt = record.start_dwt;
-    g_projection_state.last_end_dwt = record.end_dwt;
-    g_projection_state.last_raw_cycles = record.raw_cycles;
-    g_projection_state.last_start_gnss_ns = start_gnss_ns;
-    g_projection_state.last_end_gnss_ns = end_gnss_ns;
-    g_projection_state.last_lap_gnss_ns = lap_gnss_ns;
-
-    // Physical GNSS-projected interval is immutable witness. The legacy ring
-    // is a discrete-nanosecond path; shift its science copy, never its endpoints.
-    photons_welford_update(
-        result.raw_projected_flight_welford, (Double)lap_gnss_ns);
-    if (pd_out_batch.sample_count == 0ULL) __builtin_trap();
-    const int64_t adjusted_lap = (int64_t)lap_gnss_ns +
-        result.normalization.adjustment_ns.roundedInteger();
-    if (adjusted_lap <= 0) __builtin_trap();
-    photons_welford_update(
-        result.projected_flight_welford, (Double)adjusted_lap);
-
-    science_candidate.lap_gnss_ns = (uint64_t)adjusted_lap;
-    photons_lap_science_projected_candidate(science_candidate);
-    result.projected_laps++;
   }
 
   g_raw_cycles_state.valid =
@@ -2811,10 +2362,6 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_raw_laps(
     g_previous_fragment_mean_cycles_valid = true;
   }
 
-  g_projection_state.queue_overflow_count =
-      (uint64_t)g_raw_lap_ring_overflow_count;
-
-  photons_lap_science_refresh_seed_snapshot();
   g_photons_lap_science_state.valid =
       g_photons_lap_science_state.candidate_count != 0ULL;
 
@@ -2945,13 +2492,11 @@ static uint32_t g_photons_histogram_snapshot_requested = 1U; // consumer writer
 //
 // This scratch is foreground-only, not a DMA or transport-owned buffer. The
 // transport copies serialized Payload bytes into its separate wire allocation.
-// Place these 26 KiB in DTCM (RAM1) instead of RAM2 to recover heap space; do
-// not move the raw acquisition rings, persistent histories, or wire buffers.
+// Place these 26 KiB in DTCM (RAM1) to leave RAM2 available for persistent
+// histories and transport wire allocations.
 // Recheck RAM1 stack margin and RAM2 heap after every firmware build.
 struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) photons_serialization_store_t {
-  // Fragment order: LOW/HIGH witness -> copy into pd_out -> destroy witness ->
-  // instrument -> copy into canonical root. Sharing scratch avoids separate
-  // report and instrument copies while preserving the same exact storage bounds.
+  // COMMAND reports and the canonical instrument serializer take turns borrowing root.
   alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t root[20480];
   alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t population[2048];
   alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t bins[4096];
@@ -3246,7 +2791,6 @@ static void photons_race_seed_observe(uint32_t raw_cycles) {
 // handoff remain serviceable; P32/lower handlers wait until MOD LOW.
 static uint32_t photons_race_launch_pulse(uint32_t& before_mod_high_dwt) {
   if (digitalRead(LASER_MOD_PIN) != LOW) __builtin_trap();
-  photons_pd_out_set_pulse_ns(g_photons_applied_pulse_ns);
   // One additional DWT read; keep MOD HIGH and the science timestamp adjacent.
   interrupt_photodiode_boundary_capture_begin();
   const uint32_t before_high = ARM_DWT_CYCCNT;
@@ -3417,7 +2961,6 @@ static void photons_cadence_service(void*) {
   photons_histogram_acquire();
   interrupt_photodiode_boundary_begin();
   photons_race_close_window();
-  photons_pd_out_low_finish(photons_low_high_close_t::NEXT_LAUNCH);
   // Keep the old shot's full window, even when the new cadence is shorter.
   // The next shot and quiet-window check use the newly applied rate together.
   if (g_photons_requested_laps_per_second != g_photons_applied_laps_per_second ||
@@ -3457,13 +3000,7 @@ static void photons_cadence_service(void*) {
     return;
   }
   uint32_t before_mod_high_dwt;
-  photons_pd_out_low_prepare(g_photons_laser_launch_count + 1ULL,
-      race.reference_valid ? race.reference_cycles : 0U, receive_cycles);
   const uint32_t launch_dwt = photons_race_launch_pulse(before_mod_high_dwt);
-  // Arm before the remaining launch bookkeeping to retain TimePop's 2 us lead.
-  // The existing BASEPRI-16 guard holds CH1 until receive arming is complete;
-  // P0 capture remains live and the action reports any missed deadline.
-  photons_pd_out_low_launch(launch_dwt, launch_dwt - before_mod_high_dwt);
   g_photons_cadence_anchor_dwt = launch_dwt;
   g_photons_cadence_launches_since_start++;
   g_photons_laser_launch_count++;
@@ -3502,7 +3039,6 @@ static void photons_cadence_service(void*) {
 }
 
 static void photons_cadence_stop(void) {
-  photons_pd_out_low_finish(photons_low_high_close_t::STOP);
   g_photons_cadence_running = false;
   interrupt_photodiode_boundary_begin();
   photons_race_close_window();
@@ -3580,7 +3116,6 @@ static photons_device_snapshot_t photons_device_snapshot(void) {
   photons_device_snapshot_t out{};
 
   out.laser_mod_level = digitalRead(LASER_MOD_PIN);
-  photons_pd_out_low_finish(photons_low_high_close_t::ADC1_USER);
   out.laser_monitor_raw = analogRead(LASER_MONITOR_PIN);
   out.laser_monitor_v = photons_adc_voltage(out.laser_monitor_raw);
   out.laser_emitting =
@@ -3748,7 +3283,6 @@ static void photons_wave_emit_pulse(uint64_t requested_ns) {
       photons_pulse_width(requested_ns, dwt_cycles_per_second);
 
   interrupt_photodiode_boundary_begin();
-  photons_pd_out_set_pulse_ns(requested_ns);
   interrupt_photodiode_boundary_capture_begin();
   const uint32_t before_mod_high_dwt = ARM_DWT_CYCCNT;
   digitalWriteFast(LASER_MOD_PIN, HIGH);
@@ -4019,7 +3553,7 @@ static const photons_fragment_snapshot_t& photons_report_fragment_snapshot(void)
       name##_storage,                                                     \
       sizeof(name##_storage))
 
-// Preserve existing headroom plus 1 KiB for the observational HIGHV object.
+// Guarded store for the complete canonical fragment.
 static constexpr size_t PHOTONS_FRAGMENT_ROOT_CAPACITY = 25600U;
 static constexpr size_t PHOTONS_FRAGMENT_ROOT_GUARD_WORDS =
     PHOTONS_RAM2_CACHE_LINE_BYTES / sizeof(uint32_t);
@@ -4074,11 +3608,10 @@ PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_core, 2048U);
 // Explicit acquisition bounds and four uint64 rejection reasons (total/delta).
 // Include live-width provenance without reducing the existing numeric headroom.
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_race, 4608U);
-// Include per-fragment moments and nested HIGH60/HIGH5 populations.
-// Additional fixed space for rolling-pair moments and the HIGHV burst witness.
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_pd_out, 9216U);
+// The 24 scalar HIGH1 fields occupy at most 1,043 bytes including the
+// entry directory, keys, value terminators and maximum-width numeric tokens.
+PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_pd_out, 1536U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_voltage_normalization, 2048U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_high_window, 1024U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_raw_cycles, 1024U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_projection, 1024U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_science, 3072U);
@@ -4810,213 +4343,6 @@ static FLASHMEM Payload cmd_report_envelope(const Payload& /*args*/) {
 }
 
 
-static const char* const LOW_HIGH_OUTCOMES[] = {
-  "PAIRED", "NO_PREDICTION", "ARM_TOO_LATE", "SCHEDULE_MISSED", "CANCELLED",
-  "NO_HIGH_AT_CLOSE", "ADC_TIMEOUT", "LOW_NOT_BEFORE_HIGH", "HIGH_OUTSIDE_WINDOW",
-  "MULTIPLE_HIGH"
-};
-static_assert(sizeof(LOW_HIGH_OUTCOMES) / sizeof(*LOW_HIGH_OUTCOMES) ==
-    (uint32_t)photons_low_high_outcome_t::COUNT, "LOW/HIGH outcome names");
-static const char* const LOW_HIGH_MOMENTS[] = {
-  "low_counts", "high_counts", "delta_counts", "raw_cycles",
-  "low_lead_cycles", "prediction_error_cycles", "high_delay_cycles",
-  "low_read_after_trigger_cycles", "low_trigger_lateness_cycles",
-  "high_read_after_trigger_cycles"
-};
-static_assert(sizeof(LOW_HIGH_MOMENTS) / sizeof(*LOW_HIGH_MOMENTS) ==
-    PHOTONS_LOW_HIGH_MOMENTS, "LOW/HIGH moment names");
-
-static void photons_low_high_row_payload(Payload& parent, const char* key,
-                                       const photons_low_high_row_t& r) {
-  // Reuse foreground-only histogram serialization bytes, never its typed data.
-  // Local control objects establish fresh custody; no persistent Payload aliases.
-  auto& store = g_photons_serialization_store;
-  Payload p(Payload::StorageMode::FIXED, store.population, sizeof(store.population));
-  p.add("launch_id", r.launch_id);
-  p.add("outcome", LOW_HIGH_OUTCOMES[(uint32_t)r.outcome]);
-  p.add("close_reason", r.close_reason);
-  p.add("launch_dwt", r.launch_dwt);
-  p.add("launch_bracket_cycles", r.launch_bracket_cycles);
-  p.add("predicted_cycles", r.predicted_cycles);
-  p.add("lead_ns", r.lead_ns);
-  p.add("target_dwt", r.target_dwt);
-  p.add("action_isr_entry_dwt", r.action_isr_entry_dwt);
-  p.add("action_dispatch_dwt", r.action_dispatch_dwt);
-  p.add("low_triggers", r.low_triggers);
-  p.add("low_samples", r.low_samples);
-  p.add("high_samples", r.high_samples);
-  // Explicit counts distinguish a missing acquisition from an actual zero code.
-  if (r.low_triggers != 0U) {
-    p.add("low_trigger_dwt", r.low_trigger_dwt);
-  }
-  if (r.low_samples != 0U) {
-    p.add("low_counts", r.low_counts);
-    p.add("low_read_dwt", r.low_read_dwt);
-  }
-  if (r.high_samples != 0U) {
-    p.add("high_counts", r.high_counts);
-    p.add("edge_dwt", r.edge_dwt);
-    p.add("high_trigger_dwt", r.high_trigger_dwt);
-    p.add("high_read_dwt", r.high_read_dwt);
-  }
-  parent.add_object(key, p);
-  p.clear();
-}
-
-static void photons_low_high_window_payload(Payload& p,
-                                          const photons_low_high_window_t& w) {
-  p.add("schema", "PHOTONS_LOW_HIGH_WINDOW_V1");
-  p.add("population", "LAST_N_PAIRED_LAPS_NOT_SCIENCE_ACCEPTANCE");
-  p.add("target_laps", w.target_laps);
-  p.add("low_lead_ns", w.low_lead_ns);
-  p.add("max_laps", PHOTONS_LOW_HIGH_WINDOW_MAX);
-  p.add("count", w.count);
-  p.add("generation", w.generation);
-  p.add("paired_total", w.paired_total);
-  p.add("observed_at_ms", w.observed_at_ms);
-  if (w.count != 0U) {
-    p.add("last_launch_id", w.last_launch_id);
-    p.add("last_pair_at_ms", w.last_pair_at_ms);
-    p.add("last_pair_age_ms", w.observed_at_ms - w.last_pair_at_ms);
-  }
-  auto& store = g_photons_serialization_store;
-  Payload moment(Payload::StorageMode::FIXED, store.bins, sizeof(store.bins));
-  static const char* const means[] = {"low_mean_mv", "high_mean_mv", "delta_mean_mv"};
-  for (uint32_t i = 0; i < 3U; ++i) {
-    moment.clear();
-    moment.add("sum", w.moments[i].sum);
-    moment.add("squares", w.moments[i].squares);
-    p.add_object(LOW_HIGH_MOMENTS[i], moment);
-    if (w.count != 0U)
-      p.add(means[i], toFixedDecimal(
-          Double(w.moments[i].sum) * 3300_D / (Double(w.count) * 4095_D), 6));
-  }
-}
-
-static void photons_low_high_payload(Payload& p, const photons_low_high_batch_t& b) {
-  p.clear();
-  p.add("schema", "PHOTONS_LOW_HIGH_WITNESS_V1");
-  p.add("role", "WITNESS_ONLY_HIGH5_CORRECTION_UNCHANGED");
-  p.add("population", "CADENCE_LAUNCHES_CLOSED_IN_FRAGMENT_NOT_SCIENCE_ACCEPTANCE");
-  p.add("pair_rule", "ONE_HIGH_IN_RECEIVE_WINDOW_AND_LOW_TRIGGER_BEFORE_ENTRY_NO_DELTA_FILTER");
-  p.add("adc", "LOW_ADC1_HIGH_ADC2_PIN40_CHANNEL9_12BIT");
-  p.add("reference_mv", 3300U);
-  p.add("dwt_cycles_per_second", (uint32_t)F_CPU_ACTUAL);
-  p.add("predictor", "RAW_RACE_REFERENCE_CYCLES_PLUS_ACTUAL_LAUNCH_DWT");
-  p.add("low_lead_next_ns", photons_pd_out_low_lead_ns());
-  p.add("max_dispatch_lateness_ns", 250U);
-  p.add("timing", "SOFTWARE_TRIGGER_AND_RESULT_READ_NOT_APERTURE_OR_HARDWARE_COMPLETION");
-  p.add("close_reasons", "0_NEXT_LAUNCH_1_FRAGMENT_2_ADC1_USER_3_STOP");
-  p.add("attempts", b.attempts);
-  if (b.attempts != 0U) {
-    p.add("configured_lead_min_ns", b.lead_min_ns);
-    p.add("configured_lead_max_ns", b.lead_max_ns);
-  }
-  p.add("low_samples", b.low_samples);
-  p.add("low_sum_counts", b.low_sum);
-  p.add("low_sum_squares_counts", b.low_squares);
-  p.add("paired_count", b.outcomes[0]);
-  p.add("low_raw_cross", b.low_raw_cross);
-  p.add("high_raw_cross", b.high_raw_cross);
-  auto& store = g_photons_serialization_store;
-  {
-    Payload outcomes(Payload::StorageMode::FIXED, store.bins, sizeof(store.bins));
-    for (uint32_t i = 0; i < (uint32_t)photons_low_high_outcome_t::COUNT; ++i)
-      outcomes.add(LOW_HIGH_OUTCOMES[i], b.outcomes[i]);
-    p.add_object("outcomes", outcomes);
-  }
-  {
-    Payload moment(Payload::StorageMode::FIXED, store.bins, sizeof(store.bins));
-    for (uint32_t i = 0; i < PHOTONS_LOW_HIGH_MOMENTS; ++i) {
-      moment.clear();
-      moment.add("sum", b.paired[i].sum);
-      moment.add("squares", b.paired[i].squares);
-      if (b.outcomes[0] != 0U) {
-        moment.add("min", b.paired[i].minimum);
-        moment.add("max", b.paired[i].maximum);
-      }
-      p.add_object(LOW_HIGH_MOMENTS[i], moment);
-    }
-    moment.clear();
-  }
-  // Two bounded per-race exemplars per fragment accompany the all-pair moments.
-  if (b.attempts != 0U) photons_low_high_row_payload(p, "last", b.last);
-  if (b.attempts != b.outcomes[0])
-    photons_low_high_row_payload(p, "last_unpaired", b.last_unpaired);
-  // Both earlier scratch borrowers have ended before the window is assembled.
-  {
-    Payload window(Payload::StorageMode::FIXED, store.population, sizeof(store.population));
-    photons_low_high_window_payload(window, b.window);
-    p.add_object("window", window);
-  }
-}
-
-static FLASHMEM Payload cmd_report_low_high(const Payload&) {
-  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
-  const auto& f = photons_report_fragment_snapshot();
-  auto& store = g_photons_serialization_store;
-  Payload p(Payload::StorageMode::FIXED, store.root, sizeof(store.root));
-  photons_low_high_payload(p, f.pd_out.low_high);
-  p.add("scope", "LATEST_COMPLETED_FRAGMENT");
-  p.add("fragment_sequence", f.sequence);
-  p.add("fragment_elapsed_ms", f.fragment_elapsed_ms);
-  return Payload(p);
-}
-
-static FLASHMEM Payload cmd_low_high_window(const Payload& args) {
-  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
-  uint32_t laps = photons_pd_out_low_high_window().target_laps;
-  if ((args.has("laps") && !args.tryGetUInt("laps", laps)) ||
-      laps == 0U || laps > PHOTONS_LOW_HIGH_WINDOW_MAX) {
-    Payload error;
-    error.add("error", "laps must be an integer from 1 to 2048");
-    return error;
-  }
-  if (args.has("laps")) photons_pd_out_low_high_set_window(laps);
-  auto& store = g_photons_serialization_store;
-  Payload p(Payload::StorageMode::FIXED, store.population, sizeof(store.population));
-  photons_low_high_window_payload(p, photons_pd_out_low_high_window());
-  p.add("scope", "WITNESS_ONLY_VOLATILE_UNTIL_REBOOT");
-  p.add("reset_policy", "SIZE_OR_LOW_LEAD_CHANGE_STOP_OR_REBASE");
-  return Payload(p);
-}
-
-static FLASHMEM Payload cmd_low_lead(const Payload& args) {
-  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
-  uint32_t ns = photons_pd_out_low_lead_ns();
-  Payload p;
-  if ((args.has("ns") && !args.tryGetUInt("ns", ns)) || ns < 250U || ns > 50000U) {
-    p.add("error", "ns must be an integer from 250 to 50000");
-    return p;
-  }
-  if (args.has("ns")) photons_pd_out_low_set_lead_ns(ns);
-  p.add("low_lead_ns", photons_pd_out_low_lead_ns());
-  p.add("scope", "WITNESS_ONLY_VOLATILE_UNTIL_REBOOT");
-  p.add("prediction", "COMPARATOR_ISR_ENTRY_NOT_ANALOG_RISE");
-  return p;
-}
-
-static void photons_pd_window_payload(Payload& high_window,
-                                      const photons_pd_out_window_t& w,
-                                      uint32_t target_ms) {
-  high_window.clear();
-  high_window.add("target_ms", target_ms);
-  high_window.add("elapsed_ms", w.elapsed_ms);
-  high_window.add("fragments", w.fragments);
-  high_window.add("started_at_ms", w.completed_at_ms - (uint32_t)w.elapsed_ms);
-  high_window.add("completed_at_ms", w.completed_at_ms);
-  high_window.add("sample_count", w.sample_count);
-  high_window.add("high_sum_counts", w.high_sum);
-  high_window.add("high_sum_squares_counts", w.high_sum_squares);
-  high_window.add("reference_mv", 3300U); // nominal, not an ADC calibration
-  if (w.sample_count != 0ULL) {
-    const Double mean = Double(w.high_sum) / Double(w.sample_count);
-    high_window.add("high_mean_counts", toFixedDecimal(mean, 6));
-    high_window.add("high_mean_mv",
-                    toFixedDecimal(photons_window_mean_mv(w), 6));
-  }
-}
-
 static Payload& photons_fragment_payload(
     const photons_fragment_snapshot_t& f) {
   photons_foreground_owner_assert(photons_foreground_owner_t::FRAGMENT);
@@ -5063,8 +4389,8 @@ static Payload& photons_fragment_payload(
   pd_out.clear();
   pd_out.add("pin", PHOTODIODE_ANALOG_PIN);
   pd_out.add("adc_bits", 12U);
-  pd_out.add("acquisition", "TRIPLET_P0_TRIGGER_P16_COMPLETION");
-  pd_out.add("samples_per_capture", PHOTONS_PD_OUT_CAPTURE_SAMPLES);
+  pd_out.add("acquisition", "HIGH1_P0_TRIGGER_P16_COMPLETION");
+  pd_out.add("samples_per_capture", 1U);
   pd_out.add("published_high_sample", 1U);
   pd_out.add("completion_priority", 16U);
   pd_out.add("completion_request", "SOFTWARE_PEND_ADC2_VECTOR_AIEN_CLEAR");
@@ -5086,47 +4412,10 @@ static Payload& photons_fragment_payload(
   if (f.pd_out.sample_count != 0ULL) {
     const Double count = Double(f.pd_out.sample_count);
     pd_out.add("high_mean_counts", toFixedDecimal(Double(f.pd_out.high_sum) / count, 6));
-    // HIGH1: completed fragment mean of the original first ADC sample per pulse.
-    // Exact population moments above remain authoritative for the future Pi servo.
-    pd_out.add("high1_mv", toFixedDecimal(
-        (Double(f.pd_out.high_sum) / count) * 3300_D / 4095_D, 6));
+    pd_out.add("high1_mv", toFixedDecimal(f.voltage_normalization.high_mv, 6));
     pd_out.add("high_start_after_entry_mean_cycles",
                toFixedDecimal(Double(f.pd_out.high_delay_cycles_sum) / count, 3));
   }
-  // Both frozen witnesses use the existing builder sequentially; no new store.
-  Payload& high_window = g_photons_fragment_high_window;
-  photons_pd_window_payload(high_window, f.pd_out.high_window,
-                            PHOTONS_PD_OUT_HIGH_WINDOW_MS);
-  pd_out.add_object("high_window", high_window);
-  photons_pd_window_payload(high_window, f.pd_out.high5_window,
-                            PHOTONS_PD_OUT_HIGH5_WINDOW_MS);
-  pd_out.add_object("high5_window", high_window);
-  high_window.clear();
-  high_window.add("schema", "PD_OUT_HIGHV_MEDIAN3_V1");
-  high_window.add("samples_per_vote", PHOTONS_PD_OUT_CAPTURE_SAMPLES);
-  high_window.add("sample_count", f.pd_out.highv_sample_count);
-  high_window.add("high_sum_counts", f.pd_out.highv_sum);
-  high_window.add("high_sum_squares_counts", f.pd_out.highv_sum_squares);
-  high_window.add("short_pulse_count", f.pd_out.highv_short_pulse_count);
-  high_window.add("late_count", f.pd_out.highv_late_count);
-  high_window.add("last_start_max_cycles", f.pd_out.highv_last_start_max_cycles);
-  high_window.add("last_start_limit_ns", PHOTONS_PD_OUT_HIGHV_LAST_START_NS);
-  high_window.add("minimum_pulse_ns", PHOTONS_PD_OUT_HIGHV_MIN_PULSE_NS);
-  if (f.pd_out.highv_sample_count != 0ULL) {
-    const Double mean = Double(f.pd_out.highv_sum) / Double(f.pd_out.highv_sample_count);
-    high_window.add("high_mean_counts", toFixedDecimal(mean, 6));
-    high_window.add("high_mean_mv", toFixedDecimal(mean * 3300_D / 4095_D, 6));
-  }
-  pd_out.add_object("highv", high_window);
-  high_window.clear();
-  {
-    auto& store = g_photons_serialization_store;
-    Payload witness(Payload::StorageMode::FIXED, store.root, sizeof(store.root));
-    photons_low_high_payload(witness, f.pd_out.low_high);
-    pd_out.add_object("low_high", witness);
-  }
-  // The witness above has been copied into its independent pd_out store and
-  // destroyed. Only now may the instrument borrow the same root scratch bytes.
   auto& store = g_photons_serialization_store;
   Payload instrument(Payload::StorageMode::FIXED, store.root, sizeof(store.root));
   instrument.add("schema", "PHOTONS_INSTRUMENT_V1");
@@ -5239,12 +4528,8 @@ static Payload& photons_fragment_payload(
   voltage_normalization.add("rtd_slope_ns_per_c", toScientificDecimal(PHOTONS_RTD_SLOPE_NS_PER_C));
   voltage_normalization.add("rtd_window_samples", PHOTONS_RTD_WINDOW_SAMPLES);
   voltage_normalization.add("application", "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN");
-  voltage_normalization.add("voltage_source", "PD_OUT_HIGH5_MV");
+  voltage_normalization.add("voltage_source", "PD_OUT_HIGH1_MV");
   voltage_normalization.add("adc_sample_count", f.voltage_normalization.adc_sample_count);
-  voltage_normalization.add("high5_sample_count", f.voltage_normalization.high5_sample_count);
-  voltage_normalization.add("high5_elapsed_ms", f.voltage_normalization.high5_elapsed_ms);
-  voltage_normalization.add("high5_fragments", f.voltage_normalization.high5_fragments);
-  voltage_normalization.add("high5_complete", f.voltage_normalization.high5_complete);
   voltage_normalization.add("high_mv", toScientificDecimal(f.voltage_normalization.high_mv));
   voltage_normalization.add("reference_mv", toScientificDecimal(PHOTONS_HIGH_REFERENCE_MV));
   voltage_normalization.add("slope_ns_per_mv", toScientificDecimal(PHOTONS_HIGH_SLOPE_NS_PER_MV));
@@ -5621,9 +4906,7 @@ static FLASHMEM void photons_fragment_tick(
   // latest completed publication; neither caller copies the live histogram.
   (void)photons_histogram_snapshot_acquire();
 
-  // Refresh the PHOTONS-owned immutable copy for laps that will arrive after
-  // this boundary.  Records already in the ring carry the anchor that was
-  // current when their physical DWT endpoints were observed.
+  // Capture the projection anchor for this fragment and its validity check.
   photons_projection_anchor_refresh();
 
   photons_toy_capture_t capture{};
@@ -5643,11 +4926,11 @@ static FLASHMEM void photons_fragment_tick(
   // This is a foreground batch boundary, not the scheduled CH2 event time.
   // Unsigned subtraction handles millis() rollover for ordinary batch spans.
   const uint32_t fragment_cut_ms = millis();
-  const auto pd_out_batch = photons_pd_out_take_batch(fragment_cut_ms);
+  const auto pd_out_batch = photons_pd_out_take_batch();
   const uint32_t fragment_elapsed_ms = fragment_cut_ms - g_last_fragment_cut_ms;
   g_last_fragment_cut_ms = fragment_cut_ms;
   const photons_fragment_drain_result_t drain =
-      photons_drain_raw_laps(pd_out_batch);
+      photons_drain_race_batch(pd_out_batch);
   // Keep the last launch input for a receive edge crossing this boundary.
   // If the lease expires before the next launch, that already-emitted shot
   // still has its acquisition-time temperature. A new launch replaces it.
@@ -5845,17 +5128,12 @@ static FLASHMEM void photons_fragment_tick(
           : 0_D;
   fragment.stats.lap_time_welford =
       photons_welford_snapshot(g_lap_time_welford);
-  fragment.stats.valid =
-      g_lap_time_welford.n != 0ULL &&
-      !g_raw_lap_ring_data_loss;
+  fragment.stats.valid = g_lap_time_welford.n != 0ULL;
 
   // A lawful one-second cumulative endpoint may contain zero accepted laps.
-  // Ordinary SCIENCE_EXCLUDE observations therefore do not break rolling
-  // ancestry. Actual custody loss does: raw-ring overflow or a post-ancestry
-  // missing/inactive PHOTODIODE callback clears rolling history rather than
-  // bridging it. Boot-lifetime injury counters remain visible separately.
+  // A missing or inactive PHOTODIODE callback after the ancestry boundary
+  // clears rolling history. The boot-lifetime counters remain visible.
   const bool ppb_endpoint_admitted =
-      !g_raw_lap_ring_data_loss &&
       interrupt_callback_missing_since_ancestry == 0U &&
       interrupt_inactive_edge_since_ancestry == 0U;
   photons_ppb_windows_note_endpoint(
@@ -6039,10 +5317,6 @@ static void photons_recovery_clear_physical_ancestry(void) {
   // boundary.  Aggregate statistics are installed separately; none of these
   // boot-local physical facts may cross the outage.
   photons_memory_barrier();
-  g_raw_lap_ring_read = g_raw_lap_ring_write;
-  g_raw_lap_ring_overflow_count = 0U;
-  g_raw_lap_ring_data_loss = false;
-  g_photons_lap_science_seed_pending = photons_lap_science_candidate_t{};
   g_previous_fragment_mean_cycles_valid = false;
   g_previous_fragment_mean_cycles = 0_D;
 
@@ -6098,7 +5372,7 @@ static void photons_start_fragment_publisher(void) {
   g_last_fragment_cut_ms = millis();
   g_photons_fragment_pulse_start_ns = g_photons_applied_pulse_ns;
   g_last_fragment_pulse_change_count = g_photons_pulse_change_count;
-  photons_pd_out_rebase(g_last_fragment_cut_ms);
+  photons_pd_out_rebase();
   g_fragment_timer = timepop_arm_recurring_service(
       PHOTONS_FRAGMENT_PERIOD_NS,
       photons_fragment_tick,
@@ -6215,14 +5489,9 @@ FLASHMEM void process_photons_init(void) {
   g_photons_flash_cut_reject_count = 0U;
 
   g_projection_anchor_cache = photons_projection_anchor_cache_t{};
-  g_raw_lap_ring_write = 0U;
-  g_raw_lap_ring_read = 0U;
-  g_raw_lap_ring_overflow_count = 0U;
-  g_raw_lap_ring_data_loss = false;
   g_raw_cycles_state = photons_fragment_raw_cycles_snapshot_t{};
   g_projection_state = photons_fragment_projection_snapshot_t{};
   g_photons_lap_science_state = photons_lap_science_snapshot_t{};
-  g_photons_lap_science_seed_pending = photons_lap_science_candidate_t{};
   photons_welford_reset(g_lap_time_welford);
   photons_welford_reset(g_accepted_raw_cycles_welford);
   photons_welford_reset(g_excluded_raw_cycles_welford);
@@ -6764,10 +6033,6 @@ static void photons_recovery_install_science_state(
       photons_welford_snapshot(excluded_raw);
   g_photons_lap_science_state.excluded.projected_lap_ns =
       photons_welford_snapshot(excluded_projected);
-
-  // Predictor, last-candidate testimony, reject streak, and pending seed are
-  // intentionally fresh.  The first post-restart laps reacquire them physically.
-  g_photons_lap_science_seed_pending = photons_lap_science_candidate_t{};
 
   // RECOVERY_COMMIT already proved excluded_count == sum(reasons).  Prove the
   // installed state again from its sole authority and independent raw-Welford N;
@@ -7642,11 +6907,10 @@ static FLASHMEM Payload cmd_report_stats(const Payload& /*args*/) {
         g_photons_recovery.proof_update_count);
   p.add("snapshot_ok", canonical.snapshot_ok);
   p.add("valid", canonical.stats.valid);
-  p.add("raw_lap_ring_capacity", PHOTONS_LAP_RING_CAPACITY);
-  p.add("raw_lap_ring_overflow_count",
-        (uint32_t)g_raw_lap_ring_overflow_count);
-  p.add("raw_lap_ring_data_loss",
-        (bool)g_raw_lap_ring_data_loss);
+  // Preserve the legacy report fields for readers of PHOTONS_STATS V1.
+  p.add("raw_lap_ring_capacity", 0U);
+  p.add("raw_lap_ring_overflow_count", 0U);
+  p.add("raw_lap_ring_data_loss", false);
   p.add("reset_count", canonical.stats.reset_count);
   p.add("update_count", canonical.stats.update_count);
   p.add("reset_pending", g_photons_stats_reset_pending);
@@ -8451,7 +7715,6 @@ static FLASHMEM Payload cmd_pulse(const Payload& args) {
   g_pulse_armed_sequence = pulse_sequence;
   photons_memory_barrier();
 
-  photons_pd_out_set_pulse_ns(requested_ns);
   interrupt_photodiode_boundary_capture_begin();
   const uint32_t start_dwt = ARM_DWT_CYCCNT;
   digitalWriteFast(LASER_MOD_PIN, HIGH);
@@ -8629,9 +7892,6 @@ static FLASHMEM Payload cmd_thermal_update(const Payload& args) {
 static const process_command_entry_t PHOTONS_COMMANDS[] = {
   { "THERMAL_PROBE",       cmd_thermal_probe       },
   { "THERMAL_UPDATE",      cmd_thermal_update      },
-  { "REPORT_LOW_HIGH",     cmd_report_low_high     },
-  { "LOW_LEAD",            cmd_low_lead            },
-  { "LOW_HIGH_WINDOW",     cmd_low_high_window     },
   { "REPORT_HISTOGRAM",    cmd_report_histogram    },
   { "REPORT_ENVELOPE",     cmd_report_envelope     },
   { "REPORT_CORE",         cmd_report_core         },

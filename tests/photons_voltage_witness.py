@@ -10,7 +10,8 @@ campaign-less observations. Does not listen to PUBSUB, invoke firmware RPC,
 change database records, or change the model. NOR2–NOR4 use persisted HIGH60; NOR5/NOR6/NOR7 use the exact Teensy HIGH5 predictor
 persisted at photons.pd_out.high5_window.high_mean_mv.
 NOR8 checks its recorded synthetic temperature; NOR9 also checks the RTD mean.
-HIGH5 remains diagnostic.
+Current NOR9 records use the completed fragment HIGH1 measurement. Earlier
+NOR9 records retain their original HIGH5 diagnostic population.
 NOR1 historical fragment-HIGH witnesses remain readable as a distinct epoch.
 
 Reconstructs the linear-model correction from the persisted firmware identity,
@@ -37,22 +38,11 @@ VERSION = '2026-11-10.1'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
-    NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_ACQUISITION_ID,
-    voltage_adjustment, voltage_local_slope, voltage_coefficient_fields, voltage_window,
+    NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, HIGH1_VOLTAGE_SOURCE,
+    VOLTAGE_MODELS, VOLTAGE_WINDOWS,
+    fragment_high1, voltage_adjustment, voltage_local_slope, voltage_coefficient_fields, voltage_window,
 )
 
-MODELS = {
-    'PD200T_HIGH_LINEAR_V1': ('FRAGMENT_HIGH_MV', 0x4E4F5231),  # historical NOR1
-    'PD200T_HIGH60_LINEAR_V1': ('PD_OUT_HIGH60_MV', 0x4E4F5232), # NOR2
-    'PD200T_HIGH60_LINEAR_V2': ('PD_OUT_HIGH60_MV', 0x4E4F5233), # NOR3
-    'PD200T_HIGH60_QUADRATIC_V1': ('PD_OUT_HIGH60_MV', 0x4E4F5234), # NOR4
-    'PD200T_HIGH5_QUADRATIC_V1': ('PD_OUT_HIGH5_MV', 0x4E4F5235), # NOR5
-    'PD200T_HIGH5_SERVO_BASELINE_V1': ('PD_OUT_HIGH5_MV', 0x4E4F5236), # NOR6
-    'PD200T_HIGH5_SERVO_LINEAR_V1': ('PD_OUT_HIGH5_MV', 0x4E4F5237), # NOR7
-    THERMAL_MODEL: ('PD_OUT_HIGH5_MV', 0x4E4F5238),
-    NOR9_MODEL: ('PD_OUT_HIGH5_MV', NOR9_ACQUISITION_ID),
-    NONE_MODEL: ('PD_OUT_HIGH5_MV', 0x4E4F4E45), # uncorrected, retained voltage witness
-}
 APPLICATION = 'UNIFORM_OFFSET_AT_FRAGMENT_DRAIN'
 ADC_SCALE_MV = 3300.0 / 4095.0
 # Overnight HeatCool1 development fit domain; observation outside it is an
@@ -185,9 +175,11 @@ def parse_row(row_id, campaign, payload):
     fw = photons['voltage_normalization']
     if fw is None:
         return None
-    if fw['schema'] != FIRMWARE_SCHEMA or fw['model_id'] not in MODELS:
+    if fw['schema'] != FIRMWARE_SCHEMA or fw['model_id'] not in VOLTAGE_MODELS:
         raise ValueError('unexpected Teensy normalization model identity')
-    source, acquisition_id = MODELS[fw['model_id']]
+    acquisition_id, source = VOLTAGE_MODELS[fw['model_id']]
+    if fw['model_id'] == NOR9_MODEL and fw.get('voltage_source') == 'PD_OUT_HIGH5_MV':
+        source = 'PD_OUT_HIGH5_MV'  # Archived NOR9 witness before the HIGH1 transition.
     if source != 'FRAGMENT_HIGH_MV' and fw.get('voltage_source') != source:
         raise ValueError('window firmware source identity mismatch')
     if fw['application'] != APPLICATION:
@@ -229,13 +221,15 @@ def parse_row(row_id, campaign, payload):
     elif int(pd['high_sum_counts']) != 0 or int(pd['high_sum_squares_counts']) != 0:
         raise ValueError('empty fragment ADC population has nonzero moments')
 
-    if source != 'FRAGMENT_HIGH_MV':
+    if source in VOLTAGE_WINDOWS:
         window = voltage_window(fw, pd)
         window_n = int(window['sample_count'])
         window_elapsed_ms = int(window['elapsed_ms'])
         complete = window_elapsed_ms >= int(window['target_ms'])
         total, squares = int(window['high_sum_counts']), int(window['high_sum_squares_counts'])
     else:
+        if source == HIGH1_VOLTAGE_SOURCE:
+            fragment_high1(fw, pd)
         window_n, window_elapsed_ms, complete = adc_n, int(photons['fragment_elapsed_ms']), True
         total, squares = frag_sum if adc_n else 0, frag_squares if adc_n else 0
 
@@ -349,7 +343,8 @@ def split_epochs(rows):
     for row in rows:
         if (not groups or row.sequence != groups[-1][-1].sequence + 1
                 or row.reset != groups[-1][-1].reset
-                or row.model != groups[-1][-1].model):
+                or row.model != groups[-1][-1].model
+                or row.voltage_source != groups[-1][-1].voltage_source):
             groups.append([])
         groups[-1].append(row)
     return groups
@@ -359,8 +354,8 @@ def print_report(args, rows, older, failures):
     print(f'PHOTONS VOLTAGE NORMALIZATION WITNESS {VERSION}')
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
-    print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; HIGH5 diagnostic for NOR8/NOR9; Teensy owns publication')
-    print('Predictor is read directly from its persisted HIGH60/HIGH5 window; no reconstructed filter.')
+    print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9 voltage diagnostic follows the recorded source; Teensy owns publication')
+    print('Current NOR9 voltage is the completed fragment HIGH1 mean; archived rows use their recorded source.')
     print('Fit ranges are model-specific block-mean ranges; NOR4/NOR5 use development data only (approximate); NOR6/NONE/NOR8/NOR9 have no fitted voltage range.')
     print(f'Rows: normalized={len(rows)}; older/unmodeled={older}; closure_errors={len(failures)}')
     for ident, why in failures[:20]:
@@ -378,7 +373,7 @@ def print_report(args, rows, older, failures):
               f'sequence={info["first_sequence"]}..{info["last_sequence"]} '
               f'accepted={info["accepted_races"]:,} ADC={info["adc_samples"]:,}')
         print(f'  Voltage source:   {info["voltage_source"]}  model={group[0].model}')
-        if info['voltage_source'] != 'FRAGMENT_HIGH_MV':
+        if info['voltage_source'] in VOLTAGE_WINDOWS:
             label = info['voltage_source'].removeprefix('PD_OUT_').removesuffix('_MV')
             print(f'  {label} maturity:  {info["window_full_rows"]}/{info["fragments"]} complete-window rows; '
                   f'window ADC n={info["window_n_range"][0]:,}..{info["window_n_range"][1]:,}')

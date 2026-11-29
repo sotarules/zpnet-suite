@@ -10,7 +10,7 @@ Startup retains the powered DAC input code across Pi-only process restarts;
 only a zero-scale, physically reset DAC is commissioned at 1.4 V.
 Automatic mode is volatile and starts enabled by default. STOP campaign does
 not stop this instrument controller; SERVO_STOP holds the last DAC setting.
-NOR9 normalization and HIGH5/HIGHV witnesses remain unchanged.
+NOR9 temperature normalization is independent of the amplitude controller.
 """
 
 import copy
@@ -28,8 +28,7 @@ STARTUP_DAC_V = 1.4
 STARTUP_SERVO_ENABLED = True
 TARGET_MV = 440.0
 DEADBAND_MV = 0.5
-# One completed first-sample HIGH population per second is the controller's
-# feedback; median-voted HIGHV and overlapping HIGH5 remain diagnostic only.
+# One completed first-sample HIGH population per second supplies the feedback.
 # These are bounded DAC volts per measured detector millivolt, not a calibrated
 # physical inverse. The incremental law may cross 440 mV on successive seconds.
 GAIN_V_PER_MV = 0.005
@@ -82,7 +81,7 @@ class LaserServo:
             "feedback_source": "PD_OUT_HIGH1_MV",
             "feedback_path": "VALIDATED_LIVE_FRAGMENT",
             "feedback_age_seconds": None,
-            "high1_mv": None, "high5_mv": None, "error_mv": None, "sequence": None,
+            "high1_mv": None, "error_mv": None, "sequence": None,
             "adjustment_count": 0, "last_error": None,
         }
 
@@ -210,7 +209,7 @@ class LaserServo:
                     raise RuntimeError("DAC is not configured")
                 # Sweep scoring requires canonical timing/temperature witnesses. A
                 # delayed science stream cancels a sweep, but cannot starve the
-                # ordinary amplitude servo of fresh producer HIGH5 feedback.
+                # ordinary amplitude servo of fresh producer HIGH1 feedback.
                 # Resolve the lazy canonical view under the command lock so a
                 # concurrent SWEEP_START cannot race an inactive-sweep check.
                 canonical = sweep_feedback() if self._sweep.active() else None
@@ -239,15 +238,13 @@ class LaserServo:
             self._settle()
             self._update(status="STALE_FEEDBACK")
             return
-        w = feedback["high5"]
         seq = feedback["sequence"]
-        identity = (feedback["reset_count"], seq, w["completed_at_ms"])
+        identity = (feedback["reset_count"], seq)
         if identity == self._previous:
             return  # Each accepted producer fragment is used at most once.
         if self._previous is not None:
-            reset, previous_seq, previous_ms = self._previous
-            if (identity[0] != reset or seq != previous_seq + 1
-                    or w["completed_at_ms"] <= previous_ms):
+            reset, previous_seq = self._previous
+            if identity[0] != reset or seq != previous_seq + 1:
                 self._ready_at = now + SETTLE_SECONDS
         self._previous = identity
         if feedback["high1_n"] < MIN_FRAGMENT_SAMPLES:
@@ -255,15 +252,14 @@ class LaserServo:
             self._update(status="WAITING_HIGH1", sequence=seq)
             return
         high = feedback["high1_mv"]
-        if not math.isfinite(high) or not 0 < high < w["reference_mv"]:
+        if not math.isfinite(high) or not 0 < high < 3300:
             raise ValueError("HIGH1 is outside the ADC measurement domain")
         state = self.snapshot()
         error = state["target_mv"] - high
         gain = _correction_gain(error)
         # Report the gain for this feedback even while settling; last_servo_step_v
         # separately records the last successful, quantized automatic DAC move.
-        self._update(high1_mv=high, high5_mv=w.get("high_mean_mv"),
-                     error_mv=error, sequence=seq,
+        self._update(high1_mv=high, error_mv=error, sequence=seq,
                      effective_gain_v_per_mv=gain)
         # Act only on a newly completed, post-write fragment. The 0.25-s gate
         # is not a seven-second averaging delay; each sequence is used once.

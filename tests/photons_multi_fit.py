@@ -2,8 +2,8 @@
 
 Usage: zt photons_multi_fit HeatCool3 HeatCool4 [--block-seconds 300]
 Fits linear, quadratic, and cubic raw-LAP response using the exact persisted
-model-authoritative HIGH5/HIGH60 predictor. --predictor high60 requests the
-retained comparison witness explicitly. No alternate smoothing; no writes to database or firmware.
+recorded HIGH1 fragment or historical HIGH5/HIGH60 window. NOR9 uses temperature
+for timing; its voltage field is a diagnostic predictor for this regression.
 
 One campaign: fit the first 70% of usable blocks and compare frozen candidates
 on the final 30%, separated by omitted blocks to clear the voltage window.
@@ -21,21 +21,10 @@ from collections import defaultdict
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
 from zpnet.shared.photons_voltage import (
-    NOR9_MODEL, NOR9_ACQUISITION_ID, voltage_adjustment, voltage_window, VOLTAGE_MODELS,
+    HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, fragment_high1, voltage_adjustment, voltage_window,
 )
 
 REF = 475.725600719
-WINDOW_ACQUISITION_IDS = {
-    'PD200T_HIGH60_LINEAR_V1': 0x4E4F5232,  # HeatCool1 / NOR2
-    'PD200T_HIGH60_LINEAR_V2': 0x4E4F5233,  # HighLow1 / NOR3
-    'PD200T_HIGH60_QUADRATIC_V1': 0x4E4F5234,  # HighLow2 trial / NOR4
-    'PD200T_HIGH5_QUADRATIC_V1': 0x4E4F5235,  # HighLow3 trial / NOR5
-    'PD200T_HIGH5_SERVO_BASELINE_V1': 0x4E4F5236,  # servo-era baseline / NOR6
-    'PD200T_HIGH5_SERVO_LINEAR_V1': 0x4E4F5237,  # servo-era linear candidate / NOR7
-    'SYNTHETIC_TEMPERATURE_LINEAR_V1': 0x4E4F5238,
-    NOR9_MODEL: NOR9_ACQUISITION_ID,
-    'NONE': 0x4E4F4E45,  # raw timing with retained HIGH5 diagnostic witness
-}
 
 
 def get_rows(name, args):
@@ -47,9 +36,17 @@ def get_rows(name, args):
         'fragment_elapsed_ms',photons #> '{fragment_elapsed_ms}',
         'stats',jsonb_build_object('reset_count',photons #> '{stats,reset_count}',
                                   'acquisition_id',photons #> '{stats,acquisition_id}'),
-        'pd_out',jsonb_build_object('sample_count',photons #> '{pd_out,sample_count}',
-                                   'high_window',photons #> '{pd_out,high_window}',
-                                   'high5_window',photons #> '{pd_out,high5_window}'),
+        'pd_out',jsonb_strip_nulls(jsonb_build_object(
+            'acquisition',photons #> '{pd_out,acquisition}',
+            'adc_bits',photons #> '{pd_out,adc_bits}',
+            'samples_per_capture',photons #> '{pd_out,samples_per_capture}',
+            'published_high_sample',photons #> '{pd_out,published_high_sample}',
+            'sample_count',photons #> '{pd_out,sample_count}',
+            'high_sum_counts',photons #> '{pd_out,high_sum_counts}',
+            'high_sum_squares_counts',photons #> '{pd_out,high_sum_squares_counts}',
+            'high1_mv',photons #> '{pd_out,high1_mv}',
+            'high_window',photons #> '{pd_out,high_window}',
+            'high5_window',photons #> '{pd_out,high5_window}')),
         'normalization',photons #> '{voltage_normalization}',
         'flight',photons #> '{race,flight_ns}'),
         'measurement',measurement) AS p
@@ -63,26 +60,49 @@ def observation(ident, p, predictor='authority'):
     norm = f['normalization']
     if f['snapshot_ok'] is not True:
         return None
+    pd = f['pd_out']
+    source = norm.get('voltage_source') if norm is not None else None
+    high1 = None
     if norm is not None:
         model = norm['model_id']
         if model not in VOLTAGE_MODELS:
             raise ValueError(f'{ident}: unknown voltage model {model}')
         if int(f['stats']['acquisition_id']) != VOLTAGE_MODELS[model][0]:
             raise ValueError(f'{ident}: voltage model/acquisition identity mismatch')
-        if model in WINDOW_ACQUISITION_IDS:
-            voltage_window(norm, f['pd_out'])
-    # Legacy NOR1/raw rows retain the report's historical HIGH60 comparison.
-    selected = ('high5' if norm is not None and VOLTAGE_MODELS[norm['model_id']][1] == 'PD_OUT_HIGH5_MV'
-                else 'high60') if predictor == 'authority' else predictor
-    key, target = ('high5_window', 5000) if selected == 'high5' else ('high_window', 60000)
-    w = f['pd_out'][key]
-    if w is None:
-        raise ValueError(f'{ident}: {selected.upper()} was not recorded; choose a recorded predictor')
-    if int(w['target_ms']) != target:
-        raise ValueError(f'{ident}: predictor window duration mismatch')
-    if int(w['elapsed_ms']) < target or int(w['sample_count']) < 1:
-        return None
-    voltage = float(w['high_mean_mv'])
+        if source == HIGH1_VOLTAGE_SOURCE:
+            high1 = fragment_high1(norm, pd)
+        elif model != 'PD200T_HIGH_LINEAR_V1':
+            voltage_window(norm, pd)
+    # For NOR1/raw rows keep the historical HIGH60 comparison.
+    recorded = {HIGH1_VOLTAGE_SOURCE: 'high1', 'PD_OUT_HIGH5_MV': 'high5'}
+    selected = recorded.get(source, 'high60') if predictor == 'authority' else predictor
+    if selected == 'high1':
+        if source != HIGH1_VOLTAGE_SOURCE:
+            # Some triplet-era rows already published the first-sample mean.
+            # Require that named observation when explicitly comparing it.
+            if pd.get('published_high_sample') != 1:
+                raise ValueError(f'{ident}: first-sample HIGH1 was not recorded')
+            if pd['sample_count'] == 0:
+                return None
+            if pd.get('high1_mv') is None:
+                raise ValueError(f'{ident}: HIGH1 was not recorded')
+            high1 = float(pd['high1_mv'])
+            expected = pd['high_sum_counts'] * (3300 / 4095) / pd['sample_count']
+            if not math.isclose(high1, expected, rel_tol=0, abs_tol=1e-6):
+                raise ValueError(f'{ident}: HIGH1 disagrees with first-sample moments')
+        if high1 is None:
+            return None
+        voltage = high1
+    else:
+        key, target = ('high5_window', 5000) if selected == 'high5' else ('high_window', 60000)
+        w = pd.get(key)
+        if w is None:
+            raise ValueError(f'{ident}: {selected.upper()} was not recorded; choose a recorded predictor')
+        if int(w['target_ms']) != target:
+            raise ValueError(f'{ident}: predictor window duration mismatch')
+        if int(w['elapsed_ms']) < target or int(w['sample_count']) < 1:
+            return None
+        voltage = float(w['high_mean_mv'])
     pub = f['flight']
     if norm is not None:
         expected = voltage_adjustment(norm, norm['high_mv'])
@@ -250,7 +270,7 @@ def main(argv):
     parser.add_argument('--block-seconds',type=int,default=300)
     parser.add_argument('--max-degree',type=int,choices=(1,2,3),default=3)
     parser.add_argument('--reference-mv',type=float,default=REF)
-    parser.add_argument("--predictor", choices=("authority", "high5", "high60"), default="authority")
+    parser.add_argument("--predictor", choices=("authority", "high1", "high5", "high60"), default="authority")
     parser.add_argument('--simplicity-pct', type=float, default=5.0,
                         help='prefer the lowest degree within this percent of best validation RMS (default 5)')
     add_read_arguments(parser)
@@ -265,7 +285,7 @@ def main(argv):
     rows = [r for name in a.campaigns for r in blocks(name,a.block_seconds,a)]
     predictors = {r[5] for r in rows}
     if len(predictors) > 1:
-        raise ValueError('do not combine HIGH5 and HIGH60 fits; select --predictor high60 for a common retained witness')
+        raise ValueError('campaigns contain different voltage populations; select a common recorded --predictor or fit separately')
     label = next(iter(predictors)).upper() if predictors else a.predictor.upper()
     print(f'Predictor: {label}; polynomial features evaluated per fragment before pooling.')
     counts = {name: sum(r[0] == name for r in rows) for name in a.campaigns}
@@ -278,8 +298,8 @@ def main(argv):
         # Blocks are in database/sequence order. Omit enough complete blocks
         # to exceed the nominal trailing window, including a spare block for
         # endpoint quantization. Each retained block spans >=90% of its target.
-        window_seconds = 5 if label == 'HIGH5' else 60
-        gap = math.ceil(window_seconds / (.9 * a.block_seconds)) + 1
+        window_seconds = {'HIGH1': 0, 'HIGH5': 5, 'HIGH60': 60}[label]
+        gap = math.ceil(window_seconds / (.9 * a.block_seconds)) + 1 if window_seconds else 0
         split = int(.7 * len(rows))
         training, validation = rows[:split], rows[split + gap:]
         if len(training) < max(10, a.max_degree + 2) or len(validation) < 4:
@@ -334,8 +354,9 @@ def main(argv):
     print('Cautions: campaign-specific offsets removed; only within-campaign drift assessed.')
     print('Degree zero means no voltage correction. Validation selects the model, not an independent final confirmation.')
     print('RMS describes pooled block means, not individual-race SD. The old first-block-anchored RMS is retired.')
-    print('Trailing windows lag ramps and overlap; successive predictors are correlated.')
-    print('Only rows with persisted complete-window voltage and raw-LAP witnesses used. Test the frozen formula on new campaigns.')
+    if label != 'HIGH1':
+        print('Trailing windows lag ramps and overlap; successive predictors are correlated.')
+    print('Only rows with recorded voltage and raw-LAP witnesses used. Test the frozen formula on new campaigns.')
     print('No data, model coefficients, or producer state modified.')
 
 

@@ -28,7 +28,6 @@ DETAIL_SQL = """
            payload #>> '{{measurement,raw_flight_ns,mean}}' AS raw1,
            payload #>> '{{measurement,normalized_flight_ns,mean}}' AS published1,
            payload #>> '{{photons,pd_out,high1_mv}}' AS high1,
-           payload #>> '{{photons,pd_out,high5_window,high_mean_mv}}' AS high5,
            payload #>> '{{laser_dac,commanded_dac_v}}' AS dac,
            payload #>> '{{photons,stats,rolling_ppb_current_sequence}}' AS rolling_sequence,
            payload #>> '{{photons,stats,rolling_ppb_checkpoint,60_sec,anchor,sequence}}' AS anchor_sequence
@@ -114,15 +113,15 @@ def run(campaign, before, after):
               '| rolling sequence:', predecessor['rolling_sequence'],
               '| anchor sequence:', predecessor['anchor_sequence'])
     print()
-    print('REL    UTC       CAMPAIGN             LAP60(ns)  LAP1(ns)  RAW1(ns)  HIGH1(mV)  HIGH5(mV)  DAC(V)  60s span')
+    print('REL    UTC       CAMPAIGN             LAP60(ns)  LAP1(ns)  RAW1(ns)  HIGH1(mV)  DAC(V)  60s span')
     for row in rows:
         rel = int(row['sequence']) - boundary_sequence
         lap1 = number(row['lap1'])
-        high5 = number(row['high5'])
+        high1 = number(row['high1'])
         # High-signal rows and a regular 10-second grid keep PuTTY output concise.
         show = (rel % 10 == 0 or -5 <= rel <= 5
                 or (lap1 is not None and lap1 > 5155.0)
-                or (high5 is not None and high5 < 435.0))
+                or (high1 is not None and high1 < 435.0))
         if not show:
             continue
         span = (int(row['rolling_sequence']) - int(row['anchor_sequence'])
@@ -130,10 +129,10 @@ def run(campaign, before, after):
                 else None)
         print(f'{rel:+5d}  {stamp(row["ts"])}  {str(row["campaign"] or "-")[:19]:19s}'
               f' {display(row["lap60"]):>10s} {display(lap1):>9s}'
-              f' {display(row["raw1"]):>9s} {display(row["high1"]):>10s}'
-              f' {display(high5):>10s} {display(row["dac"], 4):>7s}'
+              f' {display(row["raw1"]):>9s} {display(high1):>10s}'
+              f' {display(row["dac"], 4):>7s}'
               f' {str(span) if span is not None else "---":>9s}')
-    print('\nREADOUT: Boundary 60-SEC should match stored START LAP. A high LAP1 and low HIGH5')
+    print('\nREADOUT: Boundary 60-SEC should match stored START LAP. A high LAP1 and low HIGH1')
     print('near REL 0 indicate an acquisition/servo transient rather than a bookend-copy error.')
     print('All data are immutable recorded observations; the script performs no writes.')
 

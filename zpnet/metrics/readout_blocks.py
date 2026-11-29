@@ -59,7 +59,7 @@ from zpnet.shared.ocxo_archive_display import last_ocxo_windows
 from zpnet.shared.display_format import altitude_text as _altitude_text, ocxo_mean_text, ocxo_window_text
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
-    VOLTAGE_MODELS, voltage_adjustment, voltage_window, voltage_window_spec,
+    HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -1212,21 +1212,6 @@ class RtdTemperatureWarning(str):
     now_end = now_start + PHOTONS_MEAN_WIDTH
 
 
-def _photons_high1_mv(pd_out: dict):
-    """One fragment's original first-sample HIGH mean, independent of HIGHV."""
-    return pd_out.get("high1_mv") if pd_out.get("sample_count", 0) > 0 else None
-
-
-def _photons_highv_mv(pd_out: dict):
-    """Current fragment's mean of pulse votes; historical rows have no HIGHV."""
-    highv = pd_out.get("highv")
-    if highv is None:
-        return None
-    if highv["schema"] != "PD_OUT_HIGHV_MEDIAN3_V1":
-        raise ValueError("unsupported PHOTONS HIGHV schema")
-    return highv["high_mean_mv"] if highv["sample_count"] > 0 else None
-
-
 def photons_temperature_block(snapshot: dict) -> list[str]:
     """Current temperature and environmental sensor readings."""
     environment = snapshot.get("environment") or {}
@@ -2143,7 +2128,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     Metrics checks that testimony but never applies a second correction.
     """
     # A retained UI tail can straddle a firmware/model restart. Show only the
-    # newest model's contiguous suffix under its predictor heading.
+    # newest model's contiguous suffix under its normalization heading.
     start = len(payloads)
     if payloads:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
@@ -2160,10 +2145,11 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         n = stats["n"]
         pd_out = current["photons"]["pd_out"]
         normalization = current["photons"]["voltage_normalization"]
-        high_window = voltage_window(normalization, pd_out)
-        _, voltage_lane, _ = voltage_window_spec(normalization["model_id"])
-        high_mv = high_window["high_mean_mv"] if high_window["sample_count"] > 0 else None
-        high_warming = high_window["elapsed_ms"] < high_window["target_ms"]
+        if normalization["voltage_source"] == HIGH1_VOLTAGE_SOURCE:
+            high1_mv = fragment_high1(normalization, pd_out)
+        else:
+            # An older model's correction can use a different predictor.
+            high1_mv = pd_out.get("high1_mv") if pd_out.get("sample_count", 0) > 0 else None
         raw = normalization["raw_flight_ns"]
         published = normalization["published_flight_ns"]
         if raw["n"] != n or published != current["photons"]["race"]["flight_ns"]:
@@ -2174,19 +2160,15 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             raise ValueError("PHOTONS normalization coefficients/adjustment must be finite")
         if n > 0:
             raw_mean = float(raw["mean"])
-            if high_mv is None or not all(math.isfinite(v) for v in (
-                    raw_mean, stats["mean"], float(high_mv), float(normalization["high_mv"]))):
+            recorded_mv = float(normalization["high_mv"])
+            if not all(math.isfinite(v) for v in (raw_mean, stats["mean"], recorded_mv)):
                 raise ValueError("PHOTONS populated second requires finite means and voltage")
-            if not math.isclose(float(normalization["high_mv"]), float(high_mv),
-                                rel_tol=0.0, abs_tol=1e-6):
-                raise ValueError("PHOTONS correction predictor differs from displayed voltage")
-            if not math.isclose(adjustment, voltage_adjustment(normalization, normalization["high_mv"]),
+            if not math.isclose(adjustment, voltage_adjustment(normalization, recorded_mv),
                                 rel_tol=0.0, abs_tol=1e-6):
                 raise ValueError("PHOTONS voltage formula does not close")
             if not math.isclose(raw_mean + adjustment, stats["mean"],
                                 rel_tol=0.0, abs_tol=1e-6):
                 raise ValueError("PHOTONS RAW + ADJ does not equal NORM")
-        moving = (current.get("pd_out_statistics") or {}).get("moving") or {}
         # These are Pi control values captured when this fragment arrived,
         # not analog readback or a claim about every race within the second.
         # Never substitute the latest DAC state into an older scrolling row.
@@ -2199,16 +2181,9 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             "normalized_mean": stats["mean"] if n > 0 else None,
             "altitude_m": (current.get("gnss") or {}).get("altitude_m"),
             "adjustment_ns": adjustment if n > 0 else None,
-            "high_mv": high_mv,
-            "high1_mv": _photons_high1_mv(pd_out),
-            "highv_mv": _photons_highv_mv(pd_out),
-            "voltage_label": voltage_lane.upper(),
-            "high_warming": high_warming,
+            "high1_mv": high1_mv,
             "target_mv": servo.get("target_mv"),
             "dac_v": laser.get("commanded_dac_v"),
-            "low_pair_mv": (moving.get("low") or {}).get("mean"),
-            "high_pair_mv": (moving.get("high") or {}).get("mean"),
-            "pd_window": f"{moving['count']}/{moving['target_laps']}" if moving else "---",
         })
     return rows[-PHOTONS_ROLLING_ROWS:]
 
@@ -2342,7 +2317,6 @@ def photons_detail_readout() -> list[str]:
         normalized = measurement.get("normalized_flight_ns")
         if isinstance(normalized, dict):
             line += f"  NORM: {_fmt(normalized.get('mean'), ',.6f', 0)} NS"
-    _, voltage_lane, _ = voltage_window_spec(live["photons"]["voltage_normalization"]["model_id"])
     lines = [line, "", _photons_summary_header(), _photons_summary_line(summary)]
     if campaign:
         window = campaign.get("lap_bookend_window", "60_sec")
@@ -2361,20 +2335,13 @@ def photons_detail_readout() -> list[str]:
                           campaign.get("start_lap_ns"), end, campaign.get("start_altitude_m"),
                           end_alt, width, 6)])
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
-                  f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'LOW':>9} {'HIGH':>9} "
-                  f"{'PD N/WIN':>10} {'HIGH1':>9} {voltage_lane.upper():>9} "
-                  f" {'HIGHV':>9} {'TARGET mV':>10} {'DAC V':>10} {'ADJ':>12}  ALT"])
+                  f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'HIGH1':>9} "
+                  f"{'TARGET mV':>10} {'DAC V':>10} {'ADJ':>12}  ALT"])
     for row in rolling_rows:
         lines.append(
             _fmt(row["second"], 'd', 0).ljust(8)
             + " " + _fmt(row["normalized_mean"], f'>{PHOTONS_MEAN_WIDTH},.6f', PHOTONS_MEAN_WIDTH)
-            + " " + _fmt(row["low_pair_mv"], '>9.3f', 9)
-            + " " + _fmt(row["high_pair_mv"], '>9.3f', 9)
-            + " " + row["pd_window"].rjust(10)
             + " " + _fmt(row["high1_mv"], ">9.3f", 9)
-            + " " + _fmt(row["high_mv"], '>9.3f', 9)
-            + ("*" if row["high_warming"] else " ")
-            + " " + _fmt(row["highv_mv"], '>9.3f', 9)
             + " " + _fmt(row["target_mv"], '>10.3f', 10)
             + " " + _fmt(row["dac_v"], '>10.6f', 10)
             + " " + _fmt(row["adjustment_ns"], '>+12.6f', 12)

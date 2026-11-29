@@ -116,7 +116,7 @@ def snapshot(cache):
         clocks, "published_at_utc"
     )
     lap = field(photons, "photons", "stats", "lap_buckets", "10_min", "mean_lap_ns")
-    high5 = field(photons, "photons", "pd_out", "high5_window") or {}
+    pd_out = field(photons, "photons", "pd_out") or {}
     means = field(clocks, "clocks", "ocxo_mean_ns")
     last = field(clocks, "clocks", "ocxo_last_measured")
     if not means and not last:
@@ -128,7 +128,7 @@ def snapshot(cache):
         "bme_pd": temperature(field(clocks, "environment", "pd")),
         "bme_out": temperature(field(clocks, "environment", "out")),
         "lap": number(lap, ",.6f"),
-        "high5": number(high5.get("high_mean_mv"), ".3f") if high5.get("sample_count", 0) else None,
+        "high1": number(pd_out.get("high1_mv"), ".3f") if pd_out.get("sample_count", 0) > 0 else None,
         "lantern": lantern_snapshot(photons),
         "ocxo1": ocxo_window_text(field(means, "60_sec"), field(last, "60_sec"), "ocxo1"),
         "ocxo2": ocxo_window_text(field(means, "60_sec"), field(last, "60_sec"), "ocxo2"),

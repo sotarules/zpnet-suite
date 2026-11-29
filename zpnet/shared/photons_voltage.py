@@ -5,8 +5,8 @@ Their offsets preserve NOR3 at 455 mV; historical model identities never change.
 NOR6 starts a separate servo-era, zero-correction baseline at 440 mV.
 NOR7 adds a frozen linear residual correction fitted on NOR6-1.
 NONE publishes raw GNSS-projected flight times with no voltage correction.
-HIGH5 remains a servo/diagnostic witness; the zero polynomial is a wire-format
-compatibility contract, not a fitted model. Historical NOR identities stay frozen.
+Current NOR9 records the fragment HIGH1 mean. Historical witnesses retain
+their recorded amplitude source.
 NOR8 uses the recorded synthetic temperature with a frozen linear correction.
 NOR9 retains NOR8 and adds a bounded residual correction on the recorded RTD mean.
 The schema remains additive V1; model identity selects the correction contract.
@@ -20,6 +20,7 @@ SERVO_LINEAR_MODEL = "PD200T_HIGH5_SERVO_LINEAR_V1"  # NOR7, provisional NOR6-1 
 NONE_MODEL = "NONE"
 THERMAL_MODEL = "SYNTHETIC_TEMPERATURE_LINEAR_V1"  # historical NOR8
 NOR9_MODEL = "SYNTHETIC_TEMPERATURE_RTD_BOUNDED_V1"
+HIGH1_VOLTAGE_SOURCE = "PD_OUT_HIGH1_MV"
 NOR9_ACQUISITION_ID = 0x4E4F5239
 THERMAL_MODELS = (THERMAL_MODEL, NOR9_MODEL)
 THERMAL_TEMPERATURE_MODEL_ID = 1697807025
@@ -39,7 +40,7 @@ VOLTAGE_MODELS = {
     SERVO_MODEL: (0x4E4F5236, "PD_OUT_HIGH5_MV"),
     SERVO_LINEAR_MODEL: (0x4E4F5237, "PD_OUT_HIGH5_MV"),
     THERMAL_MODEL: (0x4E4F5238, "PD_OUT_HIGH5_MV"),  # HIGH5 diagnostic only
-    NOR9_MODEL: (NOR9_ACQUISITION_ID, "PD_OUT_HIGH5_MV"),
+    NOR9_MODEL: (NOR9_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NONE_MODEL: (0x4E4F4E45, "PD_OUT_HIGH5_MV"),  # ASCII NONE; distinct raw epoch
 }
 QUADRATIC_COEFFICIENTS = {
@@ -103,17 +104,42 @@ VOLTAGE_WINDOWS = {
 }
 
 
-def voltage_window_spec(model_id):
-    """Recorded model identity selects its physical predictor; no fallback."""
-    return VOLTAGE_WINDOWS[VOLTAGE_MODELS[model_id][1]]
+def fragment_high1(witness, pd_out):
+    """Return the recorded one-second mean after checking its exact ADC moments."""
+    if witness["model_id"] != NOR9_MODEL or witness["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
+        raise ValueError("PHOTONS live feedback requires the NOR9 HIGH1 witness")
+    n = pd_out["sample_count"]
+    total = pd_out["high_sum_counts"]
+    squares = pd_out["high_sum_squares_counts"]
+    if (any(type(v) is not int or v < 0 for v in (n, total, squares))
+            or witness["adc_sample_count"] != n or total > 4095 * n
+            or squares > 4095 * total or n * squares < total * total):
+        raise ValueError("PHOTONS HIGH1 ADC moments/custody mismatch")
+    if not n:
+        if ("high1_mv" in pd_out or witness["raw_flight_ns"]["n"]
+                or float(witness["high_mv"]) != 0.0 or float(witness["adjustment_ns"]) != 0.0):
+            raise ValueError("PHOTONS empty HIGH1 fragment carries a voltage or correction")
+        return None
+    high = float(pd_out["high1_mv"])
+    expected = total / n * 3300 / 4095
+    if not all(math.isclose(value, expected, rel_tol=0.0, abs_tol=1e-6)
+               for value in (high, float(witness["high_mv"]))):
+        raise ValueError("PHOTONS HIGH1 witness differs from its exact ADC mean")
+    return high
+
+
+def _recorded_source_matches(model, source):
+    return (source == VOLTAGE_MODELS[model][1]
+            or (model == NOR9_MODEL and source == "PD_OUT_HIGH5_MV"))
 
 
 def voltage_window(witness, pd_out):
-    """Check exact producer population custody before using either window."""
-    key, prefix, target_ms = voltage_window_spec(witness["model_id"])
+    """Read a historical rolling witness in its recorded physical population."""
+    source = witness["voltage_source"]
+    if not _recorded_source_matches(witness["model_id"], source) or source not in VOLTAGE_WINDOWS:
+        raise ValueError("PHOTONS archival voltage window identity mismatch")
+    key, prefix, target_ms = VOLTAGE_WINDOWS[source]
     window = pd_out[key]
-    if witness["voltage_source"] != VOLTAGE_MODELS[witness["model_id"]][1]:
-        raise ValueError("PHOTONS voltage predictor identity mismatch")
     if window["target_ms"] != target_ms or window["reference_mv"] != 3300:
         raise ValueError("PHOTONS voltage window target/reference mismatch")
     names = ("sample_count", "elapsed_ms", "fragments", "high_sum_counts", "high_sum_squares_counts")
@@ -160,7 +186,7 @@ def voltage_coefficients(witness):
     if (witness["schema"] != "PHOTONS_VOLTAGE_NORMALIZATION_V1"
             or witness["application"] != "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN"):
         raise ValueError("unsupported PHOTONS voltage contract")
-    if model != "PD200T_HIGH_LINEAR_V1" and witness["voltage_source"] != VOLTAGE_MODELS[model][1]:
+    if model != "PD200T_HIGH_LINEAR_V1" and not _recorded_source_matches(model, witness["voltage_source"]):
         raise ValueError("PHOTONS voltage predictor identity mismatch")
     if model in THERMAL_MODELS:
         if (witness["temperature_model_id"] != THERMAL_TEMPERATURE_MODEL_ID

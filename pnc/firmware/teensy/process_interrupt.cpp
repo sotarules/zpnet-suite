@@ -8079,117 +8079,6 @@ static FLASHMEM void add_photodiode_launch_trace(Payload& payload) {
   }
 }
 
-// Each page is serialized before the foreground scheduler may rotate the banks.
-// Capture and report storage both live in RAM2; no full capture reaches the stack.
-static constexpr uint32_t ADC_CAPTURE_REPORT_MAX_ROWS = 64U;
-static constexpr size_t ADC_CAPTURE_REPORT_BYTES = 12U * 1024U;
-alignas(uint32_t) static DMAMEM char g_adc_capture_report[ADC_CAPTURE_REPORT_BYTES];
-alignas(uint32_t) static DMAMEM char g_adc_capture_report_row[512];
-// Per-row bound includes the Payload directory entry, row key, and JSON object.
-// The remaining 4096 bytes cover report and first-triplet timing metadata.
-static_assert(4096U + ADC_CAPTURE_REPORT_MAX_ROWS * 128U <=
-                  ADC_CAPTURE_REPORT_BYTES,
-              "ADC capture report page exceeds fixed RAM2 storage");
-
-static FLASHMEM Payload cmd_report_adc_capture(const Payload& args) {
-  Payload p(Payload::StorageMode::FIXED, g_adc_capture_report,
-            sizeof(g_adc_capture_report));
-  p.add("report", "INTERRUPT_ADC_CAPTURE");
-  p.add("version", "2026-11-27.1");
-  p.add("page_limit", ADC_CAPTURE_REPORT_MAX_ROWS);
-
-  uint32_t index = 0U;
-  uint32_t count = 20U;
-  if ((args.has("index") && !args.tryGetUInt("index", index)) ||
-      (args.has("count") && !args.tryGetUInt("count", count)) ||
-      count == 0U || count > ADC_CAPTURE_REPORT_MAX_ROWS) {
-    p.add("error", "index must be unsigned; count must be an integer from 1 to 64");
-    return p;
-  }
-  p.add("requested_index", index);
-  p.add("requested_count", count);
-
-  // The producer swaps only from foreground. This reference remains immutable
-  // throughout this non-nested RPC callback; do not copy its raw array.
-  const photons_pd_out_capture_t& capture = photons_pd_out_capture_latest();
-  if (capture.capture_id == 0U) {
-    p.add("error", "no completed ADC capture; wait for a PHOTONS fragment");
-    return p;
-  }
-  p.add("capture_id", capture.capture_id);
-  p.add("started_at_ms", capture.started_at_ms);
-  p.add("completed_at_ms", capture.completed_at_ms);
-  p.add("age_ms", (uint32_t)(millis() - capture.completed_at_ms));
-  p.add("elapsed_ms", (uint32_t)(capture.completed_at_ms - capture.started_at_ms));
-  p.add("rows_seen", capture.rows_seen);
-  p.add("stored_rows", capture.stored_rows);
-  p.add("omitted_rows", capture.rows_seen - capture.stored_rows);
-  p.add("row_capacity", PHOTONS_PD_OUT_CAPTURE_ROWS);
-  p.add("samples_per_row", PHOTONS_PD_OUT_CAPTURE_SAMPLES);
-  p.add("population", "PHYSICAL_PHOTODIODE_EDGES_NOT_ACCEPTED_LAPS");
-  p.add("capture_policy", "FIRST_1000_TRIPLETS_PER_COMPLETED_FRAGMENT");
-  p.add("refresh", "AUTOMATIC_EACH_PHOTONS_FRAGMENT_FOREGROUND_BOUNDARY");
-  p.add("page_scope", "LATEST_COMPLETED_CAPTURE_AT_THIS_REQUEST");
-  p.add("acquisition", "TRIPLET_P0_TRIGGER_P16_COMPLETION");
-  p.add("adc_pin", 40U);
-  p.add("adc_bits", 12U);
-  p.add("reference_mv", 3300U);
-  p.add("reference", "NOMINAL_NOT_CALIBRATED");
-  p.add("reported_units", "mV");
-  p.add("conversion", "RAW_CODE_TIMES_3300_DIVIDED_BY_4095");
-  p.add("sample_processing", "RAW_ACQUISITION_ORDER_BEFORE_HIGHV_VOTE");
-  p.add("published_high", "FIRST_SAMPLE_PER_PHYSICAL_CAPTURE_UNCHANGED");
-  p.add("published_highv", "MEDIAN_OF_TIMELY_TRIPLET_FOR_PULSE_AT_LEAST_5_US");
-  p.add("dwt_cycles_per_second", (uint32_t)F_CPU_ACTUAL);
-  p.add("high_delay_target_ns", PHOTONS_PD_OUT_HIGH_DELAY_NS);
-  p.add("conversion_timeout_ns", PHOTONS_PD_OUT_CONVERSION_TIMEOUT_NS);
-  p.add("isr_budget_ns", PHOTONS_PD_OUT_ISR_BUDGET_NS);
-  p.add("timing_scope", "FIRST_STORED_ROW_ONLY");
-  p.add("start_cycles_origin", "PHOTODIODE_ISR_ENTRY_NOT_PHYSICAL_EDGE");
-  p.add("read_cycles_scope", "TRIGGER_TO_RESULT_READ_INCLUDES_HANDOFF_AND_PREEMPTION_NOT_APERTURE");
-
-  if (index > capture.stored_rows) {
-    p.add("error", "index exceeds stored_rows in the latest completed capture");
-    return p;
-  }
-  const uint32_t remaining = capture.stored_rows - index;
-  const uint32_t returned = count < remaining ? count : remaining;
-  p.add("returned_count", returned);
-  p.add("next_index", index + returned);
-
-  Payload row(Payload::StorageMode::FIXED, g_adc_capture_report_row,
-              sizeof(g_adc_capture_report_row));
-  if (capture.stored_rows != 0U) {
-    p.add("first_entry_dwt", capture.first_entry_dwt);
-    // One timing object fits the ordinary inline Payload storage.
-    Payload timing;
-    for (uint32_t sample = 0U; sample < PHOTONS_PD_OUT_CAPTURE_SAMPLES; ++sample) {
-      row.clear();
-      row.add("start_cycles", capture.start_cycles[sample]);
-      row.add("read_cycles", capture.read_cycles[sample]);
-      char key[16];
-      snprintf(key, sizeof(key), "sample_%u", (unsigned)(sample + 1U));
-      timing.add_object(key, row);
-    }
-    p.add_object("first_row_timing", timing);
-  }
-
-  for (uint32_t offset = 0U; offset < returned; ++offset) {
-    const uint32_t row_index = index + offset;
-    row.clear();
-    for (uint32_t sample = 0U; sample < PHOTONS_PD_OUT_CAPTURE_SAMPLES; ++sample) {
-      char key[20];
-      snprintf(key, sizeof(key), "sample_%u_mv", (unsigned)(sample + 1U));
-      row.add(key, toFixedDecimal(
-          Double(capture.samples[row_index][sample]) * 3300_D / 4095_D, 3));
-    }
-    char key[16];
-    snprintf(key, sizeof(key), "row_%04u", (unsigned)row_index);
-    p.add_object(key, row);
-  }
-  return p;
-}
-
 static FLASHMEM Payload cmd_report_photodiode(const Payload&) {
   Payload payload;
   payload.add("report", "INTERRUPT_PHOTODIODE");
@@ -9050,7 +8939,6 @@ static const process_command_entry_t INTERRUPT_COMMANDS[] = {
   { "REPORT_PRIORITIES", cmd_report_priorities },
   { "REPORT_PPS", cmd_report_pps },
   { "REPORT_PHOTODIODE", cmd_report_photodiode },
-  { "REPORT_ADC_CAPTURE", cmd_report_adc_capture },
   { "REPORT_CADENCE", cmd_report_cadence },
   { "REPORT_SMARTZERO", cmd_report_smartzero },
   { "REPORT_HANDOFF", cmd_report_handoff },

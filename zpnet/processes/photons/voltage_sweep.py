@@ -10,7 +10,7 @@ At most ten targets and two passes; one report is retained until the next START
 or process restart. Save command STDOUT before restarting. Normal campaign
 persistence also retains the small sweep identity in DAC ingress witnesses.
 
-Every visit first requires continuous in-band HIGH5, then records ALL complete
+Every visit first requires continuous in-band HIGH1, then records ALL complete
 fragments for a fixed measurement duration, including excursions and servo
 corrections. Never select only in-band measurement rows. Missing chronology,
 empty populations, stale data or lifecycle holds interrupt the survey rather
@@ -69,7 +69,7 @@ class Visit:
         self.target, self.number, self.pass_number = target, number, pass_number
         self.status = "SEEKING"
         self.metrics = {k: Moments() for k in (
-            "raw_second_mean_ns", "published_second_mean_ns", "high5_mv", "high_fragment_mv",
+            "raw_second_mean_ns", "published_second_mean_ns", "high1_mv",
             "accepted_races_per_fragment", "dac_v",
             "raw_10_fragment_block_mean_ns", "pi_c", "pd_c", "out_c", "rtd_c")}
         self.time_relation, self.high_relation = Relation(), Relation()
@@ -85,22 +85,21 @@ class Visit:
         self.travel = 0.0
         self.outside_band = self.at_rail = 0
 
-    def add(self, f, deadband, max_code):
+    def add(self, f, deadband, max_code, end):
         raw = f["raw_flight_ns"]
         n, mean, m2 = raw["n"], raw["mean"], raw["m2"]
         witness = f["dac_witness"]
         v = witness["commanded_dac_v"]
-        end = f["high5"]["completed_at_ms"]
         if self.first is None:
             self.first = f["fragment_received_at_utc"]
             self.first_ms = end
             self.first_writes = witness["write_count"]
         self.last = f["fragment_received_at_utc"]
         self.last_ms, self.last_writes = end, witness["write_count"]
-        high = f["high5"]["high_mean_mv"]
+        high = f["high1_mv"]
         for k, x in (("raw_second_mean_ns", mean),
                      ("published_second_mean_ns", f["published_flight_ns"]["mean"]),
-                     ("high5_mv", high), ("high_fragment_mv", f["high_fragment_mv"]),
+                     ("high1_mv", high),
                      ("accepted_races_per_fragment", n), ("dac_v", v)):
             self.metrics[k].add(x)
         for k, x in f["temperatures_c"].items():
@@ -141,7 +140,7 @@ class Visit:
             "pooled_raw_race_sd_ns": math.sqrt(max(0, self.race_m2 / (self.races - 1))) if self.races > 1 else None,
             "pooled_within_fragment_sd_ns": math.sqrt(max(0, self.within_m2 / self.within_df)) if self.within_df else None,
             "raw_drift_ns_per_second": self.time_relation.report()["slope"],
-            "raw_vs_high5": self.high_relation.report(),
+            "raw_vs_high1": self.high_relation.report(),
             "outside_target_band_fraction": self.outside_band / count if count else None,
             "at_dac_rail_fraction": self.at_rail / count if count else None,
             "dac_writes_between_first_and_last": writes,
@@ -216,6 +215,7 @@ class VoltageSweep:
         self.phase = "SEEKING"
         self.phase_started = time.monotonic()
         self.stable_since = self.last_identity = None
+        self.elapsed_ms = 0
 
     def cancel(self, reason):
         with self.lock:
@@ -250,36 +250,37 @@ class VoltageSweep:
             if self.phase == "SEEKING" and now - self.phase_started >= self.config["seek_timeout_seconds"]:
                 visit.status = "TARGET_NOT_SETTLED"
                 return self._next()
-            w = f["high5"]
-            identity = (f["reset_count"], f["sequence"], w["completed_at_ms"])
+            identity = (f["reset_count"], f["sequence"])
             if identity == self.last_identity:
                 return None
             if self.last_identity is not None:
-                reset, seq, ms = self.last_identity
-                if reset != identity[0] or seq + 1 != identity[1] or not 500 <= identity[2] - ms <= 1500:
+                reset, seq = self.last_identity
+                if reset != identity[0] or seq + 1 != identity[1]:
                     return self.cancel("FEEDBACK_DISCONTINUITY")
+            if not 500 <= f["fragment_elapsed_ms"] <= 1500:
+                return self.cancel("FEEDBACK_DISCONTINUITY")
+            self.elapsed_ms += f["fragment_elapsed_ms"]
             self.last_identity = identity
             if (f["fragment_period_ns"] != 1_000_000_000 or not f["snapshot_ok"]
                     or f["raw_flight_ns"]["n"] < 2 or f["published_flight_ns"] is None
-                    or f["high_fragment_mv"] is None
-                    or w["sample_count"] < 1000 or w["elapsed_ms"] < 5000 or w["fragments"] < 5):
+                    or f["high1_mv"] is None or f["high1_n"] < servo["minimum_fragment_samples"]):
                 return self.cancel("INCOMPLETE_MEASUREMENT")
             if self.phase == "SEEKING":
                 # Reject feedback captured before the target change/settling gate.
                 if (f["received_monotonic"] < ready_at
-                        or abs(w["high_mean_mv"] - visit.target) > servo["deadband_mv"]):
+                        or abs(f["high1_mv"] - visit.target) > servo["deadband_mv"]):
                     self.stable_since = None
                     return None
                 if self.stable_since is None:
-                    self.stable_since = w["completed_at_ms"]
-                if w["completed_at_ms"] - self.stable_since < self.config["settle_seconds"] * 1000:
+                    self.stable_since = self.elapsed_ms
+                if self.elapsed_ms - self.stable_since < self.config["settle_seconds"] * 1000:
                     return None
                 self.phase = visit.status = "MEASURING"
             witness = f["dac_witness"]
             if witness is None or witness["state"] != "CONFIGURED":
                 return self.cancel("MISSING_DAC_WITNESS")
-            visit.add(f, servo["deadband_mv"], max_code)
-            if w["completed_at_ms"] - visit.first_ms >= self.config["measure_seconds"] * 1000:
+            visit.add(f, servo["deadband_mv"], max_code, self.elapsed_ms)
+            if self.elapsed_ms - visit.first_ms >= self.config["measure_seconds"] * 1000:
                 visit.status = "COMPLETE"
                 return self._next()
             return None
@@ -294,10 +295,10 @@ class VoltageSweep:
                     continue
                 ranked.append({"target_mv": target, "completed_visits": len(group),
                                "worst_visit_raw_second_sd_ns": max(r["metrics"]["raw_second_mean_ns"]["sd"] for r in group),
-                               "mean_high5_sd_mv": sum(r["metrics"]["high5_mv"]["sd"] for r in group) / len(group),
+                               "mean_high1_sd_mv": sum(r["metrics"]["high1_mv"]["sd"] for r in group) / len(group),
                                "mean_dac_writes_per_minute": sum(r["dac_writes_per_minute"] for r in group) / len(group)})
             ranked.sort(key=lambda r: r["worst_visit_raw_second_sd_ns"])
-            return {"schema": "PI_PHOTONS_VOLTAGE_SWEEP_V1", **self.brief(),
+            return {"schema": "PI_PHOTONS_VOLTAGE_SWEEP_V2", **self.brief(),
                     "configuration": copy.deepcopy(self.config),
                     "restore_target_mv": self.previous_target,
                     "acquisition_signature": copy.deepcopy(self.signature),
@@ -308,8 +309,7 @@ class VoltageSweep:
                         "RAW is pre-normalization; published scatter is recorded-model context only, not the ranking criterion.",
                         "Within-fragment SD is pooled from raw M2; between-second and nonoverlapping block SD describe different scales.",
                         "All measurement fragments count, including out-of-band excursions; seek/transition fragments do not.",
-                        "HIGH5 windows overlap: these SDs are descriptive, not independent-sample confidence estimates.",
-                        "Low HIGH5 scatter can reflect clipping or lost sensitivity. This report cannot certify absence of saturation.",
+                        "Low HIGH1 scatter can reflect clipping or lost sensitivity. This report cannot certify absence of saturation.",
                         "DAC is witnessed at fragment receipt, not per-race amplitude; write counts include that observation boundary.",
                         "Compare temperatures, race counts, voltage headroom, both pass results and RAW drift before selecting a candidate.",
                         "No NOR6 fit: repeat candidates through held-out thermal cycles before adopting a model."]}

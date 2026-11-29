@@ -18,7 +18,7 @@ Compare uses all five predictors on common rows/blocks/splits; compare-legacy
 uses synthetic, PI BME280 and MAX31865 without requiring PD or OUT.
 Each sensor's degree/lag is chosen on development data, not on the final test.
 New rows read the immutable raw one-second distribution directly and compare
-it with the recorded firmware (NOR1/NOR2/NOR3/NOR4/NOR5/NOR6/NOR7/NONE) or Pi correction. Legacy rows reconstruct raw LAP
+it with the recorded firmware or Pi correction. Legacy rows reconstruct raw LAP
 using their recorded firmware offset. New models always fit raw LAP.
 Models: constant, linear, quadratic, cubic. Model selection uses forward-only
 validation within the first 70%; the last 30% tests the frozen choice once.
@@ -28,7 +28,7 @@ on complete, uninterrupted blocks. Positive lag means temperature BEFORE lap.
 --sensor high pools exact ADC sums/counts and accepted-race-weighted raw LAP
 over the SAME nonoverlapping consecutive fragments. --bin-seconds is the nominal
 block width in one-second fragments; actual firmware durations are reported.
-The applied HIGH60/HIGH5 predictor is not averaged again and no temperature context is required. HIGH units
+Each run retains its recorded ADC acquisition settings. HIGH units
 are nominal mV (3300/4095), not calibrated voltage. Both physical ADC samples and
 accepted races retain their own counts; they are not assumed to be paired events.
 HIGH analysis uses zero lag. Direction means rising/falling voltage, not measured
@@ -59,8 +59,8 @@ SCHEMA = "PHOTONS_V1"
 MIN_FIT = 3
 VERSION = "2026-10-27.1"
 from zpnet.shared.photons_voltage import (
-    NOR9_MODEL, NOR9_ACQUISITION_ID, THERMAL_MODELS,
-    voltage_adjustment, voltage_coefficient_fields, voltage_window,
+    HIGH1_VOLTAGE_SOURCE, NOR9_MODEL, NOR9_ACQUISITION_ID, THERMAL_MODELS,
+    fragment_high1, voltage_adjustment, voltage_coefficient_fields, voltage_window,
 )
 
 FIRMWARE_ACQUISITION_IDS = {
@@ -195,7 +195,7 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
         if (adc_sum > adc_count * 4095 or adc_squares > adc_sum * 4095 or
                 adc_count * adc_squares < adc_sum * adc_sum):
             raise ValueError("HIGH raw moments do not describe a 12-bit population")
-        if "high_window" in pd and pd["high_window"]["reference_mv"] != HIGH_REFERENCE_MV:
+        if pd.get("high_window") is not None and pd["high_window"]["reference_mv"] != HIGH_REFERENCE_MV:
             raise ValueError("HIGH nominal reference differs from the published window")
         if adc_count == 0:
             return None, "high_no_samples"
@@ -303,8 +303,8 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
     uncorrected_ns = canonical_ns + correction_ns
     raw_source = "LEGACY_RECONSTRUCTED" if normalization_id is not None else "LEGACY"
     if measurement is not None:
-        # NOR1 uses fragment HIGH; NOR2–NOR4 use HIGH60; NOR5/NOR6/NOR7 use HIGH5. All preserve raw
-        # distribution alongside a uniform per-fragment voltage correction.
+        # Validate the voltage population named by the firmware. NOR8/NOR9 apply
+        # a temperature correction and carry voltage as an independent diagnostic.
         firmware = ph.get("voltage_normalization")
         identities = (FIRMWARE_ACQUISITION_IDS[firmware["model_id"]],) if firmware is not None else (0x52415731,)
         identity = integer(stats["acquisition_id"])
@@ -325,11 +325,16 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
                 raise ValueError("firmware normalization model identity mismatch")
             if abs(number(measurement["correction_ns"]) + number(firmware["adjustment_ns"])) > 1e-6:
                 raise ValueError("measurement correction disagrees with firmware adjustment")
-            if firmware["model_id"] != "PD200T_HIGH_LINEAR_V1":
+            if firmware.get("voltage_source") == HIGH1_VOLTAGE_SOURCE:
+                fragment_high1(firmware, ph["pd_out"])
+            elif firmware["model_id"] != "PD200T_HIGH_LINEAR_V1":
                 voltage_window(firmware, ph["pd_out"])
             expected = voltage_adjustment(firmware, firmware["high_mv"])
             if not math.isclose(number(firmware["adjustment_ns"]), expected, rel_tol=0.0, abs_tol=1e-6):
                 raise ValueError("firmware voltage polynomial does not close")
+            if (firmware.get("voltage_source") == HIGH1_VOLTAGE_SOURCE
+                    and policy.get("voltage_source") != HIGH1_VOLTAGE_SOURCE):
+                raise ValueError("Pi/Teensy voltage source mismatch")
             for key in voltage_coefficient_fields(firmware["model_id"]):
                 if str(policy[key]) != str(firmware[key]):
                     raise ValueError("Pi/Teensy voltage coefficient mismatch: " + key)
@@ -766,7 +771,7 @@ def deployed_comparison(samples, points, canonical_points, sensor):
     source = samples[0].raw_source
     legacy = source == 'LEGACY_RECONSTRUCTED'
     if source == 'DIRECT_RAW_FIRMWARE_NORMALIZED':
-        print('  Raw LAP is the preserved firmware witness; deployed LAP includes the firmware voltage adjustment.')
+        print('  Raw LAP is the preserved firmware witness; deployed LAP includes the recorded firmware adjustment.')
     elif source == 'DIRECT_RAW':
         print('  Raw LAP is stored directly; deployed Pi output is a separate measurement.')
     else:
@@ -1067,11 +1072,11 @@ def main(argv):
     if args.sensor in ('compare', 'compare-legacy'):
         print(f'Comparison requires all {len(SENSORS if args.sensor == "compare" else LEGACY_SENSORS)} predictors on every retained row; blocks and time splits are shared.')
         print('Sensor-specific degree/lag choices use development folds only. Final-test ranking is exploratory.')
-    print('New rows use measurement.raw_flight_ns directly, including NOR1/NOR2/NOR3/NOR4/NOR5/NOR6/NOR7/NONE firmware voltage normalization.')
+    print('Rows with measurement.raw_flight_ns use the recorded raw timing population, including temperature-corrected NOR8 and NOR9.')
     print('Legacy thermal rows reconstruct raw LAP from their recorded uniform offsets.')
     if args.sensor == 'high':
         print('HIGH: exact per-fragment ADC sums/counts from photons.pd_out; nominal 3300 mV / 4095 counts.')
-        print('No temperature required. The applied HIGH60/HIGH5 window is not used as the fragment-HIGH predictor in this report.')
+        print('Voltage fits use first-sample fragment moments whenever recorded. Archived window corrections use their recorded source.')
         print('Pool ADC samples and accepted races separately over matching nonoverlapping fragments.')
         print('--bin-seconds counts nominal one-second fragments; actual durations are reported. No lag search.')
     else:

@@ -17,14 +17,9 @@
 //   • process_interrupt owns PD200T comparator edge capture and immutable
 //     DWT-at-edge custody.
 //   • PHOTONS consumes those edge facts and publishes PHOTONS_FRAGMENT.
-//   • Optical processing is foreground-only. PD OUT analog acquisition takes
-//     single ADC2 triggers in the photodiode ISR, Priority-16 completion, and cumulative
-//     first-sample handoff and RAM2 raw capture banks. Raw edge capture belongs to
-//     process_interrupt; edge delivery runs as a bounded foreground service.
-//     LOW/HIGH witness: TimePop CH1 triggers ADC1 on the same PD OUT pin before
-//     predicted arrival. ADC2 HIGH supplies the authoritative HIGH5 correction window.
-//     Foreground closes each witness before ADC1 monitor use or another launch;
-//     capture statistics are fragment-local and never restored as live samples.
+//   • Each optical edge triggers one ADC2 HIGH conversion. Priority 16
+//     completes it; the 1 Hz fragment publishes the sample-weighted HIGH1 mean.
+//     process_interrupt retains each edge timestamp for foreground race processing.
 //     Scheduling/statistics transactions have one foreground owner at a time:
 //     the cadence callback, 1 Hz fragment transaction,
 //     one RPC command, or commissioning WAVE callback. These owners may never nest;
@@ -156,10 +151,6 @@
 //                           shot replaces the prior report; rejections preserve it.
 //   • REPORT_PHOTONS      — compact always-on instrument + current CAMP report
 //   • REPORT_STATS        — detailed statistical/court/Better-Buckets report
-//   • REPORT_LOW_HIGH     — latest completed fragment's paired moments, timing,
-//                           outcomes and last/last-unpaired raw race records
-//   • LOW_LEAD [ns=N]     — inspect/set witness trigger lead, 250..50000 ns;
-//                           volatile until reboot; no correction-model change
 //   • REPORT_HISTOGRAM    — boot-lifetime raw-cycle histogram: 64 one-cycle bins
 //                           per population, with midpoint inferred from 65 seeds.
 //                           Returns the latest completed SPSC snapshot and requests
@@ -259,16 +250,11 @@ struct photons_fragment_welford_snapshot_t {
   Double max = 0_D;
 };
 
-// HIGH5 remains the independent laser-servo/diagnostic witness.
-// Keep the current-fragment ADC population separately for acquisition custody.
+// HIGH1 is the current fragment's ADC mean used by the laser servo.
 // Raw and published Welfords describe the same accepted races; adding the
 // signed correction must not alter n, M2, SD or SE.
 struct photons_fragment_voltage_normalization_snapshot_t {
   uint64_t adc_sample_count = 0ULL;
-  uint64_t high5_sample_count = 0ULL;
-  uint64_t high5_elapsed_ms = 0ULL;
-  uint32_t high5_fragments = 0U;
-  bool high5_complete = false;
   Double high_mv = 0_D;
   Double adjustment_ns = 0_D;
   // NOR9 captures both Pi-owned temperature means once per acquisition batch.

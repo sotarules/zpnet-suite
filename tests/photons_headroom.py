@@ -1,4 +1,4 @@
-"""Read-only HIGH5 headroom diagnostic; all times are UTC."""
+"""Read-only HIGH1 headroom diagnostic; all times are UTC."""
 import argparse
 import math
 import sys
@@ -13,7 +13,9 @@ from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, 
 SQL = """SELECT id, schema #>> '{}' AS report_schema, sequence #>> '{}' AS seq,
  published_at_utc #>> '{}' AS utc, photons #>> '{stats,reset_count}' AS reset,
  photons #>> '{snapshot_ok}' AS ok,
- photons #> '{pd_out,high5_window}' AS win,
+ photons #>> '{pd_out,high1_mv}' AS high1_mv,
+ photons #>> '{pd_out,sample_count}' AS sample_count,
+ laser_dac #>> '{servo,minimum_fragment_samples}' AS minimum_samples,
  environment #>> '{pd,temperature_c}' AS pd,
  temperature #>> '{components,rtd,temperature_c}' AS rtd,
  laser_dac #>> '{commanded_code}' AS code, laser_dac #>> '{max_code}' AS cap,
@@ -24,23 +26,20 @@ SQL = """SELECT id, schema #>> '{}' AS report_schema, sequence #>> '{}' AS seq,
 
 
 def analyze(rows):
-    import json
     skipped = Counter()
     data = []
     segment = 0
     for r in rows:
-        w = r['win'] or {}
-        if isinstance(w, str):
-            w = json.loads(w)
         why = None
         if r['ok'] != 'true' or r['mode'] != 'AUTO' or r['sweep'] != 'IDLE':
             why = 'not normal automatic acquisition'
         elif r['status'] not in ('IN_BAND', 'SETTLING', 'LIMIT_HIGH', 'LIMIT_LOW'):
             why = 'other servo status'
-        elif not (w.get('target_ms') == 5000 and w.get('elapsed_ms', 0) >= 5000
-                  and w.get('fragments', 0) >= 5 and w.get('sample_count', 0) >= 1000):
-            why = 'incomplete HIGH5'
-        elif any(r[k] is None for k in ('utc','reset','seq','code','cap','target','band','v')) or w.get('high_mean_mv') is None:
+        elif any(r[k] is None for k in ('high1_mv', 'sample_count', 'minimum_samples')):
+            why = 'HIGH1 feedback not recorded'
+        elif int(r['sample_count']) < int(r['minimum_samples']):
+            why = 'incomplete HIGH1'
+        elif any(r[k] is None for k in ('utc','reset','seq','code','cap','target','band','v')):
             why = 'missing witness'
         elif float(r['target']) != 440:
             why = 'other target'
@@ -58,7 +57,7 @@ def analyze(rows):
             if (seq != prev['seq'] + 1 or r['reset'] != prev['reset'] or r['cap'] != prev['cap']
                     or not 0 < (ts-prev['ts']).total_seconds() <= 2.5):
                 segment += 1
-        high = float(w['high_mean_mv'])
+        high = float(r['high1_mv'])
         at_cap = int(r['code']) == int(r['cap'])
         data.append(dict(ts=ts, seq=seq, reset=r['reset'], cap=r['cap'], segment=segment,
                          high=high, v=float(r['v']), at_cap=at_cap,
@@ -76,7 +75,7 @@ def analyze(rows):
     def line(g):
         return (f"{g[0]['ts'].isoformat(timespec='seconds')}  n={len(g)}"
                 f"  PD_C={med(g,'pd')} RTD_C={med(g,'rtd')} DAC_V={med(g,'v')}"
-                f" HIGH5_mV={med(g,'high')} cap/short={sum(x['at_cap'] for x in g)}/{sum(x['limited'] for x in g)}")
+                f" HIGH1_mV={med(g,'high')} cap/short={sum(x['at_cap'] for x in g)}/{sum(x['limited'] for x in g)}")
     print('Chronological 30-minute bins (medians; cap/short = counts at cap / at cap below deadband):')
     for _,g in groupby(data,lambda x:int(x['ts'].timestamp())//1800):
         print(line(list(g)))
@@ -114,7 +113,7 @@ def analyze(rows):
                       f' n={len(early)}/{len(late)} delta={median(late)-median(early):+.4f}')
         if not matched:
             print(' No bins with 60 observations in each half; revisit comparison inconclusive.')
-    print('DAC is Pi command at receipt, not measured laser power. Counts include overlapping windows.')
+    print('DAC is Pi command at receipt, not measured laser power.')
     return 0
 
 
@@ -124,7 +123,7 @@ def main(argv):
     add_read_arguments(p)
     args=p.parse_args(argv[1:])
     validate_read_arguments(p,args)
-    print('PHOTONS HIGH5 HEADROOM:',args.campaign,flush=True)
+    print('PHOTONS HIGH1 HEADROOM:',args.campaign,flush=True)
     return analyze(campaign_rows(args.campaign,SQL,args,include_laser_dac=True))
 
 

@@ -19,7 +19,7 @@ import tempfile
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments
 
-VERSION = '2026-10-29.1'
+VERSION = '2026-11-29.1'
 FIELDS = [
     'detail_id', 'published_at_utc', 'sequence', 'reset_count', 'update_count',
     'recovery_generation', 'anchor_pps_count', 'context_id', 'recovery_receipt_present',
@@ -36,6 +36,7 @@ FIELDS = [
     'pulse_change_count_total', 'pulse_changes_this_fragment',
     # Exact producer-latched inputs; older rows have no RTD correction input.
     'applied_synthetic_c', 'applied_rtd_c', 'applied_temperature_age_ms',
+    'voltage_source', 'high1_mv',
 ]
 SENSORS = ['synthetic', 'bme280', 'bme280_receiver', 'bme280_out', 'max31865']
 
@@ -105,6 +106,14 @@ def sensor_context(payload, thermal):
     return readings, settings
 
 
+def window_fields(window):
+    if window is None:
+        return [None] * 7
+    return [window.get('high_mean_mv'), window['sample_count'], window['elapsed_ms'],
+            window['target_ms'], window['fragments'], window['high_sum_counts'],
+            window['high_sum_squares_counts']]
+
+
 def extract(args, rows, thermal, witness, output):
     """Write lossless JSONL to a binary compressor, retaining bounded row chunks.
 
@@ -145,10 +154,10 @@ def extract(args, rows, thermal, witness, output):
                 counts['excluded_' + reason] += 1
                 continue
             observed = witness.parse_row(row_id, args.campaign, payload)
-            if observed is None or observed.voltage_source not in ('PD_OUT_HIGH60_MV', 'PD_OUT_HIGH5_MV'):
-                raise ValueError('accepted row requires a validated persisted window normalization witness')
+            if observed is None:
+                raise ValueError('accepted row requires a validated firmware normalization witness')
             ph = payload['photons']
-            window = ph['pd_out']['high_window']
+            window = ph['pd_out'].get('high_window')
             high5 = ph['pd_out'].get('high5_window')
             readings, sensor_settings = sensor_context(payload, thermal)
             settings = {'acquisition': json.loads(sample.signature), 'sensors': sensor_settings}
@@ -165,20 +174,18 @@ def extract(args, rows, thermal, witness, output):
                 observed.raw_ns, observed.published_ns, observed.adjustment_ns,
                 ph['voltage_normalization']['raw_flight_ns']['m2'], observed.races,
                 sample.fragment_elapsed_ms, sample.adc_count, sample.adc_sum, sample.adc_squares,
-                window['high_mean_mv'], window['sample_count'], window['elapsed_ms'], window['target_ms'],
-                window['fragments'], window['high_sum_counts'], window['high_sum_squares_counts'], readings,
-                *([high5.get('high_mean_mv'), high5['sample_count'], high5['elapsed_ms'],
-                   high5['target_ms'], high5['fragments'], high5['high_sum_counts'],
-                   high5['high_sum_squares_counts']] if high5 is not None else [None] * 7),
+                *window_fields(window), readings, *window_fields(high5),
                 ph['race']['pulse_ns'], ph['race'].get('requested_pulse_ns'),
                 ph['race'].get('pulse_ns_at_fragment_start'),
                 ph['race'].get('pulse_change_count_total'),
                 ph['race'].get('pulse_changes_this_fragment'),
                 observed.applied_temperature_c, observed.applied_rtd_temperature_c,
                 ph['voltage_normalization'].get('temperature_age_ms'),
+                observed.voltage_source, ph['pd_out'].get('high1_mv'),
             ])
             counts['exported'] += 1
-            counts['high60_complete'] += int(window['elapsed_ms'] >= window['target_ms'])
+            if window is not None:
+                counts['high60_complete'] += int(window['elapsed_ms'] >= window['target_ms'])
             if high5 is not None:
                 counts['high5_complete'] += int(high5['elapsed_ms'] >= high5['target_ms'])
             if len(pending) == 512:
@@ -187,7 +194,7 @@ def extract(args, rows, thermal, witness, output):
             raise ValueError(f'export row {row_id}: {exc}') from exc
     flush()
     if not counts['exported']:
-        raise ValueError('no usable voltage-window observations in selected interval')
+        raise ValueError('no usable voltage observations in selected interval')
     write({'type': 'summary', 'counts': dict(counts), 'contexts': len(contexts)})
     return counts
 

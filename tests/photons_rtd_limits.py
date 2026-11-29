@@ -1,4 +1,4 @@
-"""Report observed MAX31865 temperatures at HIGH5 rail and photon-race transitions."""
+"""Report observed MAX31865 temperatures at HIGH1 rail and photon-race transitions."""
 import argparse
 import math
 import sys
@@ -18,7 +18,9 @@ SQL = """SELECT id, schema #>> '{}' AS report_schema, sequence #>> '{}' AS seq,
  photons #>> '{race,active}' AS active,
  photons #>> '{race,attempts_this_fragment}' AS attempts,
  measurement #>> '{raw_flight_ns,n}' AS n,
- photons #> '{pd_out,high5_window}' AS win,
+ photons #>> '{pd_out,high1_mv}' AS high1_mv,
+ photons #>> '{pd_out,sample_count}' AS sample_count,
+ laser_dac #>> '{servo,minimum_fragment_samples}' AS minimum_samples,
  laser_dac #>> '{commanded_code}' AS code, laser_dac #>> '{max_code}' AS cap,
  laser_dac #>> '{servo,mode}' AS mode, laser_dac #>> '{servo,target_mv}' AS target,
  laser_dac #>> '{servo,status}' AS status, laser_dac #>> '{servo,sweep,phase}' AS sweep,
@@ -50,7 +52,6 @@ class Detector:
 
 
 def analyze(rows, length):
-    import json
     rail, race = Detector(), Detector()
     bins = defaultdict(Counter)
     stats = Counter()
@@ -88,16 +89,11 @@ def analyze(rows, length):
         point = (t,temp,slope,seq)
         b = bins[math.floor(temp*2)]
         b['rows'] += 1
-        w = r['win'] or {}
-        if isinstance(w,str):
-            w=json.loads(w)
         limited = None
         if (r['status'] in ('LIMIT_HIGH','LIMIT_LOW','IN_BAND','SETTLING')
-                and all(r[k] is not None for k in ('cap','code','band'))
-                and w.get('target_ms')==5000 and w.get('elapsed_ms',0)>=5000
-                and w.get('fragments',0)>=5 and w.get('sample_count',0)>=1000
-                and w.get('high_mean_mv') is not None):
-            limited = int(r['code'])==int(r['cap']) and 440-float(w['high_mean_mv'])>float(r['band'])
+                and all(r[k] is not None for k in ('cap', 'code', 'band', 'high1_mv', 'sample_count', 'minimum_samples'))
+                and int(r['sample_count']) >= int(r['minimum_samples'])):
+            limited = int(r['code'])==int(r['cap']) and 440-float(r['high1_mv'])>float(r['band'])
             b['rail_n']+=1
             b['rail']+=limited
         rail.observe(limited,point,length)
@@ -111,7 +107,7 @@ def analyze(rows, length):
     print('RTD bin C     rows    cap+short/known    zero accepted/known (attempted fragments)')
     for k,b in sorted(bins.items()):
         print(f"{k/2:5.1f}..{(k+1)/2:4.1f} {b['rows']:7}    {b['rail']}/{b['rail_n']}                 {b['zero']}/{b['race_n']}")
-    for name,det in [('DAC at upper cap AND HIGH5 below deadband',rail),
+    for name,det in [('DAC at upper cap AND HIGH1 below deadband',rail),
                      ('zero accepted races despite attempts',race)]:
         print(f'\n{name}: {len(det.events)} confirmed transitions; persistence={length} fragments')
         groups=defaultdict(list)
