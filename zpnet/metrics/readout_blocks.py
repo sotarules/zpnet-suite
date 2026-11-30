@@ -56,7 +56,10 @@ from zpnet.shared.ocxo_means import WINDOWS as OCXO_WINDOWS
 from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, send_command
 from zpnet.shared.campaign_endpoints import last_lantern
 from zpnet.shared.ocxo_archive_display import last_ocxo_windows
-from zpnet.shared.display_format import altitude_text as _altitude_text, ocxo_mean_text, ocxo_window_text
+from zpnet.shared.display_format import (
+    altitude_text as _altitude_text, fixed_fraction_cell as _fixed_fraction_cell,
+    ocxo_tau, ocxo_window_text,
+)
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR9_1_MODEL, NOR10_MODEL, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
@@ -944,19 +947,6 @@ def _campaign_dac_values(recording: dict | None, lane: str):
     return mean, volts, n, first
 
 
-def _fixed_fraction_cell(value: Fraction | None, decimals: int, width: int, *, signed=False) -> str:
-    """Round once, ties-to-even, using integer arithmetic through rendering."""
-    if value is None:
-        return f"{'---':>{width}}"
-    scale = 10 ** decimals
-    scaled = round(value * scale)
-    whole, fraction = divmod(abs(scaled), scale)
-    # A rounded zero has no negative sign, even after a small negative delta.
-    sign = "-" if scaled < 0 else "+" if signed else ""
-    text = f"{sign}{whole}.{fraction:0{decimals}d}"
-    return f"{text:>{width}}"
-
-
 def _decay_fraction(value: dict | None) -> Fraction:
     # Older recorded populations predate correction and contribute zero.
     return Fraction(value["numerator"], value["denominator"]) if value is not None else Fraction(0)
@@ -1378,7 +1368,7 @@ def _dwt_expected_cycles(r: dict):
 
 
 def _get_campaign_rows() -> list[dict]:
-    """Read the durable TEMPEST bookends and latest paired observation."""
+    """Read TEMPEST campaigns with RATIO history, including newly opened runs."""
     with open_db(row_dict=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -1387,20 +1377,19 @@ def _get_campaign_rows() -> list[dict]:
                        master.payload ->> 'start_altitude_m' AS start_altitude_m,
                        master.payload ->> 'end_altitude_m' AS end_altitude_m,
                        master.payload ->> 'latest_altitude_m' AS latest_altitude_m,
-                       master.payload ->> 'ppb_bookend_window' AS ppb_bookend_window,
-                       master.payload -> 'start_mean_ns' AS start_mean_ns,
-                       master.payload -> 'end_mean_ns' AS end_mean_ns,
-                       master.payload -> 'latest_mean_ns' AS latest_mean_ns,
-                       master.payload ? 'start_mean_ns' AS count_bookends,
-                       master.payload -> 'start_ppb' AS start_ppb,
-                       master.payload -> 'end_ppb' AS end_ppb,
-                       master.payload -> 'latest_ppb' AS latest_ppb,
-                       master.payload -> 'ratio' AS ratio,
+                       master.payload -> 'start_ratio_ppb' AS start_ratio_ppb,
+                       master.payload -> 'start_ratio' AS start_ratio,
+                       CASE WHEN master.active THEN master.payload -> 'ratio'
+                            ELSE COALESCE(NULLIF(master.payload -> 'end_ratio', 'null'::jsonb),
+                                          master.payload -> 'ratio') END AS ratio,
                        master.payload ? 'report' AS report_present,
                        (master.payload #>> '{report,science_eligible}')::boolean AS viable,
                        master.payload #>> '{report,public_count}' AS pps_count
                 FROM campaign_master AS master
                 WHERE master.campaign_type = 'TEMPEST'
+                  AND (master.payload ?| ARRAY['start_ratio', 'start_ratio_ppb']
+                       OR master.payload #>> '{ratio,n}' IS NOT NULL
+                       OR master.payload #>> '{end_ratio,n}' IS NOT NULL)
                 ORDER BY master.ts DESC, master.id DESC
                 """
             )
@@ -1417,11 +1406,12 @@ def _campaign_cell(name: str, active: bool, width: int) -> str:
     return f"{label + marker:<{width}}"
 
 
-def _campaign_bookend_values(start, end, start_alt, end_alt, decimals, *, counts=False):
+def _campaign_bookend_values(start, end, start_alt, end_alt, decimals, *, signed=False):
     delta = end - start if start is not None and end is not None else None
     altitude_delta = end_alt - start_alt if start_alt is not None and end_alt is not None else None
-    start_text = ocxo_mean_text(start) if counts else _fmt(start, f',.{decimals}f', 0)
-    end_text = ocxo_mean_text(end) if counts else _fmt(end, f',.{decimals}f', 0)
+    fmt = f"{'+' if signed else ''},.{decimals}f"
+    start_text = _fmt(start, fmt, 0)
+    end_text = _fmt(end, fmt, 0)
     return (start_text, _altitude_text(start_alt), end_text, _altitude_text(end_alt),
             _fmt(delta, f'+,.{decimals}f', 0), _altitude_text(altitude_delta, signed=True))
 
@@ -1434,25 +1424,37 @@ def _campaign_bookend_cells(start, end, start_alt, end_alt, width, decimals):
 def _campaign_ratio_values(ratio, lane):
     if ratio is None:
         return "---", "---", "---"
-    vclock_ns = ratio["gnss_ns"]
-    tau = Fraction(ratio[lane + "_ns"], vclock_ns) if vclock_ns else None
-    tau_text = _fixed_fraction_cell(tau, 15, 0)
-    return tau_text, _sign_float(ratio[lane + "_ppb"], 0, 6), f"{ratio['n']:,}"
+    tau_key = lane + "_tau"
+    tau = ratio[tau_key] if tau_key in ratio else ocxo_tau(ratio, lane)
+    return tau or "---", _sign_float(ratio[lane + "_ppb"], 0, 6), f"{ratio['n']:,}"
 
 
-def _campaign_ratio_lines(ratio):
+def _campaign_ratio_lines(campaign, end_alt):
+    ratio = campaign["ratio"]
+    start_alt = _to_float(campaign.get("start_altitude_m"))
     vclock_ns = ratio["gnss_ns"]  # Physical VCLOCK counter driven by GNSS 10 MHz.
-    lanes = ("ocxo1", "ocxo2")
-    ocxo_width = max(len("OCXO ns"), *(len(f"{ratio[lane + '_ns']:,}") for lane in lanes))
-    ref_width = max(len("VCLOCK ns"), len(f"{vclock_ns:,}"))
-    lines = [f"{'RATIO':<5} {'OCXO ns':>{ocxo_width}}/{'VCLOCK ns':>{ref_width}} "
-             f"{'TAU':>17} {'PPB':>10} {'n':>6}"]
-    for lane in lanes:
+    table = [("RATIO", "OCXO", "VCLOCK", "TAU", "PPB", "N", "DELTA PPB", "DELTA ALT")]
+    for lane in ("ocxo1", "ocxo2"):
         ocxo_ns = ratio[lane + "_ns"]
         tau, ppb, n = _campaign_ratio_values(ratio, lane)
-        lines.append(f"{lane.upper():<5} {ocxo_ns:>{ocxo_width},}/{vclock_ns:>{ref_width},} "
-                     f"{tau:>17} {ppb:>10} {n:>6}")
-    return lines
+        *_, delta_ppb, delta_alt = _ratio_bookends(campaign, lane, start_alt, end_alt)
+        table.append((lane.upper(), f"{ocxo_ns:,}", f"{vclock_ns:,}", tau, ppb, n, delta_ppb, delta_alt))
+    return _campaign_table_lines(table, 1, separator="  ")
+
+
+def _ratio_bookends(campaign, lane, start_alt, end_alt):
+    start_ratio = campaign.get("start_ratio")
+    start = (start_ratio[lane + "_ppb"] if start_ratio is not None
+             else (campaign.get("start_ratio_ppb") or {}).get(lane))
+    end = (campaign.get("ratio") or {}).get(lane + "_ppb")
+    return _campaign_bookend_values(start, end, start_alt, end_alt, 6, signed=True)
+
+
+def _campaign_table_lines(table, left_columns, *, separator=" "):
+    widths = [max(map(len, column)) for column in zip(*table)]
+    return [separator.join(cell.ljust(width) if col < left_columns else cell.rjust(width)
+                           for col, (cell, width) in enumerate(zip(cells, widths)))
+            for cells in table]
 
 
 def campaigns_readout() -> list[str]:
@@ -1462,10 +1464,10 @@ def campaigns_readout() -> list[str]:
     except Exception as e:
         return ["\0CAMPAIGNS:ERROR", f"CAMPAIGNS: UNAVAILABLE: {e}"]
 
-    newest_identity = str(rows[0].get("id")) if rows else "EMPTY"
-    header = ("CAMPAIGN", "OCXO", "SEC", "WINDOW", "UNIT", "START", "START ALT",
-              "END", "END ALT", "DELTA", "DELTA ALT", "TAU", "PPB", "N")
-    table = [header]
+    if not rows:
+        return ["\0CAMPAIGN:EMPTY", "", "NO RATIO CAMPAIGNS"]
+    table = [("RATIO CAMPAIGN", "OCXO", "SEC", "START TAU", "START PPB", "START N", "START ALT",
+              "END TAU", "END PPB", "END N", "END ALT", "DELTA PPB", "DELTA ALT")]
 
     for row in rows:
         active = bool(row.get("active"))
@@ -1476,31 +1478,20 @@ def campaigns_readout() -> list[str]:
             name += " [X]"
         start_alt = _to_float(row.get("start_altitude_m"))
         end_alt = _to_float(row.get("latest_altitude_m" if active else "end_altitude_m"))
-        unit = "ns/s" if row["count_bookends"] else "ppb"
-        kind = "mean_ns" if row["count_bookends"] else "ppb"
-        end_values = row.get(("latest_" if active else "end_") + kind) or {}
-        start_values = row.get("start_" + kind) or {}
-        window = row.get("ppb_bookend_window") or "60_sec"
-        window_label = "10-MIN" if window == "10_min" else "60-SEC"
         seconds = _to_int(row.get("pps_count"))
         campaign_label = _campaign_cell(name, active, 18).rstrip()
-        ratio = row.get("ratio") if active else None
         for label, lane in (("OCXO1", "ocxo1"), ("OCXO2", "ocxo2")):
-            start = _to_float(start_values.get(lane))
-            end = _to_float(end_values.get(lane))
-            bookends = _campaign_bookend_values(start, end, start_alt, end_alt, 3, counts=row["count_bookends"])
-            table.append((campaign_label, label, _fmt(seconds, "d", 0), window_label, unit,
-                          *bookends, *_campaign_ratio_values(ratio, lane)))
+            start, first_alt, end, last_alt, delta, delta_alt = _ratio_bookends(row, lane, start_alt, end_alt)
+            start_tau, _, start_n = _campaign_ratio_values(row.get("start_ratio"), lane)
+            end_tau, _, end_n = _campaign_ratio_values(row.get("ratio"), lane)
+            table.append((campaign_label, label, _fmt(seconds, "d", 0), start_tau, start, start_n, first_alt,
+                          end_tau, end, end_n, last_alt, delta, delta_alt))
 
-    widths = [max(map(len, column)) for column in zip(*table)]
-    lines = [f"\0CAMPAIGN:{newest_identity}"]
-    for index, cells in enumerate(table):
+    lines = [f"\0CAMPAIGN:{rows[0]['id']}"]
+    for index, line in enumerate(_campaign_table_lines(table, 2, separator="  ")):
         if index > 1 and index % 2 == 1:
             lines.append("")  # Separate campaigns while keeping their OCXO rows together.
-        lines.append(" ".join(cell.ljust(width) if col < 2 else cell.rjust(width)
-                              for col, (cell, width) in enumerate(zip(cells, widths))))
-    if not rows:
-        lines.extend(["", "NO CAMPAIGNS"])
+        lines.append(line)
     return lines
 
 
@@ -1553,26 +1544,17 @@ def _monitor_count(r: dict) -> int:
 # ---------------------------------------------------------------------
 
 def _ocxo_window_lines(r, last):
-    lines = []
     labels = ("60-SEC", "10-MIN", "1-HOUR", "24-HOUR")
-    coverage = r.get("ocxo_measured_seconds") or {}
     columns = []
-    for label, (key, seconds) in zip(labels, OCXO_WINDOWS):
+    for label, (key, _) in zip(labels, OCXO_WINDOWS):
         current = _field(r, f"ocxo_mean_ns.{key}")
         cells = [label, ocxo_window_text(current, last.get(key), "ocxo1"),
                  ocxo_window_text(current, last.get(key), "ocxo2")]
-        counts = coverage.get(key)
-        for lane in ("ocxo1", "ocxo2"):
-            count = counts.get(lane) if isinstance(counts, dict) else counts
-            cells.append(f"{count:,}/{seconds:,}" if count is not None else "---")
         width = max(31, *(len(cell) for cell in cells))
         columns.append(tuple(cell.rjust(width) for cell in cells))
 
-    lines.append("")
-    names = ("", "OCXO1", "OCXO2", "OCXO1", "OCXO2")
-    for index, (name, row) in enumerate(zip(names, zip(*columns))):
-        if index == 3:
-            lines.append("")
+    lines = [""]
+    for name, row in zip(("", "OCXO1", "OCXO2"), zip(*columns)):
         lines.append(f"{name:<6}  " + "  ".join(row))
     return lines
 
@@ -1595,8 +1577,7 @@ def clocks_combined_readout() -> list[str]:
         last = dict(report.get("ocxo_last_measured") or {})
         for key, values in (report.get("ocxo_mean_ns") or {}).items():
             last[key] = {**last.get(key, {}), **values}
-        counts = {"ocxo_measured_seconds": report.get("ocxo_measured_seconds")}
-        return ["CLOCKS: FEED STALE", *_ocxo_window_lines(counts, last or last_ocxo_windows())]
+        return ["CLOCKS: FEED STALE", *_ocxo_window_lines({}, last or last_ocxo_windows())]
 
     r = report
     state = str(r.get("campaign_state") or ("STARTED" if r.get("campaign_present") else "STOPPED")).upper()
@@ -1633,26 +1614,8 @@ def clocks_combined_readout() -> list[str]:
 
     if active:
         data = r["campaign_delta"]
-        window = data.get("ppb_bookend_window") or "60_sec"
-        counts = "start_mean_ns" in data
-        start = data.get("start_mean_ns" if counts else "start_ppb") or {}
-        start_alt = _to_float(data.get("start_altitude_m"))
-        end_alt = _to_float(r.get("gnss_altitude_m"))
-        delta_alt = end_alt - start_alt if start_alt is not None and end_alt is not None else None
-        lines.extend(["", f"{'CAMP':<6}{'START':>29} {'START ALT':>18}"
-                          f"{'NOW':>29} {'END ALT':>18}{'DELTA':>10} {'DELTA ALT':>18}"])
-        for lane in ("ocxo1", "ocxo2"):
-            first = start.get(lane)
-            now = (_field(r, f"ocxo_mean_ns.{window}.{lane}") if counts
-                   else _ppb_bucket(r, lane, window))
-            delta = now - first if now is not None and first is not None else None
-            first_text = ocxo_mean_text(first) if counts else _sign_float(first, 0, 3)
-            now_text = ocxo_mean_text(now) if counts else _sign_float(now, 0, 3)
-            lines.append(f"{lane.upper():<6}{first_text:>29} {_altitude_text(start_alt):>18}"
-                         f"{now_text:>29} {_altitude_text(end_alt):>18}{_sign_float(delta, 10, 3)}"
-                         f" {_altitude_text(delta_alt, signed=True):>18}")
         if data.get("ratio") is not None:
-            lines.extend(["", *_campaign_ratio_lines(data["ratio"])])
+            lines.extend(["", *_campaign_ratio_lines(data, _to_float(r.get("gnss_altitude_m")))])
 
     # ── DAC detail ──
     lines.append("")

@@ -8,7 +8,7 @@
   @font-face {
     font-family: "IBM 3270";
     src: url("/3270.ttf") format("truetype");
-    font-display: block;
+    font-display: swap;
   }
   :root {
     color-scheme: dark;
@@ -18,158 +18,115 @@
   }
   body { margin: 0; }
   main {
-    max-width: 28rem;
+    max-width: 54rem;
     margin: auto;
-    padding: max(0.75rem, env(safe-area-inset-top)) 1rem
-             max(0.75rem, env(safe-area-inset-bottom));
+    padding: max(0.65rem, env(safe-area-inset-top)) max(0.5rem, env(safe-area-inset-right))
+             max(0.65rem, env(safe-area-inset-bottom)) max(0.5rem, env(safe-area-inset-left));
   }
-  dl { margin: 0; padding: 0.5rem 0; }
-  main > dl:not(:first-child), main > section { border-top: 1px solid #285428; }
-  .row {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 0.5rem;
-    padding: clamp(0.25rem, 0.9vh, 0.6rem) 0;
+  dl, dd, p { margin: 0; }
+  .facts { display: grid; grid-template-columns: auto auto; gap: 0.45rem 1rem; }
+  .facts div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.35rem; }
+  .facts dt, .campaign-name, thead, .unit { color: #85ff85; }
+  .facts, thead, .unit { font-size: clamp(0.72rem, 2.9vw, 1rem); }
+  dd, td { white-space: nowrap; }
+  section { margin-top: 0.8rem; border-top: 1px solid #285428; padding-top: 0.5rem; }
+  .campaign-name { margin-bottom: 0.45rem; font-size: clamp(0.9rem, 3.6vw, 1.4rem); overflow-wrap: anywhere; }
+  .campaign-alt { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem;
+                  margin-top: 0.45rem; font-size: clamp(1rem, 4.2vw, 1.55rem); }
+  .campaign-alt span { white-space: nowrap; }
+  .lap div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
+  .lap div + div { margin-top: 0.35rem; }
+  .lap dt { font-size: clamp(0.85rem, 3.6vw, 1.25rem); }
+  .lap dd { text-align: right; font-size: clamp(1.5rem, 8vw, 2.85rem); line-height: 1.15; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; text-align: right; }
+  th, td { font-weight: normal; padding: 0.25rem 0 0.25rem 0.2rem; }
+  th:first-child { padding-left: 0; text-align: left; }
+  tbody th { font-size: clamp(0.82rem, 3.3vw, 1.4rem); }
+  td { font-size: clamp(0.95rem, 5vw, 2.6rem); line-height: 1.2; }
+  #status { margin-top: 0.5rem; color: #ffdc67; }
+  #status:empty { display: none; }
+  @media (max-height: 26rem) and (orientation: landscape) {
+    section { margin-top: 0.25rem; padding-top: 0.25rem; }
+    .campaign-name { margin-bottom: 0.15rem; font-size: 1rem; }
+    .campaign-alt { margin-top: 0; font-size: 1rem; }
+    .lap div + div { margin-top: 0; }
+    .lap dd { font-size: clamp(1.65rem, 9.3dvh, 2.85rem); }
+    td { font-size: clamp(1rem, min(5vw, 8.2dvh), 2.6rem); }
+    th, td { padding-block: 0.1rem; }
   }
-  .row[hidden] { display: none; }
-  dt { font-size: clamp(0.86rem, 4vw, 1.05rem); }
-  dd {
-    margin: 0;
-    text-align: right;
-    white-space: nowrap;
-    font-size: clamp(1.3rem, 6.3vw, 1.8rem);
+  @media (max-width: 32rem) {
+    .lap div { display: block; }
   }
-  .unit { font-size: 0.8rem; }
-  .live-primary .row { display: block; }
-  .live-primary dt { color: #85ff85; }
-  .live-primary dd { line-height: 1.13; }
-  .lap dd { font-size: clamp(1.7rem, 8.5vw, 2.85rem); }
-  .ocxo-focus dd { font-size: clamp(1rem, 5vw, 1.8rem); }
-  .ocxo-focus .row + .row { border-top: 1px solid #173717; }
-  .campaign-title { margin: 0; padding-top: 0.5rem; text-align: left; overflow-wrap: anywhere; }
-  .campaign .row { padding: clamp(0.15rem, 0.45vh, 0.35rem) 0; }
-  #tempest dd { white-space: normal; }
-  #status { margin: 0.375rem 0 0; min-height: 1.2em; color: #ffdc67; }
-  /* Compact field display: keep both campaign bookends visible on phones. */
-  @media (max-width: 600px) and (max-height: 1000px) {
-    :root { font-size: 15px; line-height: 1.12; }
-    main {
-      padding: max(0.4rem, env(safe-area-inset-top)) 1rem
-               max(0.4rem, env(safe-area-inset-bottom));
-    }
-    dl { padding: 0.25rem 0; }
-    .row { padding: 0.2rem 0; }
-    .campaign .row { padding: 0.1rem 0; }
-    dt { font-size: clamp(0.86rem, 3.6vw, 1.05rem); }
-    dd {
-      font-size: clamp(1.15rem, min(5.6vw, 2.5vh), 1.6rem);
-      font-size: clamp(1.15rem, min(5.6vw, 2.5dvh), 1.6rem);
-      line-height: 1.12;
-    }
-    .lap dd {
-      font-size: clamp(1.45rem, min(7vw, 3.3vh), 2.2rem);
-      font-size: clamp(1.45rem, min(7vw, 3.3dvh), 2.2rem);
-    }
-    .ocxo-focus dd {
-      font-size: clamp(1rem, min(5vw, 3.1dvh), 1.8rem);
-    }
-    /* Compact field viewport: leave breathing room for Safari chrome. */
-    dd { font-size: clamp(1rem, min(5vw, 2.25dvh), 1.4rem); }
-    .live-primary dd { line-height: 1.05; }
-    .campaign dd {
-      font-size: clamp(0.95rem, min(4.5vw, 2dvh), 1.28rem);
-      line-height: 1.04;
-    }
-    .campaign .row { padding: 0.06rem 0; }
-    .campaign-title { padding-top: 0.2rem; }
-    #status { margin-top: 0.25rem; }
-    #status:empty { display: none; }
+  @media (max-width: 25rem) {
+    .facts { gap: 0.4rem 0.65rem; }
   }
 </style>
 <main>
-  <dl>
-    <div class="row"><dt>SYSTEM TIME</dt><dd><span id="system_time">---</span> <span class="unit">UTC</span></dd></div>
-    <div class="row"><dt>ALT · GNSS</dt><dd><span id="altitude">---</span></dd></div>
+  <dl class="facts">
+    <div><dt>SYSTEM TIME</dt><dd><span id="system_time">---</span> <span class="unit">UTC</span></dd></div>
+    <div><dt>ALT</dt><dd><span id="altitude">---</span> <span class="unit">m (ft)</span></dd></div>
+    <div><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
+    <div><dt>DRV200</dt><dd><span id="drv200_v">---</span> <span class="unit">V</span></dd></div>
+    <div><dt>BME PD</dt><dd><span id="bme_pd">---</span> <span class="unit">°C</span></dd></div>
+    <div><dt>BME OUT</dt><dd><span id="bme_out">---</span> <span class="unit">°C</span></dd></div>
   </dl>
-  <dl>
-    <div class="row"><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
-    <div class="row"><dt>BME PD</dt><dd><span id="bme_pd">---</span> <span class="unit">°C</span></dd></div>
-    <div class="row"><dt>BME OUT</dt><dd><span id="bme_out">---</span> <span class="unit">°C</span></dd></div>
-  </dl>
-  <dl class="lap live-primary">
-    <div class="row"><dt>PHOTON LAP · 10-MIN</dt><dd><span id="lap">---</span> <span class="unit">ns</span></dd></div>
-  </dl>
-  <dl class="ocxo-focus live-primary" id="clock-live">
-    <div class="row"><dt>OCXO1 · 60-SEC · ns/s (ppb)</dt><dd><span id="ocxo1">---</span></dd></div>
-    <div class="row"><dt>OCXO2 · 60-SEC · ns/s (ppb)</dt><dd><span id="ocxo2">---</span></dd></div>
-    <div class="row"><dt>OCXO1 · 10-MIN · ns/s (ppb)</dt><dd><span id="ocxo1_10">---</span></dd></div>
-    <div class="row"><dt>OCXO2 · 10-MIN · ns/s (ppb)</dt><dd><span id="ocxo2_10">---</span></dd></div>
-    <div class="row"><dt>OCXO1 · 1-HOUR · ns/s (ppb)</dt><dd><span id="ocxo1_hour">---</span></dd></div>
-    <div class="row"><dt>OCXO2 · 1-HOUR · ns/s (ppb)</dt><dd><span id="ocxo2_hour">---</span></dd></div>
-    <div class="row"><dt>OCXO1 · 24-HOUR · ns/s (ppb)</dt><dd><span id="ocxo1_day">---</span></dd></div>
-    <div class="row"><dt>OCXO2 · 24-HOUR · ns/s (ppb)</dt><dd><span id="ocxo2_day">---</span></dd></div>
-  </dl>
-  <dl>
-    <div class="row"><dt>HIGH1</dt><dd><span id="high1">---</span> <span class="unit">mV</span></dd></div>
-  </dl>
-  <section class="campaign" id="lantern" aria-labelledby="lantern-title" hidden>
-    <p class="campaign-title" id="lantern-title"></p>
-    <dl>
-      <div class="row"><dt>START LAP</dt><dd><span data-field="start_lap">---</span> <span class="unit">ns</span></dd></div>
-      <div class="row"><dt>START ALT</dt><dd><span data-field="start_alt">---</span></dd></div>
-      <div class="row"><dt>END LAP</dt><dd><span data-field="end_lap">---</span> <span class="unit">ns</span></dd></div>
-      <div class="row"><dt>END ALT</dt><dd><span data-field="end_alt">---</span></dd></div>
-      <div class="row"><dt>DELTA LAP</dt><dd><span data-field="delta">---</span> <span class="unit">ns</span></dd></div>
-      <div class="row"><dt>DELTA ALT</dt><dd><span data-field="delta_alt">---</span></dd></div>
+  <section aria-labelledby="lantern-title">
+    <p class="campaign-name" id="lantern-title">LANTERN</p>
+    <dl class="lap">
+      <div><dt>PHOTON LAP · 10-MIN</dt><dd><span id="lap">---</span> <span class="unit">ns</span></dd></div>
+      <div><dt id="lap-delta-label">LAP DELTA</dt><dd><span id="lap_delta">---</span> <span class="unit">ns</span></dd></div>
     </dl>
+    <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
+      <span><span id="lantern_delta_alt">---</span> <span class="unit">m (ft)</span></span></footer>
   </section>
-  <section class="campaign" id="tempest" aria-labelledby="tempest-title" hidden>
-    <p class="campaign-title" id="tempest-title"></p>
-    <dl>
-      <div class="row"><dt>START · OCXO1</dt><dd><span data-field="ocxo1.start">---</span> <span class="unit" data-field="unit"></span></dd></div>
-      <div class="row"><dt>START · OCXO2</dt><dd><span data-field="ocxo2.start">---</span> <span class="unit" data-field="unit"></span></dd></div>
-      <div class="row"><dt>START ALT</dt><dd><span data-field="start_alt">---</span></dd></div>
-      <div class="row"><dt>END · OCXO1</dt><dd><span data-field="ocxo1.end">---</span> <span class="unit" data-field="unit"></span></dd></div>
-      <div class="row"><dt>END · OCXO2</dt><dd><span data-field="ocxo2.end">---</span> <span class="unit" data-field="unit"></span></dd></div>
-      <div class="row"><dt>END ALT</dt><dd><span data-field="end_alt">---</span></dd></div>
-      <div class="row"><dt>DELTA · OCXO1</dt><dd><span data-field="ocxo1.delta">---</span> <span class="unit" data-field="unit"></span></dd></div>
-      <div class="row"><dt>DELTA · OCXO2</dt><dd><span data-field="ocxo2.delta">---</span> <span class="unit" data-field="unit"></span></dd></div>
-      <div class="row"><dt>DELTA ALT</dt><dd><span data-field="delta_alt">---</span></dd></div>
-      <div class="row"><dt>RATIO · OCXO1</dt><dd data-field="ocxo1.ratio">---</dd></div>
-      <div class="row"><dt>RATIO · OCXO2</dt><dd data-field="ocxo2.ratio">---</dd></div>
-    </dl>
+  <section aria-labelledby="tempest-title">
+    <p class="campaign-name" id="tempest-title">TEMPEST</p>
+    <div class="table-wrap">
+      <table aria-labelledby="tempest-title">
+        <thead><tr><th scope="col">CLOCK</th><th scope="col">PPB</th><th scope="col">N</th>
+          <th scope="col">Δ PPB</th></tr></thead>
+        <tbody>
+          <tr id="ocxo1"><th scope="row">OCXO1</th><td data-field="ppb">---</td><td data-field="n">---</td>
+            <td data-field="delta_ppb">---</td></tr>
+          <tr id="ocxo2"><th scope="row">OCXO2</th><td data-field="ppb">---</td><td data-field="n">---</td>
+            <td data-field="delta_ppb">---</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
+      <span><span id="tempest_delta_alt">---</span> <span class="unit">m (ft)</span></span></footer>
   </section>
   <p id="status" role="status">CONNECTING TO ZPNET</p>
 </main>
 <script>
-  const fields = ["system_time", "altitude", "max31865", "bme_pd",
-                  "bme_out", "lap", "high1", "ocxo1", "ocxo2", "ocxo1_10", "ocxo2_10",
-                  "ocxo1_hour", "ocxo2_hour", "ocxo1_day", "ocxo2_day"];
-  const statusLine = document.getElementById("status");
+  const fields = ["system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v", "lap"];
+  function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
 
-  function renderCampaign(id, run, activeTitle, closedTitle) {
-    const section = document.getElementById(id);
-    section.hidden = !run;
-    if (!run) return;
-    section.querySelector(".campaign-title").textContent =
-      (run.active ? activeTitle : closedTitle) + run.name +
-      (id === "tempest" ? " · " + run.ppb_window : " · LAP " + run.lap_window);
-    for (const span of section.querySelectorAll("[data-field]")) {
-      const value = span.dataset.field.split(".").reduce((obj, key) => obj[key], run);
-      span.textContent = value ?? "---";
-    }
+  function campaignTitle(label, run) {
+    if (!run) return label;
+    return (run.active ? label : "LAST " + label) + " · " + run.name;
   }
 
   function render(stats, message) {
-    for (const name of fields) {
-      document.getElementById(name).textContent = stats[name] ?? "---";
+    for (const name of fields) setText(name, stats[name]);
+    const lantern = stats.lantern;
+    setText("lantern-title", campaignTitle("LANTERN", lantern));
+    setText("lantern_delta_alt", lantern?.delta_alt);
+    setText("lap_delta", lantern?.delta);
+    const deltaLabel = lantern?.active === false ? "LAST LAP DELTA" : "LAP DELTA";
+    setText("lap-delta-label", lantern?.lap_window === "60-SEC" ? deltaLabel + " · 60-SEC" : deltaLabel);
+
+    const tempest = stats.tempest;
+    setText("tempest-title", campaignTitle("TEMPEST", tempest));
+    setText("tempest_delta_alt", tempest?.delta_alt);
+    for (const lane of ["ocxo1", "ocxo2"]) {
+      const readings = {...tempest?.[lane], n: tempest?.n};
+      for (const cell of document.getElementById(lane).querySelectorAll("[data-field]")) {
+        cell.textContent = readings[cell.dataset.field] ?? "---";
+      }
     }
-    renderCampaign("lantern", stats.lantern, "PHOTONS · LANTERN · ", "PHOTONS · LAST LANTERN · ");
-    renderCampaign("tempest", stats.tempest, "CLOCKS · TEMPEST · ", "CLOCKS · LAST TEMPEST · ");
-    // Always show both live windows, even during a campaign. TEMPEST bookends
-    // are an independent, frozen-start comparison using their recorded species.
-    statusLine.textContent = message;
+    setText("status", message);
   }
 
   async function refresh() {

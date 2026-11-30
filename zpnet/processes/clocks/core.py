@@ -89,6 +89,8 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from zpnet.shared.ocxo_means import IntervalHistory, OcxoSource, RecoveredOcxoMeans
 from zpnet.shared.clocks_decay import DecayProfiler, rational, fraction
+from zpnet.processes.clocks.ratio_history import backfill_ratio_bookends
+from zpnet.shared.display_format import ocxo_tau
 
 from zpnet.shared.ad5693r import read_input, write_register
 from zpnet.shared.i2c_identity import I2C_BUS_LEGACY
@@ -10418,6 +10420,7 @@ def _surrender_unresurrectable_alpha_lineage(
                         payload = payload
                             || jsonb_build_object(
                                 'stopped_at', to_jsonb(%s::text),
+                                'end_ratio', payload->'ratio',
                                 'end_mean_ns', payload->'latest_mean_ns', 'end_mean_at_utc', payload->'latest_mean_at_utc', 'end_ppb', payload->'latest_ppb',
                                 'end_altitude_m', payload->'latest_altitude_m',
                                 'continuity_surrendered', true,
@@ -14331,14 +14334,39 @@ def _validate_clocks_fragment_v4(
 
 
 def _tempest_ratio(raw):
-    """Retain the physical elapsed counts and express each OCXO excess in PPB."""
+    """Retain the physical elapsed counts with each lane's TAU and signed PPB."""
     gnss_ns = raw["gnss_ns"]
     result = dict(raw)
     for lane in ("ocxo1", "ocxo2"):
+        result[f"{lane}_tau"] = ocxo_tau(raw, lane)
         excess_ns = raw[f"{lane}_ns"] - gnss_ns
         result[f"{lane}_ppb"] = (excess_ns * NS_PER_SECOND / gnss_ns
                                  if gnss_ns else None)
     return result
+
+
+def _tempest_ratio_ppb_pair(ratio):
+    if not ratio or not ratio["n"]:
+        return None
+    return {lane: ratio[f"{lane}_ppb"] for lane in ("ocxo1", "ocxo2")}
+
+
+def _tempest_ratio_start_fields(payload):
+    # Legacy masters have no RATIO handoff; a first new campaign explicitly
+    # records a null source and start value.
+    return {key: payload[key] for key in ("start_ratio_campaign", "start_ratio", "start_ratio_ppb")
+            if key in payload}
+
+
+def _tempest_ratio_start_for_campaign(name):
+    with open_db() as conn:
+        cur = conn.execute(
+            """SELECT payload->>'start_ratio_campaign', payload->'start_ratio', payload->'start_ratio_ppb'
+               FROM campaign_master
+               WHERE campaign_type = %s AND campaign = %s AND payload ? 'start_ratio_ppb'""",
+            (CAMPAIGN_TYPE_TEMPEST, name))
+        row = cur.fetchone()
+    return {"start_ratio_campaign": row[0], "start_ratio": row[1], "start_ratio_ppb": row[2]} if row else {}
 
 
 def _build_canonical_clocks_state(
@@ -14555,7 +14583,7 @@ def _tempest_start_boundary(state, checkpoint, window):
 def _persist_tempest_endpoints(cur, state):
     """Serialize endpoint updates with STOP, in the same transaction as this detail."""
     campaign = _state_campaign(state)
-    if not campaign or state.get("holistic_restore_superseded"):
+    if not campaign or state.get("holistic_restore_superseded") or state.get("startup_lifetime_unclassified"):
         return
     name = _tempest_campaign_name(campaign)
     window = campaign.get("ppb_bookend_window", "60_sec")
@@ -14564,14 +14592,18 @@ def _persist_tempest_endpoints(cur, state):
     # An unavailable mean must not erase the last measured campaign endpoint.
     measured = ({"latest_mean_ns": lanes, "latest_mean_at_utc": state["published_at_utc"]}
                 if lanes else {})
-    if "ratio" in campaign:
-        measured["ratio"] = campaign["ratio"]
     finished = ({"end_mean_ns": lanes, "end_mean_at_utc": state["published_at_utc"]}
                 if lanes else {})
+    ratio = campaign.get("ratio")
+    if ratio is not None:
+        measured["ratio"] = ratio
+        finished["end_ratio"] = ratio
     start = json.dumps(campaign.get("start_ppb"))
     current = json.dumps(_ocxo_bookend(state, window))
     start_alt = json.dumps(campaign.get("start_altitude_m"))
     altitude = json.dumps(_path_get(state, "gnss.altitude_m"))
+    # Cumulative N orders a campaign's own snapshots, including across recovery.
+    # A replay may attach its detail but cannot rewind the master or its successor.
     cur.execute(
         """
         UPDATE campaign_master
@@ -14585,15 +14617,30 @@ def _persist_tempest_endpoints(cur, state):
             || CASE WHEN active THEN '{}'::jsonb
                     ELSE %s::jsonb || jsonb_build_object('end_ppb', %s::jsonb, 'end_altitude_m', %s::jsonb) END
         WHERE campaign_type = %s AND campaign = %s
-        RETURNING payload->>'flash_cut_from'
+          AND COALESCE(%s::numeric >= (payload #>> '{ratio,n}')::numeric, true)
+        RETURNING payload->>'flash_cut_from', id, active
         """,
         ("start_mean_ns" in campaign, start_mean, campaign.get("start_mean_at_utc"), json.dumps(measured), start, start_alt,
-         current, altitude, json.dumps(finished), current, altitude, CAMPAIGN_TYPE_TEMPEST, name),
+         current, altitude, json.dumps(finished), current, altitude, CAMPAIGN_TYPE_TEMPEST, name,
+         ratio["n"] if ratio is not None else None),
     )
+    master = cur.fetchone()
+    if master and not master[2] and ratio is not None:
+        # STOP/FLASH CUT may already have created the successor while this
+        # outgoing physical PPS was in flight. Its final counts are the successor's
+        # comparison reference, separate from the successor's own accumulator.
+        cur.execute(
+            """UPDATE campaign_master
+               SET payload = payload || jsonb_build_object('start_ratio', %s::jsonb,
+                                                           'start_ratio_ppb', %s::jsonb)
+               WHERE campaign_type = %s AND id > %s
+                 AND payload->'start_ratio_source_id' = to_jsonb(%s::bigint)""",
+            (json.dumps(ratio), json.dumps(_tempest_ratio_ppb_pair(ratio)),
+             CAMPAIGN_TYPE_TEMPEST, master[1], master[1]))
+
     # CLOCKS has a private PPS between campaigns. For identical bookend windows
     # the incoming START and outgoing END share the same private boundary.
     # Never overwrite a historical 60-SEC END with a new 10-MIN START.
-    master = cur.fetchone()
     if master and master[0] and campaign.get("public_count") == 1:
         cur.execute(
             """UPDATE campaign_master SET payload = payload || jsonb_build_object(
@@ -15173,6 +15220,8 @@ def _clocks_state_loop(active_master=None) -> None:
     # Seed the frozen boundary before consuming queued rows after a Pi restart.
     saved = active_master["payload"] if active_master else {}
     start_name = active_master["campaign"] if "start_ppb" in saved else None
+    ratio_identity = (active_master["campaign"], None) if active_master else None
+    ratio_start = _tempest_ratio_start_fields(saved)
     means = RecoveredOcxoMeans()
     count_bookends = "start_mean_ns" in saved
     start_mean = saved.get("start_mean_ns")
@@ -15221,6 +15270,18 @@ def _clocks_state_loop(active_master=None) -> None:
                 )
                 break
             try:
+                # Read the frozen comparison once per campaign, after previous
+                # rows from this FIFO have committed. This includes any final
+                # outgoing PPS routed after STOP or a flash-cut request.
+                delta = clocks_fragment.get("campaign")
+                if isinstance(delta, dict) and delta.get("name"):
+                    name = delta["name"]
+                    request = _start_requested_monotonic if _start_requested_campaign == name else None
+                    identity = (name, request)
+                    if identity != ratio_identity:
+                        _wait_for_clocks_persistence_barrier()
+                        ratio_start = _tempest_ratio_start_for_campaign(name)
+                        ratio_identity = identity
                 system_context = _fetch_system_report()
                 break
             except Exception as exc:
@@ -15232,7 +15293,7 @@ def _clocks_state_loop(active_master=None) -> None:
                 transport_unavailable = isinstance(exc.__cause__, OSError)
                 if not transport_unavailable and not failure_logged:
                     logging.exception(
-                        "⚠️ [clocks] SYSTEM.REPORT failed semantically for CLOCKS "
+                        "⚠️ [clocks] campaign/SYSTEM context unavailable for CLOCKS "
                         "sequence=%s; retrying",
                         _clocks_fragment_count(clocks_fragment),
                     )
@@ -15350,6 +15411,7 @@ def _clocks_state_loop(active_master=None) -> None:
                                   ingress_utc=ingress_utc)
                 campaign = _state_campaign(state)
                 if campaign and not preclassification_newborn:
+                    campaign.update(ratio_start)
                     name = _tempest_campaign_name(campaign)
                     # A new explicit START can reuse a deleted campaign name.
                     # A replay of row #1 must retain an already frozen start.
@@ -16483,12 +16545,31 @@ def cmd_start(args: Optional[dict]) -> dict:
             SET active = false,
                 payload = payload || jsonb_build_object(
                     'stopped_at', to_jsonb(%s::text), 'end_mean_ns', payload->'latest_mean_ns', 'end_mean_at_utc', payload->'latest_mean_at_utc', 'end_ppb', payload->'latest_ppb',
+                    'end_ratio', payload->'ratio',
                     'end_altitude_m', payload->'latest_altitude_m')
             WHERE campaign_type = %s
               AND active = true
             """,
             (cutover_ts, CAMPAIGN_TYPE_TEMPEST),
         )
+        # Bind this reference to one specific preceding campaign, even if its
+        # name is later deleted and reused. Never skip a real unmeasured run
+        # to find an older numeric value. Failed START intents did not run.
+        cur.execute(
+            """SELECT id, campaign, COALESCE(NULLIF(payload->'end_ratio', 'null'::jsonb), payload->'ratio')
+               FROM campaign_master
+               WHERE campaign_type = %s AND NOT active AND NOT (payload ? 'start_failed_at')
+                 AND (%s::text IS NULL OR campaign = %s)
+               ORDER BY id DESC LIMIT 1 FOR NO KEY UPDATE""",
+            (CAMPAIGN_TYPE_TEMPEST, prev_campaign, prev_campaign))
+        previous = cur.fetchone()
+        start_ratio = previous[2] if previous else None
+        campaign_payload.update({
+            "start_ratio_source_id": previous[0] if previous else None,
+            "start_ratio_campaign": previous[1] if previous else None,
+            "start_ratio": start_ratio,
+            "start_ratio_ppb": _tempest_ratio_ppb_pair(start_ratio),
+        })
         cur.execute(
             """
             INSERT INTO campaign_master (campaign_type, campaign, active, payload)
@@ -16556,6 +16637,7 @@ def cmd_start(args: Optional[dict]) -> dict:
                     SET active = false,
                         payload = payload || jsonb_build_object(
                             'start_failed_at', to_jsonb(%s::text),
+                            'end_ratio', payload->'ratio',
                             'start_failed_reason', to_jsonb(%s::text),
                             'start_failed_error', to_jsonb(%s::text),
                             'start_failed_teensy_payload', %s::jsonb
@@ -16578,7 +16660,7 @@ def cmd_start(args: Optional[dict]) -> dict:
                         """
                         UPDATE campaign_master
                         SET active = true,
-                            payload = payload - 'stopped_at' - 'end_mean_ns' - 'end_mean_at_utc' - 'end_ppb' - 'end_altitude_m'
+                            payload = payload - 'stopped_at' - 'end_ratio' - 'end_mean_ns' - 'end_mean_at_utc' - 'end_ppb' - 'end_altitude_m'
                         WHERE campaign_type = %s
                           AND campaign = %s
                         """,
@@ -16673,6 +16755,7 @@ def cmd_stop(_: Optional[dict]) -> dict:
             SET active = false,
                 payload = payload
                     || jsonb_build_object('stopped_at', to_jsonb(%s::text),
+                        'end_ratio', payload->'ratio',
                         'end_mean_ns', payload->'latest_mean_ns', 'end_mean_at_utc', payload->'latest_mean_at_utc', 'end_ppb', payload->'latest_ppb', 'end_altitude_m', payload->'latest_altitude_m')
                     || CASE
                         WHEN payload ? 'report'
@@ -18021,6 +18104,7 @@ def _restore_active_campaign_state(
                     payload = payload || jsonb_build_object(
                         'stopped_at', to_jsonb(%s::text),
                         'recovery_not_replayed_at', to_jsonb(%s::text),
+                        'end_ratio', payload->'ratio',
                         'recovery_not_replayed_reason', to_jsonb(%s::text)
                     )
                 WHERE campaign_type = %s
@@ -19747,7 +19831,8 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
     selection = "ORDER BY master.ts ASC, master.id ASC"
     if (args or {}).get("latest_closed") is True:
         selection = (
-            "AND NOT master.active AND master.payload ? 'end_ppb' "
+            "AND NOT master.active AND NOT (master.payload ? 'start_failed_at') "
+            "AND (master.payload ? 'end_ppb' OR master.payload #>> '{end_ratio,n}' IS NOT NULL) "
             "ORDER BY master.ts DESC, master.id DESC LIMIT 1"
         )
     try:
@@ -19778,11 +19863,14 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
             payload = json.loads(payload)
 
         report = payload.get("report", {})
+        active = bool(row["active"])
+        latest_ratio = payload.get("ratio")
+        end_ratio = None if active else (payload.get("end_ratio") or latest_ratio)
 
         entry: Dict[str, Any] = {
             "campaign_type": row["campaign_type"],
             "campaign": row["campaign"],
-            "active": bool(row["active"]),
+            "active": active,
             "started_at": payload.get("started_at"),
             "stopped_at": payload.get("stopped_at"),
             "resumed_at": payload.get("resumed_at"),
@@ -19794,7 +19882,9 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
             "start_ppb": payload.get("start_ppb"),
             "end_ppb": payload.get("end_ppb"),
             "ppb_bookend_window": payload.get("ppb_bookend_window", "60_sec"),
-            "ratio": payload.get("ratio"),
+            "ratio": latest_ratio if active else end_ratio,
+            "end_ratio": end_ratio,
+            **_tempest_ratio_start_fields(payload),
             "location": payload.get("location"),
             "public_count": report.get("public_count"),
             "sequence": report.get("sequence"),
@@ -20546,6 +20636,10 @@ def run() -> None:
     # CLOCKS_FRAGMENT ingress open while waiting, but do not touch PostgreSQL or
     # issue Teensy RPC until those exact planes have been proved usable.
     _wait_for_startup_infrastructure()
+
+    # Upgrade campaign references before the state worker seeds any active run.
+    with open_db() as conn:
+        backfill_ratio_bookends(conn)
 
     # This reference survives restarts independently of historical CLOCKS
     # restore images. Load it before any live observation can be published.

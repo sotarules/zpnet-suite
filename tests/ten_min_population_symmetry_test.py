@@ -74,71 +74,94 @@ def test_photons_bookends():
 
 
 def test_stats():
-    display = {}
-    exec(compile(source("zpnet/shared/display_format.py"), "<display-format>", "exec"), display)
     tree = ast.parse(source("zpnet/stats/core.py"))
     class Last:
         def __init__(self, row): self.row = row
         def get(self): return self.row
-    closed_lantern = {"campaign": "Previous", "start_lap_ns": 5100.0,
-                      "end_lap_ns": 5110.0, "lap_bookend_window": "60_sec"}
-    closed_tempest = {"campaign": "Previous", "start_ppb": {"ocxo1": 0, "ocxo2": 0},
-                      "end_ppb": {"ocxo1": 1.0, "ocxo2": 2.0},
-                      "ppb_bookend_window": "60_sec"}
     class Cache:
-        def __init__(self, clocks, photons): self.data = {"CLOCKS": clocks, "PHOTONS": photons}
-        def age_s(self, topic): return 0 if self.data[topic] is not None else None
+        def __init__(self, clocks, photons):
+            self.data = {"CLOCKS": clocks, "PHOTONS": photons}
+            self.ages = {key: 0 if value is not None else None for key, value in self.data.items()}
+        def age_s(self, topic): return self.ages[topic]
         def get(self, topic): return self.data[topic]
+
+    peninsula = {"campaign": "Peninsula", "ratio": {"n": 9000, "ocxo1_ppb": 1.25, "ocxo2_ppb": -2.0},
+                 "start_altitude_m": 5, "end_altitude_m": 7}
+    last_lantern = {"campaign": "Previous", "start_lap_ns": 5100.0, "end_lap_ns": 5110.0,
+                    "lap_bookend_window": "60_sec", "start_altitude_m": 9, "end_altitude_m": -1}
+    display = {}
+    exec(compile(source("zpnet/shared/display_format.py"), "<display-format>", "exec"), display)
     ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference",
-                        "altitude_bookends", "tempest_snapshot", "lantern_snapshot",
-                        "snapshot"], {
-        "math": math, "FEED_MAX_AGE_S": 4.0,
-        "altitude_text": lambda value, signed=False: "---" if value is None else str(value),
-        "last_ocxo_windows": lambda: {},
-        "ocxo_window_text": display["ocxo_window_text"],
-        "ocxo_mean_text": display["ocxo_mean_text"],
-        "ocxo_ratio_text": display["ocxo_ratio_text"],
-        "last_lantern": Last(closed_lantern),
-        "last_tempest": Last(closed_tempest),
+                        "campaign_alt_delta", "tempest_snapshot", "lantern_snapshot", "snapshot"], {
+        "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display["altitude_text"],
+        "last_lantern": Last(last_lantern), "last_tempest": Last(peninsula),
     })
-    clocks = {"clocks": {"stats": {
-        "ocxo1": {"ppb_buckets": {"60_sec": -2, "10_min": -0.4}},
-        "ocxo2": {"ppb_buckets": {"60_sec": -3, "10_min": -0.5}},
-    }, "system_time_utc": "2026-11-27T20:00:00Z"},
-        "campaign": {"state": "STARTED", "name": "Now", "start_ppb": {
-            "ocxo1": 0.1, "ocxo2": 0.2}, "ppb_bookend_window": "10_min"}}
-    clocks["clocks"]["ocxo_mean_ns"] = {"10_min": {
-        "ocxo1": 999999999.6, "ocxo2": 999999999.5}}
-    clocks["campaign"]["ratio"] = {"n": 86400, "ocxo1_ppb": 0.001157407, "ocxo2_ppb": -0.001157407}
-    photons = {"photons": {"stats": {"lap_buckets": {
-        "60_sec": {"mean_lap_ns": 5159.0},
-        "10_min": {"mean_lap_ns": 5147.5}}}},
-        "campaign": {"campaign": "Now", "start_lap_ns": 5147.1,
-                     "lap_bookend_window": "10_min"}}
-    data = ns["snapshot"](Cache(clocks, photons))
-    assert data["lap"] == "5,147.500000"
-    assert data["ocxo1_10"] == "999,999,999.600 (-0.400)"
-    assert data["ocxo2_10"] == "999,999,999.500 (-0.500)"
-    assert data["tempest"]["ocxo1"]["end"] == "-0.400"
-    assert data["tempest"]["ocxo1"]["ratio"] == "+0.001157 ppb (n=86,400)"
-    assert data["tempest"]["ocxo2"]["ratio"] == "-0.001157 ppb (n=86,400)"
-    assert data["lantern"]["end_lap"] == "5,147.500000"
-    assert data["lantern"]["lap_window"] == "10-MIN"
-    past = ns["snapshot"](Cache(None, None))
-    assert past["tempest"]["name"] == "Previous"
-    assert past["tempest"]["ocxo1"]["ratio"] == "---"
-    assert past["lantern"]["name"] == "Previous"
-    assert past["lantern"]["lap_window"] == "60-SEC"
-    assert past["lap"] is None and not past["photons_live"]
+    clocks = {
+        "clocks": {"system_time_utc": "2026-11-29T20:00:00Z",
+                   "ocxo_mean_ns": {"10_min": {"ocxo1": 1000000010, "ocxo2": 999999995}}},
+        "rtd": {"status": "OK", "temperature_c": 33.25},
+        "environment": {"pd": {"status": "OK", "temperature_c": 32.5},
+                        "out": {"status": "OK", "temperature_c": 19.75}},
+        "gnss": {"altitude_m": 2531},
+    }
+    photons = {
+        "photons": {"stats": {"lap_buckets": {"60_sec": {"mean_lap_ns": 5110.0},
+                                             "10_min": {"mean_lap_ns": 5147.5}}},
+                    "pd_out": {"sample_count": 800, "high1_mv": 440.0}},
+        "laser_dac": {"commanded_dac_v": 1.649},
+        "gnss": {"altitude_m": 2513.5},
+        "campaign": {"campaign": "Ascent", "start_lap_ns": 5147.1, "lap_bookend_window": "10_min",
+                     "start_altitude_m": 13.5},
+    }
+    cache = Cache(clocks, photons)
+    drive = ns["snapshot"](cache)
+    assert drive["system_time"] == "20:00:00" and drive["altitude"] == "2,531 (8,304)"
+    assert (drive["max31865"], drive["bme_pd"], drive["bme_out"]) == ("33.25", "32.50", "19.75")
+    assert drive["drv200_v"] == "1.649"
+    assert drive["lap"] == "5,147.500000" and drive["lantern"]["delta"] == "+0.400000"
+    assert drive["lantern"]["active"] and drive["lantern"]["name"] == "Ascent"
+    assert not drive["tempest"]["active"] and drive["tempest"]["name"] == "Peninsula"
+    assert drive["tempest"]["n"] == "9,000"
+    assert drive["lantern"]["delta_alt"] == "+2,500 (+8,202)"
+    assert drive["tempest"]["delta_alt"] == "+2 (+7)"
+
+    campaign = {"state": "STARTED", "name": "Pinos", "start_altitude_m": 2530,
+                "start_ratio_campaign": "Peninsula", "start_ratio_ppb": {"ocxo1": 1.25, "ocxo2": -2},
+                "start_ppb": {"ocxo1": 10.0, "ocxo2": -5.0},
+                "ratio": {"ocxo1_ppb": None, "ocxo2_ppb": None, "n": 0}}
+    clocks["campaign"] = campaign
+    initial = ns["snapshot"](cache)["tempest"]
+    assert initial["name"] == "Pinos" and initial["active"] and initial["n"] == "0"
+    assert initial["ocxo1"]["ppb"] is None and initial["ocxo1"]["delta_ppb"] is None
+
+    campaign["ratio"] = {"n": 86400, "ocxo1_ppb": 1.251157407, "ocxo2_ppb": -2.001157407}
+    summit = ns["snapshot"](cache)["tempest"]
+    assert summit["n"] == "86,400" and summit["delta_alt"] == "+1 (+3)"
+    assert summit["ocxo1"] == {"ppb": "+1.251157", "delta_ppb": "+0.001157"}
+    assert summit["ocxo2"] == {"ppb": "-2.001157", "delta_ppb": "-0.001157"}
+    campaign.pop("start_ratio_ppb")
+    unpaired = ns["snapshot"](cache)["tempest"]
+    assert unpaired["ocxo1"]["ppb"] == "+1.251157" and unpaired["ocxo1"]["delta_ppb"] is None
+    photons["campaign"].update(final=True, end_altitude_m=13.5)
+    assert ns["snapshot"](cache)["lantern"]["delta_alt"] == "+0 (+0)"
+    del photons["campaign"]["end_altitude_m"]
+    assert ns["snapshot"](cache)["lantern"]["delta_alt"] == "---"
+    cache.ages = {"CLOCKS": 5, "PHOTONS": 5}
+    no_feed = ns["snapshot"](cache)
+    assert no_feed["lap"] is None and no_feed["drv200_v"] is None
+    assert not no_feed["clocks_live"] and not no_feed["photons_live"]
+    assert no_feed["lantern"]["name"] == "Previous" and not no_feed["lantern"]["active"]
+    assert no_feed["lantern"]["delta_alt"] == "-10 (-33)"
 
 
 def test_metrics_html():
     metrics = source("zpnet/metrics/readout_blocks.py")
     tree = ast.parse(metrics)
-    ns = isolate(tree, ["_photons_summary_header", "_photons_summary_line"], {
+    ns = isolate(tree, ["_photons_summary_header", "_photons_summary_line", "_fmt",
+                        "_campaign_bookend_values", "_ratio_bookends"], {
         "PPB_BUCKET_KEYS": ("60_sec", "10_min", "60_min", "24_hour"),
         "PHOTONS_MEAN_WIDTH": 14,
-        "_fmt": lambda value, spec, width: "---" if value is None else format(value, spec),
+        "_altitude_text": lambda value, signed=False: format(value, "+d" if signed else "d"),
     })
     assert "60-SEC" in ns["_photons_summary_header"]()
     assert ns["_photons_summary_header"]().split() == ["SEC", "60-SEC", "10-MIN", "1-HOUR", "24-HOUR"]
@@ -147,12 +170,17 @@ def test_metrics_html():
     assert line.split()[-2:] == ["---", "---"]
     assert "5,148.100000" in line and "5,147.700000" in line
     assert "LAP WIN" in metrics
+    campaign = {"start_ratio_ppb": {"ocxo1": 1.25}, "ratio": {"ocxo1_ppb": 1.251157407},
+                "start_ppb": {"ocxo1": 10.0}, "latest_ppb": {"ocxo1": 20.0}}
+    assert ns["_ratio_bookends"](campaign, "ocxo1", 2530, 2531) == (
+        "+1.250000", "2530", "+1.251157", "2531", "+0.001157", "+1")
     html = source("zpnet/stats/index.html")
     assert "PHOTON LAP · 10-MIN" in html
-    assert "OCXO1 · 10-MIN" in html and "OCXO2 · 10-MIN" in html
-    assert all(f"OCXO1 · {label}" in html for label in ("60-SEC", "1-HOUR", "24-HOUR"))
-    assert html.index('id="ocxo1_10"') < html.index('id="lantern"')
-    assert html.index('id="ocxo2_10"') < html.index('id="tempest"')
+    for name in ("system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
+                 "lap", "ocxo1", "ocxo2", "lantern_delta_alt", "tempest_delta_alt"):
+        assert f'id="{name}"' in html
+    assert 'data-field="delta_ppb"' in html and 'data-field="delta_alt"' not in html
+
 
 
 
@@ -263,7 +291,7 @@ def main(argv):
     test_stats()
     test_metrics_html()
     test_photons_campaign_metrics_decoder()
-    print("10-MIN POPULATION SYMMETRY: PHOTONS/CLOCKS live; "
+    print("FIELD READOUTS: 10-MIN LAP; campaign RATIO; "
           "LANTERN persistence; historical windows; Metrics; STATS PASS")
     return 0
 
