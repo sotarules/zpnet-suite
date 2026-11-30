@@ -352,7 +352,6 @@ static void alpha_pps_vclock_edge_forensics_publish(
   clocks_pps_vclock_edge_forensics_t local{};
   local.valid = a.valid;
   local.sequence = snap.sequence;
-  local.ratio = snap.ratio;
   local.update_count = prior_update_count + 1U;
   local.reject_count = a.reject_count;
 

@@ -1000,7 +1000,6 @@ bool clocks_alpha_lane_forensics(time_clock_id_t clock,
 // gate, and the tautological GNSS self-map check.
 
 struct clocks_pps_vclock_edge_forensics_t {
-  clocks_ratio_sample_t ratio{};
   bool     snapshot_ok = false;
   bool     valid;
   uint32_t sequence;

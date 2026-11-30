@@ -1653,6 +1653,7 @@ static FLASHMEM Payload& clocks_fragment_campaign_payload(
 
   {
     Payload ratio;
+    ratio.add("interval_source", "VCLOCK_COUNTER_PHASELEDGER");
     ratio.add("n", snapshot.ratio.n);
     ratio.add("gnss_ns", snapshot.ratio.elapsed.gnss_ns);
     ratio.add("ocxo1_ns", snapshot.ratio.elapsed.ocxo1_ns);
@@ -2585,7 +2586,7 @@ static bool restore_get_u64(const Payload& args, const char* key,
   return args.tryGetUInt64(key, out);
 }
 
-// Older campaign records have no raw-count measurement to restore.
+// Replay saved integer nanosecond totals verbatim, including pre-PhaseLedger runs.
 static bool restore_campaign_ratio(const Payload& args, clocks_ratio_totals_t& ratio) {
   if (!args.has("ratio_n") && !args.has("ratio_gnss_ns") &&
       !args.has("ratio_ocxo1_ns") && !args.has("ratio_ocxo2_ns")) return true;
@@ -7643,6 +7644,18 @@ static bool campaign_start_prologue_candidate_ready(
 }
 
 
+// Called after Beta proves all three snapshots belong to the same selected
+// VCLOCK compare. Its extended hardware count and both complete PhaseLedger
+// clockfaces share that edge; the earlier physical PPS/GPIO reads do not.
+static clocks_ratio_sample_t campaign_ratio_endpoint() {
+  const auto& ref = g_beta_pps_vclock_edge_forensics;
+  const auto& ocxo1 = g_beta_ocxo1_counterledger_row;
+  const auto& ocxo2 = g_beta_ocxo2_counterledger_row;
+  return {{ref.counter_identity_gnss_ns_at_edge, ocxo1.refined_ns, ocxo2.refined_ns},
+          clocks_alpha_epoch_sequence(), ref.sequence,
+          ocxo1.refined_interval_accept_count, ocxo2.refined_interval_accept_count};
+}
+
 static bool campaign_start_prologue_consume_private_candidate(
     bool vclock_valid,
     const clocks_alpha_lane_forensics_t& vclock_f,
@@ -7712,6 +7725,7 @@ static bool campaign_start_prologue_consume_private_candidate(
   g_delta_previous_vclock_reference = ref;
   g_start_prologue_seeded = true;
   g_start_prologue_reference_ready = ref.gnss_valid;
+  g_campaign_ratio.previous = campaign_ratio_endpoint();
   g_start_prologue_private_candidate_count++;
   g_start_prologue_last_private_count = g_start_prologue_private_candidate_count;
   campaign_start_prologue_set_reason(reason ? reason : "private_pps0_consumed");
@@ -8601,12 +8615,6 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     return;
   }
 
-  if (request_flash_cut) {
-    campaign_record_stage(CAMPAIGN_RECORD_STAGE_FLASH_CUT_GATE);
-    campaign_flash_cut_commit_at_pps();
-    return;
-  }
-
   if (request_rearm) {
     campaign_record_stage(CAMPAIGN_RECORD_STAGE_REARM_GATE);
     clocks_watchdog_disarm_campaign_publication();
@@ -8824,6 +8832,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
 
   const bool vclock_sequence_exact =
       pps_vclock_edge_forensics_valid &&
+      pps_vclock_edge_forensics.counter_identity_valid &&
       pps_vclock_edge_forensics.sequence == completed_pps_sequence &&
       pps_vclock_edge_forensics.authority_dwt_at_edge ==
           g_dwt_at_pps_vclock &&
@@ -8867,6 +8876,14 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     return;
   }
 
+  if (request_flash_cut) {
+    campaign_record_stage(CAMPAIGN_RECORD_STAGE_FLASH_CUT_GATE);
+    const auto boundary = campaign_ratio_endpoint();
+    campaign_flash_cut_commit_at_pps();
+    g_campaign_ratio.previous = boundary;
+    return;
+  }
+
   // RECOVER resumes an existing public timeline, so its proof convergence state is
   // observational here and candidate identities continue to be emitted.  Run
   // that court only after exact completed-row custody has been proven.
@@ -8886,7 +8903,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     return;
   }
 
-  g_campaign_ratio.observe(pps_vclock_edge_forensics.ratio);
+  g_campaign_ratio.observe(campaign_ratio_endpoint());
   g_campaign_record_candidate_count++;
   campaign_record_stage(CAMPAIGN_RECORD_STAGE_CANDIDATE);
 

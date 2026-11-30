@@ -18,45 +18,60 @@ PROGRAM = r"""
 #include <cassert>
 #include <iostream>
 
-int main() {
-  // A single 16-bit wrap close to a 32-bit carry must retain every high bit.
-  const uint64_t before = (123ULL << 32) - 13;
-  assert(clocks_ratio_extend(before, 47) == before + 60);
+static void emit(const clocks_ratio_totals_t& t) {
+  std::cout << t.n << ' ' << t.elapsed.gnss_ns << ' '
+            << t.elapsed.ocxo1_ns << ' ' << t.elapsed.ocxo2_ns << '\n';
+}
 
+int main() {
   clocks_campaign_ratio_t campaign{};
-  clocks_ratio_sample_t pps{{12300, 45600, 78900}, 1, UINT32_MAX - 2};
+  // The private PPS0 endpoints have different whole clocks and nonzero suffixes.
+  clocks_ratio_sample_t pps{{12300, 45698, 78902}, 1, UINT32_MAX-2, UINT32_MAX, 95};
+  const auto pps0 = pps;
   campaign.observe(pps);
   assert(campaign.totals.n == 0);
   for (uint32_t second = 1; second <= 86400; ++second) {
-    const uint64_t gnss = 1000000000ULL + (second <= 7 ? 100 : 0);
-    pps.sequence++;
+    const uint64_t gnss = 1000000000ULL + (second > 1 && second <= 8 ? 100 : 0);
+    ++pps.sequence;
+    ++pps.ocxo1_intervals;
+    ++pps.ocxo2_intervals;
     pps.counts.gnss_ns += gnss;
-    pps.counts.ocxo1_ns += gnss + (second % 9600 == 0 ? 100 : 0);
-    pps.counts.ocxo2_ns += gnss - (second % 10800 == 0 ? 100 : 0);
-    // A missing consumer row still has both hardware endpoints around it.
+    // First second crosses the 100 ns tooth in opposite directions (98->01, 02->98).
+    pps.counts.ocxo1_ns += gnss + (second == 1 ? 3 : 0) + (second % 9600 == 0 ? 100 : 0);
+    pps.counts.ocxo2_ns += gnss - (second == 1 ? 4 : 0) - (second % 10800 == 0 ? 100 : 0);
+    // Both hardware histories cover an observer miss and a sequence rollover.
     if (second != 123) campaign.observe(pps);
+    if (second == 1) {
+      // An out-of-order replay must not rewind totals or the last accepted endpoint.
+      campaign.observe(pps0);
+      emit(campaign.totals);
+    }
   }
   campaign.observe(pps);
   const auto day = campaign.totals;
-  std::cout << day.n << ' ' << day.elapsed.gnss_ns << ' '
-            << day.elapsed.ocxo1_ns << ' ' << day.elapsed.ocxo2_ns << '\n';
+  emit(day);
 
-  // Recovery retains saved totals and the first fresh PPS only anchors the new span.
+  // A checkpoint stores totals only. The first new endpoint anchors a fresh span.
   clocks_campaign_ratio_t restored{};
   restored.totals = day;
-  pps = {{100, 200, 300}, 2, 100};
+  pps = {{100, 198, 802}, 2, 100, 39, 52};
   restored.observe(pps);
-  assert(restored.totals.n == 86400);
-  assert(restored.totals.elapsed.ocxo1_ns == day.elapsed.ocxo1_ns);
-  restored.observe({{1000000100, 1000000300, 1000000200}, 2, 101});
-  assert(restored.totals.n == 86401);
+  assert(restored.totals.n == day.n);
+  restored.observe({{1000000100, 1000000201, 1000000798}, 2, 101, 40, 53});
+  assert(restored.totals.n == day.n + 1);
   assert(restored.totals.elapsed.gnss_ns == day.elapsed.gnss_ns + 1000000000ULL);
-  assert(restored.totals.elapsed.ocxo1_ns == day.elapsed.ocxo1_ns + 1000000100ULL);
-  assert(restored.totals.elapsed.ocxo2_ns == day.elapsed.ocxo2_ns + 999999900ULL);
-  // A discontinuity with the campaign still open also skips the unmeasured span.
-  restored.observe({{900, 800, 700}, 3, 150});
-  assert(restored.totals.n == 86401);
-  assert(restored.totals.elapsed.gnss_ns == day.elapsed.gnss_ns + 1000000000ULL);
+  assert(restored.totals.elapsed.ocxo1_ns == day.elapsed.ocxo1_ns + 1000000003ULL);
+  assert(restored.totals.elapsed.ocxo2_ns == day.elapsed.ocxo2_ns + 999999996ULL);
+
+  // Re-anchoring after an epoch cut or an interval absent from either ledger
+  // must exclude the unmeasured span from both lanes AND their common GNSS count.
+  restored.observe({{900, 800, 700}, 3, 150, 10, 20});
+  restored.observe({{2000000900, 2000000811, 1000000706}, 3, 152, 12, 21});
+  restored.observe({{3000000900, 3000000813, 2000000705}, 3, 153, 13, 22});
+  assert(restored.totals.n == day.n + 2);
+  assert(restored.totals.elapsed.gnss_ns == day.elapsed.gnss_ns + 2000000000ULL);
+  assert(restored.totals.elapsed.ocxo1_ns == day.elapsed.ocxo1_ns + 2000000005ULL);
+  assert(restored.totals.elapsed.ocxo2_ns == day.elapsed.ocxo2_ns + 1999999995ULL);
 }
 """
 
@@ -106,19 +121,25 @@ class TestClocksRatio(unittest.TestCase):
         self.assertEqual(rows[0][3:6], rows[2][7:10])
         self.assertEqual(rows[0][7:10], ["---", "---", "0"])
 
-    def test_campaign_raw_counts(self):
+    def test_campaign_phaseledger_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "ratio"
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-iquote", str(FIRMWARE),
                             "-x", "c++", "-", "-o", str(binary)], input=PROGRAM,
                            text=True, check=True)
-            values = subprocess.check_output([str(binary)], text=True).split()
-        raw = dict(zip(("n", "gnss_ns", "ocxo1_ns", "ocxo2_ns"), map(int, values), strict=True))
+            rows = subprocess.check_output([str(binary)], text=True).splitlines()
+        keys = ("n", "gnss_ns", "ocxo1_ns", "ocxo2_ns")
+        first, raw = [dict(zip(keys, map(int, row.split()), strict=True)) for row in rows]
+        first = _tempest_ratio(first)
+        self.assertEqual(first["n"], 1)
+        self.assertEqual((first["ocxo1_tau"], first["ocxo2_tau"]),
+                         ("1.000000003000000", "0.999999996000000"))
+        self.assertEqual(_tempest_ratio_ppb_pair(first), {"ocxo1": 3.0, "ocxo2": -4.0})
         reference = 86400 * 10**9 + 700
-        self.assertEqual(tuple(raw.values()), (86400, reference, reference + 900, reference - 800))
+        self.assertEqual(tuple(raw.values()), (86400, reference, reference + 903, reference - 804))
         result = _tempest_ratio(raw)
-        self.assertEqual(result["ocxo1_ppb"], 900 * 10**9 / reference)
-        self.assertEqual(result["ocxo2_ppb"], -800 * 10**9 / reference)
+        self.assertEqual(result["ocxo1_ppb"], 903 * 10**9 / reference)
+        self.assertEqual(result["ocxo2_ppb"], -804 * 10**9 / reference)
         baseline = _tempest_ratio(dict.fromkeys(raw, 0))
         self.assertIsNone(baseline["ocxo1_ppb"])
         self.assertIsNone(baseline["ocxo2_ppb"])
