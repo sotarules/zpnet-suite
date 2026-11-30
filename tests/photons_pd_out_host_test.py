@@ -36,7 +36,8 @@ struct CycleCounter {
   operator uint32_t() { const auto out = value; value += 12U; return out; }
 } ARM_DWT_CYCCNT;
 static uint32_t ADC2_CFG, ADC2_GC;
-static uint32_t input_code, starts, reads, conversion_start;
+static uint32_t input_code, sampled_code, starts, reads, conversion_start;
+static uint32_t preempt_after_busy_cycles;
 static constexpr uint32_t conversion_cycles = 1020;
 static bool converting;
 struct Control {
@@ -47,14 +48,21 @@ struct Control {
     assert(v == 9U && !converting);
     ++starts;
     conversion_start = ARM_DWT_CYCCNT.value;
+    sampled_code = input_code;
     converting = true;
   }
   operator uint32_t() const { return value; }
 } ADC2_HC0;
 struct Status {
   operator uint32_t() const {
-    return converting && uint32_t(ARM_DWT_CYCCNT.value - conversion_start) >= conversion_cycles
-        ? ADC_HS_COCO0 : 0U;
+    const bool ready = converting &&
+        uint32_t(ARM_DWT_CYCCNT.value - conversion_start) >= conversion_cycles;
+    if (converting && !ready && preempt_after_busy_cycles) {
+      // A clock ISR runs after this status read but before the elapsed-time check.
+      ARM_DWT_CYCCNT.value += preempt_after_busy_cycles;
+      preempt_after_busy_cycles = 0;
+    }
+    return ready ? ADC_HS_COCO0 : 0U;
   }
 } ADC2_HS;
 struct Result {
@@ -63,7 +71,7 @@ struct Result {
     assert(uint32_t(ADC2_HS) & ADC_HS_COCO0);
     converting = false;
     ++reads;
-    return input_code;
+    return sampled_code;
   }
 } ADC2_R0;
 static int analog_pin, analog_mode;
@@ -79,12 +87,22 @@ HARNESS = r'''
 
 void interrupt_adc_high_configure() { adc_irq_enabled = true; }
 
+static constexpr uint32_t cycles_for_ns(uint32_t ns) {
+  return (uint64_t(F_CPU_ACTUAL) * ns + 999999999ULL) / 1000000000ULL;
+}
+static constexpr uint32_t minimum_delay = cycles_for_ns(PHOTONS_PD_OUT_HIGH_DELAY_NS);
+static constexpr uint32_t late_service = cycles_for_ns(PHOTONS_PD_OUT_CONVERSION_TIMEOUT_NS)
+                                         + conversion_cycles;
+
 static void begin(uint32_t code, uint32_t edge) {
   input_code = code;
   ARM_DWT_CYCCNT.value = edge;
   const auto before = starts;
   photons_pd_out_high_isr(edge);
   assert(starts == before + 1 && converting);
+  const uint32_t aperture = conversion_start - edge;
+  assert(aperture >= minimum_delay && aperture <= minimum_delay + 24U); // two fake DWT reads
+  input_code = 4095U - code; // the pulse can be gone when software reads R0
 }
 
 static void complete(uint32_t delay = 0) {
@@ -112,17 +130,26 @@ int main() {
   // Full scale and other readings delivered after a delayed handoff keep their
   // original first conversion. Unsigned timing also spans a DWT rollover.
   begin(4095, 0xfffffff0U);
-  complete(18000);
+  complete(late_service);
   begin(321, 20000);
   complete();
   b = photons_pd_out_take_batch();
   assert(b.sample_count == 2 && b.high_sum == 4416);
   assert(b.high_sum_squares == 4095ULL * 4095 + 321ULL * 321);
-  const uint32_t minimum_delay = (uint64_t(F_CPU_ACTUAL) * PHOTONS_PD_OUT_HIGH_DELAY_NS
-                                  + 999999999ULL) / 1000000000ULL;
   assert(b.high_delay_cycles_sum >= b.sample_count * minimum_delay);
   assert(b.high_delay_cycles_sum < b.sample_count * (minimum_delay + 24));
   assert(b.busy_edges == 0 && b.phase == 0 && b.adc_irq_enabled == 1);
+
+  // Preempt the poll itself: COCO was clear at the status read, then service a
+  // clock for longer than the timeout, crossing DWT rollover. The original
+  // conversion has completed and the handoff must still consume it exactly once.
+  begin(1729, 0xfffffe00U);
+  preempt_after_busy_cycles = late_service;
+  complete();
+  assert(preempt_after_busy_cycles == 0);
+  b = photons_pd_out_take_batch();
+  assert(b.sample_count == 1 && b.high_sum == 1729 && b.high_sum_squares == 1729ULL * 1729);
+  assert(b.high_start_count_total == 4 && b.high_complete_count_total == 4);
 
   // Rebase excludes already completed observations, preserving the following
   // fragment. Sum of squares exceeds a 32-bit accumulator.
@@ -137,10 +164,10 @@ int main() {
   assert(b.high_sum_squares == 16000000000ULL);
   b = photons_pd_out_take_batch();
   assert(b.sample_count == 0 && b.high_sum == 0 && b.high_sum_squares == 0);
-  assert(b.high_start_count_total == 1004 && b.high_complete_count_total == 1004);
+  assert(b.high_start_count_total == 1005 && b.high_complete_count_total == 1005);
   photons_pd_out_stop();
-  assert(ADC2_HC0 == 31);
-  std::cout << "PASS: one ADC conversion per edge, delayed handoff, rollover, "
+  assert(ADC2_HC0 == 31 && starts == reads && reads == 1005);
+  std::cout << "PASS: one ADC conversion per edge, late and preempted handoff, rollover, "
                "fragment ownership, zero/full scale, 64-bit moments, and rebase\n";
 }
 '''

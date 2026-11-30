@@ -7,7 +7,7 @@
 //
 // process_interrupt owns only executable custody and observed edge facts.
 //
-// Three interrupt tiers are deliberate and runtime-reportable:
+// Four interrupt tiers are deliberate and runtime-reportable:
 //
 // Priority 0 is the sovereign science-capture tier:
 //   * PPS GPIO, OCXO1, and OCXO2 capture ARM_DWT_CYCCNT before handler work;
@@ -21,10 +21,6 @@
 //   * unexpected equal-priority collisions remain attributed in both directions;
 //   * the ISR triggers one ADC conversion and queues raw evidence;
 //     foreground owns flight admission and report serialization.
-//
-// Priority 16 also collects ADC HIGH via a software-pended ADC2 vector.
-// ADC hardware interrupt generation stays disabled; science may preempt its wait.
-// The general clock continuation stays at Priority 32.
 //
 // Priority 16 owns the shared QTimer1 capture vector:
 //   * native VCLOCK CH0 and TimePop CH2 necessarily share one NVIC priority;
@@ -42,6 +38,9 @@
 //   * immutable CH2 and ordinary subscriber work is transferred to foreground;
 //   * PHOTODIODE raw capture bypasses this tier entirely; its subscriber runs
 //     from a bounded foreground service or an acquisition-boundary drain.
+//
+// Priority 48 collects the held HIGH1 result via a software-pended ADC2 vector.
+// All clock capture and continuation work can preempt the read and accounting.
 //
 // Foreground owns TimePop scheduling policy, optical processing/launch, and ordinary
 // application callbacks.
@@ -103,7 +102,6 @@ static constexpr uint32_t INTERRUPT_PRIORITY_SCIENCE = 0U;
 static constexpr uint32_t INTERRUPT_PRIORITY_VCLOCK_TIMEPOP = 16U;
 static constexpr uint32_t INTERRUPT_PRIORITY_CONTINUATION = 32U;
 static constexpr uint32_t INTERRUPT_PRIORITY_PHOTODIODE = 0U;
-static constexpr uint32_t INTERRUPT_PRIORITY_ADC_HIGH = 16U;
 static constexpr uint32_t INTERRUPT_PRIORITY0_PRESERVING_BASEPRI =
     INTERRUPT_PRIORITY_VCLOCK_TIMEPOP;
 static constexpr uint32_t INTERRUPT_HANDOFF_IRQ_NUMBER = 71U;
@@ -128,12 +126,14 @@ static_assert(INTERRUPT_PRIORITY_SCIENCE <
                   INTERRUPT_PRIORITY_VCLOCK_TIMEPOP &&
               INTERRUPT_PRIORITY_VCLOCK_TIMEPOP <
                   INTERRUPT_PRIORITY_CONTINUATION &&
+              INTERRUPT_PRIORITY_CONTINUATION < INTERRUPT_PRIORITY_ADC_HIGH &&
               INTERRUPT_PRIORITY_PHOTODIODE == INTERRUPT_PRIORITY_SCIENCE,
-              "science and photodiode share 0, followed by 16 < 32");
+              "science and photodiode share 0, followed by 16 < 32 < 48");
 static_assert((INTERRUPT_PRIORITY_SCIENCE & 0x0FU) == 0U &&
               (INTERRUPT_PRIORITY_VCLOCK_TIMEPOP & 0x0FU) == 0U &&
               (INTERRUPT_PRIORITY_CONTINUATION & 0x0FU) == 0U &&
-              (INTERRUPT_PRIORITY_PHOTODIODE & 0x0FU) == 0U,
+              (INTERRUPT_PRIORITY_PHOTODIODE & 0x0FU) == 0U &&
+              (INTERRUPT_PRIORITY_ADC_HIGH & 0x0FU) == 0U,
               "i.MX RT1062 priorities must use implemented upper-nibble steps");
 static constexpr IRQ_NUMBER_t INTERRUPT_HANDOFF_IRQ =
     (IRQ_NUMBER_t)INTERRUPT_HANDOFF_IRQ_NUMBER;
@@ -322,12 +322,18 @@ static inline void interrupt_isr_diag_exit(
   diag.active = false;
 }
 
+static inline void interrupt_note_adc_preemption() {
+  auto& adc = g_interrupt_priority_runtime.adc_high;
+  if (adc.active) {
+    adc.preempted_during_current_entry = true;
+    // P0, P16 and P32 can nest while recording the same suspended ADC entry.
+    __atomic_fetch_add(&adc.preempted_by_higher_tier_count, 1U, __ATOMIC_RELAXED);
+  }
+}
+
 static inline void interrupt_note_science_preemption(
     volatile uint32_t& qtimer1_counter) {
-  if (g_interrupt_priority_runtime.adc_high.active) {
-    g_interrupt_priority_runtime.adc_high.preempted_during_current_entry = true;
-    g_interrupt_priority_runtime.adc_high.preempted_by_higher_tier_count++;
-  }
+  interrupt_note_adc_preemption();
   if (g_interrupt_priority_runtime.qtimer1.active) {
     g_interrupt_priority_runtime.qtimer1.preempted_during_current_entry = true;
     qtimer1_counter++;
@@ -812,7 +818,7 @@ uint32_t interrupt_photons_launch_guard_enter(void) {
   return interrupt_priority0_guard_enter();
 }
 
-void interrupt_photons_launch_guard_allow_adc(uint32_t prior_basepri) {
+void interrupt_photons_launch_guard_allow_qtimer1(uint32_t prior_basepri) {
   const uint32_t mask = prior_basepri != 0U &&
       prior_basepri < INTERRUPT_PRIORITY_CONTINUATION
           ? prior_basepri : INTERRUPT_PRIORITY_CONTINUATION;
@@ -4003,28 +4009,18 @@ static uint32_t interrupt_delay_pending_mask(void) {
 static uint32_t interrupt_delay_lower_active_mask(
     interrupt_execution_source_t source) {
   uint32_t mask = 0U;
-  if (source == interrupt_execution_source_t::OCXO1 ||
-      source == interrupt_execution_source_t::OCXO2 ||
-      source == interrupt_execution_source_t::PPS ||
-      source == interrupt_execution_source_t::PHOTODIODE) {
-    if (g_interrupt_priority_runtime.adc_high.active)
-      mask |= INTERRUPT_DELAY_SOURCE_BIT_ADC_HIGH;
-    if (g_interrupt_priority_runtime.qtimer1.active) {
-      mask |= INTERRUPT_DELAY_SOURCE_BIT_QTIMER1;
-    }
-    if (g_interrupt_priority_runtime.continuation.active) {
-      mask |= INTERRUPT_DELAY_SOURCE_BIT_CONTINUATION;
-    }
-  } else if (source == interrupt_execution_source_t::QTIMER1 ||
-             source == interrupt_execution_source_t::ADC_HIGH) {
-    if (g_interrupt_priority_runtime.continuation.active) {
-      mask |= INTERRUPT_DELAY_SOURCE_BIT_CONTINUATION;
-    }
+  const uint32_t priority = interrupt_delay_source_priority(source);
+  if (priority < INTERRUPT_PRIORITY_VCLOCK_TIMEPOP &&
+      g_interrupt_priority_runtime.qtimer1.active) {
+    mask |= INTERRUPT_DELAY_SOURCE_BIT_QTIMER1;
   }
-  if (source != interrupt_execution_source_t::PHOTODIODE &&
-      interrupt_delay_source_priority(source) < INTERRUPT_PRIORITY_PHOTODIODE &&
-      g_interrupt_priority_runtime.photodiode.active) {
-    mask |= INTERRUPT_DELAY_SOURCE_BIT_PHOTODIODE;
+  if (priority < INTERRUPT_PRIORITY_CONTINUATION &&
+      g_interrupt_priority_runtime.continuation.active) {
+    mask |= INTERRUPT_DELAY_SOURCE_BIT_CONTINUATION;
+  }
+  if (priority < INTERRUPT_PRIORITY_ADC_HIGH &&
+      g_interrupt_priority_runtime.adc_high.active) {
+    mask |= INTERRUPT_DELAY_SOURCE_BIT_ADC_HIGH;
   }
   return mask;
 }
@@ -5655,6 +5651,7 @@ static void interrupt_handoff_service_isr(void) {
           interrupt_execution_source_t::CONTINUATION);
   interrupt_isr_diag_enter(
       g_interrupt_priority_runtime.continuation, entry_dwt);
+  interrupt_note_adc_preemption();
   if (g_interrupt_handoff.running) {
     g_interrupt_handoff.reentry_count++;
     interrupt_handoff_request_isr(entry_dwt);
@@ -5927,6 +5924,7 @@ static void qtimer1_isr(void) {
   const interrupt_arrival_capture_t arrival =
       interrupt_delay_capture_entry_fast(
           interrupt_execution_source_t::QTIMER1);
+  interrupt_note_adc_preemption();
   if (g_interrupt_priority_runtime.continuation.active) {
     g_interrupt_priority_runtime.qtimer1_preempted_continuation_count++;
     g_interrupt_priority_runtime.continuation
@@ -6208,17 +6206,7 @@ static void photodiode_raw_push(uint32_t entry_dwt,
 static void adc_high_handoff_isr(void) {
   const uint32_t entry = ARM_DWT_CYCCNT;
   interrupt_isr_diag_enter(g_interrupt_priority_runtime.adc_high, entry);
-  const interrupt_arrival_capture_t arrival =
-      interrupt_delay_capture_entry_fast(interrupt_execution_source_t::ADC_HIGH);
-  if (g_interrupt_priority_runtime.continuation.active) {
-    g_interrupt_priority_runtime.continuation.preempted_during_current_entry = true;
-    g_interrupt_priority_runtime.continuation.preempted_by_higher_tier_count++;
-  }
   photons_pd_out_complete_isr();
-  // Name any equal-priority QTimer1 delay honestly; never attribute this wait
-  // as a Priority-0 clock blocker. PPS and OCXO can preempt throughout.
-  interrupt_delay_note_isr_exit(interrupt_execution_source_t::ADC_HIGH,
-                                entry, arrival);
   interrupt_isr_diag_exit(g_interrupt_priority_runtime.adc_high, entry);
 }
 
@@ -8168,7 +8156,7 @@ static FLASHMEM Payload cmd_report_priorities(const Payload&) {
   Payload payload;
   payload.add("report", "INTERRUPT_PRIORITIES");
   payload.add("topology",
-              "P0_SCIENCE_AND_PHOTODIODE__P16_QTIMER1_AND_ADC_HIGH__P32_CONTINUATION");
+              "P0_SCIENCE_AND_PHOTODIODE__P16_QTIMER1__P32_CONTINUATION__P48_ADC_HIGH");
   payload.add("basepri_mask_threshold",
               INTERRUPT_PRIORITY0_PRESERVING_BASEPRI);
   payload.add("current_ipsr", interrupt_ipsr());
@@ -8281,7 +8269,7 @@ static FLASHMEM Payload cmd_report_status(const Payload&) {
   payload.add("ocxo_rollover_owner", "VCLOCK_HEARTBEAT");
   payload.add("ocxo_boundary_period_ticks", OCXO_ONE_SECOND_TICKS);
   payload.add("priority_topology",
-              "SCIENCE_0_PHOTODIODE_0_QTIMER1_16_ADC_HIGH_16_CONTINUATION_32");
+              "SCIENCE_0_PHOTODIODE_0_QTIMER1_16_CONTINUATION_32_ADC_HIGH_48");
   payload.add("priority0_science", INTERRUPT_PRIORITY_SCIENCE);
   payload.add("priority16_vclock_timepop",
               INTERRUPT_PRIORITY_VCLOCK_TIMEPOP);

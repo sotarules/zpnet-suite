@@ -17,9 +17,9 @@ static uint32_t g_pd_isr_budget_cycles;
 static volatile uint32_t g_pd_busy_edges;
 static volatile uint32_t g_pd_high_start_count;
 static volatile uint32_t g_pd_high_complete_count;
-// Priority 0 owns one pending conversion; Priority 16 alone writes totals.
-// The GPIO first-edge gate closes before the handoff can run. Foreground is
-// required to run with Priority 16 unmasked at every batch/report boundary.
+// Priority 0 owns one pending conversion. The ADC2 handoff alone writes totals.
+// The GPIO first-edge gate stays closed until foreground admits the next shot.
+// Batch/report boundaries run in foreground with the handoff unmasked.
 static uint32_t g_pd_pending_entry_dwt, g_pd_pending_start_dwt;
 // Foreground takes a seqlock copy of completed totals.
 static volatile uint32_t g_pd_generation;
@@ -92,7 +92,7 @@ void photons_pd_out_init() {
   ADC2_GC = 0U;
   (void)ADC2_R0;
   NVIC_CLEAR_PENDING(IRQ_ADC2);
-  interrupt_adc_high_configure(); // software-pended vector, priority 16
+  interrupt_adc_high_configure();
 }
 
 void photons_pd_out_stop() {

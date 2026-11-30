@@ -17,7 +17,7 @@
 //   • process_interrupt owns PD200T comparator edge capture and immutable
 //     DWT-at-edge custody.
 //   • PHOTONS consumes those edge facts and publishes PHOTONS_FRAGMENT.
-//   • Each optical edge triggers one ADC2 HIGH conversion. Priority 16
+//   • Each optical edge triggers one ADC2 HIGH conversion. Priority 48
 //     completes it; the 1 Hz fragment publishes the sample-weighted HIGH1 mean.
 //     process_interrupt retains each edge timestamp for foreground race processing.
 //     Scheduling/statistics transactions have one foreground owner at a time:

@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 // Physical PD OUT HIGH samples, independent of flight-time acceptance. A sample
-// is triggered in the photodiode ISR and collected by Priority-16 software handoff.
+// is triggered in the photodiode ISR and collected by a software handoff below the CLOCKS tiers.
 // Counts are raw 12-bit ADC codes; delay measurements bracket software triggers,
 // not the ADC aperture.
 
@@ -26,7 +26,7 @@ struct photons_pd_out_batch_t {
 void photons_pd_out_init();
 // Physical GPIO ISR only, after its immutable timestamp and entry diagnostics.
 void photons_pd_out_high_isr(uint32_t edge_entry_dwt);
-// Software-pended Priority 16 only. Clock captures can preempt this wait.
+// Software-pended ADC2 IRQ only. All CLOCKS tiers can preempt this wait.
 void photons_pd_out_complete_isr();
 // process_interrupt owns vector installation and interrupt priority.
 void interrupt_adc_high_configure();

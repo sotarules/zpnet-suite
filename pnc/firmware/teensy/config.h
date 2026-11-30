@@ -169,7 +169,7 @@ static const int PHOTODIODE_ANALOG_PIN = 40; // A16; PD200T PD OUT
 // Minimum HIGH software-trigger delay from immutable photodiode ISR entry.
 // This does not measure the physical edge-to-entry latency or ADC aperture.
 static constexpr uint32_t PHOTONS_PD_OUT_HIGH_DELAY_NS = 200U;
-// Priority-16 completion fails hard if the ADC remains unready at its deadline.
+// Completion fails hard if the ADC remains unready at its deadline.
 // Retain the conservative Priority-0 reservation until new residence is measured.
 // This reservation extends clock avoidance, never the accepted flight window.
 static constexpr uint32_t PHOTONS_PD_OUT_CONVERSION_TIMEOUT_NS = 10000U;

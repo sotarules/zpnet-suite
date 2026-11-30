@@ -2685,8 +2685,8 @@ static void photons_race_seed_observe(uint32_t raw_cycles) {
 }
 
 // Cadence service holds the launch guard until the return receiver is armed.
-// Relax to P32 only after arming so LOW's predicted trigger and the P16 ADC
-// handoff remain serviceable; P32/lower handlers wait until MOD LOW.
+// Once armed, admit QTimer1 during the rest of the pulse. ADC2 converts
+// independently and holds HIGH1 until its handoff can run after MOD LOW.
 static uint32_t photons_race_launch_pulse(uint32_t& before_mod_high_dwt) {
   if (digitalRead(LASER_MOD_PIN) != LOW) __builtin_trap();
   // One additional DWT read; keep MOD HIGH and the science timestamp adjacent.
@@ -2872,7 +2872,7 @@ static void photons_cadence_service(void*) {
   const uint32_t receive_cycles =
       photons_receive_upper_cycles(g_photons_cadence_cycles - 1U);
   // Reserve the complete receive-plus-ADC residence for CLOCKS avoidance;
-  // conversion waits remain at Priority 16 and do not widen science acceptance.
+  // the extra reservation does not widen science acceptance.
   const uint32_t receive_and_adc_cycles =
       receive_cycles + photons_pd_out_isr_budget_cycles();
   const uint32_t acquisition_cycles = receive_and_adc_cycles > g_photons_race_pulse_cycles
@@ -2927,7 +2927,7 @@ static void photons_cadence_service(void*) {
   photons_arm_receive_window(launch_dwt, g_photons_cadence_cycles - 1U,
       before_mod_high_dwt, interrupt_photodiode_launch_kind_t::CADENCE);
   interrupt_photodiode_boundary_end();
-  interrupt_photons_launch_guard_allow_adc(prior_basepri);
+  interrupt_photons_launch_guard_allow_qtimer1(prior_basepri);
   // Pulse duration still uses the adjacent MOD-high timestamp. Interrupts can
   // extend the requested width; they never move the recorded launch or return.
   while ((uint32_t)(ARM_DWT_CYCCNT - launch_dwt) < g_photons_race_pulse_cycles) {}
@@ -4286,10 +4286,10 @@ static Payload& photons_fragment_payload(
   pd_out.clear();
   pd_out.add("pin", PHOTODIODE_ANALOG_PIN);
   pd_out.add("adc_bits", 12U);
-  pd_out.add("acquisition", "HIGH1_P0_TRIGGER_P16_COMPLETION");
+  pd_out.add("acquisition", "HIGH1_P0_TRIGGER_P48_COMPLETION");
   pd_out.add("samples_per_capture", 1U);
   pd_out.add("published_high_sample", 1U);
-  pd_out.add("completion_priority", 16U);
+  pd_out.add("completion_priority", INTERRUPT_PRIORITY_ADC_HIGH);
   pd_out.add("completion_request", "SOFTWARE_PEND_ADC2_VECTOR_AIEN_CLEAR");
   pd_out.add("high_delay_target_ns", PHOTONS_PD_OUT_HIGH_DELAY_NS);
   pd_out.add("dwt_cycles_per_second", (uint32_t)F_CPU_ACTUAL);
