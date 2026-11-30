@@ -92,7 +92,7 @@ DAC_MAX_CODE = float(
 FEATURE_GRID_COLUMNS = 4
 FEATURE_GRID_CELL_WIDTH = 39
 
-PPB_BUCKET_KEYS = ("60_sec", "10_min", "60_min", "24_hour")
+PPB_BUCKET_KEYS = ("60_sec", "10_min", "60_min", "8_hour", "24_hour")
 
 CLOCKS_TOPIC = "CLOCKS"
 PHOTONS_TOPIC = "PHOTONS"
@@ -1213,10 +1213,13 @@ class RtdTemperatureWarning(str):
 
 
 def photons_temperature_block(snapshot: dict) -> list[str]:
-    """Current temperature and environmental sensor readings."""
+    """Show current probe temperatures alongside the rolling PHOTONS means."""
     environment = snapshot.get("environment") or {}
     rtd = snapshot.get("rtd") or {}
-    lines = [f"{'TEMP':<8} {'NOW':>{PHOTONS_MEAN_WIDTH}}"]
+    windows = _path_get(snapshot, "temperature_stats.windows", {})
+    spans = (("600", "10-MIN"), ("3600", "1-HOUR"), ("28800", "8-HOUR"), ("86400", "24-HOUR"))
+    headings = ["NOW", *(label for _, label in spans)]
+    lines = [f"{'TEMP':<8} " + " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)]
 
     def observed(value, digits=4, width=PHOTONS_MEAN_WIDTH):
         number = _to_float(value)
@@ -1228,7 +1231,10 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
                        ("out", "BME OUT"), ("rtd", "MAX31865")):
         reading = rtd if key == "rtd" else environment.get(key) or {}
         temp = _to_float(reading.get("temperature_c")) if reading.get("status") == "OK" else None
-        row = f"{label:<8} " + observed(temp)
+        cells = [observed(temp)]
+        for span, _ in spans:
+            cells.append(observed(_path_get(windows, f"{span}.{key}.mean_c")))
+        row = f"{label:<8} " + " ".join(cells)
         if key == "rtd" and temp is not None and math.isfinite(temp) and (temp < 25.0 or temp >= 34.0):
             row = RtdTemperatureWarning(row)
         lines.append(row)
@@ -2044,7 +2050,7 @@ def _photons_summary(payload: dict) -> dict:
 def _photons_summary_header() -> str:
     return (f"{'SEC':<8} {'60-SEC':>{PHOTONS_MEAN_WIDTH}}"
             f" {'10-MIN':>{PHOTONS_MEAN_WIDTH}} {'1-HOUR':>{PHOTONS_MEAN_WIDTH}}"
-            f" {'24-HOUR':>{PHOTONS_MEAN_WIDTH}}")
+            f" {'8-HOUR':>{PHOTONS_MEAN_WIDTH}} {'24-HOUR':>{PHOTONS_MEAN_WIDTH}}")
 
 
 def _photons_summary_line(summary: dict) -> str:

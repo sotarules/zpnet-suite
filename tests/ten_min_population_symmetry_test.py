@@ -159,16 +159,15 @@ def test_metrics_html():
     tree = ast.parse(metrics)
     ns = isolate(tree, ["_photons_summary_header", "_photons_summary_line", "_fmt",
                         "_campaign_bookend_values", "_ratio_bookends"], {
-        "PPB_BUCKET_KEYS": ("60_sec", "10_min", "60_min", "24_hour"),
+        "PPB_BUCKET_KEYS": ("60_sec", "10_min", "60_min", "8_hour", "24_hour"),
         "PHOTONS_MEAN_WIDTH": 14,
         "_altitude_text": lambda value, signed=False: format(value, "+d" if signed else "d"),
     })
-    assert "60-SEC" in ns["_photons_summary_header"]()
-    assert ns["_photons_summary_header"]().split() == ["SEC", "60-SEC", "10-MIN", "1-HOUR", "24-HOUR"]
+    assert ns["_photons_summary_header"]().split() == [
+        "SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
     line = ns["_photons_summary_line"]({"seconds": 20, "buckets": {
-        "60_sec": 5148.1, "10_min": 5147.7, "60_min": None, "24_hour": None}})
-    assert line.split()[-2:] == ["---", "---"]
-    assert "5,148.100000" in line and "5,147.700000" in line
+        "60_sec": 5148.1, "10_min": 5147.7, "60_min": None, "8_hour": None, "24_hour": 5149.2}})
+    assert line.split() == ["20", "5,148.100000", "5,147.700000", "---", "---", "5,149.200000"]
     assert "LAP WIN" in metrics
     campaign = {"start_ratio_ppb": {"ocxo1": 1.25}, "ratio": {"ocxo1_ppb": 1.251157407},
                 "start_ppb": {"ocxo1": 10.0}, "latest_ppb": {"ocxo1": 20.0}}
@@ -182,6 +181,36 @@ def test_metrics_html():
     assert 'data-field="delta_ppb"' in html and 'data-field="delta_alt"' not in html
 
 
+
+
+def test_photons_temperature_windows():
+    tree = ast.parse(source("zpnet/metrics/readout_blocks.py"))
+    ns = isolate(tree, ["photons_temperature_block", "_to_float", "_path_get"], {
+        "math": math, "PHOTONS_MEAN_WIDTH": 14, "RtdTemperatureWarning": str,
+        "_altitude_text": lambda value: "---",
+    })
+    probes = ("pi", "pd", "out", "rtd")
+    windows = {
+        span: {probe: {"mean_c": 10 * index + lane, "n": 1, "complete": False}
+               for lane, probe in enumerate(probes)}
+        for index, span in enumerate(("600", "3600", "28800", "86400"))
+    }
+    windows["3600"]["out"] = {"mean_c": None, "n": 0, "complete": False}
+    snapshot = {"temperature_stats": {"windows": windows},
+                "environment": {"pi": {"status": "OK", "temperature_c": -2.5},
+                                "out": {"status": "OK", "temperature_c": 8}},
+                "rtd": {"status": "OK", "temperature_c": 34}}
+    render = ns["photons_temperature_block"]
+    rows = render(snapshot)
+    assert rows[0].split() == ["TEMP", "NOW", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
+    assert [row[8:].split() for row in rows[1:5]] == [
+        ["-2.5000", "0.0000", "10.0000", "20.0000", "30.0000"],
+        ["---", "1.0000", "11.0000", "21.0000", "31.0000"],
+        ["8.0000", "2.0000", "---", "22.0000", "32.0000"],
+        ["34.0000", "3.0000", "13.0000", "23.0000", "33.0000"],
+    ]
+    del snapshot["temperature_stats"]
+    assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "---", "---", "---"]
 
 
 def test_photons_campaign_metrics_decoder():
@@ -200,7 +229,7 @@ def test_photons_campaign_metrics_decoder():
                 for target in node.targets)
     )
     keys = ast.literal_eval(keys_assignment.value)
-    assert keys == ("60_sec", "10_min", "60_min", "24_hour")
+    assert keys == ("60_sec", "10_min", "60_min", "8_hour", "24_hour")
 
     live = {
         "sequence": 101,
@@ -211,6 +240,7 @@ def test_photons_campaign_metrics_decoder():
                 "60_sec": {"sample_count": 4500, "mean_lap_ns": 5155.123456},
                 "10_min": {"sample_count": 45000, "mean_lap_ns": 5147.456789},
                 "60_min": {"sample_count": 270000, "mean_lap_ns": 5148.1},
+                "8_hour": {"sample_count": 2160000, "mean_lap_ns": 5148.876543},
                 "24_hour": {"sample_count": 6480000, "mean_lap_ns": 5149.2},
             },
         }},
@@ -262,10 +292,10 @@ def test_photons_campaign_metrics_decoder():
 
     decoded = namespace["_photons_producer_lap_buckets"](live)
     assert decoded == {"60_sec": 5155.123456, "10_min": 5147.456789,
-                       "60_min": 5148.1, "24_hour": 5149.2}
+                       "60_min": 5148.1, "8_hour": 5148.876543, "24_hour": 5149.2}
     summary = namespace["_photons_summary"](live)
     assert namespace["_photons_summary_line"](summary).split() == [
-        "12", "5,155.123456", "5,147.456789", "5,148.100000", "5,149.200000"]
+        "12", "5,155.123456", "5,147.456789", "5,148.100000", "5,148.876543", "5,149.200000"]
 
     # Historic 60-SEC-only instrument images have no 10-MIN testimony. Keep
     # the missing window empty rather than inventing or copying measurements.
@@ -277,7 +307,7 @@ def test_photons_campaign_metrics_decoder():
     }}}
     assert namespace["_photons_producer_lap_buckets"](
         historical, historical=True) == {
-            "60_sec": 5147.9, "10_min": None, "60_min": None, "24_hour": None}
+            "60_sec": 5147.9, "10_min": None, "60_min": None, "8_hour": None, "24_hour": None}
 
     campaign_lines = namespace["photons_campaigns_readout"]()
     assert "10-MIN" in "\n".join(campaign_lines)
@@ -290,6 +320,7 @@ def main(argv):
     test_photons_bookends()
     test_stats()
     test_metrics_html()
+    test_photons_temperature_windows()
     test_photons_campaign_metrics_decoder()
     print("FIELD READOUTS: 10-MIN LAP; campaign RATIO; "
           "LANTERN persistence; historical windows; Metrics; STATS PASS")
