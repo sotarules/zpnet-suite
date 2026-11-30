@@ -676,7 +676,7 @@ struct photons_fragment_snapshot_t {
   uint32_t race_capture_max_ns = 0;
   uint32_t race_capture_min_cycles = 0;
   uint32_t race_capture_max_cycles = 0;
-  // Cadence opportunities suppressed by PPS/OCXO quiet guards; no pulse exists.
+  // Cadence opportunities skipped to protect a one-second clock edge.
   uint64_t race_skipped_not_quiet_total = 0;
   uint32_t race_skipped_not_quiet_this_fragment = 0;
   uint64_t race_skipped_projection_total = 0;

@@ -1387,23 +1387,18 @@ void interrupt_photodiode_arm_window(uint32_t launch_dwt,
 static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_GUARD_NS = 5000U;
 static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_LAUNCH_BUDGET_NS = 1000U;
 
-// Foreground-only, bounded decision-to-launch transaction. BASEPRI 16 excludes
-// lower-priority deferral but keeps priority-0 PPS/OCXO capture live. Detector
-// capture is re-enabled by boundary_capture_begin() before MOD HIGH. Arm the
-// new receive window and boundary_end(), then allow_qtimer1() admits P0/P16 while
-// keeping P32/lower work masked for the bounded remaining MOD-high wait. Restore
-// the original BASEPRI after MOD LOW; a stricter outer mask is never relaxed.
-// Callbacks wait until foreground service after launch publication is complete.
-// All old-capture drains precede entry; report construction follows exit.
+// Foreground cadence transaction. Enter holds P32 continuation so the selected
+// CH0 target and hardware-counter mapping stay coherent; P0/P16 capture can run.
+// The quiet check tightens to BASEPRI 16 before admitting a physical launch.
+// After receive arming, allow_qtimer1 restores P16 for the remaining pulse.
+// Exit restores the original mask on every admission or rejection path.
 uint32_t interrupt_photons_launch_guard_enter(void);
 void interrupt_photons_launch_guard_allow_qtimer1(uint32_t prior_basepri);
 void interrupt_photons_launch_guard_exit(uint32_t prior_basepri);
 
-// Zero admits a launch. Otherwise PPS/OCXO source bits identify protected lanes.
-// Forecast each next tick from its last measured physical interval, requiring
-// two observations; stale/untrained lanes stay closed. Protect the complete
-// receive horizon plus a bounded launch budget, and five microseconds either
-// side of each tick. The routine observes current DWT after coherent snapshots.
+// Zero admits the launch. PPS/OCXO use their measured one-second intervals;
+// QTIMER1 denotes the selected CH0 one-second VCLOCK compare. Protect the
+// entire acquisition plus the launch budget and guard on either side.
 uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles);
 
 // Compatibility/synthetic custody boundary.  The installed physical pin-34 path

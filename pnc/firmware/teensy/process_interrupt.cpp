@@ -1,5 +1,6 @@
 #include "integer_only.h"
 #include "photons_pd_out.h"
+#include "photons_vclock_quiet.h"
 #include "double.h"
 // ============================================================================
 // process_interrupt.cpp
@@ -17,7 +18,7 @@
 // Priority 0 also owns the PHOTODIODE receive edge:
 //   * Teensy pin 34 is remapped from fast GPIO7[29] to ordinary GPIO2[29];
 //   * its dedicated vector shares science priority without sharing PPS dispatch;
-//   * foreground protects predicted one-second PPS/OCXO windows before launch;
+//   * foreground protects the one-second PPS, OCXO and selected VCLOCK edges;
 //   * unexpected equal-priority collisions remain attributed in both directions;
 //   * the ISR triggers one ADC conversion and queues raw evidence;
 //     foreground owns flight admission and report serialization.
@@ -812,7 +813,14 @@ static bool photons_quiet_tick_blocks(
 }
 
 uint32_t interrupt_photons_launch_guard_enter(void) {
-  return interrupt_priority0_guard_enter();
+  uint32_t prior;
+  __asm__ volatile ("mrs %0, basepri" : "=r" (prior) :: "memory");
+  // Freeze continuation-owned target/anchor state, leaving CH0 capture live
+  // through the selected-target precheck. BASEPRI_MAX preserves stricter masks.
+  __asm__ volatile ("msr basepri_max, %0"
+                    :: "r" (INTERRUPT_PRIORITY_CONTINUATION) : "memory");
+  dmb_barrier();
+  return prior;
 }
 
 void interrupt_photons_launch_guard_allow_qtimer1(uint32_t prior_basepri) {
@@ -828,6 +836,7 @@ void interrupt_photons_launch_guard_exit(uint32_t prior_basepri) {
 }
 
 static uint32_t interrupt_delay_pending_mask(void);
+static bool photons_vclock_selected_blocks(uint32_t acquisition_cycles);
 
 uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles) {
   const photons_quiet_tick_snapshot_t pps =
@@ -836,9 +845,13 @@ uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles) {
       photons_quiet_tick_snapshot(g_photons_quiet_ocxo1);
   const photons_quiet_tick_snapshot_t ocxo2 =
       photons_quiet_tick_snapshot(g_photons_quiet_ocxo2);
+  // Screen for the selected boundary with P16 capture live. Still report all
+  // protected lanes that overlap this opportunity when VCLOCK already vetoes.
+  const bool vclock_blocked = photons_vclock_selected_blocks(acquisition_cycles);
+  if (!vclock_blocked) (void)interrupt_priority0_guard_enter();
   const uint32_t now_ms = millis();
   const uint32_t now_dwt = ARM_DWT_CYCCNT;
-  uint32_t blockers = 0U;
+  uint32_t blockers = vclock_blocked ? INTERRUPT_DELAY_SOURCE_BIT_QTIMER1 : 0U;
   if (photons_quiet_tick_blocks(pps, now_dwt, now_ms, acquisition_cycles,
           g_photons_quiet_guard_cycles, g_photons_quiet_launch_budget_cycles))
     blockers |= INTERRUPT_DELAY_SOURCE_BIT_PPS;
@@ -850,6 +863,11 @@ uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles) {
           acquisition_cycles, g_photons_quiet_guard_cycles,
           g_photons_quiet_launch_budget_cycles))
     blockers |= INTERRUPT_DELAY_SOURCE_BIT_OCXO2;
+  // Recheck CH0 inside the commit window: a capture can intervene between
+  // the precheck and tightening BASEPRI. Other CH0 beats/TimePop before that
+  // point consume none of the DWT launch budget measured above.
+  if (!vclock_blocked && photons_vclock_selected_blocks(acquisition_cycles))
+    blockers |= INTERRUPT_DELAY_SOURCE_BIT_QTIMER1;
   // A priority-0 tick may have interrupted the snapshots or this arithmetic.
   // Retry on the next cadence opportunity with its newly published phase.
   if (pps.sequence != g_photons_quiet_pps.sequence)
@@ -861,7 +879,7 @@ uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles) {
   constexpr uint32_t tick_mask = INTERRUPT_DELAY_SOURCE_BIT_PPS |
       INTERRUPT_DELAY_SOURCE_BIT_OCXO1 | INTERRUPT_DELAY_SOURCE_BIT_OCXO2;
   blockers |= interrupt_delay_pending_mask() & tick_mask;
-  if ((uint32_t)(ARM_DWT_CYCCNT - now_dwt) >
+  if (!vclock_blocked && (uint32_t)(ARM_DWT_CYCCNT - now_dwt) >
       g_photons_quiet_launch_budget_cycles) blockers |= tick_mask;
   return blockers;
 }
@@ -2798,6 +2816,28 @@ static volatile bool g_vclock_heartbeat_armed = false;
 static volatile uint32_t g_vclock_heartbeat_next_counter32 = 0U;
 static volatile uint16_t g_vclock_heartbeat_target_low16 = 0U;
 static volatile uint32_t g_vclock_heartbeat_arm_count = 0U;
+// Called with continuation masked. Only CH0 physically armed for the selected
+// second can veto on its pending bit; the shared vector also carries other work.
+static bool photons_vclock_selected_blocks(uint32_t acquisition_cycles) {
+  if (!g_vclock_heartbeat_armed || !g_vclock_lane.one_second_grid_valid ||
+      g_pps_rebootstrap_pending ||
+      __atomic_load_n(&g_vclock_clock32.pending_zero, __ATOMIC_ACQUIRE))
+    return true;
+  const uint32_t selected = g_vclock_lane.next_one_second_counter32;
+  const uint32_t armed = g_vclock_heartbeat_next_counter32;
+  if (armed == selected) {
+    const uint16_t csctrl = IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].CSCTRL;
+    if ((csctrl & TMR_CSCTRL_TCF1) || !(csctrl & TMR_CSCTRL_TCF1EN))
+      return true;
+  }
+  const uint32_t now = vclock_synthetic_from_hardware_low16(qtimer1_ch0_counter_now());
+  static_assert(DWT_EXPECTED_PER_PPS % VCLOCK_COUNTS_PER_SECOND == 0U,
+                "VCLOCK guard requires integral nominal DWT cycles per CH0 tick");
+  return photons_vclock_target_blocks(selected, armed, now, VCLOCK_COUNTS_PER_SECOND,
+      DWT_EXPECTED_PER_PPS / VCLOCK_COUNTS_PER_SECOND, acquisition_cycles,
+      g_photons_quiet_guard_cycles, g_photons_quiet_launch_budget_cycles);
+}
+
 static volatile uint32_t g_vclock_capture_overrun_rearm_request_count = 0U;
 static uint32_t g_vclock_capture_overrun_rearm_complete_count = 0U;
 static uint32_t g_ocxo1_capture_overrun_recovery_count = 0U;
@@ -8213,6 +8253,7 @@ static FLASHMEM Payload cmd_report_status(const Payload&) {
               INTERRUPT_PHOTONS_QUIET_LAUNCH_BUDGET_NS);
   payload.add("photons_quiet_guard_cycles", g_photons_quiet_guard_cycles);
   payload.add("photons_quiet_forecast", "LAST_PHYSICAL_ONE_SECOND_INTERVAL");
+  payload.add("photons_quiet_vclock_source", "SELECTED_CH0_ONE_SECOND_TARGET");
   add_photons_quiet_tick_report(payload, "pps", g_photons_quiet_pps);
   add_photons_quiet_tick_report(payload, "ocxo1", g_photons_quiet_ocxo1);
   add_photons_quiet_tick_report(payload, "ocxo2", g_photons_quiet_ocxo2);

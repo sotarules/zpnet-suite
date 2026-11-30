@@ -154,6 +154,7 @@ static uint64_t g_photons_laser_launch_count = 0ULL;
 // once in deferred_count and once for each lane responsible for that skip.
 static uint64_t g_photons_cadence_deferred_count = 0ULL;
 static uint64_t g_photons_quiet_pps_count = 0ULL;
+static uint64_t g_photons_quiet_vclock_count = 0ULL;
 static uint64_t g_photons_quiet_ocxo1_count = 0ULL;
 static uint64_t g_photons_quiet_ocxo2_count = 0ULL;
 static uint32_t g_photons_quiet_last_blocker_mask = 0U;
@@ -2854,7 +2855,7 @@ static void photons_cadence_service(void*) {
 
   // Service one due opportunity, however late. An admitted actual MOD-high or
   // a rejected quiet-window opportunity anchors the next full interval. There
-  // is no catch-up burst when any of the three clock guards clears.
+  // is no catch-up burst when a clock guard clears.
   photons_histogram_acquire();
   interrupt_photodiode_boundary_begin();
   photons_race_close_window();
@@ -2886,6 +2887,8 @@ static void photons_cadence_service(void*) {
     g_photons_cadence_deferred_count++;
     if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_PPS) != 0U)
       g_photons_quiet_pps_count++;
+    if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_QTIMER1) != 0U)
+      g_photons_quiet_vclock_count++;
     if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_OCXO1) != 0U)
       g_photons_quiet_ocxo1_count++;
     if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_OCXO2) != 0U)
@@ -7214,6 +7217,7 @@ static void photons_cadence_report(Payload& p) {
   p.add("laser_quiet_acquisition_max_ns", PHOTONS_RECEIVE_MAX_NS);
   p.add("laser_quiet_last_blocker_mask", g_photons_quiet_last_blocker_mask);
   p.add("laser_quiet_pps_skipped_count", g_photons_quiet_pps_count);
+  p.add("laser_quiet_vclock_skipped_count", g_photons_quiet_vclock_count);
   p.add("laser_quiet_ocxo1_skipped_count", g_photons_quiet_ocxo1_count);
   p.add("laser_quiet_ocxo2_skipped_count", g_photons_quiet_ocxo2_count);
   p.add("laser_timing", "TIMEPOP_FOREGROUND_ACTUAL_DWT_AT_MOD_HIGH");

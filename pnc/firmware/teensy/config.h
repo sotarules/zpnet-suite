@@ -253,7 +253,8 @@ static constexpr uint32_t QTIMER1_CH0_MASK = 0xFFFF;
 //   Priority 32 — process_interrupt continuation/handoff
 //   Foreground  — TimePop scheduling policy and application callbacks
 //
-// PHOTONS protects +/-5 us around predicted PPS/OCXO ticks before launching.
+// PHOTONS reserves +/-5 us around PPS, both OCXOs and the selected 1 Hz VCLOCK
+// edge, plus enough time before each edge to finish an admitted acquisition.
 // Equal-priority collisions remain measured and attributed in both directions.
 //
 
