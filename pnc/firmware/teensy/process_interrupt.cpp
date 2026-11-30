@@ -689,10 +689,6 @@ static void photodiode_window_withdraw(void) {
   __atomic_store_n(&g_photodiode_window_published, consumed, __ATOMIC_RELEASE);
 }
 
-// Preserve raw first-instruction DWT until the dedicated PD200T GPIO entry
-// latency floor has been measured on the final interrupt vector.
-static constexpr int32_t PHOTODIODE_ISR_ENTRY_TO_EDGE_CORRECTION_CYCLES = 0;
-
 void interrupt_pps_vclock_label_anchor(uint32_t sequence,
                                        uint32_t counter32_at_edge,
                                        uint64_t gnss_ns_at_edge,
@@ -6615,8 +6611,7 @@ static void photodiode_deliver_raw(const photodiode_raw_packet_t& packet) {
   diag.active = g_photodiode_subscription.active;
   diag.source_pin = (uint32_t)PHOTODIODE_EDGE_PIN;
   diag.last_isr_entry_dwt_raw = isr_entry_dwt_raw;
-  diag.isr_entry_to_edge_correction_cycles =
-      PHOTODIODE_ISR_ENTRY_TO_EDGE_CORRECTION_CYCLES;
+  diag.isr_entry_to_edge_correction_cycles = 0;
   diag.last_isr_entry_basepri = packet.basepri;
   diag.last_isr_entry_primask = packet.primask;
   diag.last_isr_entry_ipsr = packet.ipsr;
@@ -6656,13 +6651,8 @@ static void photodiode_deliver_raw(const photodiode_raw_packet_t& packet) {
   edge.sequence = ++g_photodiode_subscription.sequence;
   if (edge.sequence == 0U) edge.sequence = ++g_photodiode_subscription.sequence;
   edge.isr_entry_dwt_raw = isr_entry_dwt_raw;
-  edge.isr_entry_to_edge_correction_cycles =
-      PHOTODIODE_ISR_ENTRY_TO_EDGE_CORRECTION_CYCLES;
-  edge.dwt_at_edge = PHOTODIODE_ISR_ENTRY_TO_EDGE_CORRECTION_CYCLES <= 0
-      ? isr_entry_dwt_raw -
-            (uint32_t)(-PHOTODIODE_ISR_ENTRY_TO_EDGE_CORRECTION_CYCLES)
-      : isr_entry_dwt_raw +
-            (uint32_t)PHOTODIODE_ISR_ENTRY_TO_EDGE_CORRECTION_CYCLES;
+  edge.isr_entry_to_edge_correction_cycles = 0;
+  edge.dwt_at_edge = isr_entry_dwt_raw;
   edge.pps_sequence = packet.pps_sequence;
   edge.interrupt_delay = endpoint_delay;
 
@@ -7618,8 +7608,7 @@ FLASHMEM void process_interrupt_init(void) {
   g_photodiode_subscription.diag.provider = PHOTODIODE_DESCRIPTOR.provider;
   g_photodiode_subscription.diag.lane = PHOTODIODE_DESCRIPTOR.lane;
   g_photodiode_subscription.diag.source_pin = (uint32_t)PHOTODIODE_EDGE_PIN;
-  g_photodiode_subscription.diag.isr_entry_to_edge_correction_cycles =
-      PHOTODIODE_ISR_ENTRY_TO_EDGE_CORRECTION_CYCLES;
+  g_photodiode_subscription.diag.isr_entry_to_edge_correction_cycles = 0;
   g_photodiode_raw_head = 0U;
   g_photodiode_raw_tail = 0U;
   g_photodiode_window = photodiode_window_t{};

@@ -250,25 +250,6 @@ struct photons_fragment_welford_snapshot_t {
   Double max = 0_D;
 };
 
-// HIGH1 is the current fragment's ADC mean used by the laser servo.
-// Raw and published Welfords describe the same accepted races; adding the
-// signed correction must not alter n, M2, SD or SE.
-struct photons_fragment_voltage_normalization_snapshot_t {
-  uint64_t adc_sample_count = 0ULL;
-  Double high_mv = 0_D;
-  Double adjustment_ns = 0_D;
-  // Latch one thermal update at the first launch. Its freshness lease covers
-  // the current sensor means; the lagged input is deliberately historical.
-  uint32_t temperature_sequence = 0U;
-  uint32_t temperature_age_ms = 0U;
-  Double temperature_c = 0_D;
-  Double rtd_temperature_c = 0_D;
-  Double lagged_temperature_c = 0_D;
-  uint32_t warm_weight_permille = 0U;
-  photons_fragment_welford_snapshot_t raw_flight_ns{};
-  photons_fragment_welford_snapshot_t published_flight_ns{};
-};
-
 // Fragment-local robust selection has no validity flag. The outcome names why
 // the current fragment was filtered or passed through unchanged.
 enum class photons_core_state_t : uint8_t {
@@ -619,7 +600,7 @@ struct photons_fragment_recovery_snapshot_t {
 // Canonical once-per-second PHOTONS handoff.  The always-on instrument subtree
 // remains authoritative and campaign-independent.  Optional campaign testimony
 // is a recording-relative sibling authored by firmware, matching CLOCKS_FRAGMENT:
-// Pi adds durable campaign identity and a separate thermal interpretation.
+// Pi adds durable campaign identity and the environmental observations.
 // Firmware CAMP and all restore statistics remain raw GNSS-projected values.
 struct photons_fragment_snapshot_t {
   // SPURIOUS is a count of active-detector arrivals rejected before raw queue
@@ -722,7 +703,6 @@ struct photons_fragment_snapshot_t {
   uint32_t race_seed_count = 0;
   photons_fragment_welford_snapshot_t race_flight_this_fragment{};
   photons_pd_out_batch_t pd_out{};
-  photons_fragment_voltage_normalization_snapshot_t voltage_normalization{};
   photons_envelope_snapshot_t envelope{};
   photons_core_snapshot_t core{};
 

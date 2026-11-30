@@ -62,7 +62,7 @@ from zpnet.shared.display_format import (
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR9_1_MODEL, NOR10_MODEL, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
+    HIGH1_VOLTAGE_SOURCE, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -2304,7 +2304,9 @@ def photons_detail_readout() -> list[str]:
     # Only the campaign name retains its operator-selected capitalization.
     witness = live["photons"]["voltage_normalization"]
     model_id = witness["model_id"]
-    if model_id == NOR10_MODEL:
+    if model_id == NOR11_MODEL:
+        normalization = "NOR11 (RAW)"
+    elif model_id == NOR10_MODEL:
         if not witness["temperature_sequence"]:
             normalization = "NOR10 (NO THERMAL INPUT)"
         else:

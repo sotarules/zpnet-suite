@@ -59,8 +59,8 @@ SCHEMA = "PHOTONS_V1"
 MIN_FIT = 3
 VERSION = "2026-10-27.1"
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, THERMAL_MODELS, VOLTAGE_MODELS,
-    fragment_high1, voltage_adjustment, voltage_coefficient_fields, voltage_window,
+    HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR11_MODEL, THERMAL_MODELS, VOLTAGE_MODELS,
+    fragment_high1, voltage_adjustment, voltage_application, voltage_coefficient_fields, voltage_window,
 )
 
 HIGH_REFERENCE_MV = 3300
@@ -306,7 +306,7 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
         normalized = measurement["normalized_flight_ns"]
         if firmware is not None:
             if (firmware["schema"] != "PHOTONS_VOLTAGE_NORMALIZATION_V1" or
-                    firmware["application"] != "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN"):
+                    firmware["application"] != voltage_application(firmware["model_id"])):
                 raise ValueError("unsupported firmware voltage normalization contract")
             if (raw != firmware["raw_flight_ns"] or normalized != flight or
                     normalized != firmware["published_flight_ns"]):
@@ -334,8 +334,13 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
             if firmware["model_id"] == NOR10_MODEL:
                 lagged_temperature_c = number(firmware["lagged_temperature_c"])
                 warm_weight_permille = firmware["warm_weight_permille"]
-            raw_source = ("DIRECT_RAW" if firmware["model_id"] == "NONE"
-                          else "DIRECT_RAW_FIRMWARE_NORMALIZED")
+            if firmware["model_id"] in (NONE_MODEL, NOR11_MODEL):
+                if (raw != normalized or number(measurement["correction_ns"]) != 0
+                        or number(firmware["adjustment_ns"]) != 0):
+                    raise ValueError("raw acquisition differs from the recorded flight distribution")
+                raw_source = "DIRECT_RAW"
+            else:
+                raw_source = "DIRECT_RAW_FIRMWARE_NORMALIZED"
         else:
             if raw != flight:
                 raise ValueError("Pi raw evidence differs from the firmware distribution")
@@ -772,6 +777,8 @@ def deployed_comparison(samples, points, canonical_points, sensor):
     legacy = source == 'LEGACY_RECONSTRUCTED'
     if source == 'DIRECT_RAW_FIRMWARE_NORMALIZED':
         print('  Raw LAP is the preserved firmware witness; deployed LAP includes the recorded firmware adjustment.')
+    elif samples[0].normalization_id == NOR11_MODEL:
+        print('  NOR11 published the measured LAP directly. HIGH1 controlled the laser amplitude.')
     elif source == 'DIRECT_RAW':
         print('  Raw LAP is stored directly; deployed Pi output is a separate measurement.')
     else:

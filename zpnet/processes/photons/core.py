@@ -1,8 +1,8 @@
 """ZPNet PHOTONS: Teensy acquisition/normalization and durable Pi witnesses.
 
 The Teensy owns physical races, science admission, GNSS projection, HIGH1
-statistics, campaign boundaries and recovery. NOR10 blends an Overnight1 warming fit
-with NOR9.1 as its provisional cooling correction.
+statistics, campaign boundaries and recovery. NOR11 publishes the measured
+GNSS-projected flight-time population unchanged.
 The Pi laser servo uses the HIGH1 fragment mean as its amplitude feedback.
 
 The Pi preserves the instrument subtree, validates the recorded correction,
@@ -36,19 +36,18 @@ from zpnet.processes.processes import (
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.laser_servo import LaserServo
-from zpnet.processes.photons.thermal_bridge import ThermalBridge
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
 from zpnet.shared.constants import Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR10_ACQUISITION_ID, VOLTAGE_MODELS,
-    fragment_high1, voltage_adjustment, voltage_coefficient_fields,
+    HIGH1_VOLTAGE_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL, VOLTAGE_MODELS,
+    fragment_high1, voltage_coefficient_fields, voltage_coefficients,
 )
 
 
 # ======================================================================
-# PHOTONS: Optional calibrated normalization and physical sensor identities
+# PHOTONS: Raw flight acquisition and physical sensor identities
 # ======================================================================
 
 # A different correction changes the meaning of accumulated LAP values.
@@ -58,7 +57,7 @@ _laser_servo = LaserServo(_laser_dac)
 _laser_feedback_lock = threading.Lock()
 _latest_laser_feedback = None
 
-ACQUISITION_ID = NOR10_ACQUISITION_ID
+ACQUISITION_ID = NOR11_ACQUISITION_ID
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {
     "pi": (("environment", "pi"), "PI.I2C1.BME280.0x76"),
@@ -80,9 +79,6 @@ THERMAL_FEATURE_POLICY = {
 }
 
 
-# A calibration is optional. Without fitted terms PHOTONS remains a raw
-# instrument: there is no substitute model and no zero-offset correction.
-# The complete deployed policy travels as JSON when a calibration exists.
 THERMAL_FEATURE_ID = "PHOTONS_THERMAL_FEATURES_V1"
 
 
@@ -97,13 +93,6 @@ def model_semantics(model):
     return {key: copy.deepcopy(model[key]) for key in
             ("application", "terms", "reference", "domain",
              "acquisition_signature", "feature_policy")}
-
-
-THERMAL_FEATURE_NAMES = tuple(
-    feature for name in THERMAL_SENSOR_PATHS for feature in
-    (f"{name}.temperature_c", f"{name}.rate_c_per_s",
-     *(f"{name}.lag_{tau}_c" for tau in THERMAL_FEATURE_POLICY["ema_seconds"]))
-)
 
 
 def timestamp(value):
@@ -126,38 +115,6 @@ def acquisition_signature(state):
             "algorithm", "minimum_count", "minimum_radius_cycles", "mad_multiplier",
             "minimum_retained_pct")},
     }
-
-
-def deploy_model(model):
-    """Deploy only a real, explicitly identified calibrated correction."""
-    if not isinstance(model, dict) or not model.get("terms"):
-        raise ValueError("PHOTONS calibration must contain fitted correction terms")
-    result = copy.deepcopy(model)
-    name = str(result.get("normalization_id") or result.get("calibration_basis") or "").strip()
-    if not name:
-        raise ValueError("PHOTONS calibrated correction requires a deployment name")
-    result["normalization_id"] = name
-    result["feature_id"] = THERMAL_FEATURE_ID
-    return result
-
-
-def term_values(model, features):
-    return [math.prod(features[name] - model["reference"][name]
-                      for name in term["factors"]) for term in model["terms"]]
-
-
-def correction(model, features):
-    return math.fsum(term["coefficient_ns"] * value for term, value in
-                     zip(model["terms"], term_values(model, features)))
-
-
-def corrected_distribution(raw, offset):
-    """A common offset translates mean/extrema; count and within-second M2 stay raw."""
-    out = copy.deepcopy(raw)
-    if raw["n"]:
-        for key in ("mean", "min", "max"):
-            out[key] -= offset
-    return out
 
 
 class ThermalHistory:
@@ -266,15 +223,8 @@ class ThermalHistory:
 
 
 class Normalizer:
-    def __init__(self, model=None):
-        # None means acquisition-only, not an implicit correction model.
-        self.model = deploy_model(model) if model is not None else None
-        self.model_id = self.model["normalization_id"] if self.model is not None else None
-        self.needed = set(self.model["reference"]) if self.model is not None else set()
+    def __init__(self):
         self.history = ThermalHistory()
-
-    def policy_snapshot(self):
-        return copy.deepcopy(self.model)
 
     def checkpoint(self):
         """Called by the state owner at the same boundary as all other populations."""
@@ -291,70 +241,25 @@ class Normalizer:
         photons = state["photons"]
         if photons["stats"]["acquisition_id"] != ACQUISITION_ID:
             raise ValueError("PHOTONS requires raw acquisition")
-        firmware = photons.get("voltage_normalization")
-        if firmware is not None and self.model is not None:
-            raise ValueError("PHOTONS must not normalize already-normalized firmware LAP")
-        if firmware is not None:
-            if VOLTAGE_MODELS[firmware["model_id"]][0] != ACQUISITION_ID:
-                raise ValueError("PHOTONS voltage model/acquisition identity mismatch")
-            expected = voltage_adjustment(firmware, firmware["high_mv"])
-            fragment_high1(firmware, photons["pd_out"])
-            if not math.isclose(float(firmware["adjustment_ns"]), expected, rel_tol=0.0, abs_tol=1e-6):
-                raise ValueError("PHOTONS firmware temperature correction does not close")
-        raw = copy.deepcopy(firmware["raw_flight_ns"] if firmware is not None
-                            else photons["race"]["flight_ns"])
-        thermal = self.history.observe(state)
-        out = {"schema": PHOTONS_MEASUREMENT_SCHEMA,
-                "authority": "TEENSY.PHOTONS" if firmware is not None else "PI.PHOTONS",
-                "acquisition_id": ACQUISITION_ID,
-                "acquisition_signature": acquisition_signature(state),
-                "raw_flight_ns": raw, "thermal": thermal,
-                "normalized_flight_ns": None, "correction_ns": None}
-        if not raw["n"]:
-            out["status"] = "NO_ACCEPTED_RACES"
-            return out
-        if firmware is not None:
-            normalized = copy.deepcopy(photons["race"]["flight_ns"])
-            if normalized != firmware["published_flight_ns"]:
-                raise ValueError("firmware normalized LAP testimony differs from canonical flight")
-            if raw["n"] != normalized["n"]:
-                raise ValueError("firmware voltage normalization changed accepted population count")
-            offset = float(firmware["adjustment_ns"])
-            if abs((float(raw["mean"]) + offset) - float(normalized["mean"])) > 1e-6:
-                raise ValueError("firmware raw + voltage adjustment does not close")
-            # NONE preserves the entire distribution exactly, not just its mean.
-            if firmware["model_id"] == NONE_MODEL and (offset != 0.0 or raw != normalized):
-                raise ValueError("NONE must publish the unchanged raw flight distribution")
-            out.update(status="FIRMWARE_RAW" if firmware["model_id"] == NONE_MODEL else "FIRMWARE_CORRECTED",
-                       normalization_id=firmware["model_id"],
-                       correction_ns=-offset,
-                       normalized_flight_ns=normalized)
-            return out
-        if self.model is None:
-            out["status"] = "RAW_ONLY"
-            return out
-        out["normalization_id"] = self.model_id
-        if self.model["acquisition_signature"] != acquisition_signature(state):
-            out["status"] = "ACQUISITION_CHANGED"
-            return out
-        if self.model["feature_policy"] != THERMAL_FEATURE_POLICY:
-            out["status"] = "FEATURE_POLICY_CHANGED"
-            return out
-        missing = sorted(self.needed - thermal["values"].keys())
-        if missing:
-            out.update(status="THERMAL_HISTORY_UNAVAILABLE", missing_features=missing)
-            return out
-        outside = [name for name in sorted(self.needed)
-                   if not self.model["domain"][name][0] <= thermal["values"][name] <= self.model["domain"][name][1]]
-        if outside:
-            out.update(status="OUTSIDE_CALIBRATION_DOMAIN", outside_features=outside)
-            return out
-        offset = correction(self.model, thermal["values"])
-        if not math.isfinite(offset):
-            raise ValueError("nonfinite PHOTONS model correction")
-        out.update(status="CORRECTED", correction_ns=offset,
-                   normalized_flight_ns=corrected_distribution(raw, offset))
-        return out
+        firmware = photons["voltage_normalization"]
+        if firmware["model_id"] != NOR11_MODEL:
+            raise ValueError("NOR11 acquisition requires the raw flight model")
+        voltage_coefficients(firmware)
+        fragment_high1(firmware, photons["pd_out"])
+        raw = firmware["raw_flight_ns"]
+        if (firmware["adjustment_ns"] != 0 or firmware["published_flight_ns"] != raw
+                or photons["race"]["flight_ns"] != raw):
+            raise ValueError("NOR11 requires zero adjustment and identical raw and published flight populations")
+        return {
+            "schema": PHOTONS_MEASUREMENT_SCHEMA, "authority": "TEENSY.PHOTONS",
+            "acquisition_id": ACQUISITION_ID, "acquisition_signature": acquisition_signature(state),
+            "thermal": self.history.observe(state),
+            "normalization_id": NOR11_MODEL,
+            "raw_flight_ns": copy.deepcopy(raw),
+            "normalized_flight_ns": copy.deepcopy(raw) if raw["n"] else None,
+            "correction_ns": 0.0 if raw["n"] else None,
+            "status": "FIRMWARE_RAW" if raw["n"] else "NO_ACCEPTED_RACES",
+        }
 
 # ======================================================================
 # PHOTONS: Stability populations
@@ -658,9 +563,9 @@ class StabilityAccumulator:
 TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
 TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "high1", "adjustment")
 HIGH1_SOURCE = "TEENSY.PHOTONS.PD_OUT.HIGH1"
-ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR10_MODEL
-# Each producer second contributes its sampled HIGH1 and, for accepted races,
-# the actual thermal adjustment applied by the firmware.
+ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR11_MODEL
+# Each producer second contributes its sampled HIGH1. Accepted NOR11 races
+# contribute a recorded zero to the adjustment lane.
 SENSOR_UNITS = {name: {"high1": "mV", "adjustment": "ns"}.get(name, "C")
                 for name in TEMPERATURE_SENSORS}
 TEMPERATURE_WINDOWS = (600, 3600, 28800, 86400)
@@ -1068,11 +973,11 @@ class TemperatureAccumulator:
             sources = state.get("sensor_sources")
             if stats["acquisition_id"] == ACQUISITION_ID:
                 if canonical["photons"]["voltage_normalization"]["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
-                    raise ValueError("NOR10 requires a HIGH1 checkpoint")
+                    raise ValueError("NOR11 requires a HIGH1 checkpoint")
                 for lane, source in (("high1", HIGH1_SOURCE), ("adjustment", ADJUSTMENT_SOURCE)):
                     if (sources is None or sources.get(lane) != source or rolling_checkpoint is None
                             or rolling_checkpoint["sensor_sources"].get(lane) != source):
-                        raise ValueError(f"NOR10 checkpoint lost its {lane} population custody")
+                        raise ValueError(f"NOR11 checkpoint lost its {lane} population custody")
             current_sources = _sensor_sources()
             old_names = list(state["total"])
             old_sources = sources or {name: ("PI.I2C2.BME280.0x77" if name == "otdr"
@@ -5337,22 +5242,14 @@ def _make_photons(
                 "rejecting canonical PHOTONS row"
             )
             raise
-    # The Teensy is now the one authoritative normalization engine. The Pi
-    # witnesses the same raw/offset/published triplet without a second correction.
-    normalization = _normalizer.policy_snapshot()
-    firmware = instrument.get("voltage_normalization")
-    if firmware is not None:
-        if normalization is not None:
-            raise ValueError("Pi model conflicts with firmware voltage normalization")
-        normalization = {
-            "schema": "PHOTONS_VOLTAGE_NORMALIZATION_V1",
-            "normalization_id": firmware["model_id"],
-            "application": firmware["application"],
-            "voltage_source": firmware["voltage_source"],
-            **{key: firmware[key] for key in voltage_coefficient_fields(firmware["model_id"])},
-        }
-    if normalization is not None:
-        state["normalization"] = normalization
+    firmware = instrument["voltage_normalization"]
+    state["normalization"] = {
+        "schema": firmware["schema"],
+        "normalization_id": firmware["model_id"],
+        "application": firmware["application"],
+        "voltage_source": firmware["voltage_source"],
+        **{key: firmware[key] for key in voltage_coefficient_fields(firmware["model_id"])},
+    }
     state["measurement"] = _normalizer.measure(state)
     _cadence_mark(timing, "normalization")
     return state, checkpoint
@@ -13480,9 +13377,6 @@ def run() -> None:
 
     # Establish optical amplitude before recovery may need returning photons.
     # A DAC fault remains observable and needs an explicit SET_DAC to recover.
-    # Live temperature transport is independent of persistence/replay. Never
-    # refresh a producer lease from a recovered historical PHOTONS row.
-    ThermalBridge(send_command, _fetch_system_report).start()
     _laser_servo.startup()
     threading.Thread(target=_laser_servo_loop, name="photons-laser-servo",
                      daemon=True).start()

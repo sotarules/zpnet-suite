@@ -13,6 +13,8 @@ NOR8 uses the recorded synthetic temperature. NOR9 and NOR9.1 also use the RTD
 mean. NOR9 caps the RTD term. NOR9.1 extends the same slope above the knee
 without an upper limit. Earlier NOR9 records may carry a HIGH5 diagnostic.
 NOR10 records its lagged synthetic input and the fraction of warming correction applied.
+NOR11 publishes the measured LAP and records HIGH1 for the laser servo.
+Recompute its measured LAP from the retained cycle mean and fragment DWT rate.
 NOR1 historical fragment-HIGH witnesses remain readable as a distinct epoch.
 
 Reconstructs the linear-model correction from the persisted firmware identity,
@@ -39,12 +41,11 @@ VERSION = '2026-11-10.1'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
-    NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, RTD_MODELS, HIGH1_VOLTAGE_SOURCE,
-    VOLTAGE_MODELS, VOLTAGE_WINDOWS,
-    fragment_high1, voltage_adjustment, voltage_local_slope, voltage_coefficient_fields, voltage_window,
+    NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
+    RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
+    fragment_high1, voltage_adjustment, voltage_application, voltage_local_slope, voltage_coefficient_fields, voltage_window,
 )
 
-APPLICATION = 'UNIFORM_OFFSET_AT_FRAGMENT_DRAIN'
 ADC_SCALE_MV = 3300.0 / 4095.0
 # Overnight HeatCool1 development fit domain; observation outside it is an
 # extrapolation, not a violation of the firmware normalization contract.
@@ -67,6 +68,7 @@ MODEL_FIT_RANGES_MV = {
     NOR9_MODEL: None,
     NOR9_1_MODEL: None,
     NOR10_MODEL: None,
+    NOR11_MODEL: None,
 }
 # The Teensy carries sixteen significant decimal digits; these tolerances
 # cover representation rounding, not unmodeled physical measurement noise.
@@ -131,6 +133,7 @@ def database_rows(args):
                    'measurement', measurement,
                    'photons', jsonb_build_object(
                        'fragment_elapsed_ms', photons #> '{fragment_elapsed_ms}',
+                       'core', photons #> '{core}',
                        'pd_out', photons #> '{pd_out}',
                        'voltage_normalization', photons #> '{voltage_normalization}',
                        'race', jsonb_build_object(
@@ -187,7 +190,7 @@ def parse_row(row_id, campaign, payload):
         source = 'PD_OUT_HIGH5_MV'  # Archived NOR9 witness before the HIGH1 transition.
     if source != 'FRAGMENT_HIGH_MV' and fw.get('voltage_source') != source:
         raise ValueError('window firmware source identity mismatch')
-    if fw['application'] != APPLICATION:
+    if fw['application'] != voltage_application(fw['model_id']):
         raise ValueError('unexpected Teensy normalization application policy')
     stats = photons['stats']
     measurement = payload['measurement']
@@ -196,7 +199,8 @@ def parse_row(row_id, campaign, payload):
         raise ValueError('Teensy/Pi acquisition epoch mismatch')
     if measurement['authority'] != 'TEENSY.PHOTONS':
         raise ValueError('Pi did not preserve Teensy normalization authority')
-    expected_status = 'FIRMWARE_RAW' if fw['model_id'] == NONE_MODEL else 'FIRMWARE_CORRECTED'
+    raw_mode = fw['model_id'] in (NONE_MODEL, NOR11_MODEL)
+    expected_status = 'FIRMWARE_RAW' if raw_mode else 'FIRMWARE_CORRECTED'
     if measurement['status'] not in (expected_status, 'NO_ACCEPTED_RACES'):
         raise ValueError('unexpected Pi normalized-measurement status')
     if policy['schema'] != FIRMWARE_SCHEMA or policy['normalization_id'] != fw['model_id']:
@@ -260,7 +264,17 @@ def parse_row(row_id, campaign, payload):
     if raw != measurement['raw_flight_ns']:
         raise ValueError('Pi raw witness differs from Teensy raw flight')
 
+    if raw_mode and (adjustment != 0.0 or raw != published):
+        raise ValueError('raw acquisition must preserve the measured flight distribution exactly')
     n = int(raw['n'])
+    if fw['model_id'] == NOR11_MODEL:
+        core = photons['core']
+        if core['sequence'] != payload['sequence'] or core['retained_count'] != n:
+            raise ValueError('NOR11 core sequence or retained count differs from the flight population')
+        if n:
+            # Use the retained cycle evidence independently of both serialized LAP populations.
+            projected_ns = float(core['retained_mean_cycles']) * 1_000_000_000 / core['dwt_cycles_per_second']
+            expect_close(published['mean'], projected_ns, 'NOR11 LAP from retained cycles')
     if n == 0:
         if int(published['n']) != 0 or int(race['n']) != 0:
             raise ValueError('empty accepted flight population mismatch')
@@ -271,8 +285,6 @@ def parse_row(row_id, campaign, payload):
         raise ValueError('accepted race population has no ADC voltage evidence')
     if measurement['status'] != expected_status:
         raise ValueError('accepted flight population status disagrees with its strategy')
-    if fw['model_id'] == NONE_MODEL and (adjustment != 0.0 or raw != published):
-        raise ValueError('NONE must preserve the raw flight distribution exactly')
     check_welford(raw, published, adjustment)
     if published != measurement['normalized_flight_ns']:
         raise ValueError('Pi normalized witness differs from Teensy published flight')
@@ -361,16 +373,16 @@ def print_report(args, rows, older, failures):
     print(f'PHOTONS VOLTAGE NORMALIZATION WITNESS {VERSION}')
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
-    print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype')
-    print('NOR10 uses the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
+    print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 servo')
+    print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
     print('Fit ranges are model-specific block-mean ranges; NOR4/NOR5 use development data only (approximate); NOR6, NONE, and the thermal models have no fitted voltage range.')
-    print(f'Rows: normalized={len(rows)}; older/unmodeled={older}; closure_errors={len(failures)}')
+    print(f'Rows: checked={len(rows)}; older/unmodeled={older}; closure_errors={len(failures)}')
     for ident, why in failures[:20]:
         print(f'  FAIL id={ident}: {why}')
     if len(failures) > 20:
         print(f'  ... plus {len(failures) - 20} additional closure failures')
     if not rows:
-        print('No usable normalized rows in the selected database tail.')
+        print('No usable voltage and LAP observations in the selected database tail.')
         return
     epochs = split_epochs(rows)
     print(f'Continuous segments: {len(epochs)} (split on model/reset/sequence discontinuity)')
@@ -434,6 +446,8 @@ def print_report(args, rows, older, failures):
               f'{"FULL" if r.window_complete else "WARM"}  '
               f'{fit_label}')
     print('\nCLOSURE: raw + adjustment = published; N/M2/SD/SE preserved; Pi/Teensy/model identities agree.')
+    if any(r.model == NOR11_MODEL for r in rows):
+        print('  NOR11 published LAP matched the retained DWT cycle mean projected at each fragment rate.')
     print('* Predictor-sample SE assumes independent ADC samples; overlapping voltage windows are correlated.')
     print('  Between-fragment SD is descriptive; voltage windows overlap and can lag a thermal ramp.')
     print('  Correction SE uses the local derivative (first-order propagation for NOR4/NOR5).')

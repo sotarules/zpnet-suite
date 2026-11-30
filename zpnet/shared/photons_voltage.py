@@ -11,6 +11,7 @@ NOR8 uses the recorded synthetic temperature with a frozen linear correction.
 NOR9 retains NOR8 and adds a bounded residual correction on the recorded RTD mean.
 NOR9.1 continues the same RTD slope above 33.26 C. NOR10 blends its provisional
 NOR9.1 cooling branch with a warming fit on lagged synthetic temperature.
+NOR11 publishes the raw flight population and records HIGH1 for the laser servo.
 """
 import math
 
@@ -23,10 +24,12 @@ THERMAL_MODEL = "SYNTHETIC_TEMPERATURE_LINEAR_V1"  # historical NOR8
 NOR9_MODEL = "SYNTHETIC_TEMPERATURE_RTD_BOUNDED_V1"
 NOR9_1_MODEL = "SYNTHETIC_TEMPERATURE_RTD_UNCAPPED_V1"
 NOR10_MODEL = "SYNTHETIC_TEMPERATURE_DIRECTIONAL_V1"
+NOR11_MODEL = "RAW_FLIGHT_V1"
 HIGH1_VOLTAGE_SOURCE = "PD_OUT_HIGH1_MV"
 NOR9_ACQUISITION_ID = 0x4E4F5239
 NOR9_1_ACQUISITION_ID = 0x4E392E31  # ASCII N9.1
 NOR10_ACQUISITION_ID = 0x4E4F3130  # ASCII NO10
+NOR11_ACQUISITION_ID = 0x4E4F3131  # ASCII NO11
 RTD_MODELS = (NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL)
 THERMAL_MODELS = (THERMAL_MODEL, *RTD_MODELS)
 THERMAL_TEMPERATURE_MODEL_ID = 1697807025
@@ -44,7 +47,7 @@ NOR10_THERMAL_LAG_S = 180
 NOR10_WARM_REFERENCE_C = 32.7
 NOR10_WARM_SLOPE_NS_PER_C = 4.11
 NOR10_WARM_OFFSET_NS = -2.176
-QUADRATIC_MODELS = (QUADRATIC_MODEL, HIGH5_MODEL, SERVO_MODEL, SERVO_LINEAR_MODEL, NONE_MODEL, *THERMAL_MODELS)
+QUADRATIC_MODELS = (QUADRATIC_MODEL, HIGH5_MODEL, SERVO_MODEL, SERVO_LINEAR_MODEL, NONE_MODEL, NOR11_MODEL, *THERMAL_MODELS)
 VOLTAGE_MODELS = {
     "PD200T_HIGH_LINEAR_V1": (0x4E4F5231, "FRAGMENT_HIGH_MV"),
     "PD200T_HIGH60_LINEAR_V1": (0x4E4F5232, "PD_OUT_HIGH60_MV"),
@@ -57,6 +60,7 @@ VOLTAGE_MODELS = {
     NOR9_MODEL: (NOR9_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NOR9_1_MODEL: (NOR9_1_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NOR10_MODEL: (NOR10_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
+    NOR11_MODEL: (NOR11_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NONE_MODEL: (0x4E4F4E45, "PD_OUT_HIGH5_MV"),  # ASCII NONE; distinct raw epoch
 }
 QUADRATIC_COEFFICIENTS = {
@@ -115,7 +119,8 @@ FROZEN_QUADRATICS = {QUADRATIC_MODEL: QUADRATIC_COEFFICIENTS,
                      THERMAL_MODEL: NONE_COEFFICIENTS,
                      NOR9_MODEL: NONE_COEFFICIENTS,
                      NOR9_1_MODEL: NONE_COEFFICIENTS,
-                     NOR10_MODEL: NONE_COEFFICIENTS}
+                     NOR10_MODEL: NONE_COEFFICIENTS,
+                     NOR11_MODEL: NONE_COEFFICIENTS}
 VOLTAGE_WINDOWS = {
     "PD_OUT_HIGH60_MV": ("high_window", "high60", 60000),
     "PD_OUT_HIGH5_MV": ("high5_window", "high5", 5000),
@@ -124,7 +129,8 @@ VOLTAGE_WINDOWS = {
 
 def fragment_high1(witness, pd_out):
     """Return the recorded one-second mean after checking its exact ADC moments."""
-    if witness["model_id"] not in RTD_MODELS or witness["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
+    if (witness["voltage_source"] != HIGH1_VOLTAGE_SOURCE
+            or VOLTAGE_MODELS[witness["model_id"]][1] != HIGH1_VOLTAGE_SOURCE):
         raise ValueError("PHOTONS fragment amplitude requires a HIGH1 witness")
     n = pd_out["sample_count"]
     total = pd_out["high_sum_counts"]
@@ -203,11 +209,15 @@ def voltage_coefficient_fields(model_id):
                      if model_id in QUADRATIC_MODELS else ())
 
 
+def voltage_application(model):
+    return "RAW_PASSTHROUGH" if model == NOR11_MODEL else "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN"
+
+
 def voltage_coefficients(witness):
     model = witness["model_id"]
     fields = voltage_coefficient_fields(model)
     if (witness["schema"] != "PHOTONS_VOLTAGE_NORMALIZATION_V1"
-            or witness["application"] != "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN"):
+            or witness["application"] != voltage_application(model)):
         raise ValueError("unsupported PHOTONS voltage contract")
     if model != "PD200T_HIGH_LINEAR_V1" and not _recorded_source_matches(model, witness["voltage_source"]):
         raise ValueError("PHOTONS voltage predictor identity mismatch")
@@ -251,6 +261,8 @@ def voltage_coefficients(witness):
 def voltage_adjustment(witness, voltage_mv):
     reference, offset, slope, quadratic = voltage_coefficients(witness)
     model = witness["model_id"]
+    if model == NOR11_MODEL:
+        return 0.0
     if model in THERMAL_MODELS:
         if witness["temperature_sequence"] == 0:
             if witness["raw_flight_ns"]["n"]:

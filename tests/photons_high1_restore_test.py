@@ -1,25 +1,106 @@
-"""Exercise HIGH1 checkpoint recovery and the NOR9.1-to-NOR10 acquisition cutover."""
+"""Exercise HIGH1 checkpoint recovery and the NOR10-to-NOR11 acquisition cutover."""
 import sys
+from unittest import TestCase
 from unittest.mock import patch
 
+from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core
-from zpnet.shared.photons_voltage import NOR9_1_ACQUISITION_ID
+from zpnet.shared.photons_voltage import NOR10_ACQUISITION_ID, NOR11_MODEL
 
 
-def current_row(sequence, count):
-    mean_mv = 550 * 3300 / 4095 if count else 0.
-    pd = {"sample_count": count, "high_sum_counts": 550 * count,
-          "high_sum_squares_counts": 550**2 * count}
+def current_row(sequence, count, adc_code=550, race_cycles=3086, cps=600_000_000):
+    mean_mv = adc_code * 3300 / 4095 if count else 0.
+    pd = {"sample_count": count, "high_sum_counts": adc_code * count,
+          "high_sum_squares_counts": adc_code**2 * count}
     if count:
         pd["high1_mv"] = round(mean_mv, 6)
+    retained = {"sequence": sequence, "retained_count": count,
+                "dwt_cycles_per_second": cps if count else 0}
+    if count:
+        retained["retained_mean_cycles"] = race_cycles
+    lap_ns = race_cycles * 1_000_000_000 / cps
+    flight = {"n": count, "mean": lap_ns, "min": lap_ns, "max": lap_ns,
+              "m2": 0.0, "stddev": 0.0, "stderr": 0.0} if count else {"n": 0}
+    stamp = f"2026-11-30T00:{sequence // 60:02d}:{sequence % 60:02d}Z"
+    witness = {
+        "schema": "PHOTONS_VOLTAGE_NORMALIZATION_V1", "model_id": NOR11_MODEL,
+        "application": "RAW_PASSTHROUGH", "voltage_source": "PD_OUT_HIGH1_MV",
+        "adc_sample_count": count, "high_mv": mean_mv, "reference_mv": 440.0,
+        "offset_ns": 0, "slope_ns_per_mv": 0, "quadratic_ns_per_mv2": 0, "adjustment_ns": 0,
+        "raw_flight_ns": flight.copy(), "published_flight_ns": flight.copy(),
+    }
     return {
         "sequence": sequence, "campaign": {"campaign_id": 12, "campaign": "Field", "public_count": sequence},
+        "published_at_utc": stamp, "context_timing": {
+            "context_at_utc": stamp, "fragment_received_at_utc": stamp,
+            "context_after_ingress_ms": 0, "round_trip_ms": 0},
+        "normalization": {**witness, "normalization_id": NOR11_MODEL},
         "photons": {"stats": {"acquisition_id": core.ACQUISITION_ID, "reset_count": 7, "update_count": sequence},
-                    "pd_out": pd, "voltage_normalization": {
-                        "model_id": core.NOR10_MODEL, "voltage_source": "PD_OUT_HIGH1_MV",
-                        "adc_sample_count": count, "high_mv": mean_mv, "raw_flight_ns": {"n": count},
-                        "adjustment_ns": -1.25 if count else 0.}},
+                    "fragment_elapsed_ms": 1000, "core": retained, "race": {"flight_ns": flight.copy()},
+                    "pd_out": pd, "voltage_normalization": witness},
     }
+
+
+def test_raw_flight():
+    normalizer = core.Normalizer()
+    for seq, (code, temp) in enumerate(((0, None), (550, 22.0), (4095, 40.0)), 1):
+        row = current_row(seq, 800, code, cps=599_981_237)
+        if temp is not None:
+            row["environment"] = {"pd": {"status": "OK", "age_ms": 0,
+                "raw_temperature_c": temp, "sampled_at_utc": row["published_at_utc"]}}
+        measurement = normalizer.measure(row)
+        assert measurement["status"] == "FIRMWARE_RAW"
+        assert measurement["correction_ns"] == 0
+        assert measurement["normalized_flight_ns"] == measurement["raw_flight_ns"]
+        assert measurement["raw_flight_ns"] == row["photons"]["race"]["flight_ns"]
+        row["measurement"] = measurement
+        replay = parse_row(seq, "Field", row)
+        assert replay.published_ns == replay.raw_ns and replay.adjustment_ns == 0.0
+
+    empty = normalizer.measure(current_row(4, 0))
+    assert empty["status"] == "NO_ACCEPTED_RACES" and empty["normalized_flight_ns"] is None
+
+    for key, value in (("adjustment_ns", 1e-12), ("offset_ns", 1e-12),
+                       ("model_id", "NONE"), ("application", "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN")):
+        row = current_row(1, 800)
+        row["photons"]["voltage_normalization"][key] = value
+        with TestCase().assertRaises(ValueError):
+            normalizer.measure(row)
+    for count in (0, 800):
+        row = current_row(1, count)
+        row["photons"]["voltage_normalization"]["published_flight_ns"]["m2"] = 2
+        with TestCase().assertRaises(ValueError):
+            normalizer.measure(row)
+
+
+def test_independent_cycle_witness():
+    row = current_row(1, 800)
+    instrument = row["photons"]
+    witness = instrument["voltage_normalization"]
+    row["measurement"] = core.Normalizer().measure(row)
+    for population in (witness["raw_flight_ns"], witness["published_flight_ns"],
+                       instrument["race"]["flight_ns"], row["measurement"]["raw_flight_ns"],
+                       row["measurement"]["normalized_flight_ns"]):
+        for field in ("min", "mean", "max"):
+            population[field] += 1.25
+    # Every copy agrees and ADJ is zero. Only the measured DWT cycles expose the shift.
+    with TestCase().assertRaisesRegex(ValueError, "retained cycles"):
+        parse_row(1, "Field", row)
+
+
+def test_raw_campaign_mean_across_restart():
+    normalizer = core.Normalizer()
+    stats = core.StabilityAccumulator()
+    for seq in range(1, 61):
+        row = current_row(seq, 800, race_cycles=3090 if seq <= 30 else 3084)
+        row["measurement"] = normalizer.measure(row)
+        row["stability"] = stats.ingest(row)
+        if seq == 30:
+            stats = core.StabilityAccumulator()
+            stats.restore(row)
+    minute = row["stability"]["windows"]["60"]
+    assert minute["normalized"] == minute["raw"]
+    assert abs(minute["raw"]["completed_mean_ns"] - 5145.0) < 1e-9
 
 
 def test_continue_high1():
@@ -41,16 +122,16 @@ def test_continue_high1():
 
 
 def test_cutover_old_campaign():
-    old = {"canonical": {"photons": {"stats": {"acquisition_id": NOR9_1_ACQUISITION_ID}}}}
+    old = {"canonical": {"photons": {"stats": {"acquisition_id": NOR10_ACQUISITION_ID}}}}
     master = {"campaign": "Overnight1"}
-    migration = {"from_acquisition_id": NOR9_1_ACQUISITION_ID,
+    migration = {"from_acquisition_id": NOR10_ACQUISITION_ID,
                  "acquisition_id": core.ACQUISITION_ID, "historical_detail_rows_preserved": 12}
     held = {"publication_started": False, "staging_active": False}
     with (patch.object(core, "_read_photons_recovery_config", return_value=old),
           patch.object(core, "_load_active_lantern_master", return_value=master),
           patch.object(core, "_acquisition_epoch_migration", return_value=migration),
           patch.object(core, "_fetch_teensy_recovery_report", side_effect=[
-              dict(held, acquisition_id=NOR9_1_ACQUISITION_ID), dict(held, acquisition_id=core.ACQUISITION_ID)]),
+              dict(held, acquisition_id=NOR10_ACQUISITION_ID), dict(held, acquisition_id=core.ACQUISITION_ID)]),
           patch.object(core, "_fetch_teensy_bringup_report", return_value={}),
           patch.object(core, "_startup_activate_detector_for_heartbeat"),
           patch.object(core, "_close_lantern_for_acquisition") as close,
@@ -69,9 +150,12 @@ def test_cutover_old_campaign():
 
 
 def main(_argv):
+    test_raw_flight()
+    test_independent_cycle_witness()
+    test_raw_campaign_mean_across_restart()
     test_continue_high1()
     test_cutover_old_campaign()
-    print("PHOTONS HIGH1 checkpoint recovery and NOR10 acquisition cutover PASS")
+    print("PHOTONS HIGH1 checkpoint recovery and NOR11 acquisition cutover PASS")
     return 0
 
 

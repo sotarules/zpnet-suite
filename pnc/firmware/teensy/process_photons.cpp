@@ -32,16 +32,16 @@
 // raw entry evidence without classification, application work or TimePop mutation.
 //
 // Once per second a foreground TimePop callback drains completed physical race
-// records, projects each DWT endpoint pair through its launch-captured PPS/VCLOCK
-// GNSS ruler, advances canonical Welford/ratio state, and publishes
-// PHOTONS_FRAGMENT_V1. Physical/raw evidence is never erased by interpretation.
+// records and converts accepted DWT intervals to ns using the fragment's DWT
+// cycles per GNSS second. NOR11 uses these measured intervals directly in the
+// fragment, cumulative, bucket and campaign statistics.
 // ============================================================================
 
 static constexpr uint64_t PHOTONS_FRAGMENT_PERIOD_NS = 1000000000ULL;
 static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 
-// Each correction law owns a distinct epoch for corrected LAP populations.
-static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E4F3130UL; // 'NO10'
+// NOR11 starts a separate epoch for measured flight times.
+static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E4F3131UL; // 'NO11'
 
 
 // i.MX RT1062 RAM2 is write-back cached in 32-byte lines.  PHOTONS places only
@@ -2097,93 +2097,6 @@ static FLASHMEM void photons_envelope_finish(const photons_race_batch_t& batch,
 }
 
 
-// NOR10 prototype uses the Overnight1 warming fit. Cooling provisionally
-// retains the NOR9.1 synthetic and uncapped RTD correction. The Pi supplies
-// the lagged observation and the blend weight in the same lease as the two
-// current means. HIGH1 remains the independent amplitude-servo input.
-static constexpr uint32_t PHOTONS_TEMPERATURE_MODEL_ID = 1697807025U;
-static constexpr Double PHOTONS_TEMPERATURE_REFERENCE_C = 31.532819436_D;
-static constexpr Double PHOTONS_TEMPERATURE_SLOPE_NS_PER_C = 0.848958168665_D;
-static constexpr Double PHOTONS_RTD_REFERENCE_C = 32.8_D;
-static constexpr Double PHOTONS_RTD_SLOPE_NS_PER_C = 4.9_D;
-static constexpr uint32_t PHOTONS_RTD_WINDOW_SAMPLES = 30U;
-static constexpr Double PHOTONS_WARM_REFERENCE_C = 32.7_D;
-static constexpr Double PHOTONS_WARM_SLOPE_NS_PER_C = 4.11_D;
-static constexpr Double PHOTONS_WARM_OFFSET_NS = -2.176_D;
-static constexpr uint32_t PHOTONS_THERMAL_LAG_S = 180U;
-// Foreground-owned input lease. A probe ties expiry to the Teensy's clock, so
-// a delayed serial command cannot make an old Pi sample fresh on arrival.
-static uint32_t g_thermal_probe = 0U;
-static uint32_t g_thermal_probe_ms = 0U;
-static uint32_t g_thermal_sequence = 0U;
-static uint32_t g_thermal_received_ms = 0U;
-static uint32_t g_thermal_deadline_ms = 0U;
-static uint32_t g_thermal_age_ms = 0U;
-static Double g_thermal_c = 0_D;
-static Double g_thermal_rtd_c = 0_D;
-static Double g_thermal_lagged_c = 0_D;
-static uint32_t g_thermal_warm_weight_permille = 0U;
-static uint32_t g_batch_thermal_sequence = 0U;
-static uint32_t g_batch_thermal_age_ms = 0U;
-static Double g_batch_thermal_c = 0_D;
-static Double g_batch_thermal_rtd_c = 0_D;
-static Double g_batch_thermal_lagged_c = 0_D;
-static uint32_t g_batch_thermal_warm_weight_permille = 0U;
-static bool g_thermal_fragment_start = true;
-
-static bool photons_thermal_ready() {
-  return g_thermal_sequence != 0U &&
-      (int32_t)(g_thermal_deadline_ms - millis()) > 0;
-}
-
-static bool photons_thermal_latch() {
-  const uint32_t now = millis();
-  if (g_thermal_sequence == 0U ||
-      (int32_t)(g_thermal_deadline_ms - now) <= 0) return false;
-  // A temperature update during a fragment cannot change its latched input.
-  if (g_thermal_fragment_start) {
-    g_thermal_fragment_start = false;
-    g_batch_thermal_sequence = g_thermal_sequence;
-    g_batch_thermal_c = g_thermal_c;
-    g_batch_thermal_rtd_c = g_thermal_rtd_c;
-    g_batch_thermal_lagged_c = g_thermal_lagged_c;
-    g_batch_thermal_warm_weight_permille = g_thermal_warm_weight_permille;
-    g_batch_thermal_age_ms = g_thermal_age_ms + (now - g_thermal_received_ms);
-  }
-  return true;
-}
-
-static constexpr Double PHOTONS_HIGH_REFERENCE_MV = 440_D;
-static constexpr Double PHOTONS_HIGH_OFFSET_NS = 0_D;
-static constexpr Double PHOTONS_HIGH_SLOPE_NS_PER_MV = 0_D;
-static constexpr Double PHOTONS_HIGH_QUADRATIC_NS_PER_MV2 = 0_D;
-
-static photons_fragment_voltage_normalization_snapshot_t
-photons_voltage_normalization(const photons_pd_out_batch_t& batch) {
-  photons_fragment_voltage_normalization_snapshot_t n{};
-  if (batch.sample_count != 0ULL) {
-    n.high_mv = (Double(batch.high_sum) / Double(batch.sample_count)) * 3300_D / 4095_D;
-    n.temperature_sequence = g_batch_thermal_sequence;
-    n.temperature_age_ms = g_batch_thermal_age_ms;
-    n.temperature_c = g_batch_thermal_c;
-    n.rtd_temperature_c = g_batch_thermal_rtd_c;
-    n.lagged_temperature_c = g_batch_thermal_lagged_c;
-    n.warm_weight_permille = g_batch_thermal_warm_weight_permille;
-  }
-  if (n.temperature_sequence != 0U) {
-    Double excess = n.rtd_temperature_c - PHOTONS_RTD_REFERENCE_C;
-    if (excess < 0_D) excess = 0_D;
-    const Double cool = -PHOTONS_TEMPERATURE_SLOPE_NS_PER_C *
-        (n.temperature_c - PHOTONS_TEMPERATURE_REFERENCE_C) -
-        PHOTONS_RTD_SLOPE_NS_PER_C * excess;
-    const Double warm = PHOTONS_WARM_OFFSET_NS - PHOTONS_WARM_SLOPE_NS_PER_C *
-        (n.lagged_temperature_c - PHOTONS_WARM_REFERENCE_C);
-    n.adjustment_ns = cool + (Double(n.warm_weight_permille) / 1000_D) * (warm - cool);
-  }
-  n.adc_sample_count = batch.sample_count; // Independent current-fragment ADC custody.
-  return n;
-}
-
 struct photons_fragment_drain_result_t {
   uint32_t raw_laps = 0U;
   uint32_t projected_laps = 0U;
@@ -2191,8 +2104,6 @@ struct photons_fragment_drain_result_t {
   uint32_t min_cycles = 0U;
   uint32_t max_cycles = 0U;
   photons_welford_state_t projected_flight_welford{};
-  photons_welford_state_t raw_projected_flight_welford{};
-  photons_fragment_voltage_normalization_snapshot_t normalization{};
 };
 
 static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
@@ -2200,8 +2111,6 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
   photons_foreground_owner_assert(photons_foreground_owner_t::FRAGMENT);
   photons_fragment_drain_result_t result{};
   photons_welford_reset(result.projected_flight_welford);
-  photons_welford_reset(result.raw_projected_flight_welford);
-  result.normalization = photons_voltage_normalization(pd_out_batch);
 
   g_photons_lap_science_state.candidates_this_fragment = 0U;
   g_photons_lap_science_state.accepted.count_this_fragment = 0U;
@@ -2239,16 +2148,6 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
     const Double max_ns = (Double)race_batch.accepted_max_cycles * ns_per_cycle;
     if (min_ns <= 0_D) __builtin_trap();
     const Double m2_ns = m2_cycles * ns_per_cycle * ns_per_cycle;
-    if (result.normalization.temperature_sequence == 0U) __builtin_trap();
-    const Double adjustment_ns = result.normalization.adjustment_ns;
-    const Double published_mean_ns = mean_ns + adjustment_ns;
-    const Double published_min_ns = min_ns + adjustment_ns;
-    const Double published_max_ns = max_ns + adjustment_ns;
-    if (published_min_ns <= 0_D) __builtin_trap();
-    photons_welford_merge_batch(
-        result.raw_projected_flight_welford,
-        race_batch.accepted_count, mean_ns, m2_ns, min_ns, max_ns);
-
     photons_welford_merge_batch(
         g_accepted_raw_cycles_welford,
         race_batch.accepted_count,
@@ -2259,20 +2158,20 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
     photons_welford_merge_batch(
         g_lap_time_welford,
         race_batch.accepted_count,
-        published_mean_ns,
+        mean_ns,
         m2_ns,
-        published_min_ns,
-        published_max_ns);
+        min_ns,
+        max_ns);
     photons_welford_merge_batch(
         result.projected_flight_welford,
         race_batch.accepted_count,
-        published_mean_ns,
+        mean_ns,
         m2_ns,
-        published_min_ns,
-        published_max_ns);
+        min_ns,
+        max_ns);
 
     const uint64_t accepted_ns = (uint64_t)(
-        n * published_mean_ns + 0.5_D);
+        n * mean_ns + 0.5_D);
     g_total_lap_gnss_ns += accepted_ns;
     g_photons_custody_lap_count += race_batch.accepted_count;
     g_photons_custody_total_lap_gnss_ns += accepted_ns;
@@ -2386,10 +2285,6 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
   photons_lap_science_validate_exclusion_ledger(
       g_photons_lap_science_state);
 
-  result.normalization.raw_flight_ns =
-      photons_welford_snapshot(result.raw_projected_flight_welford);
-  result.normalization.published_flight_ns =
-      photons_welford_snapshot(result.projected_flight_welford);
   return result;
 }
 
@@ -2947,7 +2842,7 @@ static void photons_cadence_apply_requested_rate(void) {
 static bool photons_cadence_ready(void*) {
   // TIMEPOP checks this in SpinIdle and before foreground service. Unsigned
   // subtraction crosses DWT wrap without moving the deadline onto a timer grid.
-  return g_photons_cadence_running && photons_thermal_ready() &&
+  return g_photons_cadence_running &&
       (uint32_t)(ARM_DWT_CYCCNT - g_photons_cadence_anchor_dwt) >=
           g_photons_cadence_cycles;
 }
@@ -2955,8 +2850,7 @@ static bool photons_cadence_ready(void*) {
 static void photons_cadence_service(void*) {
   const photons_foreground_custody_t custody(
       photons_foreground_owner_t::FOREGROUND_SERVICE);
-  if (!photons_cadence_ready(nullptr)) return; // Temperature lease may expire after ready().
-  if (!photons_thermal_latch()) return;
+  if (!photons_cadence_ready(nullptr)) return;
 
   // Service one due opportunity, however late. An admitted actual MOD-high or
   // a rejected quiet-window opportunity anchors the next full interval. There
@@ -4412,10 +4306,13 @@ static Payload& photons_fragment_payload(
   pd_out.add("adc_cfg", f.pd_out.adc_cfg);
   pd_out.add("adc_gc", f.pd_out.adc_gc);
   pd_out.add("adc_irq_enabled", f.pd_out.adc_irq_enabled);
+  Double high1_mv = 0_D;
   if (f.pd_out.sample_count != 0ULL) {
     const Double count = Double(f.pd_out.sample_count);
-    pd_out.add("high_mean_counts", toFixedDecimal(Double(f.pd_out.high_sum) / count, 6));
-    pd_out.add("high1_mv", toFixedDecimal(f.voltage_normalization.high_mv, 6));
+    const Double high_mean_counts = Double(f.pd_out.high_sum) / count;
+    high1_mv = high_mean_counts * 3300_D / 4095_D;
+    pd_out.add("high_mean_counts", toFixedDecimal(high_mean_counts, 6));
+    pd_out.add("high1_mv", toFixedDecimal(high1_mv, 6));
     pd_out.add("high_start_after_entry_mean_cycles",
                toFixedDecimal(Double(f.pd_out.high_delay_cycles_sum) / count, 3));
   }
@@ -4518,37 +4415,20 @@ static Payload& photons_fragment_payload(
   instrument.add_object("race", race);
   race.clear();
   voltage_normalization.add("schema", "PHOTONS_VOLTAGE_NORMALIZATION_V1");
-  voltage_normalization.add("model_id", "SYNTHETIC_TEMPERATURE_DIRECTIONAL_V1");
-  voltage_normalization.add("temperature_model_id", PHOTONS_TEMPERATURE_MODEL_ID);
-  voltage_normalization.add("reference_temperature_c", toScientificDecimal(PHOTONS_TEMPERATURE_REFERENCE_C));
-  voltage_normalization.add("slope_ns_per_c", toScientificDecimal(PHOTONS_TEMPERATURE_SLOPE_NS_PER_C));
-  voltage_normalization.add("temperature_sequence", f.voltage_normalization.temperature_sequence);
-  voltage_normalization.add("temperature_age_ms", f.voltage_normalization.temperature_age_ms);
-  voltage_normalization.add("temperature_c", toScientificDecimal(f.voltage_normalization.temperature_c));
-  voltage_normalization.add("rtd_temperature_c", toScientificDecimal(f.voltage_normalization.rtd_temperature_c));
-  voltage_normalization.add("rtd_reference_temperature_c", toScientificDecimal(PHOTONS_RTD_REFERENCE_C));
-  voltage_normalization.add("rtd_slope_ns_per_c", toScientificDecimal(PHOTONS_RTD_SLOPE_NS_PER_C));
-  voltage_normalization.add("rtd_window_samples", PHOTONS_RTD_WINDOW_SAMPLES);
-  voltage_normalization.add("warm_reference_temperature_c", toScientificDecimal(PHOTONS_WARM_REFERENCE_C));
-  voltage_normalization.add("warm_slope_ns_per_c", toScientificDecimal(PHOTONS_WARM_SLOPE_NS_PER_C));
-  voltage_normalization.add("warm_offset_ns", toScientificDecimal(PHOTONS_WARM_OFFSET_NS));
-  voltage_normalization.add("thermal_lag_s", PHOTONS_THERMAL_LAG_S);
-  voltage_normalization.add("lagged_temperature_c", toScientificDecimal(f.voltage_normalization.lagged_temperature_c));
-  voltage_normalization.add("warm_weight_permille", f.voltage_normalization.warm_weight_permille);
-  voltage_normalization.add("application", "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN");
+  voltage_normalization.add("model_id", "RAW_FLIGHT_V1");
+  voltage_normalization.add("application", "RAW_PASSTHROUGH");
   voltage_normalization.add("voltage_source", "PD_OUT_HIGH1_MV");
-  voltage_normalization.add("adc_sample_count", f.voltage_normalization.adc_sample_count);
-  voltage_normalization.add("high_mv", toScientificDecimal(f.voltage_normalization.high_mv));
-  voltage_normalization.add("reference_mv", toScientificDecimal(PHOTONS_HIGH_REFERENCE_MV));
-  voltage_normalization.add("slope_ns_per_mv", toScientificDecimal(PHOTONS_HIGH_SLOPE_NS_PER_MV));
-  voltage_normalization.add("offset_ns", toScientificDecimal(PHOTONS_HIGH_OFFSET_NS));
-  voltage_normalization.add("quadratic_ns_per_mv2", toScientificDecimal(PHOTONS_HIGH_QUADRATIC_NS_PER_MV2));
-  voltage_normalization.add("adjustment_ns",
-                            toScientificDecimal(f.voltage_normalization.adjustment_ns));
+  voltage_normalization.add("adc_sample_count", f.pd_out.sample_count);
+  voltage_normalization.add("high_mv", toScientificDecimal(high1_mv));
+  voltage_normalization.add("reference_mv", 440U);
+  voltage_normalization.add("slope_ns_per_mv", 0U);
+  voltage_normalization.add("offset_ns", 0U);
+  voltage_normalization.add("quadratic_ns_per_mv2", 0U);
+  voltage_normalization.add("adjustment_ns", 0U);
   photons_payload_add_welford(voltage_normalization, "raw_flight_ns",
-                              f.voltage_normalization.raw_flight_ns);
+                              f.race_flight_this_fragment);
   photons_payload_add_welford(voltage_normalization, "published_flight_ns",
-                              f.voltage_normalization.published_flight_ns);
+                              f.race_flight_this_fragment);
   instrument.add_object("voltage_normalization", voltage_normalization);
   voltage_normalization.clear();
   photons_payload_add_envelope(instrument, "envelope", f.envelope);
@@ -4939,10 +4819,6 @@ static FLASHMEM void photons_fragment_tick(
   g_last_fragment_cut_ms = fragment_cut_ms;
   const photons_fragment_drain_result_t drain =
       photons_drain_race_batch(pd_out_batch);
-  // Keep the last launch input for a receive edge crossing this boundary.
-  // If the lease expires before the next launch, that already-emitted shot
-  // still has its acquisition-time temperature. A new launch replaces it.
-  g_thermal_fragment_start = true;
 
   photons_projection_anchor_value_t current_anchor{};
   const bool current_anchor_snapshot_ok =
@@ -5111,7 +4987,6 @@ static FLASHMEM void photons_fragment_tick(
       photons_welford_snapshot(drain.projected_flight_welford);
 
   fragment.pd_out = pd_out_batch;
-  fragment.voltage_normalization = drain.normalization;
   fragment.envelope = g_photons_envelope.latest;
   fragment.core = g_photons_core.latest;
 
@@ -7846,65 +7721,7 @@ static FLASHMEM Payload cmd_off(const Payload& /*args*/) {
 // Registration
 // ============================================================================
 
-// Thermal transport is separate from lifecycle/recovery. It cannot mutate counts,
-// campaigns or already-latched correction inputs. No model/coefficients supplied
-// by an operator can alter the frozen firmware calibration.
-static FLASHMEM Payload cmd_thermal_probe(const Payload&) {
-  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
-  static uint32_t next_probe = 0U;
-  if (++next_probe == 0U) ++next_probe;
-  g_thermal_probe = next_probe;
-  g_thermal_probe_ms = millis();
-  Payload p;
-  p.add("probe", g_thermal_probe);
-  p.add("status", "thermal_probe");
-  p.add("acquisition_id", PHOTONS_ACQUISITION_ID);
-  return p;
-}
-
-static FLASHMEM Payload cmd_thermal_update(const Payload& args) {
-  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
-  uint32_t probe=0U, lease=0U, model=0U, warm_weight_permille=0U;
-  Double temperature, rtd_temperature, lagged_temperature;
-  Payload p;
-  if (!args.tryGetUInt("probe", probe) || probe != g_thermal_probe || probe == 0U ||
-      !args.tryGetUInt("lease_ms", lease) || lease > 3000U ||
-      !args.tryGetUInt("temperature_model_id", model) || model != PHOTONS_TEMPERATURE_MODEL_ID ||
-      !photons_recovery_get_double(args, "temperature_c", temperature) ||
-      !photons_recovery_get_double(args, "rtd_temperature_c", rtd_temperature) ||
-      !photons_recovery_get_double(args, "lagged_temperature_c", lagged_temperature) ||
-      !args.tryGetUInt("warm_weight_permille", warm_weight_permille) || warm_weight_permille > 1000U ||
-      temperature < -100_D || temperature > 150_D ||
-      rtd_temperature < -100_D || rtd_temperature > 150_D ||
-      lagged_temperature < -100_D || lagged_temperature > 150_D) {
-    p.add("status", "thermal_update_rejected");
-    return p;
-  }
-  const uint32_t now = millis();
-  const uint32_t elapsed = now - g_thermal_probe_ms;
-  // Consumed probe cannot be replayed; zero lease explicitly withdraws input.
-  g_thermal_probe = 0U;
-  g_thermal_sequence = 0U;
-  if (lease != 0U && elapsed < lease) {
-    static uint32_t sequence = 0U;
-    if (++sequence == 0U) ++sequence;
-    g_thermal_sequence = sequence;
-    g_thermal_c = temperature;
-    g_thermal_rtd_c = rtd_temperature;
-    g_thermal_lagged_c = lagged_temperature;
-    g_thermal_warm_weight_permille = warm_weight_permille;
-    g_thermal_received_ms = now;
-    g_thermal_deadline_ms = g_thermal_probe_ms + lease;
-    g_thermal_age_ms = 3000U - lease + elapsed;
-  }
-  p.add("status", g_thermal_sequence ? "thermal_updated" : "thermal_hold");
-  p.add("temperature_sequence", g_thermal_sequence);
-  return p;
-}
-
 static const process_command_entry_t PHOTONS_COMMANDS[] = {
-  { "THERMAL_PROBE",       cmd_thermal_probe       },
-  { "THERMAL_UPDATE",      cmd_thermal_update      },
   { "REPORT_HISTOGRAM",    cmd_report_histogram    },
   { "REPORT_ENVELOPE",     cmd_report_envelope     },
   { "REPORT_CORE",         cmd_report_core         },
