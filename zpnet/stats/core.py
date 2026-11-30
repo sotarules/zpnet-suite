@@ -50,6 +50,17 @@ def campaign_alt_delta(campaign, observation, active):
     return altitude_text(difference(campaign.get("start_altitude_m"), end), signed=True)
 
 
+def ocxo_window_snapshot(clocks):
+    stats = field(clocks, "clocks", "stats")
+    return {
+        window: {
+            lane: number(field(stats, lane, "ppb_buckets", window), "+.6f")
+            for lane in ("ocxo1", "ocxo2")
+        }
+        for window in ("60_sec", "10_min", "60_min")
+    }
+
+
 def tempest_snapshot(clocks):
     campaign = field(clocks, "campaign")
     active = field(campaign, "state") == "STARTED"
@@ -94,7 +105,8 @@ def snapshot(cache):
     # Both instruments carry the Pi's SYSTEM observation.
     facts = clocks if clocks is not None else photons
     system_time = field(clocks, "clocks", "system_time_utc") or field(facts, "published_at_utc")
-    lap = field(photons, "photons", "stats", "lap_buckets", "10_min", "mean_lap_ns")
+    raw = field(photons, "measurement", "raw_flight_ns") or {}
+    buckets = field(photons, "photons", "stats", "lap_buckets")
     return {
         "system_time": system_time[11:19] if system_time else None,
         "altitude": altitude_text(field(facts, "gnss", "altitude_m")),
@@ -102,9 +114,12 @@ def snapshot(cache):
         "bme_pd": temperature(field(facts, "environment", "pd")),
         "bme_out": temperature(field(facts, "environment", "out")),
         "drv200_v": number(field(photons, "laser_dac", "commanded_dac_v"), ".3f"),
-        "lap": number(lap, ",.6f"),
+        "lap_raw_1s": number(raw.get("mean"), ",.6f") if raw.get("n", 0) > 0 else None,
+        "lap_60s": number(field(buckets, "60_sec", "mean_lap_ns"), ",.6f"),
+        "lap": number(field(buckets, "10_min", "mean_lap_ns"), ",.6f"),
         "lantern": lantern_snapshot(photons),
         "tempest": tempest_snapshot(clocks),
+        "ocxo_ppb": ocxo_window_snapshot(clocks),
         "clocks_live": clocks is not None,
         "photons_live": photons is not None,
     }

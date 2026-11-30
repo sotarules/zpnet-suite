@@ -91,14 +91,18 @@ def test_stats():
                     "lap_bookend_window": "60_sec", "start_altitude_m": 9, "end_altitude_m": -1}
     display = {}
     exec(compile(source("zpnet/shared/display_format.py"), "<display-format>", "exec"), display)
-    ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference",
+    ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference", "ocxo_window_snapshot",
                         "campaign_alt_delta", "tempest_snapshot", "lantern_snapshot", "snapshot"], {
         "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display["altitude_text"],
         "last_lantern": Last(last_lantern), "last_tempest": Last(peninsula),
     })
     clocks = {
         "clocks": {"system_time_utc": "2026-11-29T20:00:00Z",
-                   "ocxo_mean_ns": {"10_min": {"ocxo1": 1000000010, "ocxo2": 999999995}}},
+                   "stats": {"ocxo1": {"ppb_buckets": {"60_sec": 0.0, "10_min": 0.1712346,
+                                                      "60_min": 0.125}},
+                             "ocxo2": {"ppb_buckets": {"60_sec": -15.25, "10_min": -0.456789}}},
+                   "ocxo_mean_ns": {"10_min": {"ocxo1": 1_000_000_010, "ocxo2": 999_999_995}},
+                   "ocxo_last_measured": {"60_min": {"ocxo2": 1_000_000_001}}},
         "rtd": {"status": "OK", "temperature_c": 33.25},
         "environment": {"pd": {"status": "OK", "temperature_c": 32.5},
                         "out": {"status": "OK", "temperature_c": 19.75}},
@@ -108,6 +112,7 @@ def test_stats():
         "photons": {"stats": {"lap_buckets": {"60_sec": {"mean_lap_ns": 5110.0},
                                              "10_min": {"mean_lap_ns": 5147.5}}},
                     "pd_out": {"sample_count": 800, "high1_mv": 440.0}},
+        "measurement": {"raw_flight_ns": {"n": 800, "mean": 5149.125}},
         "laser_dac": {"commanded_dac_v": 1.649},
         "gnss": {"altitude_m": 2513.5},
         "campaign": {"campaign": "Ascent", "start_lap_ns": 5147.1, "lap_bookend_window": "10_min",
@@ -119,11 +124,19 @@ def test_stats():
     assert (drive["max31865"], drive["bme_pd"], drive["bme_out"]) == ("33.25", "32.50", "19.75")
     assert drive["drv200_v"] == "1.649"
     assert drive["lap"] == "5,147.500000" and drive["lantern"]["delta"] == "+0.400000"
+    assert drive["lap_raw_1s"] == "5,149.125000" and drive["lap_60s"] == "5,110.000000"
     assert drive["lantern"]["active"] and drive["lantern"]["name"] == "Ascent"
     assert not drive["tempest"]["active"] and drive["tempest"]["name"] == "Peninsula"
     assert drive["tempest"]["n"] == "9,000"
     assert drive["lantern"]["delta_alt"] == "+2,500 (+8,202)"
     assert drive["tempest"]["delta_alt"] == "+2 (+7)"
+    expected_ppb = {"60_sec": {"ocxo1": "+0.000000", "ocxo2": "-15.250000"},
+                    "10_min": {"ocxo1": "+0.171235", "ocxo2": "-0.456789"},
+                    "60_min": {"ocxo1": "+0.125000", "ocxo2": None}}
+    assert drive["ocxo_ppb"] == expected_ppb
+    ns["last_tempest"].row = None
+    no_campaign = ns["snapshot"](cache)
+    assert no_campaign["tempest"] is None and no_campaign["ocxo_ppb"] == expected_ppb
 
     campaign = {"state": "STARTED", "name": "Pinos", "start_altitude_m": 2530,
                 "start_ratio_campaign": "Peninsula", "start_ratio_ppb": {"ocxo1": 1.25, "ocxo2": -2},
@@ -150,6 +163,7 @@ def test_stats():
     no_feed = ns["snapshot"](cache)
     assert no_feed["lap"] is None and no_feed["drv200_v"] is None
     assert not no_feed["clocks_live"] and not no_feed["photons_live"]
+    assert all(value is None for lanes in no_feed["ocxo_ppb"].values() for value in lanes.values())
     assert no_feed["lantern"]["name"] == "Previous" and not no_feed["lantern"]["active"]
     assert no_feed["lantern"]["delta_alt"] == "-10 (-33)"
 
@@ -174,11 +188,14 @@ def test_metrics_html():
     assert ns["_ratio_bookends"](campaign, "ocxo1", 2530, 2531) == (
         "+1.250000", "2530", "+1.251157", "2531", "+0.001157", "+1")
     html = source("zpnet/stats/index.html")
-    assert "PHOTON LAP · 10-MIN" in html
+    assert "PHOTON LAP · 1-SEC RAW" in html
     for name in ("system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
-                 "lap", "ocxo1", "ocxo2", "lantern_delta_alt", "tempest_delta_alt"):
+                 "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt"):
         assert f'id="{name}"' in html
-    assert 'data-field="delta_ppb"' in html and 'data-field="delta_alt"' not in html
+    for lane in ("ocxo1", "ocxo2"):
+        for reading in ("ppb", "delta_ppb", "60_sec", "10_min", "60_min"):
+            assert f'id="{lane}_{reading}"' in html
+    assert '<th scope="col">N</th>' not in html
 
 
 

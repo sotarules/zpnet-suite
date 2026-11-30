@@ -29,12 +29,12 @@
   }
   dl, dd, p { margin: 0; }
   .facts { display: grid; row-gap: 0.65rem; }
-  .facts div, .campaign-alt {
+  .facts div, .clock-ppb div, .campaign-alt {
     display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem;
   }
-  .facts dd, .campaign-alt > :last-child { margin-inline-start: auto; }
+  .facts dd, .clock-ppb dd, .campaign-alt > :last-child { margin-inline-start: auto; }
   .facts dt, .campaign-name, thead, .unit { color: #85ff85; }
-  .unit, thead, .lap dt { font-size: var(--label-size); }
+  .unit, thead, .lap dt, .clock-ppb dt { font-size: var(--label-size); }
   dd, td { white-space: nowrap; }
   section { margin-top: 1rem; border-top: 1px solid #285428; padding-top: 0.75rem; }
   .campaign-name { margin-bottom: 0.5rem; overflow-wrap: anywhere; }
@@ -42,10 +42,12 @@
   .campaign-alt span { white-space: nowrap; }
   .lap div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
   .lap div + div { margin-top: 0.55rem; }
-  .lap dd { text-align: right; font-size: clamp(1.5rem, 8vw, 2.85rem); line-height: 1.15; }
-  .table-wrap { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; text-align: right; }
-  th, td { font-weight: normal; padding: 0.35rem 0 0.35rem 0.125rem; }
+  .lap dd, .clock-ppb .masthead { text-align: right; font-size: clamp(1.5rem, 8vw, 2.85rem); line-height: 1.15; }
+  .lap .rolling dd { font-size: inherit; }
+  .clock-ppb { line-height: 1.1; }
+  .table-wrap { overflow-x: auto; margin-top: 1.25em; }
+  table { width: 100%; border-collapse: collapse; text-align: right; line-height: 1.15; }
+  th, td { font-weight: normal; padding: 0.1rem 0 0.1rem 0.125rem; }
   th:first-child { padding-left: 0; text-align: left; }
   #status { margin-top: 0.5rem; color: #ffdc67; }
   #status:empty { display: none; }
@@ -56,12 +58,15 @@
     .campaign-name { margin-bottom: 0.15rem; font-size: 1rem; }
     .campaign-alt { margin-top: 0; font-size: 1rem; }
     .lap div + div { margin-top: 0; }
-    .lap dd { font-size: clamp(1.65rem, 9.3dvh, 2.85rem); }
-    td { font-size: clamp(1rem, min(5vw, 8.2dvh), 2.6rem); }
-    th, td { padding-block: 0.1rem; }
+    .lap dd, .clock-ppb .masthead { font-size: clamp(1.65rem, 9.3dvh, 2.85rem); }
   }
   @media (max-width: 32rem) {
-    .lap div { display: block; }
+    .lap div:not(.rolling) { display: block; }
+  }
+  @media (max-width: 32rem) and (orientation: portrait) {
+    .facts { row-gap: 0.35rem; }
+    section { margin-top: 0.75rem; padding-top: 0.5rem; }
+    .lap div + div, .campaign-alt { margin-top: 0.35rem; }
   }
 </style>
 <main>
@@ -76,7 +81,9 @@
   <section aria-labelledby="lantern-title">
     <p class="campaign-name" id="lantern-title">LANTERN</p>
     <dl class="lap">
-      <div><dt>PHOTON LAP · 10-MIN</dt><dd id="lap">---</dd></div>
+      <div><dt>PHOTON LAP · 1-SEC RAW</dt><dd id="lap_raw_1s">---</dd></div>
+      <div class="rolling"><dt>60-SEC</dt><dd id="lap_60s">---</dd></div>
+      <div class="rolling"><dt>10-MIN</dt><dd id="lap">---</dd></div>
       <div><dt id="lap-delta-label">LAP DELTA</dt><dd id="lap_delta">---</dd></div>
     </dl>
     <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
@@ -84,15 +91,19 @@
   </section>
   <section aria-labelledby="tempest-title">
     <p class="campaign-name" id="tempest-title">TEMPEST</p>
+    <dl class="clock-ppb">
+      <div><dt>OCXO1 PPB</dt><dd class="masthead" id="ocxo1_ppb">---</dd></div>
+      <div><dt>Δ PPB</dt><dd id="ocxo1_delta_ppb">---</dd></div>
+      <div><dt>OCXO2 PPB</dt><dd class="masthead" id="ocxo2_ppb">---</dd></div>
+      <div><dt>Δ PPB</dt><dd id="ocxo2_delta_ppb">---</dd></div>
+    </dl>
     <div class="table-wrap">
-      <table aria-labelledby="tempest-title">
-        <thead><tr><th scope="col">CLOCK</th><th scope="col">PPB</th><th scope="col">N</th>
-          <th scope="col">Δ PPB</th></tr></thead>
+      <table aria-label="Live OCXO rolling PPB">
+        <thead><tr><th scope="col">LIVE PPB</th><th scope="col">OCXO1</th><th scope="col">OCXO2</th></tr></thead>
         <tbody>
-          <tr id="ocxo1"><th scope="row">OCXO1</th><td data-field="ppb">---</td><td data-field="n">---</td>
-            <td data-field="delta_ppb">---</td></tr>
-          <tr id="ocxo2"><th scope="row">OCXO2</th><td data-field="ppb">---</td><td data-field="n">---</td>
-            <td data-field="delta_ppb">---</td></tr>
+          <tr><th scope="row">60-SEC</th><td id="ocxo1_60_sec">---</td><td id="ocxo2_60_sec">---</td></tr>
+          <tr><th scope="row">10-MIN</th><td id="ocxo1_10_min">---</td><td id="ocxo2_10_min">---</td></tr>
+          <tr><th scope="row">1-HOUR</th><td id="ocxo1_60_min">---</td><td id="ocxo2_60_min">---</td></tr>
         </tbody>
       </table>
     </div>
@@ -102,7 +113,8 @@
   <p id="status" role="status">CONNECTING TO ZPNET</p>
 </main>
 <script>
-  const fields = ["system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v", "lap"];
+  const fields = ["system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
+                  "lap_raw_1s", "lap_60s", "lap"];
   function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
 
   function campaignTitle(label, run) {
@@ -123,9 +135,10 @@
     setText("tempest-title", campaignTitle("TEMPEST", tempest));
     setText("tempest_delta_alt", tempest?.delta_alt);
     for (const lane of ["ocxo1", "ocxo2"]) {
-      const readings = {...tempest?.[lane], n: tempest?.n};
-      for (const cell of document.getElementById(lane).querySelectorAll("[data-field]")) {
-        cell.textContent = readings[cell.dataset.field] ?? "---";
+      setText(lane + "_ppb", tempest?.[lane]?.ppb);
+      setText(lane + "_delta_ppb", tempest?.[lane]?.delta_ppb);
+      for (const period of ["60_sec", "10_min", "60_min"]) {
+        setText(lane + "_" + period, stats.ocxo_ppb?.[period]?.[lane]);
       }
     }
     setText("status", message);
