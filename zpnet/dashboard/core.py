@@ -31,6 +31,8 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 import pygame
 import websockets
 
+from zpnet.stats.relay import stream_stats
+
 # ---------------------------------------------------------------------
 # Signal Handling
 # ---------------------------------------------------------------------
@@ -210,6 +212,11 @@ _ws_loop: asyncio.AbstractEventLoop | None = None
 
 
 async def _ws_handler(ws):
+    # websockets 14+ puts the handshake path on ws.request.
+    if getattr(ws, "request", ws).path == "/stats":
+        await stream_stats(ws)
+        return
+
     _ws_clients.add(ws)
     try:
         await ws.wait_closed()

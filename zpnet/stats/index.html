@@ -15,38 +15,43 @@
     background: #000;
     color: #00ff00;
     font: 16px "IBM 3270", monospace;
+    --reading-size: clamp(1rem, 5vw, 2rem);
+    --label-size: clamp(0.95rem, 4.4vw, 1.5rem);
   }
   body { margin: 0; }
   main {
-    max-width: 54rem;
+    max-width: 40rem;
     margin: auto;
-    padding: max(0.65rem, env(safe-area-inset-top)) max(0.5rem, env(safe-area-inset-right))
-             max(0.65rem, env(safe-area-inset-bottom)) max(0.5rem, env(safe-area-inset-left));
+    padding: max(0.85rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right))
+             max(0.85rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
+    font-size: var(--reading-size);
+    line-height: 1.25;
   }
   dl, dd, p { margin: 0; }
-  .facts { display: grid; grid-template-columns: auto auto; gap: 0.45rem 1rem; }
-  .facts div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.35rem; }
+  .facts { display: grid; row-gap: 0.65rem; }
+  .facts div, .campaign-alt {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem;
+  }
+  .facts dd, .campaign-alt > :last-child { margin-inline-start: auto; }
   .facts dt, .campaign-name, thead, .unit { color: #85ff85; }
-  .facts, thead, .unit { font-size: clamp(0.72rem, 2.9vw, 1rem); }
+  .unit, thead, .lap dt { font-size: var(--label-size); }
   dd, td { white-space: nowrap; }
-  section { margin-top: 0.8rem; border-top: 1px solid #285428; padding-top: 0.5rem; }
-  .campaign-name { margin-bottom: 0.45rem; font-size: clamp(0.9rem, 3.6vw, 1.4rem); overflow-wrap: anywhere; }
-  .campaign-alt { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem;
-                  margin-top: 0.45rem; font-size: clamp(1rem, 4.2vw, 1.55rem); }
+  section { margin-top: 1rem; border-top: 1px solid #285428; padding-top: 0.75rem; }
+  .campaign-name { margin-bottom: 0.5rem; overflow-wrap: anywhere; }
+  .campaign-alt { margin-top: 0.65rem; }
   .campaign-alt span { white-space: nowrap; }
   .lap div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
-  .lap div + div { margin-top: 0.35rem; }
-  .lap dt { font-size: clamp(0.85rem, 3.6vw, 1.25rem); }
+  .lap div + div { margin-top: 0.55rem; }
   .lap dd { text-align: right; font-size: clamp(1.5rem, 8vw, 2.85rem); line-height: 1.15; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; text-align: right; }
-  th, td { font-weight: normal; padding: 0.25rem 0 0.25rem 0.2rem; }
+  th, td { font-weight: normal; padding: 0.35rem 0 0.35rem 0.125rem; }
   th:first-child { padding-left: 0; text-align: left; }
-  tbody th { font-size: clamp(0.82rem, 3.3vw, 1.4rem); }
-  td { font-size: clamp(0.95rem, 5vw, 2.6rem); line-height: 1.2; }
   #status { margin-top: 0.5rem; color: #ffdc67; }
   #status:empty { display: none; }
   @media (max-height: 26rem) and (orientation: landscape) {
+    main { font-size: 1rem; --label-size: 1rem; line-height: 1.15; }
+    .facts { row-gap: 0; }
     section { margin-top: 0.25rem; padding-top: 0.25rem; }
     .campaign-name { margin-bottom: 0.15rem; font-size: 1rem; }
     .campaign-alt { margin-top: 0; font-size: 1rem; }
@@ -58,14 +63,11 @@
   @media (max-width: 32rem) {
     .lap div { display: block; }
   }
-  @media (max-width: 25rem) {
-    .facts { gap: 0.4rem 0.65rem; }
-  }
 </style>
 <main>
   <dl class="facts">
     <div><dt>SYSTEM TIME</dt><dd><span id="system_time">---</span> <span class="unit">UTC</span></dd></div>
-    <div><dt>ALT</dt><dd><span id="altitude">---</span> <span class="unit">m (ft)</span></dd></div>
+    <div><dt>ALT</dt><dd id="altitude">---</dd></div>
     <div><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
     <div><dt>DRV200</dt><dd><span id="drv200_v">---</span> <span class="unit">V</span></dd></div>
     <div><dt>BME PD</dt><dd><span id="bme_pd">---</span> <span class="unit">°C</span></dd></div>
@@ -74,11 +76,11 @@
   <section aria-labelledby="lantern-title">
     <p class="campaign-name" id="lantern-title">LANTERN</p>
     <dl class="lap">
-      <div><dt>PHOTON LAP · 10-MIN</dt><dd><span id="lap">---</span> <span class="unit">ns</span></dd></div>
-      <div><dt id="lap-delta-label">LAP DELTA</dt><dd><span id="lap_delta">---</span> <span class="unit">ns</span></dd></div>
+      <div><dt>PHOTON LAP · 10-MIN</dt><dd id="lap">---</dd></div>
+      <div><dt id="lap-delta-label">LAP DELTA</dt><dd id="lap_delta">---</dd></div>
     </dl>
     <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
-      <span><span id="lantern_delta_alt">---</span> <span class="unit">m (ft)</span></span></footer>
+      <span id="lantern_delta_alt">---</span></footer>
   </section>
   <section aria-labelledby="tempest-title">
     <p class="campaign-name" id="tempest-title">TEMPEST</p>
@@ -95,7 +97,7 @@
       </table>
     </div>
     <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
-      <span><span id="tempest_delta_alt">---</span> <span class="unit">m (ft)</span></span></footer>
+      <span id="tempest_delta_alt">---</span></footer>
   </section>
   <p id="status" role="status">CONNECTING TO ZPNET</p>
 </main>
