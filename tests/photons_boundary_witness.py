@@ -22,15 +22,16 @@ from zpnet.shared.db import open_db
 # Each field comes from the canonical PHOTONS_V1 campaign_detail.payload.
 DETAIL_SQL = """
     SELECT id, ts, campaign, sequence,
-           payload #>> '{{photons,stats,lap_buckets,60_sec,mean_lap_ns}}' AS lap60,
-           payload #>> '{{photons,stats,lap_buckets,60_sec,sample_count}}' AS lap60_n,
+           COALESCE(payload #>> '{{photons,stats,lap_buckets,{window},mean_lap_ns}}',
+                    CASE WHEN '{window}' = '60_sec' THEN payload ->> 'lap_60s_ns' END) AS window_lap,
+           payload #>> '{{photons,stats,lap_buckets,{window},sample_count}}' AS window_n,
            payload #>> '{{photons,race,flight_ns,mean}}' AS lap1,
            payload #>> '{{measurement,raw_flight_ns,mean}}' AS raw1,
            payload #>> '{{measurement,normalized_flight_ns,mean}}' AS published1,
            payload #>> '{{photons,pd_out,high1_mv}}' AS high1,
            payload #>> '{{laser_dac,commanded_dac_v}}' AS dac,
            payload #>> '{{photons,stats,rolling_ppb_current_sequence}}' AS rolling_sequence,
-           payload #>> '{{photons,stats,rolling_ppb_checkpoint,60_sec,anchor,sequence}}' AS anchor_sequence
+           payload #>> '{{photons,stats,rolling_ppb_checkpoint,{window},anchor,sequence}}' AS anchor_sequence
       FROM campaign_detail
      WHERE campaign_type = 'LANTERN' AND id {comparator} %s
      ORDER BY id {direction} LIMIT %s
@@ -62,6 +63,8 @@ def run(campaign, before, after):
             raise ValueError(f'No LANTERN campaign named {campaign!r}')
 
         payload = master['payload']
+        window = payload.get('lap_bookend_window', '60_sec')
+        label = {'60_sec': '60-SEC', '10_min': '10-MIN'}[window]
         boundary_sequence = int(payload['start_after_sequence'])
         saved_start = number(payload['start_lap_ns'])
         first = db.execute("""
@@ -72,9 +75,9 @@ def run(campaign, before, after):
         if first is None:
             raise ValueError(f'{campaign!r} has no persisted PHOTONS detail yet')
 
-        earlier = db.execute(DETAIL_SQL.format(comparator='<=', direction='DESC'),
+        earlier = db.execute(DETAIL_SQL.format(comparator='<=', direction='DESC', window=window),
                              (first['id'], before + 1)).fetchall()
-        later = db.execute(DETAIL_SQL.format(comparator='>', direction='ASC'),
+        later = db.execute(DETAIL_SQL.format(comparator='>', direction='ASC', window=window),
                            (first['id'], after)).fetchall()
         rows = sorted(earlier + later, key=lambda row: row['id'])
 
@@ -102,18 +105,18 @@ def run(campaign, before, after):
     if predecessor is None:
         print('BOUNDARY ROW NOT IN SELECTED HISTORY. Rerun with --before 500.')
     else:
-        actual = number(predecessor['lap60'])
+        actual = number(predecessor['window_lap'])
         print('Physical boundary row:', predecessor['id'],
               '| previous campaign:', predecessor['campaign'],
               '| UTC:', stamp(predecessor['ts']))
-        print('Boundary producer 60-SEC LAP:', display(actual, 6), 'ns',
+        print(f'Boundary producer {label} LAP:', display(actual, 6), 'ns',
               '| difference (stored - boundary):',
               display(saved_start - actual, 6) if saved_start is not None and actual is not None else '---', 'ns')
-        print('60-SEC window sample count:', predecessor['lap60_n'],
+        print(f'{label} window sample count:', predecessor['window_n'],
               '| rolling sequence:', predecessor['rolling_sequence'],
               '| anchor sequence:', predecessor['anchor_sequence'])
     print()
-    print('REL    UTC       CAMPAIGN             LAP60(ns)  LAP1(ns)  RAW1(ns)  HIGH1(mV)  DAC(V)  60s span')
+    print(f'REL    UTC       CAMPAIGN          {label} LAP(ns)  LAP1(ns)  RAW1(ns)  HIGH1(mV)  DAC(V)  span(s)')
     for row in rows:
         rel = int(row['sequence']) - boundary_sequence
         lap1 = number(row['lap1'])
@@ -128,11 +131,11 @@ def run(campaign, before, after):
                 if row['rolling_sequence'] is not None and row['anchor_sequence'] is not None
                 else None)
         print(f'{rel:+5d}  {stamp(row["ts"])}  {str(row["campaign"] or "-")[:19]:19s}'
-              f' {display(row["lap60"]):>10s} {display(lap1):>9s}'
+              f' {display(row["window_lap"]):>10s} {display(lap1):>9s}'
               f' {display(row["raw1"]):>9s} {display(high1):>10s}'
               f' {display(row["dac"], 4):>7s}'
               f' {str(span) if span is not None else "---":>9s}')
-    print('\nREADOUT: Boundary 60-SEC should match stored START LAP. A high LAP1 and low HIGH1')
+    print(f'\nREADOUT: Boundary {label} should match stored START LAP. A high LAP1 and low HIGH1')
     print('near REL 0 indicate an acquisition/servo transient rather than a bookend-copy error.')
     print('All data are immutable recorded observations; the script performs no writes.')
 

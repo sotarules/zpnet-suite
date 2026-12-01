@@ -1,4 +1,4 @@
-"""Regression checks for the 10-MIN comparison convention.
+"""Regression checks for rolling campaign boundaries and whole-campaign means.
 
 Run with: zt ten_min_population_symmetry_test
 Only reads local source files; no database writes, network RPCs or hardware I/O.
@@ -7,6 +7,9 @@ Prints one concise result directly to STDOUT.
 from __future__ import annotations
 
 import ast
+import copy
+from threading import RLock
+from types import SimpleNamespace
 import math
 import sys
 from pathlib import Path
@@ -33,7 +36,10 @@ def isolate(tree, names, namespace):
 def test_photons_bookends():
     tree = ast.parse(source("zpnet/processes/photons/core.py"))
     ns = isolate(tree, ["_lap_value_from_endpoints", "_lap_bookend", "_missed_start_lap",
-                        "_campaign_public_decoration"], {
+                        "_campaign_public_decoration", "_campaign_decoration_from_firmware",
+                        "_master_campaign_mean_lap"], {
+        "copy": copy, "_campaign_lock": RLock(), "_state_lock": RLock(),
+        "_closing_campaigns": [],
         "PHOTONS_RECOVERY_60_SEC_SECONDS": 60,
         "PHOTONS_RECOVERY_10_MIN_SECONDS": 600,
         "LANTERN_CAMPAIGN_SCHEMA": "LANTERN_CAMPAIGN_V1",
@@ -65,8 +71,34 @@ def test_photons_bookends():
     assert ns["_campaign_public_decoration"]({
         "campaign": "Historic", "campaign_id": 2, "started_at": "UTC"
     })["lap_bookend_window"] == "60_sec"
+    # The boundary window belongs to the campaign. The independent mean belongs
+    # to its accepted races, including unequal populations in successive seconds.
+    ns["_latest_photons"] = dict(row, sequence=700, gnss={"altitude_m": 77})
+    for window, expected_start in (("60_sec", 5147.4), ("10_min", 5147.6)):
+        ns["_active_campaign"] = {"campaign": "Drive", "campaign_id": 1,
+                                  "started_at": "UTC", "lap_bookend_window": window}
+        fragment = {"campaign": "Drive", "schema": "LANTERN_FRAGMENT_V1",
+                    "start_after_sequence": 700, "public_count": 1,
+                    "final": False, "stats": {"lap_count": 0, "total_lap_gnss_ns": 0}}
+        decorate = ns["_campaign_decoration_from_firmware"]
+        current = dict(row, gnss={"altitude_m": 2500})
+        first = decorate(fragment, checkpoint, current)
+        assert (first["start_lap_ns"], first["start_altitude_m"]) == (expected_start, 77)
+        assert first["mean_lap_ns"] is None and "end_lap_ns" not in first
+        total = 3 * 5100 + 7 * 5200
+        stats = {"lap_count": 10, "total_lap_gnss_ns": total, "mean_lap_ns": total / 10}
+        fragment.update(public_count=3, final=True, stop_after_sequence=703, stats=stats)
+        current["photons"] = {"stats": {"lap_buckets": {window: {"mean_lap_ns": 5150.5}}}}
+        final = decorate(fragment, checkpoint, current)
+        assert (final["start_lap_ns"], final["end_lap_ns"], final["end_altitude_m"]) == (expected_start, 5150.5, 2500)
+        assert final["mean_lap_ns"] == 5170 and final["public_count_observation_gap"] == 1
+    stored = {"report": {"campaign_stats": stats}}
+    assert ns["_master_campaign_mean_lap"](stored) == 5170
+    assert ns["_master_campaign_mean_lap"]({"report": {"instrument_stats": stats}}) is None
+
     code = source("zpnet/processes/photons/core.py")
-    for required in ('"lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW',
+    for required in ('LANTERN_LAP_BOOKEND_WINDOW = "60_sec"',
+                     '"lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW',
                      '"lap_bookend_window": master_payload.get("lap_bookend_window", "60_sec")',
                      '"latest_lap_ns": _lap_bookend(',
                      '"lap_bookend_window": payload.get("lap_bookend_window", "60_sec")'):
@@ -86,7 +118,8 @@ def test_stats():
         def get(self, topic): return self.data[topic]
 
     peninsula = {"campaign": "Peninsula", "ratio": {"n": 9000, "ocxo1_ppb": 1.25, "ocxo2_ppb": -2.0},
-                 "start_altitude_m": 5, "end_altitude_m": 7}
+                 "start_altitude_m": 5, "end_altitude_m": 7, "ppb_bookend_window": "10_min",
+                 "start_ppb": {"ocxo1": 0.0, "ocxo2": 0.75}, "end_ppb": {"ocxo1": 1.0, "ocxo2": 0.25}}
     last_lantern = {"campaign": "Previous", "start_lap_ns": 5100.0, "end_lap_ns": 5110.0,
                     "lap_bookend_window": "60_sec", "start_altitude_m": 9, "end_altitude_m": -1}
     display = {}
@@ -127,7 +160,9 @@ def test_stats():
     assert drive["lap_raw_1s"] == "5,149.125000" and drive["lap_60s"] == "5,110.000000"
     assert drive["lantern"]["active"] and drive["lantern"]["name"] == "Ascent"
     assert not drive["tempest"]["active"] and drive["tempest"]["name"] == "Peninsula"
-    assert drive["tempest"]["n"] == "9,000"
+    assert drive["tempest"]["n"] == "9,000" and drive["tempest"]["ppb_window"] == "10-MIN"
+    assert drive["tempest"]["ocxo1"]["bookend_delta_ppb"] == "+1.000000"
+    assert drive["tempest"]["ocxo2"]["bookend_delta_ppb"] == "-0.500000"
     assert drive["lantern"]["delta_alt"] == "+2,500 (+8,202)"
     assert drive["tempest"]["delta_alt"] == "+2 (+7)"
     expected_ppb = {"60_sec": {"ocxo1": "+0.000000", "ocxo2": "-15.250000"},
@@ -145,13 +180,19 @@ def test_stats():
     clocks["campaign"] = campaign
     initial = ns["snapshot"](cache)["tempest"]
     assert initial["name"] == "Pinos" and initial["active"] and initial["n"] == "0"
-    assert initial["ocxo1"]["ppb"] is None and initial["ocxo1"]["delta_ppb"] is None
+    assert initial["ppb_window"] == "60-SEC"
+    assert initial["ocxo1"]["bookend_delta_ppb"] == "-10.000000"
+    assert initial["ocxo2"]["bookend_delta_ppb"] == "-10.250000"
 
     campaign["ratio"] = {"n": 86400, "ocxo1_ppb": 1.251157407, "ocxo2_ppb": -2.001157407}
     summit = ns["snapshot"](cache)["tempest"]
     assert summit["n"] == "86,400" and summit["delta_alt"] == "+1 (+3)"
-    assert summit["ocxo1"] == {"ppb": "+1.251157", "delta_ppb": "+0.001157"}
-    assert summit["ocxo2"] == {"ppb": "-2.001157", "delta_ppb": "-0.001157"}
+    assert summit["ocxo1"]["ppb"] == "+1.251157" and summit["ocxo1"]["bookend_delta_ppb"] == "-10.000000"
+    assert summit["ocxo2"]["ppb"] == "-2.001157" and summit["ocxo2"]["bookend_delta_ppb"] == "-10.250000"
+    campaign["ppb_bookend_window"] = "10_min"
+    assert ns["snapshot"](cache)["tempest"]["ocxo1"]["bookend_delta_ppb"] == "-9.828765"
+    photons["campaign"]["lap_bookend_window"] = "60_sec"
+    assert ns["snapshot"](cache)["lantern"]["delta"] == "-37.100000"
     campaign.pop("start_ratio_ppb")
     unpaired = ns["snapshot"](cache)["tempest"]
     assert unpaired["ocxo1"]["ppb"] == "+1.251157" and unpaired["ocxo1"]["delta_ppb"] is None
@@ -172,37 +213,66 @@ def test_metrics_html():
     metrics = source("zpnet/metrics/readout_blocks.py")
     tree = ast.parse(metrics)
     ns = isolate(tree, ["_photons_summary_header", "_photons_summary_line", "_fmt",
-                        "_campaign_bookend_values", "_ratio_bookends"], {
+                        "_campaign_cells", "_clock_campaign_cells", "_campaign_mean_ppb"], {
         "PPB_BUCKET_KEYS": ("60_sec", "10_min", "60_min", "8_hour", "24_hour"),
         "PHOTONS_MEAN_WIDTH": 14,
-        "_altitude_text": lambda value, signed=False: format(value, "+d" if signed else "d"),
+        "_altitude_text": lambda value, signed=False: format(value, "+.0f" if signed else ".0f"),
+        "_to_float": float,
     })
     assert ns["_photons_summary_header"]().split() == [
-        "SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
-    line = ns["_photons_summary_line"]({"seconds": 20, "buckets": {
-        "60_sec": 5148.1, "10_min": 5147.7, "60_min": None, "8_hour": None, "24_hour": 5149.2}})
-    assert line.split() == ["20", "5,148.100000", "5,147.700000", "---", "---", "5,149.200000"]
-    assert "LAP WIN" in metrics
+        "SEC", "1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
+    assert "START WIN" in metrics and "END LAP 60-SEC" in metrics
     campaign = {"start_ratio_ppb": {"ocxo1": 1.25}, "ratio": {"ocxo1_ppb": 1.251157407},
-                "start_ppb": {"ocxo1": 10.0}, "latest_ppb": {"ocxo1": 20.0}}
-    assert ns["_ratio_bookends"](campaign, "ocxo1", 2530, 2531) == (
-        "+1.250000", "2530", "+1.251157", "2531", "+0.001157", "+1")
+                "start_altitude_m": 2530, "start_ppb": {"ocxo1": 10.0}}
+    assert ns["_clock_campaign_cells"](campaign, "ocxo1", 20.0, 2531) == (
+        "+10.000000", "2530", "+20.000000", "2531", "+1.251157", "+10.000000", "+1")
     html = source("zpnet/stats/index.html")
     assert "PHOTON LAP · 1-SEC RAW" in html
     for name in ("system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
                  "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt"):
         assert f'id="{name}"' in html
     for lane in ("ocxo1", "ocxo2"):
-        for reading in ("ppb", "delta_ppb", "60_sec", "10_min", "60_min"):
+        assert f'class="masthead" id="{lane}_60_sec"' in html
+        for reading in ("delta_ppb", "10_min", "60_min"):
             assert f'id="{lane}_{reading}"' in html
     assert '<th scope="col">N</th>' not in html
 
 
 
 
+def test_photons_detail_lap_source():
+    tree = ast.parse(source("zpnet/metrics/readout_blocks.py"))
+    buckets = dict.fromkeys(("60_sec", "10_min", "60_min", "8_hour", "24_hour"), 5148.5)
+    live = {"photons": {"voltage_normalization": {"model_id": "NOR11"}}}
+    cadence = {"second": 20, "high1_mv": None, "target_mv": None,
+               "dac_v": None, "adjustment_ns": None, "altitude_m": None}
+    latest = dict(cadence, raw_mean=5100.0)
+    rows = [dict(cadence, second=19, normalized_mean=5111.0), latest]
+    ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line", "_fmt"], {
+        "NOR11_MODEL": "NOR11", "NOR10_MODEL": "NOR10", "NOR9_1_MODEL": "NOR9.1",
+        "PPB_BUCKET_KEYS": tuple(buckets), "PHOTONS_MEAN_WIDTH": 14,
+        "_get_system_snapshot": dict, "_gnss_status_line": lambda _: "",
+        "_get_photons_rolling_payloads": lambda: [live], "_photons_rolling_rows": lambda _: rows,
+        "_photons_summary": lambda _: {"seconds": 20, "buckets": buckets},
+        "_PHOTONS_READ_MODEL": SimpleNamespace(get=lambda: (None, None, "NOMINAL")),
+        "last_lantern": SimpleNamespace(get=lambda: None),
+        "_seconds_to_hms": str, "_altitude_text": lambda _: "---", "photons_temperature_block": lambda _: [],
+    })
+    for model, published, expected in (("NOR11", 5100.0, "5,100.000000"),
+                                       ("NOR9.1", 5098.125, "5,098.125000"),
+                                       ("NOR11", None, "---")):
+        live["photons"]["voltage_normalization"]["model_id"] = model
+        latest["normalized_mean"] = published
+        lines = ns["photons_detail_readout"]()
+        header = lines.index(ns["_photons_summary_header"]())
+        assert lines[header + 1].split()[:3] == ["20", expected, "5,148.500000"]
+        assert lines[-1].split()[:2] == ["20", expected]
+        assert all("1-SEC RAW LAP" not in line for line in lines)
+
+
 def test_photons_temperature_windows():
     tree = ast.parse(source("zpnet/metrics/readout_blocks.py"))
-    ns = isolate(tree, ["photons_temperature_block", "_to_float", "_path_get"], {
+    ns = isolate(tree, ["photons_temperature_block", "_to_float", "_path_get", "_photons_summary_header"], {
         "math": math, "PHOTONS_MEAN_WIDTH": 14, "RtdTemperatureWarning": str,
         "_altitude_text": lambda value: "---",
     })
@@ -210,7 +280,7 @@ def test_photons_temperature_windows():
     windows = {
         span: {probe: {"mean_c": 10 * index + lane, "n": 1, "complete": False}
                for lane, probe in enumerate(probes)}
-        for index, span in enumerate(("600", "3600", "28800", "86400"))
+        for index, span in enumerate(("600", "3600", "28800", "86400", "60"))
     }
     windows["3600"]["out"] = {"mean_c": None, "n": 0, "complete": False}
     snapshot = {"temperature_stats": {"windows": windows},
@@ -219,15 +289,20 @@ def test_photons_temperature_windows():
                 "rtd": {"status": "OK", "temperature_c": 34}}
     render = ns["photons_temperature_block"]
     rows = render(snapshot)
-    assert rows[0].split() == ["TEMP", "NOW", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
+    assert rows[0].split() == ["TEMP", "NOW", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
+    lap_header = ns["_photons_summary_header"]()
+    for label in ("60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"):
+        assert rows[0].index(label) == lap_header.index(label)
     assert [row[8:].split() for row in rows[1:5]] == [
-        ["-2.5000", "0.0000", "10.0000", "20.0000", "30.0000"],
-        ["---", "1.0000", "11.0000", "21.0000", "31.0000"],
-        ["8.0000", "2.0000", "---", "22.0000", "32.0000"],
-        ["34.0000", "3.0000", "13.0000", "23.0000", "33.0000"],
+        ["-2.5000", "40.0000", "0.0000", "10.0000", "20.0000", "30.0000"],
+        ["---", "41.0000", "1.0000", "11.0000", "21.0000", "31.0000"],
+        ["8.0000", "42.0000", "2.0000", "---", "22.0000", "32.0000"],
+        ["34.0000", "43.0000", "3.0000", "13.0000", "23.0000", "33.0000"],
     ]
+    del windows["60"]
+    assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "0.0000", "10.0000", "20.0000", "30.0000"]
     del snapshot["temperature_stats"]
-    assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "---", "---", "---"]
+    assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "---", "---", "---", "---"]
 
 
 def test_photons_campaign_metrics_decoder():
@@ -262,28 +337,30 @@ def test_photons_campaign_metrics_decoder():
             },
         }},
         "campaign": {
-            "campaign": "Bookend10", "campaign_id": 76,
+            "campaign": "Drive", "campaign_id": 76,
             "start_lap_ns": 5147.4, "start_altitude_m": 5.2,
-            "lap_bookend_window": "10_min", "public_count": 12,
+            "lap_bookend_window": "60_sec", "public_count": 12, "mean_lap_ns": 5150.2,
         },
         "gnss": {"altitude_m": 5.4},
     }
     rows = [
-        {"id": 76, "campaign": "Bookend10", "active": True,
-         "lap_bookend_window": "10_min", "interrupted_at": None,
+        {"id": 76, "campaign": "Drive", "active": True,
+         "lap_bookend_window": "60_sec", "interrupted_at": None,
          "start_lap_ns": 5147.4, "start_altitude_m": 5.2,
-         "end_lap_ns": None, "end_altitude_m": None,
-         "lap_buckets": {"10_min": 5147.456789},
+         "end_lap_ns": 5151.0, "end_altitude_m": 5.3,
+         "mean_lap_ns": 5150.1,
          "last_sequence": 100, "seconds": 11},
         {"id": 72, "campaign": "Previous60", "active": False,
          "lap_bookend_window": "60_sec", "interrupted_at": None,
          "start_lap_ns": 5146.5, "start_altitude_m": 5.0,
          "end_lap_ns": 5147.9, "end_altitude_m": 5.3,
-         "lap_buckets": {}, "last_sequence": 99, "seconds": 61},
+         "mean_lap_ns": 5147.0, "last_sequence": 99, "seconds": 61},
     ]
 
+    tail = [live]
+
     class ReadModel:
-        def get(self, *, campaigns=False):
+        def get(self, *, campaigns=False, campaign_key=None):
             assert campaigns
             return rows, None, None
 
@@ -298,21 +375,21 @@ def test_photons_campaign_metrics_decoder():
         "_to_int": lambda value: int(value) if value is not None else None,
         "_to_float": lambda value: float(value) if value is not None else None,
         "_PHOTONS_READ_MODEL": ReadModel(),
-        "_get_photons_snapshot": lambda: live,
+        "_get_photons_rolling_payloads": lambda: tail,
         "_campaign_cell": lambda name, active, width: name.ljust(width),
-        "_campaign_bookend_cells": lambda start, end, *rest:
-            f"{start:,.6f} {end:,.6f}" if start is not None and end is not None else "---",
+        "_altitude_text": lambda value, signed=False: "---" if value is None else f"{value:.1f}",
         "_fmt": fmt,
     }
     isolate(tree, ["_photons_producer_lap_buckets", "_photons_summary",
-                   "_photons_summary_line", "photons_campaigns_readout"], namespace)
+                   "_photons_summary_line", "photons_campaigns_readout", "_campaign_mean_lap",
+                   "_window_label", "_campaign_cells", "_campaign_table_lines"], namespace)
 
     decoded = namespace["_photons_producer_lap_buckets"](live)
     assert decoded == {"60_sec": 5155.123456, "10_min": 5147.456789,
                        "60_min": 5148.1, "8_hour": 5148.876543, "24_hour": 5149.2}
     summary = namespace["_photons_summary"](live)
-    assert namespace["_photons_summary_line"](summary).split() == [
-        "12", "5,155.123456", "5,147.456789", "5,148.100000", "5,148.876543", "5,149.200000"]
+    assert namespace["_photons_summary_line"](summary, 5149.0).split() == [
+        "12", "5,149.000000", "5,155.123456", "5,147.456789", "5,148.100000", "5,148.876543", "5,149.200000"]
 
     # Historic 60-SEC-only instrument images have no 10-MIN testimony. Keep
     # the missing window empty rather than inventing or copying measurements.
@@ -326,21 +403,56 @@ def test_photons_campaign_metrics_decoder():
         historical, historical=True) == {
             "60_sec": 5147.9, "10_min": None, "60_min": None, "8_hour": None, "24_hour": None}
 
-    campaign_lines = namespace["photons_campaigns_readout"]()
-    assert "10-MIN" in "\n".join(campaign_lines)
-    assert "5,147.456789" in "\n".join(campaign_lines), campaign_lines
-    assert "Previous60" in "\n".join(campaign_lines)
-    assert "60-SEC" in "\n".join(campaign_lines)
+    def listed_rows():
+        lines = namespace["photons_campaigns_readout"]()
+        assert lines[1].split()[-2:] == ["CAMP", "LAP"]
+        return [line.split() for line in lines if line.startswith(("Drive", "Previous60"))]
+
+    active, closed = listed_rows()
+    assert active == ["Drive", "12", "60-SEC", "5,147.400000", "5.2", "5,155.123456", "5.4",
+                      "+7.723456", "0.2", "5,150.200000"], active
+    assert closed == ["Previous60", "61", "60-SEC", "5,146.500000", "5.0", "5,147.900000",
+                      "5.3", "+1.400000", "0.3", "5,147.000000"], closed
+
+    expected_durable = ["Drive", "11", "60-SEC", "5,147.400000", "5.2", "5,151.000000",
+                        "5.3", "+3.600000", "0.1", "5,150.100000"]
+    live["campaign"]["public_count"] = 10
+    assert listed_rows() == [expected_durable, closed]
+    live["campaign"]["public_count"] = 12
+    live["campaign"]["campaign_id"] = 77
+    assert listed_rows() == [expected_durable, closed]
+
+    # The private firmware sequence may restart during the campaign. The
+    # campaign public count still orders observations inside this identity.
+    live["sequence"] = 2
+    live["campaign"].update(campaign_id=76, final=True, end_lap_ns=5155.123456, end_altitude_m=5.4)
+    assert listed_rows()[0] == active
+    tail.append({"sequence": 3})
+    assert listed_rows()[0] == active
+    rows[0].update(active=False, stop_pending=True, end_lap_ns=None, end_altitude_m=None)
+    assert listed_rows()[0] == active
+
+    rows[0].update(stop_pending=False, end_lap_ns=5148.5, end_altitude_m=7.2, seconds=13)
+    stopped = listed_rows()[0]
+    assert stopped == ["Drive", "13", "60-SEC", "5,147.400000", "5.2", "5,148.500000",
+                       "7.2", "+1.100000", "2.0", "5,150.100000"], stopped
+
+    # A ten-minute historical START can accompany a recovered one-minute
+    # END, but they must never be subtracted as if they were the same window.
+    rows[1]["lap_bookend_window"] = "10_min"
+    assert listed_rows()[1] == ["Previous60", "61", "10-MIN", "5,146.500000", "5.0",
+                                "5,147.900000", "5.3", "---", "0.3", "5,147.000000"]
+
 
 def main(argv):
     assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test"
     test_photons_bookends()
     test_stats()
     test_metrics_html()
+    test_photons_detail_lap_source()
     test_photons_temperature_windows()
     test_photons_campaign_metrics_decoder()
-    print("FIELD READOUTS: 10-MIN LAP; campaign RATIO; "
-          "LANTERN persistence; historical windows; Metrics; STATS PASS")
+    print("FIELD READOUTS: live mastheads, campaign boundaries and means, historical windows PASS")
     return 0
 
 

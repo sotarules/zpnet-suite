@@ -69,17 +69,22 @@ def tempest_snapshot(clocks):
     if not campaign:
         return None
     ratio = campaign.get("ratio")
+    window = campaign.get("ppb_bookend_window", "60_sec")
     result = {
         "name": campaign["name" if active else "campaign"],
         "active": active,
+        "ppb_window": "10-MIN" if window == "10_min" else "60-SEC",
         "n": f"{ratio['n']:,}" if ratio is not None else None,
         "delta_alt": campaign_alt_delta(campaign, clocks, active),
     }
     for lane in ("ocxo1", "ocxo2"):
         ppb = field(ratio, lane + "_ppb")
-        start = field(campaign, "start_ratio_ppb", lane)
+        start = field(campaign, "start_ppb", lane)
+        end = (field(clocks, "clocks", "stats", lane, "ppb_buckets", window) if active
+               else field(campaign, "end_ppb", lane))
         result[lane] = {"ppb": number(ppb, "+.6f"),
-                        "delta_ppb": number(difference(start, ppb), "+.6f")}
+                        "delta_ppb": number(difference(field(campaign, "start_ratio_ppb", lane), ppb), "+.6f"),
+                        "bookend_delta_ppb": number(difference(start, end), "+.6f")}
     return result
 
 

@@ -611,6 +611,8 @@ struct clocks_fragment_campaign_stats_snapshot_t {
 
 struct clocks_fragment_campaign_snapshot_t {
   bool present = false;
+  bool closes_campaign = false;  // Private STOP/FLASH_CUT PPS, never a public second.
+  uint32_t start_after_sequence = 0;
   uint32_t completed_second_sequence = 0;
   char campaign[CLOCKS_FRAGMENT_CAMPAIGN_NAME_MAX] = {0};
   char campaign_state[CLOCKS_FRAGMENT_STATE_NAME_MAX] = {0};

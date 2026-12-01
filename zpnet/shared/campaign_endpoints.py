@@ -17,6 +17,10 @@ class LastCompletedCampaign:
         self.next_read = 0
         self.lock = threading.Lock()
 
+    def remember_final(self, campaign):
+        with self.lock:
+            self.row = campaign
+
     def get(self):
         with self.lock:
             if time.monotonic() >= self.next_read:
@@ -25,19 +29,21 @@ class LastCompletedCampaign:
             return self.row
 
     def _refresh(self):
-        row = None
         try:
             response = send_command(machine="PI", subsystem=self.subsystem, command="LIST_CAMPAIGNS",
                                     args={"latest_closed": True}, retries=1)
             if response["success"]:
                 rows = response["payload"]["campaigns"]
-                if len(rows) == 1 and not rows[0]["active"]:
-                    row = rows[0]
+                row = rows[0] if len(rows) == 1 and not rows[0]["active"] else None
+                with self.lock:
+                    # FINAL can reach METRICS before PHOTONS commits its endpoints.
+                    pending = self.row and self.row.get("final")
+                    if not pending or (row and row["campaign_id"] >= self.row["campaign_id"]):
+                        self.row = row
         except Exception:
             logging.exception("Could not read the last completed %s campaign", self.subsystem)
         finally:
             with self.lock:
-                self.row = row
                 self.next_read = time.monotonic() + 5
 
 

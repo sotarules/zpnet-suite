@@ -33,9 +33,9 @@
     display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem;
   }
   .facts dd, .clock-ppb dd, .campaign-alt > :last-child { margin-inline-start: auto; }
-  .facts dt, .campaign-name, thead, .unit { color: #85ff85; }
-  .unit, thead, .lap dt, .clock-ppb dt { font-size: var(--label-size); }
-  dd, td { white-space: nowrap; }
+  .facts dt, .campaign-name, .unit { color: #85ff85; }
+  .unit, .lap dt, .clock-ppb dt { font-size: var(--label-size); }
+  dd { white-space: nowrap; }
   section { margin-top: 1rem; border-top: 1px solid #285428; padding-top: 0.75rem; }
   .campaign-name { margin-bottom: 0.5rem; overflow-wrap: anywhere; }
   .campaign-alt { margin-top: 0.65rem; }
@@ -45,10 +45,7 @@
   .lap dd, .clock-ppb .masthead { text-align: right; font-size: clamp(1.5rem, 8vw, 2.85rem); line-height: 1.15; }
   .lap .rolling dd { font-size: inherit; }
   .clock-ppb { line-height: 1.1; }
-  .table-wrap { overflow-x: auto; margin-top: 1.25em; }
-  table { width: 100%; border-collapse: collapse; text-align: right; line-height: 1.15; }
-  th, td { font-weight: normal; padding: 0.1rem 0 0.1rem 0.125rem; }
-  th:first-child { padding-left: 0; text-align: left; }
+  .clock-ppb + .clock-ppb { margin-top: 0.5rem; }
   #status { margin-top: 0.5rem; color: #ffdc67; }
   #status:empty { display: none; }
   @media (max-height: 26rem) and (orientation: landscape) {
@@ -91,22 +88,18 @@
   </section>
   <section aria-labelledby="tempest-title">
     <p class="campaign-name" id="tempest-title">TEMPEST</p>
-    <dl class="clock-ppb">
-      <div><dt>OCXO1 PPB</dt><dd class="masthead" id="ocxo1_ppb">---</dd></div>
-      <div><dt>Δ PPB</dt><dd id="ocxo1_delta_ppb">---</dd></div>
-      <div><dt>OCXO2 PPB</dt><dd class="masthead" id="ocxo2_ppb">---</dd></div>
-      <div><dt>Δ PPB</dt><dd id="ocxo2_delta_ppb">---</dd></div>
+    <dl class="clock-ppb" aria-labelledby="ocxo1-title">
+      <div><dt id="ocxo1-title">OCXO1 · 60-SEC PPB</dt><dd class="masthead" id="ocxo1_60_sec">---</dd></div>
+      <div><dt>10-MIN</dt><dd id="ocxo1_10_min">---</dd></div>
+      <div><dt>1-HOUR</dt><dd id="ocxo1_60_min">---</dd></div>
+      <div><dt id="ocxo1_delta_label">Δ PPB</dt><dd id="ocxo1_delta_ppb">---</dd></div>
     </dl>
-    <div class="table-wrap">
-      <table aria-label="Live OCXO rolling PPB">
-        <thead><tr><th scope="col">LIVE PPB</th><th scope="col">OCXO1</th><th scope="col">OCXO2</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">60-SEC</th><td id="ocxo1_60_sec">---</td><td id="ocxo2_60_sec">---</td></tr>
-          <tr><th scope="row">10-MIN</th><td id="ocxo1_10_min">---</td><td id="ocxo2_10_min">---</td></tr>
-          <tr><th scope="row">1-HOUR</th><td id="ocxo1_60_min">---</td><td id="ocxo2_60_min">---</td></tr>
-        </tbody>
-      </table>
-    </div>
+    <dl class="clock-ppb" aria-labelledby="ocxo2-title">
+      <div><dt id="ocxo2-title">OCXO2 · 60-SEC PPB</dt><dd class="masthead" id="ocxo2_60_sec">---</dd></div>
+      <div><dt>10-MIN</dt><dd id="ocxo2_10_min">---</dd></div>
+      <div><dt>1-HOUR</dt><dd id="ocxo2_60_min">---</dd></div>
+      <div><dt id="ocxo2_delta_label">Δ PPB</dt><dd id="ocxo2_delta_ppb">---</dd></div>
+    </dl>
     <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
       <span id="tempest_delta_alt">---</span></footer>
   </section>
@@ -129,14 +122,15 @@
     setText("lantern_delta_alt", lantern?.delta_alt);
     setText("lap_delta", lantern?.delta);
     const deltaLabel = lantern?.active === false ? "LAST LAP DELTA" : "LAP DELTA";
-    setText("lap-delta-label", lantern?.lap_window === "60-SEC" ? deltaLabel + " · 60-SEC" : deltaLabel);
+    setText("lap-delta-label", lantern?.lap_window ? deltaLabel + " · " + lantern.lap_window : deltaLabel);
 
     const tempest = stats.tempest;
     setText("tempest-title", campaignTitle("TEMPEST", tempest));
     setText("tempest_delta_alt", tempest?.delta_alt);
+    const ppbLabel = tempest?.active === false ? "LAST Δ PPB" : "Δ PPB";
     for (const lane of ["ocxo1", "ocxo2"]) {
-      setText(lane + "_ppb", tempest?.[lane]?.ppb);
-      setText(lane + "_delta_ppb", tempest?.[lane]?.delta_ppb);
+      setText(lane + "_delta_label", tempest?.ppb_window ? ppbLabel + " · " + tempest.ppb_window : ppbLabel);
+      setText(lane + "_delta_ppb", tempest?.[lane]?.bookend_delta_ppb);
       for (const period of ["60_sec", "10_min", "60_min"]) {
         setText(lane + "_" + period, stats.ocxo_ppb?.[period]?.[lane]);
       }

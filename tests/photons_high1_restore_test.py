@@ -121,6 +121,43 @@ def test_continue_high1():
     assert result["gap_count"] == 0 and restored.state["public_count"] == 63
 
 
+def test_rolling_temperature_minute():
+    def sample(second):
+        row = current_row(second, 800)
+        row["environment"] = {"pd": {"status": "OK", "temperature_c": second - 40.0}}
+        if second != 20:
+            row["rtd"] = {"status": "OK", "temperature_c": 32.0}
+        return row
+
+    acc = core.TemperatureAccumulator()
+    for second in range(1, 66):
+        row = sample(second)
+        row["temperature_stats"] = acc.ingest(row)
+    windows = row["temperature_stats"]["windows"]
+    pd = windows["60"]["pd"]
+    assert pd["complete"] and pd["n"] == 60 and pd["mean_c"] == -4.5
+    assert abs(pd["sd_c"] - (60 * 61 / 12) ** 0.5) < 1e-10
+    assert windows["60"]["rtd"]["n"] == 59 and not windows["60"]["rtd"]["complete"]
+    assert windows["60"]["out"]["mean_c"] is None
+    assert windows["600"]["pd"]["n"] == 65 and windows["600"]["pd"]["mean_c"] == -7
+    for span in ("3600", "28800", "86400"):
+        assert windows[span]["pd"]["n"] == 60 and windows[span]["pd"]["mean_c"] == -9.5
+
+    # Older canonical rows already retain the exact second samples in the
+    # rolling checkpoint, even though their published surface omits 60-SEC.
+    del windows["60"]
+    restored = core.TemperatureAccumulator()
+    restored.restore(row, acc.rolling_checkpoint())
+    resumed = sample(66)
+    result = restored.ingest(resumed)
+    assert result == acc.ingest(resumed)
+    assert result["windows"]["60"]["pd"]["mean_c"] == -3.5
+
+    # A gap longer than the window ages all pre-gap readings out.
+    after_gap = acc.ingest(sample(129))["windows"]["60"]["pd"]
+    assert after_gap["n"] == 1 and after_gap["mean_c"] == 89 and not after_gap["complete"]
+
+
 def test_cutover_old_campaign():
     old = {"canonical": {"photons": {"stats": {"acquisition_id": NOR10_ACQUISITION_ID}}}}
     master = {"campaign": "Overnight1"}
@@ -154,6 +191,7 @@ def main(_argv):
     test_independent_cycle_witness()
     test_raw_campaign_mean_across_restart()
     test_continue_high1()
+    test_rolling_temperature_minute()
     test_cutover_old_campaign()
     print("PHOTONS HIGH1 checkpoint recovery and NOR11 acquisition cutover PASS")
     return 0

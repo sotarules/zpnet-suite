@@ -10421,13 +10421,19 @@ def _surrender_unresurrectable_alpha_lineage(
                             || jsonb_build_object(
                                 'stopped_at', to_jsonb(%s::text),
                                 'end_ratio', payload->'ratio',
-                                'end_mean_ns', payload->'latest_mean_ns', 'end_mean_at_utc', payload->'latest_mean_at_utc', 'end_ppb', payload->'latest_ppb',
-                                'end_altitude_m', payload->'latest_altitude_m',
                                 'continuity_surrendered', true,
                                 'continuity_surrendered_at', to_jsonb(%s::text),
                                 'continuity_surrender_reason', to_jsonb(%s::text),
                                 'alpha_lineage_resurrection_impossible', true
                             )
+                            || CASE WHEN payload->>'end_boundary_source' = 'PRODUCER_PPS'
+                                 THEN '{}'::jsonb
+                                 ELSE jsonb_build_object(
+                                     'end_mean_ns', payload->'latest_mean_ns',
+                                     'end_mean_at_utc', payload->'latest_mean_at_utc',
+                                     'end_ppb', payload->'latest_ppb',
+                                     'end_altitude_m', payload->'latest_altitude_m')
+                               END
                             || CASE
                                 WHEN payload ? 'report'
                                 THEN jsonb_build_object(
@@ -13269,6 +13275,7 @@ def _tempest_detail_from_state_snapshot(state: Dict[str, Any]) -> Dict[str, Any]
 
     fragment = copy.deepcopy(campaign)
     fragment.pop("adjudication", None)
+    fragment.pop("mean_ppb", None)
     fragment.pop("start_mean_ns", None)
     fragment.pop("start_mean_at_utc", None)
     fragment.pop("start_ppb", None)
@@ -13377,6 +13384,7 @@ def _recovery_timebase_from_clocks_state(
 
     fragment = copy.deepcopy(campaign)
     fragment.pop("adjudication", None)
+    fragment.pop("mean_ppb", None)
     fragment.pop("start_mean_ns", None)
     fragment.pop("start_mean_at_utc", None)
     fragment.pop("start_ppb", None)
@@ -14488,12 +14496,21 @@ def _build_canonical_clocks_state(
         "complete_for_display": bool(teensy_clocks and pi_clocks.get("gnss_raw")),
     }
 
+    if "end_campaign" in clocks_fragment:
+        state["end_campaign"] = clocks_fragment["end_campaign"]
+        state["end_public_count"] = clocks_fragment["end_public_count"]
+        state["end_ratio"] = _tempest_ratio(clocks_fragment["end_ratio"])
+        if "end_campaign_start_sequence" in clocks_fragment:
+            state["end_campaign_start_sequence"] = clocks_fragment["end_campaign_start_sequence"]
+
     campaign = clocks_fragment.get("campaign")
     if isinstance(campaign, dict):
         # The raw firmware delta is persisted exactly once at top level.
         state["campaign"] = copy.deepcopy(campaign)
         if "ratio" in campaign:
-            state["campaign"]["ratio"] = _tempest_ratio(campaign["ratio"])
+            ratio = _tempest_ratio(campaign["ratio"])
+            state["campaign"]["ratio"] = ratio
+            state["campaign"]["mean_ppb"] = _tempest_ratio_ppb_pair(ratio)
 
     if ppb_restore_checkpoint is None:
         raise RuntimeError("canonical CLOCKS row did not produce recovery custody")
@@ -14536,9 +14553,9 @@ def _set_clocks_persistence_worker_phase(
     _diag["clocks_persistence_worker"] = snapshot
 
 
-# New campaigns use the retained ten-minute frequency population for their
-# bookends. A pre-existing 60-SEC master retains its original measurement species.
-TEMPEST_PPB_BOOKEND_WINDOW = "10_min"
+# Freeze the same always-on minute shown in the live masthead. Each master
+# records its window so an existing campaign finishes on the window it started with.
+TEMPEST_PPB_BOOKEND_WINDOW = "60_sec"
 
 
 def _ocxo_bookend(state, window):
@@ -14546,44 +14563,128 @@ def _ocxo_bookend(state, window):
         raise ValueError(f"unsupported TEMPEST PPB bookend window: {window!r}")
     values = {lane: _path_get(state, f"clocks.stats.{lane}.ppb_buckets.{window}")
               for lane in ("ocxo1", "ocxo2")}
-    if window == "60_sec" and values["ocxo1"] is None:
+    if window == "60_sec" and all(value is None for value in values.values()):
         return _path_get(state, "clocks.stats.ppb_60s")  # Legacy durable row.
     return values
 
 
 def _tempest_start_boundary(state, checkpoint, window):
     """Snapshot the private PPS preceding the first public TEMPEST row."""
+    campaign = _state_campaign(state)
+    boundary = campaign.get("start_after_sequence")
+    if boundary is None:
+        # Older firmware provides no physical START sequence beyond its first row.
+        if campaign.get("public_count") != 1:
+            return None, None, None, None
+        boundary = state["sequence"] - 1
+    age = state["sequence"] - boundary
+    if age <= 0:
+        return None, None, None, None
+    boundary_update = checkpoint["update_count"] - age
     previous_epoch = checkpoint["reset_count"]
-    if checkpoint["update_count"] == 1:
+    if boundary_update == 0:
         previous_epoch -= 1
     with _clocks_lock:
         prior = _latest_clocks
-        if (prior.get("sequence") == state["sequence"] - 1
+        if (prior.get("sequence") == boundary
                 and not prior.get("restored_display_seed")
                 and not prior.get("startup_lifetime_unclassified")
                 and _path_get(prior, "clocks.stats.reset_count") == previous_epoch):
             return (_ocxo_bookend(prior, window), _path_get(prior, "gnss.altitude_m"),
                     _path_get(prior, f"clocks.ocxo_mean_ns.{window}"), prior["published_at_utc"])
 
-    # A missed boundary can retain recoverable frequency evidence in Alpha's
-    # ring. Altitude belongs to the missing observation and stays unknown.
+        # Ring positions count completed Alpha updates. A span with a missing
+        # hardware PPS cannot be indexed by subtracting physical PPS numbers.
+        before = prior.get("sequence")
+        prior_update = _path_get(prior, "clocks.stats.update_count")
+        if (before is None or before >= boundary or prior_update is None
+                or prior.get("restored_display_seed") or prior.get("startup_lifetime_unclassified")
+                or _path_get(prior, "clocks.stats.reset_count") != checkpoint["reset_count"]
+                or checkpoint["update_count"] - prior_update != state["sequence"] - before):
+            return None, None, None, None
+
+    # With the exact update proven, a missing Pi observation may still have
+    # both frequency anchors in Alpha's ring. Its GNSS altitude stays unknown.
     end = next((e for e in reversed(checkpoint["second_history"])
-                if e["rolling_sequence"] < checkpoint["update_count"]), None)
+                if e["rolling_sequence"] == boundary_update), None)
     if end is not None and checkpoint["recoverable"]:
         window_seconds = (PPB_10_MIN_SECONDS if window == "10_min"
                           else PPB_60_SEC_SECONDS)
         anchor = _ppb_checkpoint_history_anchor_locked(
             {**checkpoint, "current": end}, window_seconds, exact_second_history=True)
-        if anchor is not None and end["interval_count"] > anchor["interval_count"]:
+        if (anchor is not None and end["interval_count"] > anchor["interval_count"]
+                and (boundary_update <= window_seconds
+                     or anchor["rolling_sequence"] == boundary_update - window_seconds)):
             return {lane: _ppb_window_value_from_endpoints(end, anchor, lane)
                     for lane in ("ocxo1", "ocxo2")}, None, None, None
     return None, None, None, None
 
 
+def _persist_tempest_stop_boundary(cur, state):
+    """Freeze the outgoing master's readings from the producer-tagged private PPS."""
+    name = state["end_campaign"]
+    cur.execute(
+        """SELECT id, COALESCE(payload->>'ppb_bookend_window', '60_sec')
+           FROM campaign_master WHERE campaign_type = %s AND campaign = %s
+             AND NOT (payload ? 'stop_after_sequence')
+             AND COALESCE((payload->>'latest_public_count')::bigint, 0) <= %s
+             AND COALESCE((payload->>'started_at')::timestamptz <= %s::timestamptz, true)
+             AND COALESCE((payload->>'start_after_sequence')::bigint = %s::bigint, true)
+           FOR UPDATE""",
+        (CAMPAIGN_TYPE_TEMPEST, name, state["end_public_count"], state["published_at_utc"],
+         state.get("end_campaign_start_sequence")),
+    )
+    master = cur.fetchone()
+    if master is None:
+        return
+    master_id, window = master
+    ratio = state["end_ratio"]
+    stop = {
+        "stop_after_sequence": state["sequence"],
+        "end_public_count": state["end_public_count"],
+        "end_ppb": _ocxo_bookend(state, window),
+        "end_altitude_m": _path_get(state, "gnss.altitude_m"),
+        "end_mean_ns": _path_get(state, f"clocks.ocxo_mean_ns.{window}"),
+        "end_mean_at_utc": state["published_at_utc"],
+        "end_ratio": ratio,
+        "ratio": ratio,
+        "mean_ppb": _tempest_ratio_ppb_pair(ratio),
+    }
+    if state.get("end_campaign_start_sequence") is not None:
+        stop["start_after_sequence"] = state["end_campaign_start_sequence"]
+    cur.execute(
+        """UPDATE campaign_master SET active = false, payload = payload || %s::jsonb
+               || jsonb_build_object('stopped_at', COALESCE(payload->>'stopped_at', %s::text))
+               || CASE WHEN payload ? 'report' THEN jsonb_build_object(
+                   'report', payload->'report' || '{"campaign_state":"STOPPED"}'::jsonb)
+                   ELSE '{}'::jsonb END
+           WHERE id = %s""",
+        (json.dumps(stop), state["published_at_utc"], master_id),
+    )
+    _update_tempest_ratio_successor(cur, master_id, ratio)
+
+
+def _update_tempest_ratio_successor(cur, master_id, ratio):
+    # Older ratio consumers can still request the preceding campaign's final population.
+    cur.execute(
+        """UPDATE campaign_master
+           SET payload = payload || jsonb_build_object('start_ratio', %s::jsonb,
+                                                       'start_ratio_ppb', %s::jsonb)
+           WHERE campaign_type = %s AND id > %s
+             AND payload->'start_ratio_source_id' = to_jsonb(%s::bigint)""",
+        (json.dumps(ratio), json.dumps(_tempest_ratio_ppb_pair(ratio)),
+         CAMPAIGN_TYPE_TEMPEST, master_id, master_id))
+
+
 def _persist_tempest_endpoints(cur, state):
     """Serialize endpoint updates with STOP, in the same transaction as this detail."""
+    if state.get("holistic_restore_superseded") or state.get("startup_lifetime_unclassified"):
+        return
+    if "end_campaign" in state:
+        _persist_tempest_stop_boundary(cur, state)
+        return
     campaign = _state_campaign(state)
-    if not campaign or state.get("holistic_restore_superseded") or state.get("startup_lifetime_unclassified"):
+    if not campaign:
         return
     name = _tempest_campaign_name(campaign)
     window = campaign.get("ppb_bookend_window", "60_sec")
@@ -14597,7 +14698,13 @@ def _persist_tempest_endpoints(cur, state):
     ratio = campaign.get("ratio")
     if ratio is not None:
         measured["ratio"] = ratio
+        measured["mean_ppb"] = _tempest_ratio_ppb_pair(ratio)
         finished["end_ratio"] = ratio
+    public = campaign.get("public_count")
+    if public is not None:
+        measured["latest_public_count"] = public
+    if campaign.get("start_after_sequence") is not None:
+        measured["start_after_sequence"] = campaign["start_after_sequence"]
     start = json.dumps(campaign.get("start_ppb"))
     current = json.dumps(_ocxo_bookend(state, window))
     start_alt = json.dumps(campaign.get("start_altitude_m"))
@@ -14614,44 +14721,35 @@ def _persist_tempest_endpoints(cur, state):
                 'start_ppb', COALESCE(payload->'start_ppb', %s::jsonb),
                 'start_altitude_m', COALESCE(payload->'start_altitude_m', %s::jsonb),
                 'latest_ppb', %s::jsonb, 'latest_altitude_m', %s::jsonb)
-            || CASE WHEN active THEN '{}'::jsonb
+            || CASE WHEN active OR payload->>'end_boundary_source' = 'PRODUCER_PPS' THEN '{}'::jsonb
                     ELSE %s::jsonb || jsonb_build_object('end_ppb', %s::jsonb, 'end_altitude_m', %s::jsonb) END
         WHERE campaign_type = %s AND campaign = %s
+          AND NOT (payload ? 'stop_after_sequence')
+          AND COALESCE(%s::bigint >= (payload->>'latest_public_count')::bigint, true)
           AND COALESCE(%s::numeric >= (payload #>> '{ratio,n}')::numeric, true)
-        RETURNING payload->>'flash_cut_from', id, active
+        RETURNING id, active
         """,
         ("start_mean_ns" in campaign, start_mean, campaign.get("start_mean_at_utc"), json.dumps(measured), start, start_alt,
-         current, altitude, json.dumps(finished), current, altitude, CAMPAIGN_TYPE_TEMPEST, name,
+         current, altitude, json.dumps(finished), current, altitude, CAMPAIGN_TYPE_TEMPEST, name, public,
          ratio["n"] if ratio is not None else None),
     )
     master = cur.fetchone()
-    if master and not master[2] and ratio is not None:
-        # STOP/FLASH CUT may already have created the successor while this
-        # outgoing physical PPS was in flight. Its final counts are the successor's
-        # comparison reference, separate from the successor's own accumulator.
-        cur.execute(
-            """UPDATE campaign_master
-               SET payload = payload || jsonb_build_object('start_ratio', %s::jsonb,
-                                                           'start_ratio_ppb', %s::jsonb)
-               WHERE campaign_type = %s AND id > %s
-                 AND payload->'start_ratio_source_id' = to_jsonb(%s::bigint)""",
-            (json.dumps(ratio), json.dumps(_tempest_ratio_ppb_pair(ratio)),
-             CAMPAIGN_TYPE_TEMPEST, master[1], master[1]))
-
-    # CLOCKS has a private PPS between campaigns. For identical bookend windows
-    # the incoming START and outgoing END share the same private boundary.
-    # Never overwrite a historical 60-SEC END with a new 10-MIN START.
-    if master and master[0] and campaign.get("public_count") == 1:
+    if master and not master[1] and ratio is not None:
+        _update_tempest_ratio_successor(cur, master[0], ratio)
+    elif master is None and public == 1 and campaign.get("start_after_sequence") is not None:
+        # Recovery may deliver PPS1 after its closing marker. Fill its frozen
+        # START only when both observations identify the same physical PPS0.
         cur.execute(
             """UPDATE campaign_master SET payload = payload || jsonb_build_object(
-                   'end_mean_ns', COALESCE(NULLIF(%s::jsonb, 'null'::jsonb), payload->'end_mean_ns'),
-                   'end_mean_at_utc', CASE WHEN %s THEN to_jsonb(%s::text) ELSE payload->'end_mean_at_utc' END,
-                   'end_ppb', %s::jsonb, 'end_altitude_m', %s::jsonb)
-               WHERE campaign_type = %s AND campaign = %s AND NOT active
-                 AND COALESCE(payload->>'ppb_bookend_window', '60_sec') = %s""",
-            (start_mean, bool(campaign.get("start_mean_ns")), campaign.get("start_mean_at_utc"),
-             start, start_alt, CAMPAIGN_TYPE_TEMPEST, master[0], window),
-        )
+                   'start_ppb', COALESCE(NULLIF(payload->'start_ppb', 'null'), %s::jsonb),
+                   'start_altitude_m', COALESCE(NULLIF(payload->'start_altitude_m', 'null'), %s::jsonb),
+                   'start_mean_ns', COALESCE(NULLIF(payload->'start_mean_ns', 'null'), %s::jsonb),
+                   'start_mean_at_utc', COALESCE(payload->>'start_mean_at_utc', %s::text))
+               WHERE campaign_type = %s AND campaign = %s AND payload ? 'stop_after_sequence'
+                 AND (payload->>'start_after_sequence')::bigint = %s
+                 AND (payload->>'stop_after_sequence')::bigint > %s""",
+            (start, start_alt, start_mean, campaign.get("start_mean_at_utc"),
+             CAMPAIGN_TYPE_TEMPEST, name, campaign["start_after_sequence"], state["sequence"]))
 
 
 def _persist_clocks_state(
@@ -15417,10 +15515,10 @@ def _clocks_state_loop(active_master=None) -> None:
                     # A replay of row #1 must retain an already frozen start.
                     request = _start_requested_monotonic if _start_requested_campaign == name else None
                     new_request = request is not None and request != start_request
-                    if new_request or (name != start_name and campaign.get("public_count") == 1):
+                    if new_request or (name != start_name and (
+                            campaign.get("start_after_sequence") is not None or campaign.get("public_count") == 1)):
                         start_name, start_request = name, request
-                        # Preserve the saved species after a Pi restart; a new
-                        # campaign is always born on the 10-MIN window.
+                        # Preserve an active campaign's original window across a restart.
                         bookend_window = (
                             saved.get("ppb_bookend_window", "60_sec")
                             if not new_request and active_master and active_master["campaign"] == name
@@ -15429,7 +15527,6 @@ def _clocks_state_loop(active_master=None) -> None:
                         count_bookends = True
                         start_ppb, start_alt, start_mean, start_mean_at = (
                             _tempest_start_boundary(state, ppb_restore_checkpoint, bookend_window)
-                            if campaign.get("public_count") == 1 else (None, None, None, None)
                         )
                     if count_bookends and name == start_name:
                         campaign["start_mean_ns"] = start_mean
@@ -16527,6 +16624,7 @@ def cmd_start(args: Optional[dict]) -> dict:
         "location": location,
         "started_at": cutover_ts,
         "ppb_bookend_window": TEMPEST_PPB_BOOKEND_WINDOW,
+        "end_boundary_source": "PRODUCER_PPS",
     }
     if flash_cut:
         campaign_payload.update({
@@ -16544,9 +16642,7 @@ def cmd_start(args: Optional[dict]) -> dict:
             UPDATE campaign_master
             SET active = false,
                 payload = payload || jsonb_build_object(
-                    'stopped_at', to_jsonb(%s::text), 'end_mean_ns', payload->'latest_mean_ns', 'end_mean_at_utc', payload->'latest_mean_at_utc', 'end_ppb', payload->'latest_ppb',
-                    'end_ratio', payload->'ratio',
-                    'end_altitude_m', payload->'latest_altitude_m')
+                    'stopped_at', to_jsonb(%s::text), 'end_boundary_source', 'PRODUCER_PPS')
             WHERE campaign_type = %s
               AND active = true
             """,
@@ -16755,8 +16851,7 @@ def cmd_stop(_: Optional[dict]) -> dict:
             SET active = false,
                 payload = payload
                     || jsonb_build_object('stopped_at', to_jsonb(%s::text),
-                        'end_ratio', payload->'ratio',
-                        'end_mean_ns', payload->'latest_mean_ns', 'end_mean_at_utc', payload->'latest_mean_at_utc', 'end_ppb', payload->'latest_ppb', 'end_altitude_m', payload->'latest_altitude_m')
+                        'end_boundary_source', 'PRODUCER_PPS')
                     || CASE
                         WHEN payload ? 'report'
                         THEN jsonb_build_object(
@@ -16765,10 +16860,10 @@ def cmd_stop(_: Optional[dict]) -> dict:
                         )
                         ELSE '{}'::jsonb
                        END
-            WHERE campaign_type = %s
+            WHERE campaign_type = %s AND campaign = %s
               AND active = true
             """,
-            (stopped_at, CAMPAIGN_TYPE_TEMPEST),
+            (stopped_at, CAMPAIGN_TYPE_TEMPEST, row["campaign"]),
         )
 
     _clear_start_wait_state()
@@ -19866,6 +19961,7 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
         active = bool(row["active"])
         latest_ratio = payload.get("ratio")
         end_ratio = None if active else (payload.get("end_ratio") or latest_ratio)
+        ratio = latest_ratio if active else end_ratio
 
         entry: Dict[str, Any] = {
             "campaign_type": row["campaign_type"],
@@ -19875,18 +19971,22 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
             "stopped_at": payload.get("stopped_at"),
             "resumed_at": payload.get("resumed_at"),
             "start_altitude_m": payload.get("start_altitude_m"),
-            "end_altitude_m": payload.get("end_altitude_m"),
-            "bookend_unit": "ns/s" if "start_mean_ns" in payload else "ppb",
+            "latest_altitude_m": payload.get("latest_altitude_m"),
+            "end_altitude_m": None if active else payload.get("end_altitude_m"),
+            "bookend_unit": "ppb" if payload.get("end_boundary_source") == "PRODUCER_PPS"
+                            or "start_mean_ns" not in payload else "ns/s",
             "start_mean_ns": payload.get("start_mean_ns"),
             "end_mean_ns": payload.get("end_mean_ns"),
             "start_ppb": payload.get("start_ppb"),
-            "end_ppb": payload.get("end_ppb"),
+            "latest_ppb": payload.get("latest_ppb"),
+            "end_ppb": None if active else payload.get("end_ppb"),
+            "mean_ppb": _tempest_ratio_ppb_pair(ratio),
             "ppb_bookend_window": payload.get("ppb_bookend_window", "60_sec"),
-            "ratio": latest_ratio if active else end_ratio,
+            "ratio": ratio,
             "end_ratio": end_ratio,
             **_tempest_ratio_start_fields(payload),
             "location": payload.get("location"),
-            "public_count": report.get("public_count"),
+            "public_count": payload.get("end_public_count", payload.get("latest_public_count", report.get("public_count"))),
             "sequence": report.get("sequence"),
         }
         campaigns.append(entry)

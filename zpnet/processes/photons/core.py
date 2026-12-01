@@ -568,7 +568,7 @@ ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR11_MODEL
 # contribute a recorded zero to the adjustment lane.
 SENSOR_UNITS = {name: {"high1": "mV", "adjustment": "ns"}.get(name, "C")
                 for name in TEMPERATURE_SENSORS}
-TEMPERATURE_WINDOWS = (600, 3600, 28800, 86400)
+TEMPERATURE_WINDOWS = (60, 600, 3600, 28800, 86400)
 SHORT_LIMIT = 600
 MINUTE_LIMIT = 1440
 TEMPERATURE_SCALE = 1_000_000
@@ -824,7 +824,7 @@ class TemperatureAccumulator:
         self._clear_rolling()
 
     def _clear_rolling(self):
-        # All four windows share this ONE minute ring and recent-second tail.
+        # All five windows share the minute ring and recent-second tail.
         self.short = _Window(SHORT_LIMIT)
         self.second_tail = deque(maxlen=SHORT_LIMIT)
         self.minutes = deque(maxlen=MINUTE_LIMIT)
@@ -866,6 +866,20 @@ class TemperatureAccumulator:
         self.last_rolling_sequence = sequence
         self.last_rolling_update_count = update_count
         self.last_rolling_reset_count = reset_count
+
+    def _last_60_seconds(self):
+        """Use the same literal second samples on live and restored instruments."""
+        samples = []
+        for entry in reversed(self.second_tail):
+            sequence, update_count, _, _ = entry
+            if (self.last_rolling_sequence - sequence >= 60
+                    or self.last_rolling_update_count - update_count >= 60):
+                break
+            samples.append(entry)
+        window = _Window(60)
+        for sequence, _, gap, q in reversed(samples):
+            window.append(sequence, _temperatures(q), gap)
+        return window.summarize()
 
     def _minute_surface(self, span):
         """Most recent completed producer-minute grid, not a 1-Hz window.
@@ -1099,9 +1113,10 @@ class TemperatureAccumulator:
             "schema": TEMPERATURE_STATS_SCHEMA,
             "observed": current,
             "sensor_units": dict(SENSOR_UNITS),
-            "windows": {"600": self.short.summarize(),
+            "windows": {"60": self._last_60_seconds(),
+                        "600": self.short.summarize(),
                         **{str(span): self._minute_surface(span)
-                           for span in TEMPERATURE_WINDOWS if span != SHORT_LIMIT}},
+                           for span in TEMPERATURE_WINDOWS if span > SHORT_LIMIT}},
             "total": {name: {**_surface(p, name),
                              "complete": (s["total_complete"]
                                           and p["n"] == s["total_seconds"])}
@@ -1611,9 +1626,8 @@ PHOTONS_RACE_SEED_QUORUM = 3
 PHOTONS_EMPTY_HEARTBEAT_LEGACY_LAUNCH_SURROGATE = "LD_ON_FALLING_EDGE"
 PHOTONS_LAP_SEMANTICS = "MEAN_LAP_NS_V1"
 PHOTONS_LEGACY_PPB_SEMANTICS = "LAP_BASELINE_NS_OFFSET_V1"
-# Only campaign comparisons change; firmware acquisition and rolling populations
-# remain continuous. Historic campaigns without this marker used 60-SEC.
-LANTERN_LAP_BOOKEND_WINDOW = "10_min"
+# Freeze the window at START. In-flight and archived 10-MIN campaigns retain theirs.
+LANTERN_LAP_BOOKEND_WINDOW = "60_sec"
 
 PHOTONS_RECOVERY_SCHEMA_VERSION = 1
 PHOTONS_RECOVERY_CHUNK_MAX_ENDPOINTS = 4
@@ -3409,7 +3423,7 @@ def _lap_bookend(row, window):
 
 
 def _missed_start_lap(checkpoint, end_sequence, window):
-    """Recover exactly the recorded START species, never substitute 60-SEC."""
+    """Recover the START mean over the campaign's original window."""
     seconds = (PHOTONS_RECOVERY_10_MIN_SECONDS if window == "10_min"
                else PHOTONS_RECOVERY_60_SEC_SECONDS)
     start_sequence = max(0, end_sequence - seconds)
@@ -7189,6 +7203,7 @@ def _rehydrate_pi_campaign(
             "start_after_sequence": start_after,
             "firmware_public_count": public_count,
             "lap_bookend_window": master_payload.get("lap_bookend_window", "60_sec"),
+            "mean_lap_ns": _master_campaign_mean_lap(master_payload),
         }
         for key in ("start_lap_ns", "start_altitude_m"):
             if key in master_payload:
@@ -8858,6 +8873,7 @@ def _campaign_public_decoration(window: Dict[str, Any]) -> Dict[str, Any]:
         "campaign_id": int(window["campaign_id"]),
         "started_at": window["started_at"],
         "lap_bookend_window": window.get("lap_bookend_window", "60_sec"),
+        "mean_lap_ns": window.get("mean_lap_ns"),
     }
     if window.get("stopped_at"):
         out["stopped_at"] = str(window["stopped_at"])
@@ -8966,6 +8982,8 @@ def _campaign_decoration_from_firmware(
             window["end_altitude_m"] = photons["gnss"].get("altitude_m")
             window["firmware_final_seen"] = True
 
+        # The firmware divides the campaign's total flight time by its accepted race count.
+        window["mean_lap_ns"] = firmware_campaign["stats"].get("mean_lap_ns")
         out = _campaign_public_decoration(window)
         out["source_schema"] = firmware_campaign["schema"]
         out["public_count"] = public_count
@@ -9167,6 +9185,8 @@ def _persist_photons(
                 "latest_lap_ns": _lap_bookend(
                     photons, campaign.get("lap_bookend_window", "60_sec")
                 ),
+                "latest_altitude_m": photons["gnss"].get("altitude_m"),
+                "mean_lap_ns": report["campaign_stats"].get("mean_lap_ns"),
                 "start_lap_ns": campaign.get("start_lap_ns"),
                 "start_altitude_m": campaign.get("start_altitude_m"),
             }
@@ -11190,6 +11210,13 @@ def cmd_truncate(args: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": result}
 
 
+def _master_campaign_mean_lap(payload):
+    if "mean_lap_ns" in payload:
+        return payload["mean_lap_ns"]
+    # Older campaign masters already stored this producer population inside the report.
+    return ((payload.get("report") or {}).get("campaign_stats") or {}).get("mean_lap_ns")
+
+
 def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
     """List LANTERN campaign masters and optical recording summaries."""
     selection = "ORDER BY master.ts ASC, master.id ASC"
@@ -11246,6 +11273,8 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
                 "start_lap_ns": payload.get("start_lap_ns"),
                 "end_lap_ns": payload.get("end_lap_ns"),
                 "latest_lap_ns": payload.get("latest_lap_ns"),
+                "latest_altitude_m": payload.get("latest_altitude_m"),
+                "mean_lap_ns": _master_campaign_mean_lap(payload),
                 "lap_bookend_window": payload.get("lap_bookend_window", "60_sec"),
                 "interrupted_at": payload.get("interrupted_at"),
                 "interruption_reason": payload.get("interruption_reason"),

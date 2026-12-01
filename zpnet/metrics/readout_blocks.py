@@ -10,7 +10,7 @@ Data source:
   updating even if an instrument stream stops.
 
 Stats policy:
-  Present producer-authored always-on 60-second LAP and 60-SEC/10-MIN OCXO means.
+  Lead with raw one-second LAP and producer-authored 60-second OCXO PPB.
   Campaigns delimit observations; start/end readings and altitudes are saved
   bookends in their recorded window. Never substitute campaign means for PPB.
   The rolling PHOTONS tail retains the actual one-second PUBSUB publications.
@@ -198,11 +198,6 @@ class _RollingPubSubTap:
             self._thread.start()
         return self
 
-    def get(self) -> dict | None:
-        self.start()
-        with self._lock:
-            return dict(self._payloads[-1]) if self._payloads else None
-
     def history(self) -> list[dict]:
         self.start()
         with self._lock:
@@ -246,6 +241,9 @@ class _RollingPubSubTap:
                             payload = msg.get("payload")
                             if not isinstance(payload, dict):
                                 continue
+                            campaign = payload.get("campaign") or {}
+                            if self._topic == PHOTONS_TOPIC and campaign.get("final"):
+                                last_lantern.remember_final(campaign)
                             with self._lock:
                                 self._payloads.append(dict(payload))
                                 self._error = None
@@ -281,11 +279,6 @@ FEATURE_STATUS_GRID = (
 def _get_system_snapshot() -> dict:
     """Return latest CLOCKS without command/response traffic."""
     return _LIVE_CACHE.get(CLOCKS_TOPIC) or {}
-
-
-def _get_photons_snapshot() -> dict:
-    """Return latest PHOTONS publication received by the live rolling tap."""
-    return _PHOTONS_LIVE_TAP.get() or {}
 
 
 def _get_feature_status_payload(force: bool = False) -> tuple[dict, str | None]:
@@ -1206,6 +1199,10 @@ def environment_sensor_block(snapshot: dict) -> list[str]:
     return lines
 
 
+class Masthead(str):
+    """Live instrument reading emphasized on a fixed-cell terminal."""
+
+
 class RtdTemperatureWarning(str):
     """Temperature row whose NOW field needs the advisory color."""
     now_start = 9  # Eight-character sensor label plus separator
@@ -1217,7 +1214,8 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
     environment = snapshot.get("environment") or {}
     rtd = snapshot.get("rtd") or {}
     windows = _path_get(snapshot, "temperature_stats.windows", {})
-    spans = (("600", "10-MIN"), ("3600", "1-HOUR"), ("28800", "8-HOUR"), ("86400", "24-HOUR"))
+    spans = (("60", "60-SEC"), ("600", "10-MIN"), ("3600", "1-HOUR"),
+             ("28800", "8-HOUR"), ("86400", "24-HOUR"))
     headings = ["NOW", *(label for _, label in spans)]
     lines = [f"{'TEMP':<8} " + " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)]
 
@@ -1374,29 +1372,84 @@ def _dwt_expected_cycles(r: dict):
 
 
 def _get_campaign_rows() -> list[dict]:
-    """Read TEMPEST campaigns with RATIO history, including newly opened runs."""
+    """Use the live or frozen minute on each row, with archived minutes at proven legacy bookends."""
     with open_db(row_dict=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT master.id, master.campaign, master.active,
-                       master.payload ->> 'start_altitude_m' AS start_altitude_m,
-                       master.payload ->> 'end_altitude_m' AS end_altitude_m,
-                       master.payload ->> 'latest_altitude_m' AS latest_altitude_m,
-                       master.payload -> 'start_ratio_ppb' AS start_ratio_ppb,
-                       master.payload -> 'start_ratio' AS start_ratio,
-                       CASE WHEN master.active THEN master.payload -> 'ratio'
-                            ELSE COALESCE(NULLIF(master.payload -> 'end_ratio', 'null'::jsonb),
-                                          master.payload -> 'ratio') END AS ratio,
-                       master.payload ? 'report' AS report_present,
-                       (master.payload #>> '{report,science_eligible}')::boolean AS viable,
-                       master.payload #>> '{report,public_count}' AS pps_count
-                FROM campaign_master AS master
-                WHERE master.campaign_type = 'TEMPEST'
-                  AND (master.payload ?| ARRAY['start_ratio', 'start_ratio_ppb']
-                       OR master.payload #>> '{ratio,n}' IS NOT NULL
-                       OR master.payload #>> '{end_ratio,n}' IS NOT NULL)
-                ORDER BY master.ts DESC, master.id DESC
+                WITH runs AS (
+                    SELECT id, ts, campaign, active, payload,
+                           COALESCE(payload->>'ppb_bookend_window', '60_sec') AS win
+                    FROM campaign_master WHERE campaign_type = 'TEMPEST'
+                )
+                SELECT r.id, r.campaign, r.active, '60_sec' AS ppb_bookend_window,
+                       r.payload ->> 'start_altitude_m' AS start_altitude_m,
+                       CASE WHEN r.active THEN r.payload ->> 'latest_altitude_m'
+                            ELSE r.payload ->> 'end_altitude_m' END AS end_altitude_m,
+                       CASE r.win WHEN '60_sec' THEN r.payload->'start_ppb'
+                                  WHEN '10_min' THEN archive.minutes->'start' END AS start_ppb,
+                       CASE r.win WHEN '60_sec' THEN r.payload->(CASE WHEN r.active THEN 'latest_ppb' ELSE 'end_ppb' END)
+                                  WHEN '10_min' THEN archive.minutes->'end' END AS end_ppb,
+                       r.payload -> 'mean_ppb' AS mean_ppb,
+                       COALESCE(CASE WHEN NOT r.active THEN NULLIF(r.payload->'end_ratio', 'null'::jsonb) END,
+                                r.payload -> 'ratio') AS ratio,
+                       r.payload ? 'report' AS report_present,
+                       (r.payload #>> '{report,science_eligible}')::boolean AS viable,
+                       COALESCE(r.payload->>'end_public_count', r.payload->>'latest_public_count',
+                                r.payload #>> '{report,public_count}')::bigint AS pps_count
+                FROM runs r
+                LEFT JOIN LATERAL (
+                    SELECT jsonb_object_agg(edge, COALESCE(
+                        NULLIF(jsonb_strip_nulls(jsonb_build_object(
+                            'ocxo1', d.payload #> '{clocks,stats,ocxo1,ppb_buckets,60_sec}',
+                            'ocxo2', d.payload #> '{clocks,stats,ocxo2,ppb_buckets,60_sec}')), '{}'::jsonb),
+                        d.payload #> '{clocks,stats,ppb_60s}')) AS minutes
+                    FROM (
+                        -- Legacy details normally interleave one CLOCKS and one PHOTONS row per second.
+                        -- Bound neighbor probes by primary key even on Pis without the optional report indexes.
+                        -- A missing witness stays unknown; proximity alone never identifies a boundary.
+                        (SELECT 'start' AS edge, payload
+                         FROM campaign_detail
+                         WHERE campaign_type = 'TEMPEST'
+                           AND id BETWEEN (r.payload #>> '{campaign_dac,first_detail_id}')::bigint - 64
+                                      AND (r.payload #>> '{campaign_dac,first_detail_id}')::bigint - 1
+                         ORDER BY id DESC LIMIT 1)
+                        UNION ALL
+                        -- Legacy STOP could freeze the last public row.
+                        (SELECT 'end', payload FROM campaign_detail
+                         WHERE id = (r.payload #>> '{campaign_dac,last_detail_id}')::bigint
+                           AND campaign_type = 'TEMPEST' AND campaign = r.campaign)
+                        UNION ALL
+                        -- A private STOP/flash cut follows the outgoing last public row.
+                        (SELECT 'end', payload FROM campaign_detail
+                         WHERE NOT r.active AND campaign_type = 'TEMPEST'
+                           AND id BETWEEN (r.payload #>> '{campaign_dac,last_detail_id}')::bigint + 1
+                                      AND (r.payload #>> '{campaign_dac,last_detail_id}')::bigint + 64
+                         ORDER BY id LIMIT 1)
+                        UNION ALL
+                        -- The live public row may precede the corresponding DAC receipt.
+                        (SELECT 'end', payload FROM campaign_detail
+                         WHERE r.active AND campaign_type = 'TEMPEST' AND campaign = r.campaign
+                           AND id >= (SELECT max(id) FROM campaign_detail) - 64
+                         ORDER BY id DESC LIMIT 1)
+                    ) d
+                    WHERE r.win = '10_min'
+                      AND d.payload->>'schema' = 'CLOCKS_V4'
+                      AND NOT (d.payload @> '{"holistic_restore_superseded":true}'
+                               OR d.payload @> '{"startup_lifetime_unclassified":true}')
+                      AND CASE
+                          WHEN edge = 'start' THEN d.payload->>'published_at_utc' = r.payload->>'start_mean_at_utc'
+                          WHEN r.active THEN
+                              CASE WHEN r.payload ? 'latest_public_count'
+                                   THEN d.payload #>> '{campaign,public_count}' = r.payload->>'latest_public_count'
+                                   ELSE d.payload->>'published_at_utc' = r.payload->>'latest_mean_at_utc' END
+                          ELSE d.payload->>'published_at_utc' = r.payload->>'end_mean_at_utc'
+                               AND (r.payload->>'end_boundary_source' IS DISTINCT FROM 'PRODUCER_PPS'
+                                    OR (d.payload->>'end_campaign' = r.campaign
+                                        AND d.payload->>'sequence' = r.payload->>'stop_after_sequence'))
+                          END
+                ) archive ON true
+                ORDER BY r.ts DESC, r.id DESC
                 """
             )
             return list(cur.fetchall())
@@ -1412,48 +1465,38 @@ def _campaign_cell(name: str, active: bool, width: int) -> str:
     return f"{label + marker:<{width}}"
 
 
-def _campaign_bookend_values(start, end, start_alt, end_alt, decimals, *, signed=False):
+def _campaign_cells(start, end, start_alt, end_alt, mean, *, signed=False):
     delta = end - start if start is not None and end is not None else None
     altitude_delta = end_alt - start_alt if start_alt is not None and end_alt is not None else None
-    fmt = f"{'+' if signed else ''},.{decimals}f"
-    start_text = _fmt(start, fmt, 0)
-    end_text = _fmt(end, fmt, 0)
-    return (start_text, _altitude_text(start_alt), end_text, _altitude_text(end_alt),
-            _fmt(delta, f'+,.{decimals}f', 0), _altitude_text(altitude_delta, signed=True))
+    fmt = "+,.6f" if signed else ",.6f"
+    return (_fmt(start, fmt, 0), _altitude_text(start_alt), _fmt(end, fmt, 0), _altitude_text(end_alt),
+            _fmt(mean, fmt, 0), _fmt(delta, "+,.6f", 0), _altitude_text(altitude_delta, signed=True))
 
 
-def _campaign_bookend_cells(start, end, start_alt, end_alt, width, decimals):
-    cells = _campaign_bookend_values(start, end, start_alt, end_alt, decimals)
-    return " ".join(cell.rjust(w) for cell, w in zip(cells, (width, 18, width, 18, width, 18)))
+def _window_label(window):
+    return {"60_sec": "60-SEC", "10_min": "10-MIN"}.get(window, "---")
 
 
-def _campaign_ratio_values(ratio, lane):
-    if ratio is None:
-        return "---", "---", "---"
-    tau_key = lane + "_tau"
-    tau = ratio[tau_key] if tau_key in ratio else ocxo_tau(ratio, lane)
-    return tau or "---", _sign_float(ratio[lane + "_ppb"], 0, 6), f"{ratio['n']:,}"
+def _campaign_mean_ppb(campaign, lane):
+    mean = campaign.get("mean_ppb")
+    if mean is not None:
+        return mean.get(lane)
+    return (campaign.get("ratio") or {}).get(lane + "_ppb")
 
 
-def _campaign_ratio_lines(campaign, end_alt):
+def _clock_campaign_cells(campaign, lane, end_ppb, end_alt):
+    start = (campaign.get("start_ppb") or {}).get(lane)
+    return _campaign_cells(start, end_ppb, _to_float(campaign.get("start_altitude_m")), end_alt,
+                           _campaign_mean_ppb(campaign, lane), signed=True)
+
+
+def _campaign_ratio_lines(campaign):
     ratio = campaign["ratio"]
-    start_alt = _to_float(campaign.get("start_altitude_m"))
-    vclock_ns = ratio["gnss_ns"]  # Physical VCLOCK counter driven by GNSS 10 MHz.
-    table = [("RATIO", "OCXO", "VCLOCK", "TAU", "PPB", "N", "DELTA PPB", "DELTA ALT")]
+    table = [("TOTALS", "OCXO NS", "VCLOCK NS", "TAU", "N")]
     for lane in ("ocxo1", "ocxo2"):
-        ocxo_ns = ratio[lane + "_ns"]
-        tau, ppb, n = _campaign_ratio_values(ratio, lane)
-        *_, delta_ppb, delta_alt = _ratio_bookends(campaign, lane, start_alt, end_alt)
-        table.append((lane.upper(), f"{ocxo_ns:,}", f"{vclock_ns:,}", tau, ppb, n, delta_ppb, delta_alt))
+        table.append((lane.upper(), f"{ratio[lane + '_ns']:,}", f"{ratio['gnss_ns']:,}",
+                      ocxo_tau(ratio, lane) or "---", f"{ratio['n']:,}"))
     return _campaign_table_lines(table, 1, separator="  ")
-
-
-def _ratio_bookends(campaign, lane, start_alt, end_alt):
-    start_ratio = campaign.get("start_ratio")
-    start = (start_ratio[lane + "_ppb"] if start_ratio is not None
-             else (campaign.get("start_ratio_ppb") or {}).get(lane))
-    end = (campaign.get("ratio") or {}).get(lane + "_ppb")
-    return _campaign_bookend_values(start, end, start_alt, end_alt, 6, signed=True)
 
 
 def _campaign_table_lines(table, left_columns, *, separator=" "):
@@ -1471,9 +1514,9 @@ def campaigns_readout() -> list[str]:
         return ["\0CAMPAIGNS:ERROR", f"CAMPAIGNS: UNAVAILABLE: {e}"]
 
     if not rows:
-        return ["\0CAMPAIGN:EMPTY", "", "NO RATIO CAMPAIGNS"]
-    table = [("RATIO CAMPAIGN", "OCXO", "SEC", "START TAU", "START PPB", "START N", "START ALT",
-              "END TAU", "END PPB", "END N", "END ALT", "DELTA PPB", "DELTA ALT")]
+        return ["\0CAMPAIGN:EMPTY", "", "NO TEMPEST CAMPAIGNS"]
+    table = [("CAMPAIGN", "OCXO", "SEC", "PPB WIN", "START PPB", "START ALT",
+              "END PPB", "END ALT", "DELTA PPB", "DELTA ALT", "CAMP N", "CAMP PPB", "CAMP TAU")]
 
     for row in rows:
         active = bool(row.get("active"))
@@ -1482,16 +1525,18 @@ def campaigns_readout() -> list[str]:
             name += " [WAIT]"
         elif row.get("viable") is False:
             name += " [X]"
-        start_alt = _to_float(row.get("start_altitude_m"))
-        end_alt = _to_float(row.get("latest_altitude_m" if active else "end_altitude_m"))
-        seconds = _to_int(row.get("pps_count"))
-        campaign_label = _campaign_cell(name, active, 18).rstrip()
-        for label, lane in (("OCXO1", "ocxo1"), ("OCXO2", "ocxo2")):
-            start, first_alt, end, last_alt, delta, delta_alt = _ratio_bookends(row, lane, start_alt, end_alt)
-            start_tau, _, start_n = _campaign_ratio_values(row.get("start_ratio"), lane)
-            end_tau, _, end_n = _campaign_ratio_values(row.get("ratio"), lane)
-            table.append((campaign_label, label, _fmt(seconds, "d", 0), start_tau, start, start_n, first_alt,
-                          end_tau, end, end_n, last_alt, delta, delta_alt))
+        end_ppb = row.get("end_ppb") or {}
+        end_alt = _to_float(row.get("end_altitude_m"))
+        ratio = row.get("ratio") or {}
+        count = _fmt(ratio.get("n"), ",d", 0)
+        seconds = _fmt(_to_int(row.get("pps_count")), "d", 0)
+        name = _campaign_cell(name, active, 18).rstrip()
+        for lane in ("ocxo1", "ocxo2"):
+            start, start_alt, end, altitude, mean, delta, delta_alt = (
+                _clock_campaign_cells(row, lane, end_ppb.get(lane), end_alt))
+            tau = ocxo_tau(ratio, lane) if ratio else None
+            table.append((name, lane.upper(), seconds, "60-SEC", start, start_alt, end, altitude,
+                          delta, delta_alt, count, mean, tau or "---"))
 
     lines = [f"\0CAMPAIGN:{rows[0]['id']}"]
     for index, line in enumerate(_campaign_table_lines(table, 2, separator="  ")):
@@ -1560,7 +1605,7 @@ def _ocxo_window_lines(r, last):
         columns.append(tuple(cell.rjust(width) for cell in cells))
 
     lines = [""]
-    for name, row in zip(("", "OCXO1", "OCXO2"), zip(*columns)):
+    for name, row in zip(("NS/S", "OCXO1", "OCXO2"), zip(*columns)):
         lines.append(f"{name:<6}  " + "  ".join(row))
     return lines
 
@@ -1608,6 +1653,16 @@ def clocks_combined_readout() -> list[str]:
     )
     lines.append("")
 
+    lines.append(Masthead("60-SEC PPB   " + "   ".join(
+        f"{lane.upper()} {_sign_float(_ppb_bucket(r, lane, '60_sec'), 0, 6)}"
+        for lane in ("ocxo1", "ocxo2"))))
+    period_table = [("LIVE PPB", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")]
+    for lane in ("ocxo1", "ocxo2"):
+        period_table.append((lane.upper(), *(_sign_float(_ppb_bucket(r, lane, key), 0, 6)
+                                             for key in PPB_BUCKET_KEYS[1:])))
+    lines.extend(_campaign_table_lines(period_table, 1, separator="  "))
+    lines.append("")
+
     lines.append(f"{'CLK':<6}{'NANOSECONDS':>20}")
     for name in ("GNSS", "VCLOCK"):
         value = _clockface_value(r, name.lower())
@@ -1620,8 +1675,16 @@ def clocks_combined_readout() -> list[str]:
 
     if active:
         data = r["campaign_delta"]
+        window = data.get("ppb_bookend_window", "60_sec")
+        table = [("CAMP", "PPB WIN", "START PPB", "START ALT", "LIVE PPB", "LIVE ALT",
+                  "MEAN PPB", "DELTA PPB", "DELTA ALT")]
+        for lane in ("ocxo1", "ocxo2"):
+            table.append((lane.upper(), _window_label(window),
+                          *_clock_campaign_cells(data, lane, _ppb_bucket(r, lane, window),
+                                                 _to_float(r.get("gnss_altitude_m")))))
+        lines.extend(["", *_campaign_table_lines(table, 2, separator="  ")])
         if data.get("ratio") is not None:
-            lines.extend(["", *_campaign_ratio_lines(data, _to_float(r.get("gnss_altitude_m")))])
+            lines.extend(["", *_campaign_ratio_lines(data)])
 
     # ── DAC detail ──
     lines.append("")
@@ -2019,6 +2082,10 @@ def _photons_producer_campaign_stats(payload: dict | None) -> dict:
     return stats
 
 
+def _campaign_mean_lap(campaign):
+    return campaign.get("mean_lap_ns", (campaign.get("stats") or {}).get("mean_lap_ns"))
+
+
 def _photons_population_mean(stats: dict, *, count_key: str = "lap_count"):
     """Display the producer mean only for a real, internally consistent population."""
     n = _to_int(stats.get(count_key))
@@ -2048,17 +2115,15 @@ def _photons_summary(payload: dict) -> dict:
 
 
 def _photons_summary_header() -> str:
-    return (f"{'SEC':<8} {'60-SEC':>{PHOTONS_MEAN_WIDTH}}"
-            f" {'10-MIN':>{PHOTONS_MEAN_WIDTH}} {'1-HOUR':>{PHOTONS_MEAN_WIDTH}}"
-            f" {'8-HOUR':>{PHOTONS_MEAN_WIDTH}} {'24-HOUR':>{PHOTONS_MEAN_WIDTH}}")
+    headings = ("1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")
+    return f"{'SEC':<8} " + " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)
 
 
-def _photons_summary_line(summary: dict) -> str:
+def _photons_summary_line(summary: dict, lap_1s) -> str:
     buckets = summary["buckets"]
-    cells = [_fmt(summary["seconds"], "d", 0).ljust(8)]
-    cells.extend(_fmt(buckets[key], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH)
-                 for key in PPB_BUCKET_KEYS)
-    return " ".join(cells)
+    means = [lap_1s, *(buckets[key] for key in PPB_BUCKET_KEYS)]
+    cells = [_fmt(value, f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH) for value in means]
+    return _fmt(summary["seconds"], "d", 0).ljust(8) + " " + " ".join(cells)
 
 
 def _get_lantern_campaign_summaries() -> list[dict]:
@@ -2077,16 +2142,22 @@ def _get_lantern_campaign_summaries() -> list[dict]:
             SELECT master.id, master.campaign, master.active,
                    master.payload ->> 'interrupted_at' AS interrupted_at,
                    master.payload ->> 'start_altitude_m' AS start_altitude_m,
-                   master.payload ->> 'end_altitude_m' AS end_altitude_m,
+                   CASE WHEN master.active THEN master.payload ->> 'latest_altitude_m'
+                        ELSE master.payload ->> 'end_altitude_m' END AS end_altitude_m,
                    master.payload ->> 'start_lap_ns' AS start_lap_ns,
-                   master.payload ->> 'end_lap_ns' AS end_lap_ns,
+                   COALESCE(
+                       CASE WHEN COALESCE(master.payload ->> 'lap_bookend_window', '60_sec') = '60_sec'
+                            THEN master.payload ->> (CASE WHEN master.active THEN 'latest_lap_ns'
+                                                          ELSE 'end_lap_ns' END) END,
+                       CASE WHEN master.active OR master.payload #>> '{report,campaign_final}' = 'true'
+                            THEN master.payload #>> '{report,instrument_stats,lap_buckets,60_sec,mean_lap_ns}' END
+                   ) AS end_lap_ns,
                    COALESCE(master.payload ->> 'lap_bookend_window', '60_sec')
                        AS lap_bookend_window,
-                   master.payload #>> '{report,sequence}' AS last_sequence,
+                   master.payload @> '{"stop_boundary_pending":true}'::jsonb AS stop_pending,
                    master.payload #>> '{report,campaign_public_count}' AS seconds,
-                   CASE WHEN master.active THEN
-                       master.payload #> '{report,instrument_stats}'
-                   END AS instrument_stats
+                   COALESCE(master.payload ->> 'mean_lap_ns',
+                            master.payload #>> '{report,campaign_stats,mean_lap_ns}') AS mean_lap_ns
             FROM campaign_master AS master
             WHERE master.campaign_type = %s
             ORDER BY master.ts DESC, master.id DESC
@@ -2096,7 +2167,6 @@ def _get_lantern_campaign_summaries() -> list[dict]:
 
     summaries = []
     for row in rows:
-        stats = row["instrument_stats"]
         summaries.append({
             "id": _to_int(row["id"]),
             "campaign": row["campaign"],
@@ -2107,9 +2177,8 @@ def _get_lantern_campaign_summaries() -> list[dict]:
             "start_lap_ns": _to_float(row["start_lap_ns"]),
             "end_lap_ns": _to_float(row["end_lap_ns"]),
             "lap_bookend_window": row["lap_bookend_window"],
-            "last_sequence": _to_int(row["last_sequence"]),
-            "lap_buckets": (_photons_producer_lap_buckets({"photons": {"stats": stats}}, historical=True)
-                            if stats is not None else {}),
+            "stop_pending": row["stop_pending"],
+            "mean_lap_ns": _to_float(row["mean_lap_ns"]),
             "seconds": _to_int(row["seconds"]),
         })
     return summaries
@@ -2126,7 +2195,7 @@ def _get_photons_rolling_payloads() -> list[dict]:
 
 
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
-    """Expose each second's raw mean and firmware voltage correction verbatim.
+    """Show the published LAP and its recorded correction for each second.
 
     ADJ is the signed offset added to RAW.
     Metrics checks that testimony but never applies a second correction.
@@ -2181,7 +2250,6 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         servo = laser.get("servo") or {}
         rows.append({
             "second": seconds,
-            "raw_mean": float(raw["mean"]) if n > 0 else None,
             "normalized_mean": stats["mean"] if n > 0 else None,
             "altitude_m": (current.get("gnss") or {}).get("altitude_m"),
             "adjustment_ns": adjustment if n > 0 else None,
@@ -2203,18 +2271,27 @@ class _PhotonsReadModel:
         self._campaign_rows = None
         self._campaign_error = None
         self._next_campaign_read = 0.0
+        self._campaign_key = None
 
-    def get(self, *, campaigns=False):
+    def get(self, *, campaigns=False, campaign_key=None):
         if campaigns:
             with self._campaign_lock:
-                if time.monotonic() >= self._next_campaign_read:
+                if campaign_key != self._campaign_key or time.monotonic() >= self._next_campaign_read:
+                    self._campaign_key = campaign_key
                     try:
                         self._campaign_rows = _get_lantern_campaign_summaries()
                         self._campaign_error = None
                     except Exception as exc:
                         self._campaign_rows = None
                         self._campaign_error = str(exc)
-                    self._next_campaign_read = time.monotonic() + 30.0
+                    awaiting_boundary = False
+                    if self._campaign_rows is not None and campaign_key is not None:
+                        # A publication can lead its database commit at START or STOP.
+                        expected_active, finals = campaign_key
+                        active_id = next((row["id"] for row in self._campaign_rows if row["active"]), None)
+                        awaiting_boundary = active_id != expected_active or any(
+                            row["stop_pending"] and row["id"] in finals for row in self._campaign_rows)
+                    self._next_campaign_read = time.monotonic() + (1.0 if awaiting_boundary else 30.0)
                 return self._campaign_rows, self._campaign_error, None
 
         with self._lock:
@@ -2324,13 +2401,6 @@ def photons_detail_readout() -> list[str]:
     rolling_rows = _photons_rolling_rows(payloads)
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")
-    if not campaign:
-        last = last_lantern.get()
-        if last:
-            label = ("10-MIN" if last.get("lap_bookend_window") == "10_min"
-                     else "60-SEC")
-            line += (f"  LAST: {last['campaign']}  END {label} LAP: {_fmt(last.get('end_lap_ns'), ',.6f', 0)} NS"
-                     f"  END ALT: {_altitude_text(last.get('end_altitude_m'))}")
     line += f"  RECOVERABLE: {str(recoverable).upper()}"
     measurement = live.get("measurement")
     # Report a second, corrected mean only when a real calibration produced one.
@@ -2338,23 +2408,8 @@ def photons_detail_readout() -> list[str]:
         normalized = measurement.get("normalized_flight_ns")
         if isinstance(normalized, dict):
             line += f"  NORM: {_fmt(normalized.get('mean'), ',.6f', 0)} NS"
-    lines = [line, "", _photons_summary_header(), _photons_summary_line(summary)]
-    if campaign:
-        window = campaign.get("lap_bookend_window", "60_sec")
-        label = "10-MIN" if window == "10_min" else "60-SEC"
-        if campaign.get("final"):
-            end = campaign.get("end_lap_ns")
-            end_alt = campaign.get("end_altitude_m")
-        else:
-            end = summary["buckets"][window]
-            end_alt = (live.get("gnss") or {}).get("altitude_m")
-        width = PHOTONS_MEAN_WIDTH
-        lines.extend(["", f"{'CAMP':<8} {'START LAP':>{width}} {'START ALT':>18} "
-                          f"{'END LAP':>{width}} {'END ALT':>18} "
-                          f"{'DELTA LAP':>{width}} {'DELTA ALT':>18}",
-                      f"{label:<8} " + _campaign_bookend_cells(
-                          campaign.get("start_lap_ns"), end, campaign.get("start_altitude_m"),
-                          end_alt, width, 6)])
+    lines = [line, "", _photons_summary_header(),
+             _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"])]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
                   f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'HIGH1':>9} "
                   f"{'TARGET mV':>10} {'DAC V':>10} {'ADJ':>12}  ALT"])
@@ -2367,66 +2422,88 @@ def photons_detail_readout() -> list[str]:
             + " " + _fmt(row["dac_v"], '>10.6f', 10)
             + " " + _fmt(row["adjustment_ns"], '>+12.6f', 12)
             + "  " + _altitude_text(row["altitude_m"]))
+    footer = campaign or last_lantern.get()
+    if footer:
+        window = footer.get("lap_bookend_window", "60_sec")
+        label = _window_label(window)
+        if campaign and not campaign.get("final"):
+            reading = "LIVE"
+            end = summary["buckets"][window]
+            end_alt = (live.get("gnss") or {}).get("altitude_m")
+        else:
+            reading = "END"
+            end = footer.get("end_lap_ns")
+            end_alt = footer.get("end_altitude_m")
+        cells = _campaign_cells(footer.get("start_lap_ns"), end, footer.get("start_altitude_m"),
+                                end_alt, _campaign_mean_lap(footer))
+        table = [("CAMP", "WINDOW", "START LAP", "START ALT", f"{reading} LAP", f"{reading} ALT",
+                  "MEAN LAP", "DELTA LAP", "DELTA ALT"),
+                 (footer["campaign"], label, *cells)]
+        lines.extend(["", *_campaign_table_lines(table, 1, separator="  ")])
     return lines
 
 
 def photons_campaigns_readout() -> list[str]:
-    """Show campaign bookends; an active row uses the latest observation."""
-    rows, campaign_error, _ = _PHOTONS_READ_MODEL.get(campaigns=True)
+    """Show each run's latest or final 60-SEC LAP alongside its whole-campaign mean."""
+    tail = _get_photons_rolling_payloads()
+    live = tail[-1] if tail else {}
+    live_campaign = live.get("campaign") or {}
+    active_id = None if live_campaign.get("final") else live_campaign.get("campaign_id")
+    # Keep the outgoing final visible across a flash cut until its master catches up.
+    observations = {frame["campaign"]["campaign_id"]: frame for frame in tail
+                    if (frame.get("campaign") or {}).get("final")}
+    campaign_key = (active_id, tuple(observations)) if live else None
+    if active_id is not None:
+        observations[active_id] = live
+    rows, campaign_error, _ = _PHOTONS_READ_MODEL.get(campaigns=True, campaign_key=campaign_key)
     if campaign_error:
         return ["\0LANTERN_CAMPAIGNS:ERROR",
                 f"LANTERN CAMPAIGNS: UNAVAILABLE: {str(campaign_error).upper()}"]
     if rows is None:
         return ["\0LANTERN_CAMPAIGNS:LOADING", "LANTERN CAMPAIGNS: LOADING"]
     newest_identity = str(rows[0].get("id")) if rows else "EMPTY"
-    width = PHOTONS_MEAN_WIDTH
-    lines = [f"\0LANTERN_CAMPAIGN:{newest_identity}",
-             f"{'CAMPAIGN':<18} {'SEC':>8} {'LAP WIN':>7} "
-             f"{'START LAP':>{width}} {'START ALT':>18} "
-             f"{'END LAP':>{width}} {'END ALT':>18} "
-             f"{'DELTA LAP':>{width}} {'DELTA ALT':>18}"]
+    lines = [f"\0LANTERN_CAMPAIGN:{newest_identity}"]
     if not rows:
         return lines + ["", "NO LANTERN CAMPAIGNS"]
-
-    live = _get_photons_snapshot()
-    live_campaign = live.get("campaign")
-    live_identity = (
-        live_campaign if isinstance(live_campaign, dict)
-        and not live_campaign.get("final") else None
-    )
-    for row_index, row in enumerate(rows):
+    table = [("CAMPAIGN", "SEC", "START WIN", "START LAP", "START ALT", "END LAP 60-SEC", "END ALT",
+              "DELTA LAP", "DELTA ALT", "CAMP LAP")]
+    for row in rows:
         active = bool(row.get("active"))
-        window = row.get("lap_bookend_window") or "60_sec"
-        window_label = "10-MIN" if window == "10_min" else "60-SEC"
+        window = row["lap_bookend_window"]
         start = row.get("start_lap_ns")
         start_alt = row.get("start_altitude_m")
         seconds = row.get("seconds")
-        end = (row.get("lap_buckets") or {}).get(window) if active else row.get("end_lap_ns")
-        # The active master projection does not record the current GNSS altitude.
-        # Never pair its saved lap with altitude from an unrelated publication.
-        end_alt = None if active else row.get("end_altitude_m")
-        if (active and live_identity is not None
-                and live_identity.get("campaign_id") == row.get("id")
-                and live_identity.get("campaign") == row.get("campaign")
-                and (_to_int(live.get("sequence")) or -1) >= (row.get("last_sequence") or -1)):
-            current = _photons_summary(live)
-            seconds = current["seconds"]
-            start = live_identity.get("start_lap_ns", start)
-            start_alt = live_identity.get("start_altitude_m", start_alt)
-            end = current["buckets"][window]
-            end_alt = (live.get("gnss") or {}).get("altitude_m")
+        mean = row["mean_lap_ns"]
+        end = row.get("end_lap_ns")
+        end_alt = row.get("end_altitude_m")
+        frame = observations.get(row["id"])
+        if frame is not None:
+            campaign = frame["campaign"]
+            final = bool(campaign.get("final"))
+            if ((active or (final and row.get("stop_pending")))
+                    and campaign["campaign"] == row["campaign"]
+                    and campaign["public_count"] >= (seconds or 0)):
+                seconds = campaign["public_count"]
+                start = campaign.get("start_lap_ns", start)
+                start_alt = campaign.get("start_altitude_m", start_alt)
+                end = _photons_producer_lap_buckets(frame)["60_sec"]
+                end_alt = (frame.get("gnss") or {}).get("altitude_m")
+                mean = _campaign_mean_lap(campaign)
+                active = not final
         name = str(row.get("campaign") or "?")
         if row.get("interrupted_at"):
             name += " [INT]"
-        elif end is None or start is None:
+        elif start is None or (not active and end is None):
             name += " [WAIT]"
-        if row_index:
+        start_cell, start_alt, end_cell, end_alt, camp, delta, delta_alt = _campaign_cells(
+            start, end, start_alt, end_alt, mean)
+        table.append((_campaign_cell(name, active, 18).rstrip(), _fmt(seconds, "d", 0),
+                      _window_label(window), start_cell, start_alt, end_cell, end_alt,
+                      delta if window == "60_sec" else "---", delta_alt, camp))
+    for index, line in enumerate(_campaign_table_lines(table, 1, separator="  ")):
+        if index > 1:
             lines.append("")
-        lines.append(
-            f"{_campaign_cell(name, active, 18)} {_fmt(seconds, '>8d', 8)} "
-            f"{window_label:>7} "
-            + _campaign_bookend_cells(start, end, start_alt, end_alt, width, 6)
-        )
+        lines.append(line)
     return lines
 
 

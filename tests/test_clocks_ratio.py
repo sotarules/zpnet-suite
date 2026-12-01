@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from zpnet.processes.clocks.core import (
+    TEMPEST_PPB_BOOKEND_WINDOW, _tempest_start_boundary,
     _tempest_ratio, _tempest_ratio_ppb_pair, _tempest_ratio_start_fields,
 )
 
@@ -77,6 +78,25 @@ int main() {
 
 
 class TestClocksRatio(unittest.TestCase):
+    def test_start_uses_private_pps_and_preserves_frozen_window(self):
+        stats = {"reset_count": 2,
+                 "ocxo1": {"ppb_buckets": {"60_sec": 0.0, "10_min": 5.0}},
+                 "ocxo2": {"ppb_buckets": {"60_sec": -1.0, "10_min": 6.0}}}
+        prior = {"sequence": 1000, "published_at_utc": "2026-12-01T01:02:03Z",
+                 "gnss": {"altitude_m": 77}, "clocks": {"stats": stats}}
+        checkpoint = {"reset_count": 2, "update_count": 501,
+                      "recoverable": False, "second_history": []}
+        first = {"sequence": 1001, "campaign": {"public_count": 1}}
+        with patch("zpnet.processes.clocks.core._latest_clocks", prior):
+            start = _tempest_start_boundary(first, checkpoint, TEMPEST_PPB_BOOKEND_WINDOW)
+            self.assertEqual(start, ({"ocxo1": 0.0, "ocxo2": -1.0}, 77, None, prior["published_at_utc"]))
+            historic = _tempest_start_boundary(first, checkpoint, "10_min")
+            self.assertEqual(historic[0], {"ocxo1": 5.0, "ocxo2": 6.0})
+            later = {"sequence": 1002, "campaign": {"public_count": 2}}
+            self.assertEqual(_tempest_start_boundary(later, checkpoint, "60_sec"), (None,) * 4)
+            later["campaign"]["start_after_sequence"] = 1000
+            self.assertEqual(_tempest_start_boundary(later, checkpoint, "60_sec"), start)
+
     def test_handoff_preserves_reference_without_seeding_counts(self):
         elapsed = 9000 * 10**9
         final = _tempest_ratio(dict(n=9000, gnss_ns=elapsed,
@@ -98,28 +118,30 @@ class TestClocksRatio(unittest.TestCase):
         self.assertIsNone(_tempest_ratio_ppb_pair({"n": 0}))
         self.assertEqual(_tempest_ratio_start_fields({"ratio": final}), {})  # Older master.
 
-    def test_closed_campaign_displays_both_ratio_bookends(self):
+    def test_campaign_list_separates_rolling_bookends_from_ratio_means(self):
         with patch("zpnet.processes.processes.PubSubTapCache.start", lambda tap: tap):
             from zpnet.metrics import readout_blocks as metrics
 
-        def counts(n, excess):
-            ref = n * 10**9
-            return _tempest_ratio(dict(n=n, gnss_ns=ref, ocxo1_ns=ref + excess,
-                                       ocxo2_ns=ref - excess))
-
-        closed = dict(id=2, campaign="Ratio2", active=False, report_present=True,
-                      pps_count=2001, start_ratio=counts(1000, 100), ratio=counts(2000, 400))
-        fresh = dict(id=3, campaign="Ratio3", active=True, report_present=True,
-                     pps_count=1, start_ratio=closed["ratio"], ratio=counts(0, 0))
+        elapsed = 600 * 10**9
+        closed = dict(id=2, campaign="Mountain", active=False, report_present=True, pps_count=601,
+                      start_ppb={"ocxo1": 0, "ocxo2": -0.25}, end_ppb={"ocxo1": -1.5, "ocxo2": -1.0},
+                      ratio=_tempest_ratio(dict(n=600, gnss_ns=elapsed, ocxo1_ns=elapsed - 480,
+                                                ocxo2_ns=elapsed - 360)))
+        fresh = dict(id=3, campaign="Return", active=True, report_present=True,
+                     pps_count=1, start_ppb=closed["end_ppb"], end_ppb={"ocxo1": 5, "ocxo2": 0},
+                     start_altitude_m=4, end_altitude_m=7,
+                     ratio=_tempest_ratio(dict(n=1, gnss_ns=10**9, ocxo1_ns=10**9, ocxo2_ns=10**9)))
         with patch.object(metrics, "_get_campaign_rows", return_value=[fresh, closed]):
             lines = metrics.campaigns_readout()
-        rows = [line.split() for line in lines if line.startswith("Ratio")]
-        self.assertEqual(rows[2][3:10], ["1.000000000100000", "+0.100000", "1,000", "---",
-                                         "1.000000000200000", "+0.200000", "2,000"])
-        self.assertEqual(rows[3][3:10], ["0.999999999900000", "-0.100000", "1,000", "---",
-                                         "0.999999999800000", "-0.200000", "2,000"])
-        self.assertEqual(rows[0][3:6], rows[2][7:10])
-        self.assertEqual(rows[0][7:10], ["---", "---", "0"])
+        rows = [line.split() for line in lines if line.startswith(("Return", "Mountain"))]
+        self.assertEqual(lines[1].split()[-6:], ["CAMP", "N", "CAMP", "PPB", "CAMP", "TAU"])
+        self.assertEqual(rows[0][3:], ["60-SEC", "-1.500000", "4", "(13)", "+5.000000", "7", "(23)",
+                                       "+6.500000", "+3", "(+10)", "1", "+0.000000", "1.000000000000000"])
+        self.assertEqual(rows[1][3:10], ["60-SEC", "-1.000000", "4", "(13)", "+0.000000", "7", "(23)"])
+        self.assertEqual(rows[2][3:], ["60-SEC", "+0.000000", "---", "-1.500000", "---",
+                                       "-1.500000", "---", "600", "-0.800000", "0.999999999200000"])
+        self.assertEqual(rows[3][3:], ["60-SEC", "-0.250000", "---", "-1.000000", "---",
+                                       "-0.750000", "---", "600", "-0.600000", "0.999999999400000"])
 
     def test_campaign_phaseledger_counts(self):
         with tempfile.TemporaryDirectory() as tmp:

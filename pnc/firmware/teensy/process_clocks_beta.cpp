@@ -168,6 +168,7 @@ volatile clocks_campaign_state_t campaign_state =
 char     campaign_name[64] = {0};
 uint64_t campaign_seconds  = 0;
 static clocks_campaign_ratio_t g_campaign_ratio{};
+static uint32_t g_campaign_start_after_sequence = 0;
 static clocks_ratio_totals_t g_restore_ratio{};
 
 volatile bool request_start   = false;
@@ -1634,6 +1635,17 @@ static void clocks_fragment_add_campaign_stats(
   parent.add_object("stats", stats);
 }
 
+static FLASHMEM void clocks_fragment_add_ratio(Payload& parent, const char* key,
+                                              const clocks_ratio_totals_t& totals) {
+  Payload ratio;
+  ratio.add("interval_source", "VCLOCK_COUNTER_PHASELEDGER");
+  ratio.add("n", totals.n);
+  ratio.add("gnss_ns", totals.elapsed.gnss_ns);
+  ratio.add("ocxo1_ns", totals.elapsed.ocxo1_ns);
+  ratio.add("ocxo2_ns", totals.elapsed.ocxo2_ns);
+  parent.add_object(key, ratio);
+}
+
 static FLASHMEM Payload& clocks_fragment_campaign_payload(
     const clocks_fragment_campaign_snapshot_t& snapshot) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
@@ -1643,6 +1655,7 @@ static FLASHMEM Payload& clocks_fragment_campaign_payload(
   campaign.add("name", snapshot.campaign);
   campaign.add("state", snapshot.campaign_state);
   campaign.add("public_count", snapshot.public_count);
+  if (snapshot.start_after_sequence) campaign.add("start_after_sequence", snapshot.start_after_sequence);
 
   Payload clockfaces;
   clockfaces.add("gnss_ns", snapshot.gnss_ns);
@@ -1651,15 +1664,7 @@ static FLASHMEM Payload& clocks_fragment_campaign_payload(
   clockfaces.add("ocxo2_ns", snapshot.ocxo2_ns);
   campaign.add_object("clockfaces", clockfaces);
 
-  {
-    Payload ratio;
-    ratio.add("interval_source", "VCLOCK_COUNTER_PHASELEDGER");
-    ratio.add("n", snapshot.ratio.n);
-    ratio.add("gnss_ns", snapshot.ratio.elapsed.gnss_ns);
-    ratio.add("ocxo1_ns", snapshot.ratio.elapsed.ocxo1_ns);
-    ratio.add("ocxo2_ns", snapshot.ratio.elapsed.ocxo2_ns);
-    campaign.add_object("ratio", ratio);
-  }
+  clocks_fragment_add_ratio(campaign, "ratio", snapshot.ratio);
 
   Payload status;
   status.add("timeline_valid", snapshot.timeline_valid);
@@ -2038,8 +2043,15 @@ static FLASHMEM void clocks_fragment_publish_service(timepop_ctx_t*,
   // instrument row now; campaign_row_ready() will schedule a same-sequence
   // strengthening copy. This avoids carrying campaign lifecycle mirrors inside
   // the always-on instrument snapshot merely to coordinate serialization.
-  const bool campaign_embedded = campaign_available;
-  if (campaign_available) {
+  const bool campaign_embedded = campaign_available && !owned_clocks.campaign.closes_campaign;
+  if (campaign_available && owned_clocks.campaign.closes_campaign) {
+    fragment.add("end_campaign", owned_clocks.campaign.campaign);
+    fragment.add("end_public_count", owned_clocks.campaign.public_count);
+    if (owned_clocks.campaign.start_after_sequence) {
+      fragment.add("end_campaign_start_sequence", owned_clocks.campaign.start_after_sequence);
+    }
+    clocks_fragment_add_ratio(fragment, "end_ratio", owned_clocks.campaign.ratio);
+  } else if (campaign_embedded) {
     Payload& campaign = clocks_fragment_campaign_payload(
         owned_clocks.campaign);
     fragment.add_object("campaign", campaign);
@@ -7726,6 +7738,7 @@ static bool campaign_start_prologue_consume_private_candidate(
   g_start_prologue_seeded = true;
   g_start_prologue_reference_ready = ref.gnss_valid;
   g_campaign_ratio.previous = campaign_ratio_endpoint();
+  g_campaign_start_after_sequence = g_campaign_ratio.previous.sequence;
   g_start_prologue_private_candidate_count++;
   g_start_prologue_last_private_count = g_start_prologue_private_candidate_count;
   campaign_start_prologue_set_reason(reason ? reason : "private_pps0_consumed");
@@ -8187,6 +8200,7 @@ static void campaign_accounting_reset_common() {
   // every campaign boundary.
   campaign_seconds = 0;
   g_campaign_ratio = clocks_campaign_ratio_t{};
+  g_campaign_start_after_sequence = 0;
 
   dwt_cycle_count_total = 0;
   gnss_raw_64           = 0;
@@ -8577,6 +8591,29 @@ static void clocks_fragment_campaign_snapshot_accept(
 // immutable Alpha row released only after both post-PPS OCXO edges resolve the
 // exact CounterLedger + PhaseLedger clockfaces for that same PPS.
 
+// Freeze the outgoing label and final campaign population in the existing
+// exact-sequence handoff. Alpha supplies the always-on readings for this PPS.
+static FLASHMEM void clocks_record_campaign_end(uint32_t sequence) {
+  if (!sequence) return;
+  clocks_fragment_campaign_snapshot_t* slot = clocks_fragment_campaign_queue_acquire_write();
+  if (!slot) {
+    clocks_fragment_campaign_note_observer_drop(sequence, (uint32_t)campaign_seconds);
+    return;
+  }
+  *slot = clocks_fragment_campaign_snapshot_t{};
+  slot->present = true;
+  slot->closes_campaign = true;
+  slot->completed_second_sequence = sequence;
+  clocks_fragment_copy_text(slot->campaign, sizeof(slot->campaign), campaign_name);
+  slot->public_count = (uint32_t)campaign_seconds;
+  slot->start_after_sequence = g_campaign_start_after_sequence;
+  // The closing PPS supplies the rolling readout, without adding a public interval.
+  slot->ratio = g_campaign_ratio.totals;
+  clocks_fragment_campaign_queue_commit_write();
+  clocks_fragment_campaign_row_ready(sequence);
+  clocks_fragment_campaign_record_ready_retry_arm();
+}
+
 FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
   clocks_beta_pps_owner_guard_t operation_owner{};
   clocks_stack_witness_note_hot(CLOCKS_STACK_CONTEXT_BETA_PPS_ENTRY);
@@ -8592,6 +8629,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
 
   if (request_stop) {
     campaign_record_stage(CAMPAIGN_RECORD_STAGE_STOP_GATE);
+    clocks_record_campaign_end(completed_pps_sequence);
     clocks_watchdog_clear_surrender_for_new_lifecycle();
     clocks_row_objection_clear();
     campaign_state = clocks_campaign_state_t::STOPPED;
@@ -8639,6 +8677,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     ocxo2_measured_gnss_ticks_64 = recover_ocxo2_ns / 100ULL;
     campaign_seconds = recover_gnss_ns / CLOCKS_BETA_NS_PER_SECOND;
     g_campaign_ratio = clocks_campaign_ratio_t{};
+    g_campaign_start_after_sequence = 0;  // Original physical start may precede this lifetime.
     g_campaign_ratio.totals = g_restore_ratio;
 
     pps_interval_residuals_reset();
@@ -8707,6 +8746,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
 
     campaign_seconds = recover_gnss_ns / 1000000000ull;
     g_campaign_ratio = clocks_campaign_ratio_t{};
+    g_campaign_start_after_sequence = 0;  // Original physical start may precede this lifetime.
     g_campaign_ratio.totals = g_restore_ratio;
 
     // Rebase only Beta's campaign presentation onto the genuinely new Alpha epoch.
@@ -8878,9 +8918,11 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
 
   if (request_flash_cut) {
     campaign_record_stage(CAMPAIGN_RECORD_STAGE_FLASH_CUT_GATE);
+    clocks_record_campaign_end(completed_pps_sequence);
     const auto boundary = campaign_ratio_endpoint();
     campaign_flash_cut_commit_at_pps();
     g_campaign_ratio.previous = boundary;
+    g_campaign_start_after_sequence = completed_pps_sequence;
     return;
   }
 
@@ -9229,6 +9271,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
                            sizeof(record.campaign_state),
                            clocks_campaign_state_name(campaign_state));
   record.public_count = public_count;
+  record.start_after_sequence = g_campaign_start_after_sequence;
   record.ratio = g_campaign_ratio.totals;
   record.gnss_ns = public_gnss_ns;
   clocks_fragment_copy_text(record.disposition,

@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from zpnet.shared.logger import setup_logging
-from zpnet.metrics.readout_blocks import READOUTS, RtdTemperatureWarning, status_header
+from zpnet.metrics.readout_blocks import Masthead, READOUTS, RtdTemperatureWarning, status_header
 
 # ---------------------------------------------------------------------
 # Configuration
@@ -243,7 +243,8 @@ def _main(stdscr: curses.window) -> None:
                 break
             text = line[:max_x - 1]
             try:
-                stdscr.addstr(row, 0, text, COLOR_NORMAL)
+                style = COLOR_NORMAL | curses.A_BOLD if isinstance(line, Masthead) else COLOR_NORMAL
+                stdscr.addstr(row, 0, text, style)
                 if isinstance(line, RtdTemperatureWarning) and len(text) > line.now_start:
                     width = min(len(text), line.now_end) - line.now_start
                     stdscr.chgat(row, line.now_start, width, COLOR_WARNING)
