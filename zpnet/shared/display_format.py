@@ -40,11 +40,11 @@ def ocxo_mean_text(mean):
     return f"{mean:,.3f} ({mean - 1_000_000_000:+.3f})"
 
 
-def ocxo_window_text(current, last, lane):
+def ocxo_window_text(current, last, lane, *, format_mean=ocxo_mean_text):
     if current and lane in current:
-        return ocxo_mean_text(current[lane])
+        return format_mean(current[lane])
     if last and lane in last:
-        return ocxo_mean_text(last[lane]) + " LAST"
+        return format_mean(last[lane]) + " LAST"
     return "---"
 
 

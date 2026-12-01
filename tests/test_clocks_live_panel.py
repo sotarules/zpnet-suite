@@ -1,0 +1,32 @@
+from unittest.mock import patch
+
+# Suppress the terminal's PUBSUB listeners when importing its renderers.
+with patch("threading.Thread.start"):
+    from zpnet.metrics import readout_blocks as metrics
+
+
+def test_live_shows_one_signed_row_per_ocxo():
+    report = {"ocxo1_interval_ns": 999_999_998,
+              "ocxo_mean_ns": {"8_hour": {"ocxo1": 1_000_000_001.5}},
+              "stats": {"ocxo1": {"ppb_buckets": {"8_hour": -0.123456}},
+                        "ocxo2": {"ppb_buckets": {"60_sec": 0.0, "10_min": 1.25}}}}
+    header, one, two = [line.split() for line in metrics._ocxo_window_lines(report) if line]
+    assert header == ["LIVE", "NOW", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
+    assert one == ["OCXO1", "-2.000000", "---", "---", "---", "-0.123456", "---"]
+    assert two == ["OCXO2", "---", "+0.000000", "+1.250000", "---", "---", "---"]
+
+
+def test_campaign_totals_share_the_endpoint_rows():
+    saved = {"campaign": "Pinos", "start_ppb": {"ocxo1": 1.0}, "end_ppb": {"ocxo1": 2.0},
+             "start_altitude_m": 10, "end_altitude_m": 15,
+             "ratio": {"gnss_ns": 10**9, "ocxo1_ns": 10**9+3, "ocxo2_ns": 10**9-4, "n": 1}}
+    header, one, two = [s for s in metrics._clock_campaign_lines(saved) if s]
+    assert "END PPB" in header and "END ALT" in header and "OCXO NS" in header
+    assert "Pinos" in " ".join((header, one, two))
+    assert "+2.000000" in one and "+1.000000" in one and "+5 (+16)" in one
+    assert one.split()[-4:] == ["1,000,000,003", "1,000,000,000", "1.000000003000000", "1"]
+    assert two.split()[-4:] == ["999,999,996", "1,000,000,000", "0.999999996000000", "1"]
+    live = {"gnss_altitude_m": 30, "stats": {"ocxo1": {"ppb_buckets": {"60_sec": -3.25}}}}
+    header, one, two = [s for s in metrics._clock_campaign_lines(dict(saved, name="Next", ratio=None), live) if s]
+    assert "LIVE PPB" in header and "-3.250000" in one and "+20 (+66)" in one
+    assert one.split()[-4:] == two.split()[-4:] == ["---"] * 4

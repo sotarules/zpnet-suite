@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-WINDOWS = (("60_sec", 60), ("10_min", 600), ("60_min", 3600), ("24_hour", 86400))
+WINDOWS = (("60_sec", 60), ("10_min", 600), ("60_min", 3600), ("8_hour", 28800), ("24_hour", 86400))
 LANES = ("ocxo1", "ocxo2")
 
 

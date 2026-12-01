@@ -22,7 +22,7 @@ Clock row doctrine:
   here because they are not primary TEMPEST science clocks.
   VALUE is the Beta-authored campaign-relative clockface while a campaign is
   active; otherwise it is the canonical always-on instrument clockface.
-  OCXO 60-SEC and 10-MIN means use full-span instrument clockface counts.
+  LIVE shows the current OCXO interval offset and the producer-authored PPB windows.
   DAC MEAN remains the separate Pi-recorded actuator population; it never
   resets the running servo.
   CAMP VOLTS derives from that fractional mean at nominal 5 V / 65536 codes.
@@ -31,7 +31,8 @@ Clock row doctrine:
   RES is the firmware-published residual for the prior PPS interval.
 
 Column layout (CLK rows):
-  NAME   VALUE   60-SEC   10-MIN   RES
+  CLK   NANOSECONDS
+  LIVE  NOW  60-SEC  10-MIN  1-HOUR  8-HOUR  24-HOUR
 
 Column layout (DAC rows):
   OCXO   VOUT   MEAN_V
@@ -52,13 +53,11 @@ import time
 from collections import deque
 from fractions import Fraction
 
-from zpnet.shared.ocxo_means import WINDOWS as OCXO_WINDOWS
 from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, send_command
-from zpnet.shared.campaign_endpoints import last_lantern
-from zpnet.shared.ocxo_archive_display import last_ocxo_windows
+from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
     altitude_text as _altitude_text, fixed_fraction_cell as _fixed_fraction_cell,
-    ocxo_tau, ocxo_window_text,
+    ocxo_tau,
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
@@ -945,21 +944,6 @@ def _decay_fraction(value: dict | None) -> Fraction:
     return Fraction(value["numerator"], value["denominator"]) if value is not None else Fraction(0)
 
 
-def _decay_rate_cell(
-    decay: dict | None, lane: str, width: int, *, candidate: bool = False,
-) -> str:
-    rate = None
-    if decay is not None:
-        if candidate:
-            fit = decay.get("candidate")
-            encoded = fit[lane]["slope_codes_per_second"] if fit is not None else None
-        else:
-            encoded = decay["slope_codes_per_second"][lane]
-        if encoded is not None:
-            rate = _decay_fraction(encoded) * DAC_REPORT_VOLTS_PER_CODE * 1_000_000_000
-    return _fixed_fraction_cell(rate, 6, width, signed=True)
-
-
 def _campaign_decay_mean(recording: dict | None, lane: str) -> Fraction:
     if recording is None or not recording[lane]["n"]:
         return Fraction(0)
@@ -1006,14 +990,9 @@ def _dac_detail_lines(r: dict, campaign_dac: dict | None) -> list[str]:
     baseline = r.get("dac_baseline")
     use_campaign = bool(r.get("campaign_present"))
     columns = ["VOUT", "MEAN_V"]
-    decay = r.get("decay")
     lines = []
     if baseline is not None:
         columns.extend(["BASELINE_V", "DELTA_V", "DELTA_PPB"])
-    columns.append("DECAY(nV/s)")
-    learning = decay is not None and decay["profile_enabled"]
-    if learning:
-        columns.append("PROFILE(nV/s)")
     lines.append(f"{'OCXO':<{W_NAME}}" + "".join(f" {label:>{W_NUMBER}}" for label in columns))
     for name, key in (("OCXO1", "ocxo1"), ("OCXO2", "ocxo2")):
         system_mean = _to_float(_welford_value(r, f"{key}_dac", "mean"))
@@ -1033,9 +1012,6 @@ def _dac_detail_lines(r: dict, campaign_dac: dict | None) -> list[str]:
             correction = _decay_fraction(total) / wn if wn else Fraction(0)
         mean_cells = _dac_mean_voltage_cells(key, mean, baseline, W_NUMBER, correction)
         cells.extend(mean_cells if baseline is not None else mean_cells[:1])
-        cells.append(_decay_rate_cell(decay, key, W_NUMBER))
-        if learning:
-            cells.append(_decay_rate_cell(decay, key, W_NUMBER, candidate=True))
         lines.append(f"{name:<{W_NAME}} " + " ".join(cells))
     return lines
 
@@ -1197,10 +1173,6 @@ def environment_sensor_block(snapshot: dict) -> list[str]:
     row = f"{'MAX31865':<12}"
     lines.append(row if temperature is None else f"{row} {temperature:>10.4f}")
     return lines
-
-
-class Masthead(str):
-    """Live instrument reading emphasized on a fixed-cell terminal."""
 
 
 class RtdTemperatureWarning(str):
@@ -1490,13 +1462,20 @@ def _clock_campaign_cells(campaign, lane, end_ppb, end_alt):
                            _campaign_mean_ppb(campaign, lane), signed=True)
 
 
-def _campaign_ratio_lines(campaign):
-    ratio = campaign["ratio"]
-    table = [("TOTALS", "OCXO NS", "VCLOCK NS", "TAU", "N")]
+def _clock_campaign_lines(data, r=None):
+    window = data.get("ppb_bookend_window", "60_sec")
+    reading = "LIVE" if r is not None else "END"
+    name = data["name"] if r is not None else data["campaign"]
+    altitude = _to_float(r.get("gnss_altitude_m") if r is not None else data.get("end_altitude_m"))
+    ratio = data.get("ratio") or {}
+    table = [("CAMP", "OCXO", "PPB WIN", "START PPB", "START ALT", f"{reading} PPB", f"{reading} ALT",
+              "MEAN PPB", "DELTA PPB", "DELTA ALT", "OCXO NS", "VCLOCK NS", "TAU", "N")]
     for lane in ("ocxo1", "ocxo2"):
-        table.append((lane.upper(), f"{ratio[lane + '_ns']:,}", f"{ratio['gnss_ns']:,}",
-                      ocxo_tau(ratio, lane) or "---", f"{ratio['n']:,}"))
-    return _campaign_table_lines(table, 1, separator="  ")
+        ppb = _ppb_bucket(r, lane, window) if r is not None else (data.get("end_ppb") or {}).get(lane)
+        table.append((name, lane.upper(), _window_label(window), *_clock_campaign_cells(data, lane, ppb, altitude),
+                      _comma_int(ratio.get(lane + "_ns"), 0), _comma_int(ratio.get("gnss_ns"), 0),
+                      (ocxo_tau(ratio, lane) if ratio else None) or "---", _comma_int(ratio.get("n"), 0)))
+    return _campaign_table_lines(table, 2, separator="  ")
 
 
 def _campaign_table_lines(table, left_columns, *, separator=" "):
@@ -1594,19 +1573,15 @@ def _monitor_count(r: dict) -> int:
 # Combined clocks readout
 # ---------------------------------------------------------------------
 
-def _ocxo_window_lines(r, last):
-    labels = ("60-SEC", "10-MIN", "1-HOUR", "24-HOUR")
-    columns = []
-    for label, (key, _) in zip(labels, OCXO_WINDOWS):
-        current = _field(r, f"ocxo_mean_ns.{key}")
-        cells = [label, ocxo_window_text(current, last.get(key), "ocxo1"),
-                 ocxo_window_text(current, last.get(key), "ocxo2")]
-        width = max(31, *(len(cell) for cell in cells))
-        columns.append(tuple(cell.rjust(width) for cell in cells))
-
-    lines = [""]
-    for name, row in zip(("NS/S", "OCXO1", "OCXO2"), zip(*columns)):
-        lines.append(f"{name:<6}  " + "  ".join(row))
+def _ocxo_window_lines(r):
+    headings = ("NOW", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")
+    lines = ["", f"{'LIVE':<8} " + " ".join(label.rjust(PHOTONS_MEAN_WIDTH) for label in headings)]
+    for lane in ("ocxo1", "ocxo2"):
+        interval = r.get(lane + "_interval_ns")
+        now = None if interval is None else interval - 1_000_000_000
+        values = [now, *(_ppb_bucket(r, lane, key) for key in PPB_BUCKET_KEYS)]
+        cells = (_sign_float(value, PHOTONS_MEAN_WIDTH, 6) for value in values)
+        lines.append(f"{lane.upper():<8} " + " ".join(cells))
     return lines
 
 
@@ -1616,19 +1591,16 @@ def clocks_combined_readout() -> list[str]:
     try:
         p = _get_pi_clocks_report()
     except Exception:
-        return ["CLOCKS: UNAVAILABLE", *_ocxo_window_lines({}, last_ocxo_windows())]
+        return ["CLOCKS: UNAVAILABLE", *_ocxo_window_lines({})]
 
     report = p.get("report") if isinstance(p.get("report"), dict) else p
     if not isinstance(report, dict) or not report:
-        return ["CLOCKS: FEED UNAVAILABLE", *_ocxo_window_lines({}, last_ocxo_windows()),
+        return ["CLOCKS: FEED UNAVAILABLE", *_ocxo_window_lines({}),
                 "", *feature_status_grid_lines()]
 
     age = _LIVE_CACHE.age_s(CLOCKS_TOPIC)
     if age is not None and age > 4:
-        last = dict(report.get("ocxo_last_measured") or {})
-        for key, values in (report.get("ocxo_mean_ns") or {}).items():
-            last[key] = {**last.get(key, {}), **values}
-        return ["CLOCKS: FEED STALE", *_ocxo_window_lines({}, last or last_ocxo_windows())]
+        return ["CLOCKS: FEED STALE", *_ocxo_window_lines({})]
 
     r = report
     state = str(r.get("campaign_state") or ("STARTED" if r.get("campaign_present") else "STOPPED")).upper()
@@ -1653,38 +1625,12 @@ def clocks_combined_readout() -> list[str]:
     )
     lines.append("")
 
-    lines.append(Masthead("60-SEC PPB   " + "   ".join(
-        f"{lane.upper()} {_sign_float(_ppb_bucket(r, lane, '60_sec'), 0, 6)}"
-        for lane in ("ocxo1", "ocxo2"))))
-    period_table = [("LIVE PPB", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")]
-    for lane in ("ocxo1", "ocxo2"):
-        period_table.append((lane.upper(), *(_sign_float(_ppb_bucket(r, lane, key), 0, 6)
-                                             for key in PPB_BUCKET_KEYS[1:])))
-    lines.extend(_campaign_table_lines(period_table, 1, separator="  "))
-    lines.append("")
-
     lines.append(f"{'CLK':<6}{'NANOSECONDS':>20}")
     for name in ("GNSS", "VCLOCK"):
         value = _clockface_value(r, name.lower())
         lines.append(f"{name:<6}{_comma_int(value, 20)}")
 
-    last = r.get("ocxo_last_measured") or {}
-    if not last and not r.get("ocxo_mean_ns"):
-        last = last_ocxo_windows()
-    lines.extend(_ocxo_window_lines(r, last))
-
-    if active:
-        data = r["campaign_delta"]
-        window = data.get("ppb_bookend_window", "60_sec")
-        table = [("CAMP", "PPB WIN", "START PPB", "START ALT", "LIVE PPB", "LIVE ALT",
-                  "MEAN PPB", "DELTA PPB", "DELTA ALT")]
-        for lane in ("ocxo1", "ocxo2"):
-            table.append((lane.upper(), _window_label(window),
-                          *_clock_campaign_cells(data, lane, _ppb_bucket(r, lane, window),
-                                                 _to_float(r.get("gnss_altitude_m")))))
-        lines.extend(["", *_campaign_table_lines(table, 2, separator="  ")])
-        if data.get("ratio") is not None:
-            lines.extend(["", *_campaign_ratio_lines(data)])
+    lines.extend(_ocxo_window_lines(r))
 
     # ── DAC detail ──
     lines.append("")
@@ -1746,6 +1692,9 @@ def clocks_combined_readout() -> list[str]:
     lines.append("")
 
     lines.extend(feature_status_grid_lines())
+    data = r["campaign_delta"] if active else last_tempest.get()
+    if data:
+        lines.extend(_clock_campaign_lines(data, r if active else None))
 
     return lines
 
