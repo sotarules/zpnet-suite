@@ -11,7 +11,7 @@ def test_live_shows_one_signed_row_per_ocxo():
               "stats": {"ocxo1": {"ppb_buckets": {"8_hour": -0.123456}},
                         "ocxo2": {"ppb_buckets": {"60_sec": 0.0, "10_min": 1.25}}}}
     header, one, two = [line.split() for line in metrics._ocxo_window_lines(report) if line]
-    assert header == ["LIVE", "NOW", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
+    assert header == ["LIVE", "1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
     assert one == ["OCXO1", "-2.000000", "---", "---", "---", "-0.123456", "---"]
     assert two == ["OCXO2", "---", "+0.000000", "+1.250000", "---", "---", "---"]
 

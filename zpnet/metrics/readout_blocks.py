@@ -30,9 +30,10 @@ Clock row doctrine:
   Legacy campaigns have no DAC recording; missing history is not backfilled.
   RES is the firmware-published residual for the prior PPS interval.
 
-Column layout (CLK rows):
-  CLK   NANOSECONDS
-  LIVE  NOW  60-SEC  10-MIN  1-HOUR  8-HOUR  24-HOUR
+Column layout (clock rows):
+  CLOCK  NANOSECONDS
+  LIVE  1-SEC  60-SEC  10-MIN  1-HOUR  8-HOUR  24-HOUR
+  CYCLES  PREDICTED  ACTUAL  RES
 
 Column layout (DAC rows):
   OCXO   VOUT   MEAN_V
@@ -196,6 +197,11 @@ class _RollingPubSubTap:
             )
             self._thread.start()
         return self
+
+    def latest(self) -> dict:
+        self.start()
+        with self._lock:
+            return dict(self._payloads[-1]) if self._payloads else {}
 
     def history(self) -> list[dict]:
         self.start()
@@ -985,8 +991,8 @@ def _dac_mean_voltage_cells(
 
 def _dac_detail_lines(r: dict, campaign_dac: dict | None) -> list[str]:
     """Voltage-only view; the offset is a fixed one-second equivalent, not accumulated."""
-    W_NAME = 6
-    W_NUMBER = 14
+    W_NAME = 8
+    W_NUMBER = PHOTONS_MEAN_WIDTH
     baseline = r.get("dac_baseline")
     use_campaign = bool(r.get("campaign_present"))
     columns = ["VOUT", "MEAN_V"]
@@ -1140,43 +1146,8 @@ def status_header(width: int | None = None) -> str:
         return " STATUS: UNAVAILABLE"
 
 
-def environment_sensor_block(snapshot: dict) -> list[str]:
-    """One common, column-aligned physical sensor block for CLOCKS and PHOTONS.
-
-    These are observed SYSTEM sensor values, not normalized or synthetic
-    temperatures. The three BME280 channels carry humidity, pressure and
-    barometric altitude; the fiber-pad MAX31865 is temperature-only.
-    """
-    environment = snapshot.get("environment") or {}
-    columns = (f"{'SENSOR':<12} {'TEMP(C)':>10}"
-               f" {'RH(%)':>9} {'BARO(hPa)':>11} {'BARO_ALT':>18}")
-    lines = [columns]
-
-    def fmt(value, decimals: int, width: int) -> str:
-        number = _to_float(value)
-        return f"{number:>{width}.{decimals}f}" if number is not None else f"{'---':>{width}}"
-
-    for key, label in (("pi", "BME280 PI"), ("pd", "BME280 PD"),
-                       ("out", "BME280 OUT")):
-        reading = environment.get(key) or {}
-        active = reading.get("status") == "OK"
-        lines.append(
-            f"{label:<12}"
-            + f" {fmt(reading.get('temperature_c') if active else None, 4, 10)}"
-            + f" {fmt(reading.get('humidity_pct') if active else None, 2, 9)}"
-            + f" {fmt(reading.get('pressure_hpa') if active else None, 2, 11)}"
-            + f" {_altitude_text(reading.get('altitude_m') if active else None):>18}"
-        )
-
-    rtd = snapshot.get("rtd") or {}
-    temperature = _to_float(rtd.get("temperature_c")) if rtd.get("status") == "OK" else None
-    row = f"{'MAX31865':<12}"
-    lines.append(row if temperature is None else f"{row} {temperature:>10.4f}")
-    return lines
-
-
 class RtdTemperatureWarning(str):
-    """Temperature row whose NOW field needs the advisory color."""
+    """Temperature row whose 1-SEC field needs the advisory color."""
     now_start = 9  # Eight-character sensor label plus separator
     now_end = now_start + PHOTONS_MEAN_WIDTH
 
@@ -1188,7 +1159,7 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
     windows = _path_get(snapshot, "temperature_stats.windows", {})
     spans = (("60", "60-SEC"), ("600", "10-MIN"), ("3600", "1-HOUR"),
              ("28800", "8-HOUR"), ("86400", "24-HOUR"))
-    headings = ["NOW", *(label for _, label in spans)]
+    headings = ["1-SEC", *(label for _, label in spans)]
     lines = [f"{'TEMP':<8} " + " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)]
 
     def observed(value, digits=4, width=PHOTONS_MEAN_WIDTH):
@@ -1209,16 +1180,19 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
             row = RtdTemperatureWarning(row)
         lines.append(row)
 
-    lines.extend(["", f"{'SENSOR':<12} {'RH(%)':>9} {'BARO(HPA)':>11} {'BARO_ALT':>18}"])
+    # The SENSOR label column is four characters wider than TEMP's.
+    rh_width = PHOTONS_MEAN_WIDTH - 4
+    lines.extend(["", f"{'SENSOR':<12} {'RH(%)':>{rh_width}}"
+                  f" {'BARO(HPA)':>{PHOTONS_MEAN_WIDTH}} {'BARO_ALT':>{PHOTONS_MEAN_WIDTH}}"])
     for key, label in (("pi", "BME280 PI"), ("pd", "BME280 PD"),
                        ("out", "BME280 OUT")):
         reading = environment.get(key) or {}
         valid = reading.get("status") == "OK"
         lines.append(
             f"{label:<12} "
-            + observed(reading.get("humidity_pct") if valid else None, 2, 9)
-            + " " + observed(reading.get("pressure_hpa") if valid else None, 2, 11)
-            + f" {_altitude_text(reading.get('altitude_m') if valid else None):>18}"
+            + observed(reading.get("humidity_pct") if valid else None, 2, rh_width)
+            + " " + observed(reading.get("pressure_hpa") if valid else None, 2)
+            + f" {_altitude_text(reading.get('altitude_m') if valid else None):>{PHOTONS_MEAN_WIDTH}}"
         )
     return lines
 
@@ -1574,7 +1548,7 @@ def _monitor_count(r: dict) -> int:
 # ---------------------------------------------------------------------
 
 def _ocxo_window_lines(r):
-    headings = ("NOW", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")
+    headings = ("1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")
     lines = ["", f"{'LIVE':<8} " + " ".join(label.rjust(PHOTONS_MEAN_WIDTH) for label in headings)]
     for lane in ("ocxo1", "ocxo2"):
         interval = r.get(lane + "_interval_ns")
@@ -1625,12 +1599,25 @@ def clocks_combined_readout() -> list[str]:
     )
     lines.append("")
 
-    lines.append(f"{'CLK':<6}{'NANOSECONDS':>20}")
+    # Span the first two LIVE buckets including their separator.
+    clock_width = 2 * PHOTONS_MEAN_WIDTH + 1
+    lines.append(f"{'CLOCK':<8} {'NANOSECONDS':>{clock_width}}")
     for name in ("GNSS", "VCLOCK"):
         value = _clockface_value(r, name.lower())
-        lines.append(f"{name:<6}{_comma_int(value, 20)}")
+        lines.append(f"{name:<8} {_comma_int(value, clock_width)}")
 
     lines.extend(_ocxo_window_lines(r))
+
+    try:
+        snapshot = _get_system_snapshot()
+    except Exception:
+        snapshot = {}
+    # Pair current CLOCKS probe readings with the PHOTONS rolling means.
+    photons = _PHOTONS_LIVE_TAP.latest()
+    lines.append("")
+    lines.extend(photons_temperature_block({
+        **snapshot, "temperature_stats": photons.get("temperature_stats"),
+    }))
 
     # ── DAC detail ──
     lines.append("")
@@ -1659,36 +1646,19 @@ def clocks_combined_readout() -> list[str]:
 
     if any(value is not None for _, predicted, actual, residual in raw_cycle_values
            for value in (predicted, actual, residual)):
-        cycle_name_w = 7
-        cycle_count_w = 20
-        cycle_res_w = 8
+        width = PHOTONS_MEAN_WIDTH
         lines.append(
-            f"{'CLK':<{cycle_name_w}}"
-            f"{'PREDICTED':>{cycle_count_w}}"
-            f"{'ACTUAL':>{cycle_count_w}}"
-            f"{'RES':>{cycle_res_w}}"
+            f"{'CYCLES':<8} {'PREDICTED':>{width}} {'ACTUAL':>{width}} {'RES':>{width}}"
         )
         for name, predicted, actual, residual in raw_cycle_values:
             lines.append(
-                f"{name:<{cycle_name_w}}"
-                f"{_comma_int(predicted, cycle_count_w)}"
-                f"{_comma_int(actual, cycle_count_w)}"
-                f"{_sign_int(residual, cycle_res_w)}"
+                f"{name:<8} {_comma_int(predicted, width)} {_comma_int(actual, width)}"
+                f" {_sign_int(residual, width)}"
             )
         lines.append("")
 
     # ── GNSS status ──
-    try:
-        snapshot = _get_system_snapshot()
-    except Exception:
-        snapshot = {}
-
     lines.append(_gnss_status_line(snapshot))
-    lines.append("")
-
-    # Both instrument readouts share the same physical sensor presentation.
-    # CLOCKS retains its historical position immediately below GNSS status.
-    lines.extend(environment_sensor_block(snapshot))
     lines.append("")
 
     lines.extend(feature_status_grid_lines())

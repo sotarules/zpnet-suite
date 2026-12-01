@@ -289,9 +289,9 @@ def test_photons_temperature_windows():
                 "rtd": {"status": "OK", "temperature_c": 34}}
     render = ns["photons_temperature_block"]
     rows = render(snapshot)
-    assert rows[0].split() == ["TEMP", "NOW", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
+    assert rows[0].split() == ["TEMP", "1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
     lap_header = ns["_photons_summary_header"]()
-    for label in ("60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"):
+    for label in ("1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"):
         assert rows[0].index(label) == lap_header.index(label)
     assert [row[8:].split() for row in rows[1:5]] == [
         ["-2.5000", "40.0000", "0.0000", "10.0000", "20.0000", "30.0000"],
