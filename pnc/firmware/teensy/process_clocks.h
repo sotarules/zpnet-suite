@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "process.h"
+#include "process_interrupt.h"
 #include "time.h"
 
 // ============================================================================
@@ -131,17 +132,12 @@ void process_clocks_init(void);
 void process_clocks_register(void);
 
 // -----------------------------------------------------------------------------
-// Per-PPS science exclusion contract
+// Per-PPS observations
 // -----------------------------------------------------------------------------
 //
-// There is no runtime science/forensic mode. Every completed PPS second is
-// preserved for the canonical CLOCKS_FRAGMENT row. Any layer may object while it
-// evidence needed to adjudicate the second. A pending objection excludes the
-// whole PPS second from Welford and TAU/PPB math, but does
-// not suppress publication or PostgreSQL persistence.
-//
-// WATCHDOG_ANOMALY is reserved for continuity surrender: the instrument can no
-// longer guarantee timeline or counter identity and requires campaign recovery.
+// Complete measured intervals enter CLOCKS statistics, including late captures.
+// Diagnostics accompany the same campaign row and can inhibit servo control.
+// A loss of timeline or counter identity still requires campaign recovery.
 
 enum class clocks_row_objection_source_t : uint8_t {
   NONE      = 0,
@@ -154,7 +150,6 @@ enum class clocks_row_objection_reason_t : uint16_t {
   NONE                                = 0,
   BETA_OCXO_SCIENCE_CUSTODY           = 100,
   BETA_RECOVERY_SCIENCE_HOLD           = 101,
-  BETA_ANTECEDENT_SCIENCE_HOLD         = 102,
   ALPHA_COUNTERLEDGER_INTERVAL        = 300,
   ALPHA_BRIDGE_NONMONOTONIC           = 301,
   ALPHA_OCXO_PROJECTION_WINDOW        = 302,
@@ -169,7 +164,7 @@ static constexpr uint32_t CLOCKS_ROW_LANE_VCLOCK = 1U << 1;
 static constexpr uint32_t CLOCKS_ROW_LANE_OCXO1  = 1U << 2;
 static constexpr uint32_t CLOCKS_ROW_LANE_OCXO2  = 1U << 3;
 
-void clocks_row_exclude(clocks_row_objection_source_t source,
+void clocks_row_note_observation(clocks_row_objection_source_t source,
                         clocks_row_objection_reason_t reason,
                         uint32_t lane,
                         uint32_t detail0 = 0U,
@@ -177,17 +172,9 @@ void clocks_row_exclude(clocks_row_objection_source_t source,
                         uint32_t detail2 = 0U,
                         uint32_t detail3 = 0U);
 
-// True only when no layer has objected to the candidate currently being built.
-// Alpha calls this before irreversible statistical mutation; Beta consumes and
-// serializes the same objection at the candidate boundary.
-bool clocks_row_science_eligible(uint32_t pps_sequence = 0U);
-
-// When Alpha proves that one incomplete PPS row has been overtaken by its
-// immediate successor, hold that successor out of science so the missing
-// antecedent cannot contaminate an accumulator. The physical sequence gap
-// remains visible testimony; larger/regressive sequence injuries remain
-// WATCHDOG conditions.
-void clocks_row_hold_successor(uint32_t source_pps, uint32_t lane_mask);
+// Advance recovery and annotate this physical second. The return value applies
+// only to DAC control, independently of the measurement populations.
+bool clocks_row_note_lifecycle(uint32_t pps_sequence);
 
 // -----------------------------------------------------------------------------
 // Direct accessors (escape hatches)
@@ -475,6 +462,7 @@ struct clocks_fragment_stats_snapshot_t {
   // chronology; current_sequence identifies the latest admitted endpoint.
   uint32_t rolling_ppb_current_sequence = 0;
   bool rolling_ppb_endpoint_admitted = false;
+  bool control_eligible = false;
   bool rolling_ppb_interval_advanced = false;
 
   // Self-contained current-window proof plus exact ring append testimony.
@@ -518,6 +506,7 @@ struct clocks_fragment_raw_cycles_lane_t {
 };
 
 struct clocks_fragment_raw_cycles_snapshot_t {
+  interrupt_vclock_service_t vclock_service{};
   clocks_fragment_raw_cycles_lane_t pps{};
   clocks_fragment_raw_cycles_lane_t vclock{};
   clocks_fragment_raw_cycles_lane_t ocxo1{};

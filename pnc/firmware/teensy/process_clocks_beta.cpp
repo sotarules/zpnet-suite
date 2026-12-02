@@ -227,15 +227,12 @@ static constexpr uint32_t CAMPAIGN_RECORD_INVALID_OCXO1_CUSTODY =
 static constexpr uint32_t CAMPAIGN_RECORD_INVALID_OCXO2_CUSTODY =
     CLOCKS_ROW_LANE_OCXO2;
 
-// Row objections are the only survivable-science disposition.  They are
-// authored as soon as a layer has enough evidence, consulted by Alpha before
-// Welford/TAU mutation, consumed by Beta at the completed-row boundary, and
-// always serialized with the canonical campaign row.  There is no runtime gate mode.
+// Completed-row observations annotate the archived measurement and can inhibit servo control.
 
 // Defined with the watchdog/recovery state later in this translation unit.
 bool clocks_watchdog_campaign_armed(void);
 static void recover_lifecycle_abort(const char* reason);
-static uint32_t clocks_row_lifecycle_science_hold_flags(void);
+static uint32_t clocks_row_recovery_flags(void);
 static FLASHMEM bool recover_proof_driven_release_try(uint32_t pps_sequence);
 
 // Cross-layer row-objection latch. State is an atomic three-state word:
@@ -255,6 +252,7 @@ struct clocks_row_objection_record_t {
 };
 
 static volatile uint32_t g_row_objection_latch_state = 0U;
+static uint32_t g_control_hold_successor_pps = 0U;
 static clocks_row_objection_record_t g_row_objection_latch DMAMEM = {};
 static volatile uint32_t g_row_objection_pending_count = 0U;
 static volatile uint32_t g_row_objection_pending_lane_mask = 0U;
@@ -264,127 +262,14 @@ static uint32_t g_row_objection_consumed_count = 0U;
 static uint32_t g_row_objection_last_public_count = 0U;
 static clocks_row_objection_record_t g_row_objection_last DMAMEM = {};
 
-// A rejected endpoint participates in two adjacent intervals.  When Alpha
-// excludes PPS X for a cycle/interval excursion, this one-shot holds PPS
-// X+1 out of science so no scientific accumulator consumes an interval whose
-// opening endpoint was already rejected.  The canonical campaign row still persists.
-static volatile uint32_t g_row_antecedent_hold_target_pps = 0U;
-static volatile uint32_t g_row_antecedent_hold_source_pps = 0U;
-static volatile uint32_t g_row_antecedent_hold_lane_mask = 0U;
-
-// One-shot diagnostic injection. The command surface is intentionally open-ended
-// (type=...), but only type=excursion is implemented initially. Alpha consumes
-// an armed injection through the ordinary pre-statistics eligibility query, so
-// the real SCIENCE_EXCLUDE path is exercised without falsifying counters,
-// clockfaces, or interrupt custody.
+// One-shot diagnostic annotation exercises the same reporting path as a real
+// cycle excursion without modifying any clock or measured interval.
 // State: 0=idle, 1=command writer owns parameters, 2=armed for one completed row.
 static volatile uint32_t g_problem_injection_armed = 0U;
 static volatile uint32_t g_problem_injection_lane = CLOCKS_ROW_LANE_OCXO1;
 static volatile uint32_t g_problem_injection_cycles = 1000U;
 static volatile uint32_t g_problem_injection_arm_count = 0U;
 static volatile uint32_t g_problem_injection_fire_count = 0U;
-
-static bool clocks_row_objection_requires_antecedent_hold(
-    clocks_row_objection_reason_t reason) {
-  return reason == clocks_row_objection_reason_t::ALPHA_CYCLE_EXCURSION ||
-      reason ==
-          clocks_row_objection_reason_t::ALPHA_CYCLE_INTERVAL_IMPLAUSIBLE;
-}
-
-static void clocks_row_antecedent_hold_arm_exact(
-    uint32_t source_pps,
-    uint32_t lane_mask) {
-  if (source_pps == 0U) return;
-  if (lane_mask == 0U) {
-    lane_mask = CLOCKS_ROW_LANE_OCXO1 | CLOCKS_ROW_LANE_OCXO2;
-  }
-
-  const uint32_t target_pps = source_pps + 1U;
-  const uint32_t existing_target =
-      __atomic_load_n(&g_row_antecedent_hold_target_pps,
-                      __ATOMIC_ACQUIRE);
-  if (existing_target == target_pps) {
-    (void)__atomic_or_fetch(&g_row_antecedent_hold_lane_mask,
-                            lane_mask,
-                            __ATOMIC_RELAXED);
-    return;
-  }
-
-  __atomic_store_n(&g_row_antecedent_hold_source_pps,
-                   source_pps,
-                   __ATOMIC_RELAXED);
-  __atomic_store_n(&g_row_antecedent_hold_lane_mask,
-                   lane_mask,
-                   __ATOMIC_RELAXED);
-  __atomic_store_n(&g_row_antecedent_hold_target_pps,
-                   target_pps,
-                   __ATOMIC_RELEASE);
-}
-
-void clocks_row_hold_successor(uint32_t source_pps, uint32_t lane_mask) {
-  clocks_row_antecedent_hold_arm_exact(source_pps, lane_mask);
-}
-
-static void clocks_row_antecedent_hold_arm(
-    clocks_row_objection_reason_t reason,
-    uint32_t lane_mask,
-    uint32_t source_pps) {
-  if (!clocks_row_objection_requires_antecedent_hold(reason)) return;
-  clocks_row_antecedent_hold_arm_exact(source_pps, lane_mask);
-}
-
-static void clocks_row_antecedent_hold_apply(uint32_t pps_sequence) {
-  if (pps_sequence == 0U) return;
-
-  const uint32_t target_pps =
-      __atomic_load_n(&g_row_antecedent_hold_target_pps,
-                      __ATOMIC_ACQUIRE);
-  if (target_pps == 0U) return;
-
-  if (pps_sequence == target_pps) {
-    uint32_t expected = target_pps;
-    if (!__atomic_compare_exchange_n(&g_row_antecedent_hold_target_pps,
-                                     &expected,
-                                     0U,
-                                     false,
-                                     __ATOMIC_ACQ_REL,
-                                     __ATOMIC_ACQUIRE)) {
-      return;
-    }
-
-    const uint32_t source_pps =
-        __atomic_load_n(&g_row_antecedent_hold_source_pps,
-                        __ATOMIC_RELAXED);
-    uint32_t lane_mask =
-        __atomic_load_n(&g_row_antecedent_hold_lane_mask,
-                        __ATOMIC_RELAXED);
-    if (lane_mask == 0U) {
-      lane_mask = CLOCKS_ROW_LANE_PPS | CLOCKS_ROW_LANE_VCLOCK |
-          CLOCKS_ROW_LANE_OCXO1 | CLOCKS_ROW_LANE_OCXO2;
-    }
-    clocks_row_exclude(
-        clocks_row_objection_source_t::BETA,
-        clocks_row_objection_reason_t::BETA_ANTECEDENT_SCIENCE_HOLD,
-        lane_mask,
-        pps_sequence,
-        source_pps,
-        0U,
-        0U);
-    return;
-  }
-
-  // If publication jumped over the one adjacent identity, the suspect
-  // interval was never presented and the one-shot no longer applies.
-  if ((int32_t)(pps_sequence - target_pps) > 0) {
-    uint32_t expected = target_pps;
-    (void)__atomic_compare_exchange_n(&g_row_antecedent_hold_target_pps,
-                                      &expected,
-                                      0U,
-                                      false,
-                                      __ATOMIC_ACQ_REL,
-                                      __ATOMIC_ACQUIRE);
-  }
-}
 
 static const char* clocks_row_objection_source_name(
     clocks_row_objection_source_t source) {
@@ -403,8 +288,6 @@ static const char* clocks_row_objection_reason_name(
       return "beta_ocxo_science_custody";
     case clocks_row_objection_reason_t::BETA_RECOVERY_SCIENCE_HOLD:
       return "beta_recovery_science_hold";
-    case clocks_row_objection_reason_t::BETA_ANTECEDENT_SCIENCE_HOLD:
-      return "beta_antecedent_science_hold";
     case clocks_row_objection_reason_t::ALPHA_COUNTERLEDGER_INTERVAL:
       return "alpha_counterledger_interval";
     case clocks_row_objection_reason_t::ALPHA_BRIDGE_NONMONOTONIC:
@@ -423,7 +306,7 @@ static const char* clocks_row_objection_reason_name(
   }
 }
 
-void clocks_row_exclude(clocks_row_objection_source_t source,
+void clocks_row_note_observation(clocks_row_objection_source_t source,
                         clocks_row_objection_reason_t reason,
                         uint32_t lane,
                         uint32_t detail0,
@@ -431,8 +314,12 @@ void clocks_row_exclude(clocks_row_objection_source_t source,
                         uint32_t detail2,
                         uint32_t detail3) {
   if (reason == clocks_row_objection_reason_t::NONE) return;
-
-  clocks_row_antecedent_hold_arm(reason, lane, detail0);
+  if (detail0 != 0U &&
+      (reason == clocks_row_objection_reason_t::ALPHA_CYCLE_EXCURSION ||
+       reason == clocks_row_objection_reason_t::ALPHA_CYCLE_INTERVAL_IMPLAUSIBLE)) {
+    // A delayed endpoint affects two adjacent intervals used by the servo.
+    __atomic_store_n(&g_control_hold_successor_pps, detail0 + 1U, __ATOMIC_RELEASE);
+  }
 
   uint32_t expected = 0U;
   if (!__atomic_compare_exchange_n(&g_row_objection_latch_state,
@@ -474,9 +361,7 @@ void clocks_row_exclude(clocks_row_objection_source_t source,
   __atomic_store_n(&g_row_objection_latch_state, 2U, __ATOMIC_RELEASE);
 }
 
-bool clocks_row_science_eligible(uint32_t pps_sequence) {
-  clocks_row_antecedent_hold_apply(pps_sequence);
-
+bool clocks_row_note_lifecycle(uint32_t pps_sequence) {
   uint32_t armed = 2U;
   if (__atomic_compare_exchange_n(&g_problem_injection_armed,
                                   &armed,
@@ -491,7 +376,7 @@ bool clocks_row_science_eligible(uint32_t pps_sequence) {
     (void)__atomic_add_fetch(&g_problem_injection_fire_count,
                              1U,
                              __ATOMIC_RELAXED);
-    clocks_row_exclude(
+    clocks_row_note_observation(
         clocks_row_objection_source_t::BETA,
         clocks_row_objection_reason_t::ALPHA_CYCLE_EXCURSION,
         lane,
@@ -501,15 +386,12 @@ bool clocks_row_science_eligible(uint32_t pps_sequence) {
         0U);
   }
 
-  // RECOVER science release is evidence-driven, not row-count-driven.  This
-  // court runs before lifecycle hold_flags are authored so a row whose two OCXO
-  // lanes prove fresh post-RECOVER ancestry may enter Alpha Welford/TAU/PPB and
-  // science custody on this exact completed PPS.
+  // Run recovery bookkeeping before attaching this row's diagnostics.
   (void)recover_proof_driven_release_try(pps_sequence);
 
-  const uint32_t hold_flags = clocks_row_lifecycle_science_hold_flags();
+  const uint32_t hold_flags = clocks_row_recovery_flags();
   if (hold_flags != 0U) {
-    clocks_row_exclude(
+    clocks_row_note_observation(
         clocks_row_objection_source_t::BETA,
         clocks_row_objection_reason_t::BETA_RECOVERY_SCIENCE_HOLD,
         CLOCKS_ROW_LANE_OCXO1 | CLOCKS_ROW_LANE_OCXO2,
@@ -519,13 +401,14 @@ bool clocks_row_science_eligible(uint32_t pps_sequence) {
         0U);
   }
 
-  // Read after any lifecycle objection is raised. This also closes the small
-  // window in which a future Interrupt-owned objection could arrive between
-  // the first read and Alpha's irreversible Welford/TAU update.
-  const bool objection_pending =
-      __atomic_load_n(&g_row_objection_latch_state,
-                      __ATOMIC_ACQUIRE) != 0U;
-  return !objection_pending && hold_flags == 0U;
+  uint32_t target = __atomic_load_n(&g_control_hold_successor_pps, __ATOMIC_ACQUIRE);
+  const bool successor_hold = target != 0U && target == pps_sequence;
+  if (target != 0U && target != pps_sequence + 1U) {
+    __atomic_compare_exchange_n(&g_control_hold_successor_pps, &target, 0U,
+                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
+  return !successor_hold && hold_flags == 0U &&
+      __atomic_load_n(&g_row_objection_latch_state, __ATOMIC_ACQUIRE) == 0U;
 }
 
 static bool clocks_row_objection_consume(
@@ -1087,7 +970,8 @@ CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_ppb_minute_append_payload, 512U);
 CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_stats_clock_payload, 1024U);
 CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_tau_state_payload, 1280U);
 CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_aux_welford_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_raw_lane_payload, 768U);
+// Up to 805 bytes for VCLOCK with its service transcript and full-width labels.
+CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_raw_lane_payload, 832U);
 CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_raw_payload, 3072U);
 CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_science_payload, 768U);
 CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_candidate_payload, 512U);
@@ -1407,6 +1291,7 @@ static void clocks_fragment_add_stats(
   stats.add("last_pps_sequence", snapshot.last_pps_sequence);
   stats.add("rolling_ppb_current_sequence",
             snapshot.rolling_ppb_current_sequence);
+  stats.add("control_eligible", snapshot.control_eligible);
   stats.add("rolling_ppb_endpoint_admitted",
             snapshot.rolling_ppb_endpoint_admitted);
   stats.add("rolling_ppb_interval_advanced",
@@ -1441,7 +1326,8 @@ static void clocks_fragment_add_stats(
 static void clocks_fragment_add_raw_cycles_lane(
     Payload& parent,
     const char* key,
-    const clocks_fragment_raw_cycles_lane_t& sample) {
+    const clocks_fragment_raw_cycles_lane_t& sample,
+    const interrupt_vclock_service_t* service = nullptr) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
   Payload& lane = g_clocks_fragment_raw_lane_payload;
   lane.clear();
@@ -1459,6 +1345,20 @@ static void clocks_fragment_add_raw_cycles_lane(
   lane.add("residual_delay_cycles", sample.residual_delay_cycles);
   lane.add("residual_delay_by", sample.residual_delay_by);
   lane.add("delay_explains_residual", sample.delay_explains_residual);
+  if (service && service->pps_sequence != 0U) {
+    // The signed offset uses the physical COMP1, independently of the
+    // scheduled target. It includes time inside the ISR before CNTR was read.
+    Payload detail;
+    detail.add("counter_low16", (uint32_t)service->counter_low16);
+    detail.add("compare_low16", (uint32_t)service->compare_low16);
+    detail.add("target_low16", (uint32_t)service->target_low16);
+    detail.add("entry_to_counter_cycles", service->entry_to_counter_cycles);
+    detail.add("offset_ticks", (int32_t)(int16_t)(uint16_t)(
+        service->counter_low16 - service->compare_low16));
+    detail.add("preempted_after_entry", service->preempted_after_entry);
+    detail.add("ch2_compare_pending", service->ch2_compare_pending);
+    lane.add_object("service", detail);
+  }
   parent.add_object(key, lane);
 }
 
@@ -1469,7 +1369,8 @@ static void clocks_fragment_add_raw_cycles(
   Payload& raw = g_clocks_fragment_raw_payload;
   raw.clear();
   clocks_fragment_add_raw_cycles_lane(raw, "pps", snapshot.pps);
-  clocks_fragment_add_raw_cycles_lane(raw, "vclock", snapshot.vclock);
+  clocks_fragment_add_raw_cycles_lane(raw, "vclock", snapshot.vclock,
+                                    &snapshot.vclock_service);
   clocks_fragment_add_raw_cycles_lane(raw, "ocxo1", snapshot.ocxo1);
   clocks_fragment_add_raw_cycles_lane(raw, "ocxo2", snapshot.ocxo2);
   parent.add_object("raw_cycles", raw);
@@ -1675,9 +1576,7 @@ static FLASHMEM Payload& clocks_fragment_campaign_payload(
   Payload& disposition = g_clocks_fragment_campaign_disposition_payload;
   disposition.clear();
   disposition.add("status", snapshot.disposition);
-  disposition.add("use", snapshot.science_eligible && snapshot.control_eligible
-      ? "SCIENCE_AND_CONTROL"
-      : "AUDIT_ONLY");
+  disposition.add("use", snapshot.control_eligible ? "SCIENCE_AND_CONTROL" : "SCIENCE_ONLY");
   disposition.add("science_eligible", snapshot.science_eligible);
   disposition.add("control_eligible", snapshot.control_eligible);
   if (snapshot.rejection.present) {
@@ -3230,7 +3129,6 @@ static volatile uint32_t g_campaign_warmup_suppressed_total = 0;
 // establishes a valid conceptual PPS0/bookend, then probes the next candidate
 // so public PPS1 can carry a fully qualified observed Delta sample
 // and enter Welford as n=1.
-static constexpr uint32_t CLOCKS_START_PROLOGUE_INTERVAL_CONTINUITY_GATE_CYCLES = 16U;
 static constexpr uint32_t CLOCKS_START_PROLOGUE_MAX_PRIVATE_CANDIDATES = 32U;
 // Bound the purely-private START handoff.  This is not science-row burial; it
 // is a launch-acquisition watchdog so a failed OCXO public-origin/projection
@@ -3244,17 +3142,6 @@ static volatile uint32_t g_start_prologue_last_private_count = 0;
 static volatile uint32_t g_start_prologue_last_release_public_count = 0;
 static volatile uint32_t g_start_prologue_private_limit_count = 0;
 static char              g_start_prologue_last_reason[64] = "reset";
-static volatile bool     g_start_prologue_pps0_interval_valid = false;
-static volatile uint32_t g_start_prologue_pps0_pps_obs = 0;
-static volatile uint32_t g_start_prologue_pps0_v_obs = 0;
-static volatile uint32_t g_start_prologue_pps0_o1_obs = 0;
-static volatile uint32_t g_start_prologue_pps0_o2_obs = 0;
-
-// START private-PPS0 continuity gate. The observed-DWT rail decides whether a
-// private PPS0 bookend is mature enough to let the next candidate become public
-// PPS1. In PhaseLedger mode it remains only a launch witness; it does not author
-// the public OCXO nanosecond clock.
-
 // START candidate-readiness court. START interval
 // authority is Alpha's ordinary dwt_cycles_between_edges measurement.  The
 // process_interrupt-authored dwt_interval_observed_cycles member remains visible
@@ -3350,12 +3237,8 @@ static int64_t g_campaign_public_counterledger_ocxo2_offset = 0;
 // Traditional projected-GNSS totals are kept beside this for audit.
 static constexpr uint64_t CLOCKS_BETA_NS_PER_SECOND = 1000000000ULL;
 
-// Delta Raw sanity gate.  Delta Raw is only valid when both the same-row
-// PPS/VCLOCK reference interval and the OCXO observed interval are plausible
-// one-second DWT spans.  Sentinel / uninitialized values such as 0xFFFFFFFF
-// must remain evidence, but they must never publish with delta_raw_valid=true.
-// Keep the band deliberately broad: this is corruption/sentinel gating, not a
-// tight clock-quality gate.
+// Zero and the firmware sentinel indicate a missing observation. Values outside
+// the nominal one-second range are reported and still contribute to measurement.
 static constexpr uint32_t CLOCKS_DELTA_RAW_INTERVAL_SENTINEL_U32 = 0xFFFFFFFFUL;
 
 static uint32_t g_delta_raw_interval_reject_count = 0;
@@ -3393,8 +3276,9 @@ struct ocxo_science_totals_t {
 static ocxo_science_totals_t g_ocxo_science_totals_ocxo1 DMAMEM = {};
 static ocxo_science_totals_t g_ocxo_science_totals_ocxo2 DMAMEM = {};
 
-// Defined below the candidate implementation.
-static bool delta_raw_interval_cycles_plausible(uint32_t cycles);
+static bool delta_interval_measured(uint32_t cycles) {
+  return cycles != 0U && cycles != CLOCKS_DELTA_RAW_INTERVAL_SENTINEL_U32;
+}
 static int64_t beta_round_double_to_i64(Double value);
 
 // Campaign-scoped Delta-Cycles shadow clocks.  The canonical public OCXO
@@ -3615,14 +3499,12 @@ static clock_science_row_t g_beta_probe_ocxo1_science_row DMAMEM = {};
 static clock_science_row_t g_beta_probe_ocxo2_science_row DMAMEM = {};
 static ocxo_science_totals_t g_beta_probe_science_totals_o1 DMAMEM = {};
 static ocxo_science_totals_t g_beta_probe_science_totals_o2 DMAMEM = {};
-static ocxo_science_totals_t g_beta_row_science_totals_o1_before DMAMEM = {};
-static ocxo_science_totals_t g_beta_row_science_totals_o2_before DMAMEM = {};
 
 static bool delta_clock_candidate_geometry_valid(
     uint32_t target_dwt,
     uint32_t next_ocxo_dwt,
     uint32_t interval_cycles) {
-  if (!delta_raw_interval_cycles_plausible(interval_cycles)) return false;
+  if (!delta_interval_measured(interval_cycles)) return false;
   const uint32_t previous_ocxo_dwt = next_ocxo_dwt - interval_cycles;
   const uint32_t target_delta_cycles = target_dwt - previous_ocxo_dwt;
   return target_delta_cycles <= interval_cycles;
@@ -3775,9 +3657,7 @@ static void delta_clock_candidate_advance(
       row.clock_observed_interval_cycles == current_interval_cycles;
 
   if (!geometry_contiguous || !pieces_valid || !row_matches_geometry ||
-      !delta_raw_interval_cycles_plausible(reference_interval_cycles) ||
-      !delta_raw_interval_cycles_plausible(state.geometry_interval_cycles) ||
-      !delta_raw_interval_cycles_plausible(current_interval_cycles)) {
+      !delta_interval_measured(reference_interval_cycles)) {
     delta_clock_candidate_fail(
         state,
         clocks_fragment_clock_candidate_status_t::DELTA_INVALID,
@@ -3901,17 +3781,6 @@ static void ocxo_science_totals_reset(void) {
   delta_residual_state_reset();
 }
 
-// RECOVER deliberately cuts OCXO interval custody while preserving the installed
-// service epoch.  Alpha's first post-recovery edge is therefore only a bookend;
-// later science is released only when both lanes prove that the current interval,
-// PhaseLedger suffix, and refined interval all descend from that fresh bookend.
-// There is no fixed-N recovery quarantine.  The legacy quarantine counters remain
-// as a dormant report/compatibility surface and should stay zero in proof-driven
-// recovery.
-static uint32_t g_science_residual_quarantine_remaining = 0;
-static uint32_t g_science_residual_quarantine_consumed_count = 0;
-static uint32_t g_science_residual_quarantine_last_public_count = 0;
-
 // A healthy proof normally appears almost immediately after the mandatory fresh
 // bookend.  Keep ordinary proof search silent; the sixth failed current-row proof
 // emits one observational CLOCKS_RECOVERY_STALLED event because that duration is
@@ -3954,7 +3823,6 @@ static uint32_t          g_recover_proof_timeout_count = 0;
 static uint32_t          g_recover_proof_degraded_release_count = 0;
 static uint32_t          g_recover_proof_degraded_clear_count = 0;
 static uint32_t          g_recover_proof_degraded_public_row_count = 0;
-static uint32_t          g_recover_proof_degraded_science_suppressed_count = 0;
 // Stall means no movement toward the currently missing OCXO proof, not merely
 // a fixed number of degraded rows.  Sixty 1 Hz rows gives the resolver a full
 // minute before a dedicated CLOCKS_RECOVERY_STALLED event is emitted.
@@ -4079,14 +3947,12 @@ static char     g_recover_continuity_last_reason[64] = "idle";
 static FLASHMEM void recover_proof_reset(const char* reason);
 static FLASHMEM void recover_proof_begin(void);
 static FLASHMEM bool recover_proof_should_hold(void);
-static FLASHMEM bool recover_proof_degraded_science_hold_active(void);
-static FLASHMEM void recover_proof_apply_degraded_science_hold(clock_science_row_t& row);
+static FLASHMEM bool recover_proof_note_degraded_row(void);
 
-static uint32_t clocks_row_lifecycle_science_hold_flags(void) {
+static uint32_t clocks_row_recovery_flags(void) {
   uint32_t flags = 0U;
   if (g_recover_proof_active) flags |= 1U << 0;
   if (g_recover_proof_degraded_active) flags |= 1U << 1;
-  if (g_science_residual_quarantine_remaining != 0U) flags |= 1U << 2;
   if (g_recover_continuity_align_pending &&
       g_recover_continuity_align_science_hold) {
     flags |= 1U << 3;
@@ -4096,7 +3962,6 @@ static uint32_t clocks_row_lifecycle_science_hold_flags(void) {
 
 static void pps_interval_residuals_reset(void) {
   ocxo_science_totals_reset();
-  g_science_residual_quarantine_remaining = 0;
 }
 
 
@@ -4709,11 +4574,6 @@ static void campaign_start_prologue_reset(const char* reason) {
   g_start_prologue_release_count = 0;
   g_start_prologue_private_limit_count = 0;
   g_start_handoff_launch_wait_count = 0;
-  g_start_prologue_pps0_interval_valid = false;
-  g_start_prologue_pps0_pps_obs = 0;
-  g_start_prologue_pps0_v_obs = 0;
-  g_start_prologue_pps0_o1_obs = 0;
-  g_start_prologue_pps0_o2_obs = 0;
 
   g_start_candidate_last_ready = false;
   g_start_candidate_last_vclock_snapshot_valid = false;
@@ -4809,7 +4669,6 @@ static bool campaign_warmup_active(void) {
   return g_campaign_warmup_mode != campaign_warmup_mode_t::NONE ||
          g_recover_proof_active ||
          g_recover_proof_degraded_active ||
-         g_science_residual_quarantine_remaining != 0U ||
          clocks_campaign_recovery_lifecycle_active();
 }
 
@@ -5443,7 +5302,7 @@ static FLASHMEM bool recover_proof_should_hold(void) {
   return false;
 }
 
-static FLASHMEM bool recover_proof_degraded_science_hold_active(void) {
+static FLASHMEM bool recover_proof_note_degraded_row(void) {
   clocks_stack_witness_note_hot(CLOCKS_STACK_CONTEXT_RECOVER_DEGRADED_HOLD);
   if (!g_recover_proof_degraded_active) return false;
 
@@ -5488,56 +5347,6 @@ static FLASHMEM bool recover_proof_degraded_science_hold_active(void) {
       g_recover_proof_stalled
           ? "degraded_publication_science_stalled"
           : "degraded_publication_science_initializing");
-  return true;
-}
-
-static FLASHMEM void ocxo_science_row_suppress_for_recover_hold(clock_science_row_t& row) {
-  row.valid = false;
-  row.antecedents_complete = false;
-
-  row.delta_raw_valid = false;
-  row.traditional_valid = false;
-  row.traditional_total_valid = false;
-
-  row.gnss_interval_ns = CLOCKS_BETA_NS_PER_SECOND;
-  row.clock_interval_ns = 0ULL;
-  row.fast_residual_ns = 0LL;
-  row.gnss_interval_ns_exact = (Double)CLOCKS_BETA_NS_PER_SECOND;
-  row.clock_interval_ns_exact = 0_D;
-  row.fast_residual_ns_exact = 0_D;
-  row.tau_1s = 1_D;
-  row.ppb_1s = 0_D;
-
-  row.total_valid = false;
-  row.total_tau = 1_D;
-  row.total_ppb = 0_D;
-  row.total_fast_residual_ns = 0LL;
-  row.total_fast_residual_ns_exact = 0_D;
-}
-
-static FLASHMEM void recover_proof_apply_degraded_science_hold(clock_science_row_t& row) {
-  ocxo_science_row_suppress_for_recover_hold(row);
-  g_recover_proof_degraded_science_suppressed_count++;
-}
-
-static FLASHMEM bool science_residual_quarantine_apply(
-    uint32_t public_count,
-    clock_science_row_t& ocxo1_science,
-    clock_science_row_t& ocxo2_science) {
-  if (g_science_residual_quarantine_remaining == 0U) {
-    return false;
-  }
-
-  g_science_residual_quarantine_remaining--;
-  g_science_residual_quarantine_consumed_count++;
-  g_science_residual_quarantine_last_public_count = public_count;
-
-  // This quarantine is supposed to protect the actual OCXO science row, not
-  // merely the legacy pps_residual compatibility object.  Keep Welford, PPB,
-  // and science consumers inert while recovery/reattach bookends settle.
-  ocxo_science_row_suppress_for_recover_hold(ocxo1_science);
-  ocxo_science_row_suppress_for_recover_hold(ocxo2_science);
-
   return true;
 }
 
@@ -6855,6 +6664,7 @@ static FLASHMEM void clocks_fragment_stats_snapshot_from_instrument(
   out.update_count = instrument.update_count;
   out.last_pps_sequence = instrument.last_pps_sequence;
   out.rolling_ppb_current_sequence = instrument.rolling_ppb_current_sequence;
+  out.control_eligible = instrument.control_eligible;
   out.rolling_ppb_endpoint_admitted =
       instrument.rolling_ppb_endpoint_admitted;
   out.rolling_ppb_interval_advanced =
@@ -7012,18 +6822,6 @@ static FLASHMEM void clocks_beta_cold_diagnostics_init(void) {
 
 
 
-static int32_t beta_signed_delta_u32(uint32_t observed, uint32_t expected) {
-  return (observed >= expected)
-      ? (int32_t)(observed - expected)
-      : -(int32_t)(expected - observed);
-}
-
-
-
-
-
-
-
 static int32_t beta_dwt32_signed_delta_near(uint32_t from_dwt32,
                                             uint32_t to_dwt32) {
   const uint32_t u = (uint32_t)(to_dwt32 - from_dwt32);
@@ -7094,13 +6892,13 @@ static delta_residual_reference_t delta_residual_capture_vclock_reference(
       ? selected_pps_vclock_interval
       : 0U;
   r.gnss_valid = r.gnss_available &&
-      delta_raw_interval_cycles_plausible(selected_pps_vclock_interval);
+      delta_interval_measured(selected_pps_vclock_interval);
 
   // Alpha's ordinary observed edge-to-edge measurement is the canonical live
   // interval consumed by Beta.  The process_interrupt gate-audit field may be
   // zero during launch acquisition and remains report-only.
   if (vclock_valid &&
-      delta_raw_interval_cycles_plausible(vclock_f.dwt_cycles_between_edges)) {
+      delta_interval_measured(vclock_f.dwt_cycles_between_edges)) {
     r.raw_valid = true;
     r.raw_interval_cycles = vclock_f.dwt_cycles_between_edges;
   }
@@ -7127,8 +6925,8 @@ static void delta_residual_apply_one(clock_science_row_t& row,
         row.delta_raw_reference_interval_cycles);
     row.delta_raw_clock_plausible = delta_raw_interval_cycles_plausible(
         row.delta_raw_clock_interval_cycles);
-    row.science_worthy = row.delta_raw_reference_plausible &&
-                         row.delta_raw_clock_plausible;
+    row.science_worthy = delta_interval_measured(row.delta_raw_reference_interval_cycles) &&
+                         delta_interval_measured(row.delta_raw_clock_interval_cycles);
 
     if (!row.delta_raw_reference_plausible) {
       delta_raw_interval_note_reject(
@@ -7369,7 +7167,6 @@ static uint32_t clocks_beta_public_ocxo_science_invalid_mask(
     const clock_science_row_t& ocxo2_science) {
   if (public_count <= 2U) return 0U;
   if (g_recover_proof_degraded_active) return 0U;
-  if (g_science_residual_quarantine_last_public_count == public_count) return 0U;
 
   uint32_t mask = 0U;
   if (!clocks_beta_ocxo_science_custody_ok(
@@ -7414,8 +7211,8 @@ static FLASHMEM void clock_science_build_ocxo(
   const bool traditional_antecedents_valid =
       clock_valid &&
       row.clock_raw_dwt_at_edge != 0U &&
-      row.clock_observed_interval_cycles != 0U &&
-      row.projection_cps_cycles != 0U;
+      delta_interval_measured(row.clock_observed_interval_cycles) &&
+      delta_interval_measured(row.projection_cps_cycles);
 
   if (traditional_antecedents_valid) {
     const int32_t current_delta_cycles = beta_dwt32_signed_delta_near(
@@ -7472,8 +7269,7 @@ static FLASHMEM void clock_science_build_ocxo(
   // Delta Cycles is canonical: compare the OCXO observed interval against the
   // exact same-row selected PPS/VCLOCK observed interval.
   row.valid = row.delta_raw_valid;
-  // Science eligibility and numeric validity are one contract. Rejected
-  // intervals remain visible in raw_cycles but cannot author science totals.
+  // Every measured interval contributes. A missing endpoint cannot define a rate.
   row.antecedents_complete = row.science_worthy &&
                              row.delta_raw_reference_interval_cycles != 0U &&
                              row.delta_raw_clock_interval_cycles != 0U;
@@ -7508,16 +7304,6 @@ static FLASHMEM void clock_science_build_ocxo(
 }
 
 
-static uint32_t beta_abs_i32_to_u32(int32_t value) {
-  return (value < 0) ? (uint32_t)(-(int64_t)value) : (uint32_t)value;
-}
-
-
-static bool beta_abs_i32_within_gate(int32_t value, uint32_t gate) {
-  return beta_abs_i32_to_u32(value) <= gate;
-}
-
-
 static void campaign_start_prologue_set_reason(const char* reason) {
   safeCopy(g_start_prologue_last_reason,
            sizeof(g_start_prologue_last_reason),
@@ -7538,17 +7324,17 @@ static const char* campaign_start_candidate_first_problem(uint32_t mask) {
   if (mask & CLOCKS_START_CANDIDATE_MISSING_VCLOCK_OBSERVED) {
     return g_start_candidate_last_vclock_measurement_interval == 0U
         ? "vclock_start_interval_missing"
-        : "vclock_start_interval_implausible";
+        : "vclock_start_interval_sentinel";
   }
   if (mask & CLOCKS_START_CANDIDATE_MISSING_OCXO1_OBSERVED) {
     return g_start_candidate_last_ocxo1_measurement_interval == 0U
         ? "ocxo1_start_interval_missing"
-        : "ocxo1_start_interval_implausible";
+        : "ocxo1_start_interval_sentinel";
   }
   if (mask & CLOCKS_START_CANDIDATE_MISSING_OCXO2_OBSERVED) {
     return g_start_candidate_last_ocxo2_measurement_interval == 0U
         ? "ocxo2_start_interval_missing"
-        : "ocxo2_start_interval_implausible";
+        : "ocxo2_start_interval_sentinel";
   }
   if (mask & CLOCKS_START_CANDIDATE_MISSING_SELECTED_REFERENCE_VALID) {
     return "selected_reference_invalid";
@@ -7556,12 +7342,12 @@ static const char* campaign_start_candidate_first_problem(uint32_t mask) {
   if (mask & CLOCKS_START_CANDIDATE_MISSING_SELECTED_REFERENCE_INTERVAL) {
     return g_start_candidate_last_selected_reference_interval == 0U
         ? "selected_reference_interval_missing"
-        : "selected_reference_interval_implausible";
+        : "selected_reference_interval_sentinel";
   }
   if (mask & CLOCKS_START_CANDIDATE_MISSING_EFFECTIVE_CPS) {
     return g_start_candidate_last_effective_cps == 0U
         ? "effective_cps_missing"
-        : "effective_cps_implausible";
+        : "effective_cps_sentinel";
   }
   return "ready";
 }
@@ -7617,26 +7403,26 @@ static bool campaign_start_prologue_candidate_ready(
   if (!ocxo2_valid) {
     missing |= CLOCKS_START_CANDIDATE_MISSING_OCXO2_SNAPSHOT;
   }
-  if (!delta_raw_interval_cycles_plausible(
+  if (!delta_interval_measured(
           g_start_candidate_last_vclock_measurement_interval)) {
     missing |= CLOCKS_START_CANDIDATE_MISSING_VCLOCK_OBSERVED;
   }
-  if (!delta_raw_interval_cycles_plausible(
+  if (!delta_interval_measured(
           g_start_candidate_last_ocxo1_measurement_interval)) {
     missing |= CLOCKS_START_CANDIDATE_MISSING_OCXO1_OBSERVED;
   }
-  if (!delta_raw_interval_cycles_plausible(
+  if (!delta_interval_measured(
           g_start_candidate_last_ocxo2_measurement_interval)) {
     missing |= CLOCKS_START_CANDIDATE_MISSING_OCXO2_OBSERVED;
   }
   if (!g_start_candidate_last_selected_reference_valid) {
     missing |= CLOCKS_START_CANDIDATE_MISSING_SELECTED_REFERENCE_VALID;
   }
-  if (!delta_raw_interval_cycles_plausible(
+  if (!delta_interval_measured(
           g_start_candidate_last_selected_reference_interval)) {
     missing |= CLOCKS_START_CANDIDATE_MISSING_SELECTED_REFERENCE_INTERVAL;
   }
-  if (!delta_raw_interval_cycles_plausible(
+  if (!delta_interval_measured(
           g_start_candidate_last_effective_cps)) {
     missing |= CLOCKS_START_CANDIDATE_MISSING_EFFECTIVE_CPS;
   }
@@ -7677,19 +7463,19 @@ static bool campaign_start_prologue_consume_private_candidate(
     const clocks_alpha_lane_forensics_t& ocxo2_f,
     const char* reason) {
   if (!vclock_valid || !ocxo1_valid || !ocxo2_valid ||
-      !delta_raw_interval_cycles_plausible(
+      !delta_interval_measured(
           vclock_f.dwt_cycles_between_edges) ||
-      !delta_raw_interval_cycles_plausible(
+      !delta_interval_measured(
           ocxo1_f.dwt_cycles_between_edges) ||
-      !delta_raw_interval_cycles_plausible(
+      !delta_interval_measured(
           ocxo2_f.dwt_cycles_between_edges) ||
       !g_pps_vclock_dwt_cycles_between_edges_valid ||
-      !delta_raw_interval_cycles_plausible(
+      !delta_interval_measured(
           (uint32_t)g_pps_vclock_dwt_cycles_between_edges) ||
-      !delta_raw_interval_cycles_plausible(
+      !delta_interval_measured(
           (uint32_t)g_dwt_cycles_between_pps_vclock)) {
     campaign_start_prologue_set_reason(
-        "private_candidate_missing_or_implausible_alpha_interval");
+        "private_candidate_missing_alpha_interval");
     return false;
   }
 
@@ -7719,21 +7505,6 @@ static bool campaign_start_prologue_consume_private_candidate(
   const delta_residual_reference_t ref =
       delta_residual_capture_vclock_reference(0U, vclock_valid, vclock_f);
 
-  g_start_prologue_pps0_pps_obs =
-      ref.gnss_valid ? ref.gnss_interval_cycles : 0U;
-  g_start_prologue_pps0_v_obs =
-      vclock_valid ? vclock_f.dwt_cycles_between_edges : 0U;
-  g_start_prologue_pps0_o1_obs =
-      ocxo1_valid ? ocxo1_f.dwt_cycles_between_edges : 0U;
-  g_start_prologue_pps0_o2_obs =
-      ocxo2_valid ? ocxo2_f.dwt_cycles_between_edges : 0U;
-  g_start_prologue_pps0_interval_valid =
-      ref.gnss_valid &&
-      delta_raw_interval_cycles_plausible(g_start_prologue_pps0_pps_obs) &&
-      delta_raw_interval_cycles_plausible(g_start_prologue_pps0_v_obs) &&
-      delta_raw_interval_cycles_plausible(g_start_prologue_pps0_o1_obs) &&
-      delta_raw_interval_cycles_plausible(g_start_prologue_pps0_o2_obs);
-
   g_delta_previous_vclock_reference = ref;
   g_start_prologue_seeded = true;
   g_start_prologue_reference_ready = ref.gnss_valid;
@@ -7761,76 +7532,6 @@ static bool campaign_start_prologue_reference_ready(
 }
 
 
-static bool campaign_start_prologue_interval_continuity_ok(uint32_t current,
-                                                     uint32_t previous) {
-  if (!delta_raw_interval_cycles_plausible(current) ||
-      !delta_raw_interval_cycles_plausible(previous)) {
-    return false;
-  }
-  return beta_abs_i32_within_gate(
-      beta_signed_delta_u32(current, previous),
-      CLOCKS_START_PROLOGUE_INTERVAL_CONTINUITY_GATE_CYCLES);
-}
-
-
-static bool campaign_start_prologue_private_pps0_continuity_ok(
-    bool vclock_valid,
-    const clocks_alpha_lane_forensics_t& vclock_f,
-    bool ocxo1_valid,
-    const clocks_alpha_lane_forensics_t& ocxo1_f,
-    bool ocxo2_valid,
-    const clocks_alpha_lane_forensics_t& ocxo2_f) {
-
-  const uint32_t current_reference_interval =
-      g_pps_vclock_dwt_cycles_between_edges_valid
-          ? (uint32_t)g_pps_vclock_dwt_cycles_between_edges
-          : 0U;
-  const uint32_t current_vclock_interval =
-      vclock_valid ? vclock_f.dwt_cycles_between_edges : 0U;
-  const uint32_t current_ocxo1_interval =
-      ocxo1_valid ? ocxo1_f.dwt_cycles_between_edges : 0U;
-  const uint32_t current_ocxo2_interval =
-      ocxo2_valid ? ocxo2_f.dwt_cycles_between_edges : 0U;
-
-  const auto reject = [](const char* reason) -> bool {
-    campaign_start_prologue_set_reason(reason);
-    return false;
-  };
-
-  if (!g_start_prologue_pps0_interval_valid) {
-    return reject("private_pps0_interval_missing");
-  }
-
-  if (!campaign_start_prologue_interval_continuity_ok(
-          current_reference_interval,
-          g_start_prologue_pps0_pps_obs)) {
-    return reject("private_pps0_reference_interval_unsettled");
-  }
-
-  if (!vclock_valid ||
-      !campaign_start_prologue_interval_continuity_ok(
-          current_vclock_interval,
-          g_start_prologue_pps0_v_obs)) {
-    return reject("private_pps0_vclock_interval_unsettled");
-  }
-
-  if (!ocxo1_valid ||
-      !campaign_start_prologue_interval_continuity_ok(
-          current_ocxo1_interval,
-          g_start_prologue_pps0_o1_obs)) {
-    return reject("private_pps0_ocxo1_interval_unsettled");
-  }
-
-  if (!ocxo2_valid ||
-      !campaign_start_prologue_interval_continuity_ok(
-          current_ocxo2_interval,
-          g_start_prologue_pps0_o2_obs)) {
-    return reject("private_pps0_ocxo2_interval_unsettled");
-  }
-
-  return true;
-}
-
 static bool campaign_start_prologue_probe_public_pps1(
     bool vclock_valid,
     const clocks_alpha_lane_forensics_t& vclock_f,
@@ -7854,11 +7555,10 @@ static bool campaign_start_prologue_probe_public_pps1(
     return false;
   }
 
-  // The private PPS0 is a continuity witness.  Candidate PPS1 uses the current
-  // same-row selected PPS/VCLOCK interval, matching the public science path.
-  if (!campaign_start_prologue_private_pps0_continuity_ok(
-          vclock_valid, vclock_f, ocxo1_valid, ocxo1_f,
-          ocxo2_valid, ocxo2_f)) {
+  // PPS1 must immediately follow the measured private PPS0. A late capture
+  // changes an interval's length, but preserves these event identities.
+  if (g_beta_pps_vclock_edge_forensics.sequence != g_campaign_start_after_sequence + 1U) {
+    campaign_start_prologue_set_reason("private_pps0_sequence_gap");
     return false;
   }
 
@@ -8165,6 +7865,7 @@ static FLASHMEM void clocks_fragment_raw_cycles_lane_snapshot(
 
 static FLASHMEM void clocks_fragment_raw_cycles_snapshot(
     clocks_fragment_raw_cycles_snapshot_t& out,
+    uint32_t completed_pps_sequence,
     const clocks_static_prediction_snapshot_t& pps,
     const clocks_static_prediction_snapshot_t& vclock,
     const clocks_static_prediction_snapshot_t& ocxo1,
@@ -8174,6 +7875,10 @@ static FLASHMEM void clocks_fragment_raw_cycles_snapshot(
     const clocks_alpha_lane_forensics_t& ocxo1_forensics,
     const clocks_alpha_lane_forensics_t& ocxo2_forensics) {
   out = clocks_fragment_raw_cycles_snapshot_t{};
+  if (vclock_forensics.snapshot_ok &&
+      vclock_forensics.vclock_service.pps_sequence == completed_pps_sequence) {
+    out.vclock_service = vclock_forensics.vclock_service;
+  }
   clocks_fragment_raw_cycles_lane_snapshot(
       out.pps, pps, pps.snapshot_ok, pps_delay);
   clocks_fragment_raw_cycles_lane_snapshot(
@@ -8507,6 +8212,7 @@ static FLASHMEM void clocks_fragment_live_snapshot_fill(
   clocks_fragment_refresh_prediction_snapshots();
   clocks_fragment_raw_cycles_snapshot(
       out.raw_cycles,
+      instrument.last_pps_sequence,
       g_beta_clocks_fragment_pps_prediction,
       g_beta_clocks_fragment_vclock_prediction,
       g_beta_clocks_fragment_ocxo1_prediction,
@@ -8614,7 +8320,7 @@ static FLASHMEM void clocks_record_campaign_end(uint32_t sequence) {
   clocks_fragment_campaign_record_ready_retry_arm();
 }
 
-FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
+FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence, bool live_control_eligible) {
   clocks_beta_pps_owner_guard_t operation_owner{};
   clocks_stack_witness_note_hot(CLOCKS_STACK_CONTEXT_BETA_PPS_ENTRY);
   campaign_record_stage(CAMPAIGN_RECORD_STAGE_ENTRY);
@@ -9029,8 +8735,6 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
   // campaign public-ledger ratios.
   clock_science_row_t& ocxo1_science = g_beta_ocxo1_science_row;
   clock_science_row_t& ocxo2_science = g_beta_ocxo2_science_row;
-  g_beta_row_science_totals_o1_before = g_ocxo_science_totals_ocxo1;
-  g_beta_row_science_totals_o2_before = g_ocxo_science_totals_ocxo2;
   clock_science_build_ocxo(ocxo1_science,
                            time_clock_id_t::OCXO1,
                            public_count,
@@ -9057,11 +8761,9 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
   const bool ocxo2_alpha_tau_ok = clocks_alpha_ocxo_tau_snapshot(
       time_clock_id_t::OCXO2, &ocxo2_alpha_tau);
 
-  // RECOVER degraded release keeps public GNSS/DWT/VCLOCK time moving after
-  // the finite fresh OCXO ancestry timeout.  OCXO science/Welford input
-  // stays inert until Alpha proves fresh post-recovery OCXO custody.
-  const bool recover_degraded_science_hold =
-      recover_proof_degraded_science_hold_active();
+  // Preserve recovery progress and diagnostics while recording measured intervals.
+  const bool recover_degraded_row =
+      recover_proof_note_degraded_row();
 
   const uint64_t public_ocxo1_counterledger_ns =
       campaign_public_counterledger_ns(
@@ -9089,8 +8791,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
                                                    public_ocxo2_ns)
       : (public_ocxo2_ns != 0ULL && ocxo2_pps_projected_valid);
 
-  // Advance the independent Delta-Cycles campaign clocks before any science
-  // exclusion can suppress statistical/control mutation.  The candidate is
+  // Advance the independent Delta-Cycles campaign clocks. The candidate is
   // audit evidence; a missing Delta interval permanently breaks its continuity
   // until the next explicit campaign or RECOVER seed.
   delta_clock_candidate_advance(g_delta_clock_candidate_ocxo1,
@@ -9135,16 +8836,6 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
                                 ocxo2_alpha_tau_ok,
                                 ocxo2_alpha_tau);
 
-  if (recover_degraded_science_hold) {
-    recover_proof_apply_degraded_science_hold(ocxo1_science);
-    recover_proof_apply_degraded_science_hold(ocxo2_science);
-  }
-
-  const bool recover_science_quarantine_applied =
-      science_residual_quarantine_apply(public_count,
-                                        ocxo1_science,
-                                        ocxo2_science);
-
   const bool recover_timeline_ready =
       public_gnss_ns != 0ULL && public_dwt_total != 0ULL;
   const bool recover_clockface_ready =
@@ -9157,8 +8848,6 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
   const bool recover_transition_active =
       g_recover_proof_active ||
       g_recover_proof_degraded_active ||
-      recover_science_quarantine_applied ||
-      g_science_residual_quarantine_remaining != 0U ||
       g_recover_continuity_align_pending;
 
   ocxo1_measured_gnss_ticks_64 = public_ocxo1_ns / 100ULL;
@@ -9167,9 +8856,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
   g_delta_previous_vclock_reference = delta_reference_this_row;
 
 
-  // Preserve the pre-publication court as compact evidence. Every structurally
-  // coherent candidate becomes a durable campaign row; this court decides only
-  // whether science/control consumers may use it.
+  // Retain diagnostic reasons and control disposition alongside the measurement.
   const uint32_t ocxo_science_invalid_mask =
       clocks_beta_public_ocxo_science_invalid_mask(
           public_count,
@@ -9193,18 +8880,8 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     candidate_objection.lane_mask |= ocxo_science_invalid_mask;
     candidate_objection.objection_count++;
   }
-  const bool candidate_science_excluded =
-      candidate_objection.reason != clocks_row_objection_reason_t::NONE ||
-      ocxo_science_invalid_mask != 0U;
-
-  if (candidate_science_excluded) {
-    // Beta science totals were tentatively formed to preserve complete row
-    // testimony. Restore them unconditionally; no mode may authorize
-    // contamination. Alpha Welford/TAU mutation was already prevented upstream.
-    g_ocxo_science_totals_ocxo1 = g_beta_row_science_totals_o1_before;
-    g_ocxo_science_totals_ocxo2 = g_beta_row_science_totals_o2_before;
-    ocxo1_science.science_worthy = false;
-    ocxo2_science.science_worthy = false;
+  const bool has_observation = candidate_objection.reason != clocks_row_objection_reason_t::NONE;
+  if (has_observation) {
     g_row_objection_last_public_count = public_count;
     g_row_objection_last = candidate_objection;
   }
@@ -9274,19 +8951,16 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
   record.start_after_sequence = g_campaign_start_after_sequence;
   record.ratio = g_campaign_ratio.totals;
   record.gnss_ns = public_gnss_ns;
-  clocks_fragment_copy_text(record.disposition,
-                           sizeof(record.disposition),
-                           candidate_science_excluded
-                               ? "SCIENCE_EXCLUDE"
-                               : "ACCEPT");
+  clocks_fragment_copy_text(record.disposition, sizeof(record.disposition), "ACCEPT");
   record.timeline_valid = recover_timeline_ready;
   record.ocxo_clockface_valid = recover_clockface_ready;
-  record.ocxo_science_valid = recover_science_ready &&
-                              !candidate_science_excluded;
-  record.science_eligible = !candidate_science_excluded;
-  record.control_eligible = !candidate_science_excluded;
+  record.ocxo_science_valid = recover_science_ready;
+  record.science_eligible = true;
+  record.control_eligible = live_control_eligible && recover_science_ready && !recover_transition_active &&
+      !has_observation && ocxo1_science.delta_raw_clock_plausible &&
+      ocxo2_science.delta_raw_clock_plausible && ocxo1_science.delta_raw_reference_plausible;
 
-  if (candidate_science_excluded) {
+  if (has_observation) {
     record.rejection.present = true;
     record.rejection.reason_code = (uint32_t)candidate_objection.reason;
     clocks_fragment_copy_text(
@@ -9307,9 +8981,7 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
       recover_transition_active ||
       g_recover_proof_active ||
       g_recover_proof_degraded_active ||
-      recover_degraded_science_hold ||
-      recover_science_quarantine_applied ||
-      g_science_residual_quarantine_remaining != 0U ||
+      recover_degraded_row ||
       g_recover_proof_stalled ||
       g_recover_continuity_align_last_public_count == public_count ||
       g_recover_proof_last_release_public_count == public_count;
@@ -9320,11 +8992,6 @@ FLASHMEM void clocks_beta_pps(uint32_t completed_pps_sequence) {
     record.recovery.timeline_ready = recover_timeline_ready;
     record.recovery.clockface_ready = recover_clockface_ready;
     record.recovery.science_ready = recover_science_ready;
-    record.recovery.science_quarantine_active =
-        recover_science_quarantine_applied ||
-        g_science_residual_quarantine_remaining != 0U;
-    record.recovery.science_quarantine_remaining =
-        g_science_residual_quarantine_remaining;
     record.recovery.degraded_active = g_recover_proof_degraded_active;
     record.recovery.proof_stalled = g_recover_proof_stalled;
   }
@@ -10452,7 +10119,6 @@ static FLASHMEM Payload cmd_recover(const Payload& args) {
       clocks_campaign_recovery_lifecycle_active() ||
       g_recover_proof_active ||
       g_recover_proof_degraded_active ||
-      g_science_residual_quarantine_remaining != 0U ||
       g_recover_continuity_align_pending;
 
   if (recovery_control_active) {
@@ -11001,8 +10667,7 @@ static FLASHMEM Payload cmd_report_recovery(const Payload&) {
         g_recover_proof_no_progress_row_count);
   p.add("degraded_last_progress_public_count",
         g_recover_proof_last_progress_public_count);
-  p.add("science_quarantine_remaining",
-        g_science_residual_quarantine_remaining);
+  p.add("science_quarantine_remaining", 0U);
   p.add("instrument_statistics_owner", "ALPHA");
   p.add("instrument_statistics_preserved", true);
   p.add("instrument_statistics_restored", false);

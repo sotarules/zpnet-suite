@@ -57,19 +57,15 @@ static uint32_t alpha_row_lane_mask(time_clock_id_t clock) {
   }
 }
 
-static void alpha_row_exclude(clocks_row_objection_reason_t reason,
-                              time_clock_id_t clock,
-                              uint32_t detail0 = 0U,
-                              uint32_t detail1 = 0U,
-                              uint32_t detail2 = 0U,
-                              uint32_t detail3 = 0U) {
-  clocks_row_exclude(clocks_row_objection_source_t::ALPHA,
-                     reason,
-                     alpha_row_lane_mask(clock),
-                     detail0,
-                     detail1,
-                     detail2,
-                     detail3);
+static void alpha_row_note_observation(clocks_row_objection_reason_t reason,
+                                       time_clock_id_t clock,
+                                       uint32_t detail0 = 0U,
+                                       uint32_t detail1 = 0U,
+                                       uint32_t detail2 = 0U,
+                                       uint32_t detail3 = 0U) {
+  clocks_row_note_observation(clocks_row_objection_source_t::ALPHA, reason,
+                              alpha_row_lane_mask(clock),
+                              detail0, detail1, detail2, detail3);
 }
 
 template <typename T>
@@ -266,7 +262,7 @@ static volatile uint32_t g_pps_vclock_edge_forensics_writer_owner = 0U;
 static clocks_pps_vclock_edge_forensics_t g_pps_vclock_edge_forensics DMAMEM = {};
 
 static volatile uint32_t g_prev_pps_dwt_at_edge = 0;
-static volatile bool     g_prev_pps_dwt_at_edge_valid = false;
+static volatile uint32_t g_prev_pps_dwt_sequence = 0U;
 
 static uint32_t alpha_pps_vclock_phase_cycles_from_edges(uint32_t pps_dwt_at_edge,
                                                          uint32_t pvc_dwt_at_edge) {
@@ -1216,13 +1212,9 @@ static constexpr uint32_t ALPHA_COUNTERLEDGER_PHASE_NEAR_BOUNDARY_NS = 8U;
 // the next PPS.  This is one scalar slot, not a queue.
 static constexpr uint32_t ALPHA_COUNTERLEDGER_PHASE_PENDING_SLOT_CAPACITY = 1U;
 
-// CounterLedger is a PPS-resolved, edge-authored 10 MHz integer rail.  A lawful contiguous
-// PPS interval must remain within 10,000 ticks of the nominal 10,000,000-tick
-// second.  A deviation of 10,000 ticks is exactly 1 ms / 1,000 ppm: far beyond
-// plausible OCXO physics, but exactly the discrete injury produced when a
-// one-second counter lineage slips by 1 ms.  Treat the threshold as inclusive:
-// abs(delta - nominal) >= 10,000 is inadmissible and must re-seed rather than
-// advance the canonical clockface.
+// Record a forensic observation for an interval at least 1 ms from nominal.
+// The two programmed compare targets and the bracketed PPS determine the
+// measured count, independently of this advisory threshold.
 static constexpr uint32_t ALPHA_COUNTERLEDGER_EXPECTED_INTERVAL_TICKS =
     (uint32_t)VCLOCK_COUNTS_PER_SECOND;
 static constexpr uint32_t ALPHA_COUNTERLEDGER_MAX_DEVIATION_TICKS = 10000U;
@@ -1642,6 +1634,10 @@ static void alpha_tau_interval_update(alpha_tau_estimator_t& s,
   s.interval_m2_ppb += d1 * d2;
 }
 
+static bool alpha_measured_dwt_interval(uint32_t cycles) {
+  return cycles != 0U && cycles != UINT32_MAX;
+}
+
 static bool alpha_instrument_interval_plausible(uint32_t cycles) {
   return cycles >= DWT_INTERVAL_MIN_CYCLES &&
          cycles <= DWT_INTERVAL_MAX_CYCLES;
@@ -1673,8 +1669,8 @@ static void alpha_tau_note_delta_interval(time_clock_id_t clock,
   s->last_refined_ns = clockface_ns;
   if (s->first_refined_ns == 0ULL) s->first_refined_ns = clockface_ns;
 
-  if (!alpha_instrument_interval_plausible(reference_cycles) ||
-      !alpha_instrument_interval_plausible(clock_cycles)) {
+  if (!alpha_measured_dwt_interval(reference_cycles) ||
+      !alpha_measured_dwt_interval(clock_cycles)) {
     s->reject_count++;
     clocks_alpha_dmb();
     s->seq++;
@@ -1861,6 +1857,7 @@ static uint32_t g_instrument_stats_reset_count = 0U;
 static uint32_t g_instrument_stats_update_count = 0U;
 static uint32_t g_instrument_stats_last_pps_sequence = 0U;
 static bool     g_instrument_stats_completed_row_coherent = false;
+static bool     g_instrument_stats_control_eligible = false;
 static uint64_t g_instrument_stats_gnss_ns = 0ULL;
 static uint64_t g_instrument_stats_dwt_cycles = 0ULL;
 static uint64_t g_instrument_stats_ocxo1_ns = 0ULL;
@@ -1908,14 +1905,13 @@ static void alpha_instrument_stats_writer_begin(void) {
 // Four frequency-bearing always-on lanes share one bounded endpoint history.
 //
 // The rolling values are not averages of one-second PPB estimates.  Every
-// admitted endpoint advances cumulative clock-vs-reference deltas, and each
-// bucket is the ratio implied by subtracting two cumulative endpoints.  This
-// preserves the clock ledgers as authority and excludes rejected intervals
-// without inserting synthetic zero samples.
+// consecutive pair of measured endpoints advances cumulative clock-vs-reference
+// deltas. Each bucket is the ratio implied by subtracting two cumulative
+// endpoints. An annotated delay and the following catch-up both count.
 //
 // Exact one-second endpoints are retained only for the 10-minute window.
-// The 60-minute, 8-hour, and 24-hour windows use the first admitted endpoint of
-// each minute as their old edge and the current admitted second as their live
+// The 60-minute, 8-hour, and 24-hour windows use the first measured endpoint of
+// each minute as their old edge and the current measured second as their live
 // edge.  This keeps every bucket moving each second while avoiding a 3,601-entry
 // second ring that would permanently consume about 120 KiB of additional RAM2.
 enum class alpha_ppb_lane_t : uint8_t {
@@ -1937,7 +1933,7 @@ static constexpr size_t ALPHA_PPB_HISTORY_RAM2_BUDGET_BYTES = 90000U;
 
 struct alpha_ppb_raw_endpoint_t {
   bool valid = false;
-  uint32_t rolling_sequence = 0U;
+  uint32_t pps_sequence = 0U;
   uint64_t gnss_ns = 0ULL;
   uint64_t dwt_cycles = 0ULL;
   uint64_t ocxo1_ns = 0ULL;
@@ -2222,20 +2218,14 @@ static bool alpha_ppb_raw_monotonic(
 }
 
 static void alpha_ppb_windows_note_endpoint(uint32_t rolling_sequence,
-                                            bool admitted) {
-  g_alpha_ppb_last_endpoint_admitted = admitted && rolling_sequence != 0U;
+                                           uint32_t pps_sequence) {
+  g_alpha_ppb_last_endpoint_admitted = true;
   g_alpha_ppb_last_interval_advanced = false;
   g_alpha_ppb_last_minute_appended = false;
-  if (!admitted || rolling_sequence == 0U) {
-    // A rejected endpoint cannot bookend the following interval.  The next
-    // admitted row seeds fresh adjacency instead of spanning the excluded gap.
-    g_alpha_ppb_previous_raw = alpha_ppb_raw_endpoint_t{};
-    return;
-  }
 
   alpha_ppb_raw_endpoint_t raw{};
   raw.valid = true;
-  raw.rolling_sequence = rolling_sequence;
+  raw.pps_sequence = pps_sequence;
   raw.gnss_ns = g_gnss_ns_at_pps_vclock;
   raw.dwt_cycles = g_dwt_cycle_count_total;
   raw.ocxo1_ns = g_ocxo1_measured_gnss_ns_at_pps_vclock;
@@ -2245,7 +2235,9 @@ static void alpha_ppb_windows_note_endpoint(uint32_t rolling_sequence,
   next.rolling_sequence = rolling_sequence;
 
   const bool adjacent = g_alpha_ppb_previous_raw.valid &&
-      rolling_sequence == g_alpha_ppb_previous_raw.rolling_sequence + 1U &&
+      pps_sequence == g_alpha_ppb_previous_raw.pps_sequence + 1U &&
+      g_ocxo1_pps_counterledger.refined_interval_valid &&
+      g_ocxo2_pps_counterledger.refined_interval_valid &&
       alpha_ppb_raw_monotonic(g_alpha_ppb_previous_raw, raw);
   g_alpha_ppb_last_interval_advanced = adjacent;
   if (adjacent) {
@@ -2660,6 +2652,7 @@ static bool alpha_instrument_stats_build_committed_locked(
   out.rolling_ppb_interval_advanced = g_alpha_ppb_last_interval_advanced;
   alpha_ppb_checkpoint_delta_snapshot(out.rolling_ppb_checkpoint);
   out.completed_row_coherent = g_instrument_stats_completed_row_coherent;
+  out.control_eligible = g_instrument_stats_control_eligible;
   out.gnss_ns = g_instrument_stats_gnss_ns;
   out.dwt_cycles = g_instrument_stats_dwt_cycles;
   out.ocxo1_ns = g_instrument_stats_ocxo1_ns;
@@ -2740,6 +2733,7 @@ void clocks_alpha_instrument_stats_reset(void) {
 
   g_instrument_stats_reset_count++;
   g_instrument_stats_update_count = 0U;
+  g_instrument_stats_control_eligible = false;
   // STATS_RESET clears populations, not clocks.  Preserve the latest coherent
   // completed-row clockface so REPORT_CLOCKS remains truthful immediately.
   g_instrument_stats_vclock_interval_reject_count = 0U;
@@ -2761,9 +2755,16 @@ static Double alpha_instrument_delta_fast_ns(uint32_t reference_cycles,
          (Double)reference_cycles;
 }
 
+static uint32_t alpha_measured_subscriber_interval(
+    const alpha_lane_logical_ticks_t& ticks, const clock_measurement_t& measurement) {
+  // One programmed timer period identifies adjacent subscriber observations.
+  const uint32_t cycles = measurement.dwt_cycles_between_edges;
+  return ticks.counter32_delta_since_previous_event == VCLOCK_COUNTS_PER_SECOND &&
+      alpha_measured_dwt_interval(cycles) ? cycles : 0U;
+}
+
 static void alpha_instrument_stats_note_completed_row(
-    uint32_t pps_sequence,
-    bool science_eligible) {
+    uint32_t pps_sequence, bool lifecycle_allows_control) {
   if (pps_sequence == 0U ||
       g_instrument_stats_last_pps_sequence == pps_sequence) {
     return;
@@ -2776,86 +2777,80 @@ static void alpha_instrument_stats_note_completed_row(
       g_pps_vclock_dwt_cycles_between_edges_valid
           ? g_pps_vclock_dwt_cycles_between_edges
           : 0U;
-  const bool reference_valid =
-      alpha_instrument_interval_plausible(reference_cycles);
+  const bool reference_valid = alpha_measured_dwt_interval(reference_cycles);
   const uint32_t vclock_cycles =
-      g_vclock_measurement.dwt_cycles_between_edges;
+      alpha_measured_subscriber_interval(g_vclock_ticks64, g_vclock_measurement);
   const uint32_t ocxo1_cycles =
-      g_ocxo1_measurement.dwt_cycles_between_edges;
+      alpha_measured_subscriber_interval(g_ocxo1_ticks64, g_ocxo1_measurement);
   const uint32_t ocxo2_cycles =
-      g_ocxo2_measurement.dwt_cycles_between_edges;
+      alpha_measured_subscriber_interval(g_ocxo2_ticks64, g_ocxo2_measurement);
 
-  if (science_eligible) {
-    // GNSS is the exact reference clock. Give it a real Welford population of
-    // admitted zero-residual samples; PPS count remains a timeline identity.
-    welford_update(welford_gnss, 0_D);
-
-    if (g_dwt_calibration_valid && cps != 0U) {
-      const Double expected = (Double)DWT_EXPECTED_PER_PPS;
-      const Double dwt_ppb = ((Double)cps - expected) / expected * 1.0e9_D;
-      welford_update(welford_dwt, dwt_ppb);
-    }
-
-    if (reference_valid && alpha_instrument_interval_plausible(vclock_cycles)) {
-      const Double vclock_ppb =
-          alpha_instrument_delta_fast_ns(reference_cycles, vclock_cycles);
-      welford_update(welford_vclock, vclock_ppb);
-    } else {
-      g_instrument_stats_vclock_interval_reject_count++;
-    }
-
-    if (reference_valid && alpha_instrument_interval_plausible(ocxo1_cycles)) {
-      welford_update(welford_ocxo1,
-                     alpha_instrument_delta_fast_ns(reference_cycles,
-                                                    ocxo1_cycles));
-      alpha_tau_note_delta_interval(time_clock_id_t::OCXO1,
-                                    pps_sequence,
-                                    reference_cycles,
-                                    ocxo1_cycles,
-                                    g_ocxo1_measured_gnss_ns_at_pps_vclock);
-    } else {
-      g_instrument_stats_ocxo1_interval_reject_count++;
-    }
-
-    if (reference_valid && alpha_instrument_interval_plausible(ocxo2_cycles)) {
-      welford_update(welford_ocxo2,
-                     alpha_instrument_delta_fast_ns(reference_cycles,
-                                                    ocxo2_cycles));
-      alpha_tau_note_delta_interval(time_clock_id_t::OCXO2,
-                                    pps_sequence,
-                                    reference_cycles,
-                                    ocxo2_cycles,
-                                    g_ocxo2_measured_gnss_ns_at_pps_vclock);
-    } else {
-      g_instrument_stats_ocxo2_interval_reject_count++;
-    }
-
-    if (reference_valid && cps != 0U) {
-      const Double pps_phase_ns =
-          ((Double)g_pps_vclock_phase_cycles *
-           (Double)NS_PER_SECOND_U64) /
-          (Double)cps;
-      welford_update(welford_pps_witness, pps_phase_ns);
-    }
-
-  } else {
-    // One objection excludes the whole PPS second. These counters explain why
-    // lane Welford N can be lower than the completed-row/PPS count.
-    g_instrument_stats_vclock_interval_reject_count++;
-    g_instrument_stats_ocxo1_interval_reject_count++;
-    g_instrument_stats_ocxo2_interval_reject_count++;
-  }
-
-  const bool rolling_endpoint_admitted = science_eligible &&
-      g_dwt_calibration_valid && cps != 0U && reference_valid &&
+  // An unsuitable servo input still belongs in the measurement record.
+  g_instrument_stats_control_eligible = lifecycle_allows_control &&
+      !g_alpha_ppb_restore_staging && g_dwt_calibration_valid && cps != 0U &&
+      g_alpha_ppb_previous_raw.valid &&
+      pps_sequence == g_alpha_ppb_previous_raw.pps_sequence + 1U &&
+      alpha_instrument_interval_plausible(reference_cycles) &&
       alpha_instrument_interval_plausible(vclock_cycles) &&
       alpha_instrument_interval_plausible(ocxo1_cycles) &&
       alpha_instrument_interval_plausible(ocxo2_cycles);
 
+  // Each rail consumes its measured period, independently of delay observations.
+  if (reference_valid) welford_update(welford_gnss, 0_D);
+
+  const bool measured_cps = (g_pps_dwt_cycles_between_edges_valid || reference_valid) &&
+      alpha_measured_dwt_interval(cps);
+  if (measured_cps) {
+    const Double expected = (Double)DWT_EXPECTED_PER_PPS;
+    const Double dwt_ppb = ((Double)cps - expected) / expected * 1.0e9_D;
+    welford_update(welford_dwt, dwt_ppb);
+  }
+
+  if (reference_valid && vclock_cycles != 0U) {
+    const Double vclock_ppb =
+        alpha_instrument_delta_fast_ns(reference_cycles, vclock_cycles);
+    welford_update(welford_vclock, vclock_ppb);
+  } else {
+    g_instrument_stats_vclock_interval_reject_count++;
+  }
+
+  if (reference_valid && ocxo1_cycles != 0U) {
+    welford_update(welford_ocxo1,
+                   alpha_instrument_delta_fast_ns(reference_cycles,
+                                                  ocxo1_cycles));
+    alpha_tau_note_delta_interval(time_clock_id_t::OCXO1,
+                                  pps_sequence,
+                                  reference_cycles,
+                                  ocxo1_cycles,
+                                  g_ocxo1_measured_gnss_ns_at_pps_vclock);
+  } else {
+    g_instrument_stats_ocxo1_interval_reject_count++;
+  }
+
+  if (reference_valid && ocxo2_cycles != 0U) {
+    welford_update(welford_ocxo2,
+                   alpha_instrument_delta_fast_ns(reference_cycles,
+                                                  ocxo2_cycles));
+    alpha_tau_note_delta_interval(time_clock_id_t::OCXO2,
+                                  pps_sequence,
+                                  reference_cycles,
+                                  ocxo2_cycles,
+                                  g_ocxo2_measured_gnss_ns_at_pps_vclock);
+  } else {
+    g_instrument_stats_ocxo2_interval_reject_count++;
+  }
+
+  if (reference_valid && measured_cps) {
+    const Double pps_phase_ns =
+        ((Double)g_pps_vclock_phase_cycles *
+         (Double)NS_PER_SECOND_U64) /
+        (Double)cps;
+    welford_update(welford_pps_witness, pps_phase_ns);
+  }
+
   if (!g_alpha_ppb_restore_staging) {
     const uint32_t rolling_sequence = g_instrument_stats_update_count + 1U;
-    alpha_ppb_windows_note_endpoint(rolling_sequence,
-                                    rolling_endpoint_admitted);
+    alpha_ppb_windows_note_endpoint(rolling_sequence, pps_sequence);
   } else {
     // A staged durable checkpoint owns Better Buckets until RESTORE_MONITOR consumes it.
     g_alpha_ppb_last_endpoint_admitted = false;
@@ -2881,7 +2876,7 @@ static void alpha_instrument_stats_note_completed_row(
   g_instrument_stats_ocxo1_interval_cycles = ocxo1_cycles;
   g_instrument_stats_ocxo2_interval_cycles = ocxo2_cycles;
 
-  // The row was admitted only after both refined clockfaces matched this PPS.
+  // Both refined clockfaces match this completed PPS.
   // A seeded lane can have a clockface before its first complete interval.
   g_instrument_ocxo1_interval_ns = g_ocxo1_pps_counterledger.refined_interval_ns;
   g_instrument_ocxo2_interval_ns = g_ocxo2_pps_counterledger.refined_interval_ns;
@@ -2965,6 +2960,7 @@ bool clocks_alpha_instrument_stats_restore(
   g_instrument_ocxo1_interval_ns = 0ULL;
   g_instrument_ocxo2_interval_ns = 0ULL;
   g_instrument_stats_completed_row_coherent = state->valid;
+  g_instrument_stats_control_eligible = false;
 
   // Clockface continuation is rendered by Beta's campaign-neutral instrument
   // offsets.  Keep Alpha's newly booted hardware coordinate here so no stale
@@ -3522,14 +3518,6 @@ static bool alpha_counterledger_interval_plausible(uint32_t delta_ticks) {
          delta_ticks <= ALPHA_COUNTERLEDGER_MAX_PLAUSIBLE_INTERVAL_TICKS;
 }
 
-static void alpha_counterledger_reject_interval(
-    alpha_pps_counterledger_lane_t& s,
-    uint32_t delta_ticks) {
-  s.interval_implausible_count++;
-  s.last_implausible_delta_ticks = delta_ticks;
-  alpha_counterledger_reset_current_block_for_gap(s);
-}
-
 static void alpha_counterledger_note_sample_decision(
     alpha_pps_counterledger_lane_t& s,
     uint32_t decision_id,
@@ -3614,20 +3602,17 @@ static bool alpha_counterledger_commit_implied_pps_sample(
   const bool had_prior_sample = s.sample_count != 0U;
   const bool contiguous = had_prior_sample &&
       pps_sequence == (uint32_t)(previous_pps_sequence + 1U);
-  const bool plausible_interval =
-      !had_prior_sample || !contiguous ||
-      alpha_counterledger_interval_plausible(delta_ticks);
-  const bool admissible_interval =
-      had_prior_sample && contiguous && plausible_interval;
-  const bool implausible_reseed =
-      had_prior_sample && contiguous && !plausible_interval;
+  // For adjacent PPS facts, the forward difference of their 32-bit
+  // counter identities is unambiguous within half the counter range, including
+  // a forward wrap. A backward/ambiguous identity must start a new interval.
+  const bool ambiguous = contiguous && delta_ticks >= 0x80000000UL;
   const uint32_t sample_decision = !had_prior_sample
       ? CLOCKS_COUNTERLEDGER_SAMPLE_DECISION_SEED_ACCEPTED
       : (!contiguous
             ? CLOCKS_COUNTERLEDGER_SAMPLE_DECISION_GAP_RESEED
-            : (plausible_interval
-                   ? CLOCKS_COUNTERLEDGER_SAMPLE_DECISION_INTERVAL_ACCEPTED
-                   : CLOCKS_COUNTERLEDGER_SAMPLE_DECISION_IMPLAUSIBLE_RESEED));
+            : (ambiguous
+                   ? CLOCKS_COUNTERLEDGER_SAMPLE_DECISION_IMPLAUSIBLE_RESEED
+                   : CLOCKS_COUNTERLEDGER_SAMPLE_DECISION_INTERVAL_ACCEPTED));
   alpha_counterledger_note_sample_decision(s,
                                            sample_decision,
                                            pps_sequence,
@@ -3641,14 +3626,18 @@ static bool alpha_counterledger_commit_implied_pps_sample(
   const uint32_t previous_refined_phase_pps_sequence =
       s.refined_phase_pps_sequence;
 
-  // Advance only from the counter identity implied by the programmed OCXO
-  // compare targets and the physical PPS DWT coordinate.  The optional ambient
-  // CNTR witness never enters this arithmetic.  A contiguous-but-impossible
-  // interval remains a re-seed/exclusion rather than fabricated clock time.
-  if (!had_prior_sample || admissible_interval || !contiguous) {
+  if (contiguous && !alpha_counterledger_interval_plausible(delta_ticks)) {
+    s.interval_implausible_count++;
+    s.last_implausible_delta_ticks = delta_ticks;
+    alpha_row_note_observation(
+        clocks_row_objection_reason_t::ALPHA_COUNTERLEDGER_INTERVAL,
+        clock, pps_sequence, delta_ticks,
+        ALPHA_COUNTERLEDGER_EXPECTED_INTERVAL_TICKS, 0U);
+  }
+  if (!ambiguous) {
     s.ticks64 += (uint64_t)delta_ticks;
   } else {
-    alpha_counterledger_reject_interval(s, delta_ticks);
+    alpha_counterledger_reset_current_block_for_gap(s);
   }
 
   s.last_counter32 = implied_counter32;
@@ -3673,7 +3662,7 @@ static bool alpha_counterledger_commit_implied_pps_sample(
 
   // Establish current integer-interval validity before any ordering catch-up
   // can resolve PhaseLedger and derive the refined interval.
-  s.interval_valid = admissible_interval;
+  s.interval_valid = contiguous && !ambiguous;
   if (!s.interval_valid) {
     if (had_prior_sample && !contiguous) {
       s.interval_gap_count++;
@@ -3690,21 +3679,7 @@ static bool alpha_counterledger_commit_implied_pps_sample(
         (int64_t)s.last_interval_ns - (int64_t)NS_PER_SECOND_U64;
   }
 
-  if (implausible_reseed) {
-    // Preserve the bad capture and re-seed this lane, but keep the campaign
-    // timeline alive.  Beta will publish the next candidate as SCIENCE_EXCLUDE
-    // and the Pi will retain it only in the excluded campaign row.
-    alpha_row_exclude(
-        clocks_row_objection_reason_t::ALPHA_COUNTERLEDGER_INTERVAL,
-        clock,
-        pps_sequence,
-        delta_ticks,
-        ALPHA_COUNTERLEDGER_EXPECTED_INTERVAL_TICKS,
-        0U);
-    return false;
-  }
-
-  return true;
+  return !ambiguous;
 }
 
 static bool alpha_counterledger_capture_lane_valid(
@@ -3913,7 +3888,7 @@ static bool alpha_counterledger_resolve_phase_from_ocxo_edge(
 
   const uint32_t interval_cycles =
       next_ocxo_dwt_at_edge - previous_ocxo_dwt_at_edge;
-  if (interval_cycles == 0U) {
+  if (!alpha_measured_dwt_interval(interval_cycles)) {
     alpha_counterledger_note_phase_resolve(
         *s,
         CLOCKS_PHASELEDGER_RESOLVE_REASON_ZERO_INTERVAL,
@@ -4298,11 +4273,10 @@ static void alpha_static_prediction_record(time_clock_id_t clock,
   const alpha_writer_custody_t writer_custody(s->writer_owner);
 
   const uint32_t prior_actual = s->last_actual_cycles;
-  const bool actual_plausible =
-      alpha_instrument_interval_plausible(actual_cycles);
-  const bool prior_plausible =
-      prior_actual != 0U && alpha_instrument_interval_plausible(prior_actual);
-  const bool prediction_valid = actual_plausible && prior_plausible;
+  const int64_t delta = (int64_t)actual_cycles - (int64_t)prior_actual;
+  const bool measured = alpha_measured_dwt_interval(actual_cycles);
+  const bool prediction_valid = measured && prior_actual != 0U &&
+      delta >= INT32_MIN && delta <= INT32_MAX;
 
   s->seq++;
   clocks_alpha_dmb();
@@ -4311,13 +4285,8 @@ static void alpha_static_prediction_record(time_clock_id_t clock,
   s->valid = prediction_valid;
   s->static_prediction_cycles = prediction_valid ? prior_actual : 0U;
   s->actual_cycles = actual_cycles;
-  s->static_residual_cycles = prediction_valid
-      ? (int32_t)((int64_t)actual_cycles - (int64_t)prior_actual)
-      : 0;
-  // An impossible interval may be valuable raw evidence, but it must never
-  // become the predictor for the next clean second. Drop the antecedent and
-  // require a fresh plausible interval to reseed this rail.
-  s->last_actual_cycles = actual_plausible ? actual_cycles : 0U;
+  s->static_residual_cycles = prediction_valid ? (int32_t)delta : 0;
+  s->last_actual_cycles = measured ? actual_cycles : 0U;
 
   clocks_alpha_dmb();
   s->seq++;
@@ -4332,11 +4301,10 @@ static void alpha_static_prediction_record_pps(
   alpha_static_prediction_store_t& s = g_static_prediction_pps;
   const alpha_writer_custody_t writer_custody(s.writer_owner);
   const uint32_t prior_actual = s.last_actual_cycles;
-  const bool actual_plausible =
-      alpha_instrument_interval_plausible(actual_cycles);
-  const bool prior_plausible =
-      prior_actual != 0U && alpha_instrument_interval_plausible(prior_actual);
-  const bool prediction_valid = actual_plausible && prior_plausible;
+  const int64_t delta = (int64_t)actual_cycles - (int64_t)prior_actual;
+  const bool measured = alpha_measured_dwt_interval(actual_cycles);
+  const bool prediction_valid = measured && prior_actual != 0U &&
+      delta >= INT32_MIN && delta <= INT32_MAX;
 
   s.seq++;
   clocks_alpha_dmb();
@@ -4345,12 +4313,8 @@ static void alpha_static_prediction_record_pps(
   s.valid = prediction_valid;
   s.static_prediction_cycles = prediction_valid ? prior_actual : 0U;
   s.actual_cycles = actual_cycles;
-  s.static_residual_cycles = prediction_valid
-      ? (int32_t)((int64_t)actual_cycles - (int64_t)prior_actual)
-      : 0;
-  // Keep impossible PPS intervals as raw testimony, never as the next static
-  // predictor. A clean PPS interval reseeds; the following one becomes valid.
-  s.last_actual_cycles = actual_plausible ? actual_cycles : 0U;
+  s.static_residual_cycles = prediction_valid ? (int32_t)delta : 0;
+  s.last_actual_cycles = measured ? actual_cycles : 0U;
   g_static_prediction_pps_interrupt_delay = delay;
 
   clocks_alpha_dmb();
@@ -4449,39 +4413,10 @@ static void clocks_feature_update_static_prediction(void) {
           : system_feature_status_t::INITIALIZING);
 }
 
-// Absolute one-second periods are lane-local physics, not a cross-rail identity
-// test. PPS/VCLOCK and the two free-running OCXOs may legitimately differ by
-// many ppm. First reject only impossible per-lane intervals. Once all four
-// predictors have their own lawful antecedent, compare the second-to-second
-// static residuals to their median; that detects a lane-specific DWT excursion
-// without rejecting the oscillator frequency difference ZPNet is measuring.
-// 256 cycles is far above the normal few-cycle lattice while catching the
-// observed +1480/+9844 interval-discontinuity pathology.
+// Compare each rail's change in measured period with the median change
+// across the four rails. This threshold only annotates unusual observations.
 static constexpr uint32_t ALPHA_ROW_CYCLE_EXCURSION_GATE_CYCLES = 256U;
 
-
-static void alpha_static_prediction_forget_antecedent(uint32_t lane_bit) {
-  alpha_static_prediction_store_t* store = nullptr;
-  if (lane_bit == CLOCKS_ROW_LANE_PPS) {
-    store = &g_static_prediction_pps;
-  } else if (lane_bit == CLOCKS_ROW_LANE_VCLOCK) {
-    store = &g_static_prediction_vclock;
-  } else if (lane_bit == CLOCKS_ROW_LANE_OCXO1) {
-    store = &g_static_prediction_ocxo1;
-  } else if (lane_bit == CLOCKS_ROW_LANE_OCXO2) {
-    store = &g_static_prediction_ocxo2;
-  }
-  if (!store) return;
-  const alpha_writer_custody_t writer_custody(store->writer_owner);
-
-  store->seq++;
-  clocks_alpha_dmb();
-  // Preserve this row's actual/prediction/residual testimony, but do not let
-  // an interval rejected by the cycle-integrity court become next second's prior.
-  store->last_actual_cycles = 0U;
-  clocks_alpha_dmb();
-  store->seq++;
-}
 
 static int32_t alpha_cycle_residual_median4(const int32_t values[4]) {
   int32_t sorted[4] = {values[0], values[1], values[2], values[3]};
@@ -4531,8 +4466,7 @@ static void alpha_row_adjudicate_cycle_integrity(uint32_t pps_sequence) {
       CLOCKS_ROW_LANE_OCXO1,
       CLOCKS_ROW_LANE_OCXO2};
 
-  // A failed/incomplete snapshot is not evidence of a zero-cycle interval.
-  // Defer adjudication rather than manufacturing an objection from absence.
+  // A missing interval has no residual to compare.
   for (uint32_t i = 0U; i < 4U; ++i) {
     if (actual_cycles[i] == 0U) return;
   }
@@ -4548,7 +4482,7 @@ static void alpha_row_adjudicate_cycle_integrity(uint32_t pps_sequence) {
     }
   }
   if (implausible_lane_mask != 0U) {
-    clocks_row_exclude(
+    clocks_row_note_observation(
         clocks_row_objection_source_t::ALPHA,
         clocks_row_objection_reason_t::ALPHA_CYCLE_INTERVAL_IMPLAUSIBLE,
         implausible_lane_mask,
@@ -4556,11 +4490,6 @@ static void alpha_row_adjudicate_cycle_integrity(uint32_t pps_sequence) {
         min_actual,
         max_actual,
         0U);
-    for (uint32_t i = 0U; i < 4U; ++i) {
-      if ((implausible_lane_mask & lane_bits[i]) != 0U) {
-        alpha_static_prediction_forget_antecedent(lane_bits[i]);
-      }
-    }
     return;
   }
 
@@ -4588,7 +4517,7 @@ static void alpha_row_adjudicate_cycle_integrity(uint32_t pps_sequence) {
   if (lane_mask == 0U) return;
   const uint32_t span =
       (uint32_t)((int64_t)max_residual - (int64_t)min_residual);
-  clocks_row_exclude(
+  clocks_row_note_observation(
       clocks_row_objection_source_t::ALPHA,
       clocks_row_objection_reason_t::ALPHA_CYCLE_EXCURSION,
       lane_mask,
@@ -4596,11 +4525,6 @@ static void alpha_row_adjudicate_cycle_integrity(uint32_t pps_sequence) {
       span,
       ALPHA_ROW_CYCLE_EXCURSION_GATE_CYCLES,
       (uint32_t)median);
-  for (uint32_t i = 0U; i < 4U; ++i) {
-    if ((lane_mask & lane_bits[i]) != 0U) {
-      alpha_static_prediction_forget_antecedent(lane_bits[i]);
-    }
-  }
 }
 
 // ============================================================================
@@ -6078,23 +6002,11 @@ static void alpha_completed_row_clear(void) {
   g_alpha_pending_completed_row = alpha_pending_completed_row_t{};
 }
 
-static uint32_t alpha_completed_row_incomplete_lane_mask(void) {
-  if (!g_alpha_pending_completed_row.open) return 0U;
-  uint32_t lane_mask = 0U;
-  if (!g_alpha_pending_completed_row.ocxo1_complete) {
-    lane_mask |= CLOCKS_ROW_LANE_OCXO1;
-  }
-  if (!g_alpha_pending_completed_row.ocxo2_complete) {
-    lane_mask |= CLOCKS_ROW_LANE_OCXO2;
-  }
-  return lane_mask;
-}
-
 // OCXO callbacks and the PPS selector are independently scheduled foreground
 // continuations. Either side may first observe that the next physical PPS has
 // arrived while the prior row is still incomplete. An exact +1 advance proves
-// one missing observation, not loss of Alpha lineage: retire that impossible
-// row, hold its successor out of science, and leave the sequence gap visible.
+// one missing observation. Retire that incomplete row and preserve its
+// successor; the physical PPS sequence records the gap.
 // Any larger advance or regression remains a continuity failure.
 static bool alpha_completed_row_retire_if_immediate_successor(
     uint32_t observed_sequence) {
@@ -6108,8 +6020,6 @@ static bool alpha_completed_row_retire_if_immediate_successor(
     return false;
   }
 
-  clocks_row_hold_successor(
-      retired_sequence, alpha_completed_row_incomplete_lane_mask());
   alpha_completed_row_clear();
   return true;
 }
@@ -6298,17 +6208,15 @@ static void alpha_completed_row_try_complete(void) {
     return;
   }
 
-  // Adjudicate the complete four-rail interval tuple before any irreversible
-  // statistical or control mutation. Existing objections raised earlier in the
-  // path and this cross-rail cycle court share one row-level latch.
+  // Attach observations to this PPS independently of the measured populations.
   alpha_row_adjudicate_cycle_integrity(pps_sequence);
-  const bool science_eligible = clocks_row_science_eligible(pps_sequence);
-  alpha_instrument_stats_note_completed_row(pps_sequence, science_eligible);
+  const bool lifecycle_allows_control = clocks_row_note_lifecycle(pps_sequence);
+  alpha_instrument_stats_note_completed_row(pps_sequence, lifecycle_allows_control);
 
   // Clear before entering Beta.  Publication may execute command/lifecycle
   // paths, but it cannot observe or overwrite an open Alpha row.
   alpha_completed_row_clear();
-  clocks_beta_pps(pps_sequence);
+  clocks_beta_pps(pps_sequence, g_instrument_stats_control_eligible);
 }
 
 static void alpha_completed_row_note_ocxo_event(
@@ -6452,9 +6360,9 @@ static uint64_t alpha_ocxo_apply_measured_second(time_clock_id_t clock,
       // CounterLedger/PhaseLedger owns public OCXO time in this mode.  A
       // nonmonotonic legacy bridge result remains symmetric OCXO1/OCXO2
       // forensic evidence, but it must not reject an otherwise lawful row.
-      // Traditional projection mode retains the historical science gate.
+      // Traditional projection mode records this bridge observation.
       if (!clocks_ocxo_counterledger_mode()) {
-        alpha_row_exclude(
+        alpha_row_note_observation(
             clocks_row_objection_reason_t::ALPHA_BRIDGE_NONMONOTONIC,
             clock,
             pending_edge_dwt,
@@ -6538,7 +6446,7 @@ static uint64_t alpha_ocxo_project_measured_ns_to_dwt(time_clock_id_t clock,
       (uint64_t)alpha_projection_signed_window_cycles()) {
     alpha_ocxo_pps_projection_guard_t* g = alpha_ocxo_pps_projection_guard(clock);
     if (g) g->measured_projection_reject_count++;
-    alpha_row_exclude(
+    alpha_row_note_observation(
         clocks_row_objection_reason_t::ALPHA_OCXO_PROJECTION_WINDOW,
         clock,
         target_dwt,
@@ -6603,7 +6511,7 @@ static uint64_t alpha_ocxo_project_measured_ns_to_dwt_live(time_clock_id_t clock
       (uint64_t)alpha_projection_signed_window_cycles()) {
     alpha_ocxo_pps_projection_guard_t* g = alpha_ocxo_pps_projection_guard(clock);
     if (g) g->measured_projection_reject_count++;
-    alpha_row_exclude(
+    alpha_row_note_observation(
         clocks_row_objection_reason_t::ALPHA_OCXO_PROJECTION_WINDOW,
         clock,
         target_dwt,
@@ -6918,6 +6826,7 @@ static void alpha_forensics_publish(time_clock_id_t clock_id,
     s->diag_boundary_correction_cycles = diag->ocxo_boundary_correction_cycles;
 
     s->arrival = diag->arrival;
+    s->vclock_service = diag->vclock_service;
     s->ocxo_compare = diag->ocxo_compare;
     s->spinidle_shadow_valid = diag->spinidle_shadow_valid;
     s->spinidle_shadow_dwt = diag->spinidle_shadow_dwt;
@@ -7065,6 +6974,7 @@ static void alpha_forensics_publish(time_clock_id_t clock_id,
     s->diag_boundary_counter32_at_event = 0;
     s->diag_boundary_correction_cycles = 0;
     s->arrival = interrupt_arrival_forensics_t{};
+    s->vclock_service = interrupt_vclock_service_t{};
     s->ocxo_compare = interrupt_ocxo_compare_forensics_t{};
     s->spinidle_shadow_valid = false;
     s->spinidle_shadow_dwt = 0;
@@ -7813,6 +7723,11 @@ void clocks_alpha_recover_reprime_ocxo_state(void) {
   alpha_ocxo_pps_projection_reset_all();  // PPS-row OCXO projection history
   alpha_counterledger_reprime_all_for_recover();
 
+  alpha_instrument_stats_writer_begin();
+  g_alpha_ppb_previous_raw = alpha_ppb_raw_endpoint_t{};
+  g_instrument_stats_control_eligible = false;
+  alpha_instrument_stats_writer_commit();
+
   g_ocxo1_measurement = clock_measurement_t{};
   g_ocxo2_measurement = clock_measurement_t{};
 
@@ -8255,7 +8170,7 @@ static void alpha_reset_canonical_clock_state_for_new_epoch(void) {
   g_pps_vclock_phase_cycles = 0;
   alpha_pps_vclock_edge_forensics_reset();
   g_prev_pps_dwt_at_edge = 0;
-  g_prev_pps_dwt_at_edge_valid = false;
+  g_prev_pps_dwt_sequence = 0U;
   g_vclock_event_count = 0;
 
   g_alpha_runtime_epoch_capture_missing_count = 0;
@@ -8711,7 +8626,7 @@ static void clocks_apply_epoch_counter_edge(clock_state_t& clock,
                               applied_event.dwt_at_event,
                               0);
     } else {
-      alpha_row_exclude(
+      alpha_row_note_observation(
           clocks_row_objection_reason_t::ALPHA_OCXO_CLOCK_APPLY,
           time_clock,
           applied_event.counter32_at_event,
@@ -9014,16 +8929,20 @@ static void publish_pps_witness_diag(const pps_edge_snapshot_t& snap) {
   const uint32_t physical_pps_dwt = snap.physical_pps_dwt_normalized_at_edge;
 
   g_pps_dwt_at_edge = physical_pps_dwt;
-  if (g_prev_pps_dwt_at_edge_valid) {
+  if (g_prev_pps_dwt_sequence != 0U &&
+      snap.sequence == g_prev_pps_dwt_sequence + 1U) {
     g_pps_dwt_cycles_between_edges = physical_pps_dwt - g_prev_pps_dwt_at_edge;
-    g_pps_dwt_cycles_between_edges_valid = true;
+    g_pps_dwt_cycles_between_edges_valid =
+        alpha_measured_dwt_interval(g_pps_dwt_cycles_between_edges);
 
     // SmartZero needs a live PPS/GPIO-derived one-second DWT ruler before
     // any campaign epoch exists.  The physical PPS witness is therefore the
     // continuous calibration source; it is not zeroed and does not wait for
     // the PPS/VCLOCK bridge to become valid.
-    g_dwt_cycles_between_pps_vclock = (uint32_t)g_pps_dwt_cycles_between_edges;
-    g_dwt_calibration_valid = true;
+    if (g_pps_dwt_cycles_between_edges_valid) {
+      g_dwt_cycles_between_pps_vclock = (uint32_t)g_pps_dwt_cycles_between_edges;
+      g_dwt_calibration_valid = true;
+    }
 
     alpha_static_prediction_record_pps(
         (uint32_t)g_pps_dwt_cycles_between_edges, snap.interrupt_delay);
@@ -9054,7 +8973,7 @@ static void publish_pps_witness_diag(const pps_edge_snapshot_t& snap) {
             observed_vclock_dwt_for_phase);
   }
   g_prev_pps_dwt_at_edge = physical_pps_dwt;
-  g_prev_pps_dwt_at_edge_valid = true;
+  g_prev_pps_dwt_sequence = snap.sequence;
 
   g_pps_witness_diag.spinidle_shadow_valid = snap.spinidle_shadow_valid;
   g_pps_witness_diag.spinidle_shadow_dwt = snap.spinidle_shadow_dwt;
@@ -9159,7 +9078,7 @@ static bool alpha_sample_all_clocks_at_pps_vclock(const pps_edge_snapshot_t& sna
           (alpha_counterledger_phase_left_edge_ready(time_clock_id_t::OCXO2)
                ? 2U : 0U) |
           (snap.dwt_at_edge != 0U ? 4U : 0U);
-      clocks_row_exclude(
+      clocks_row_note_observation(
           clocks_row_objection_source_t::ALPHA,
           clocks_row_objection_reason_t::ALPHA_COUNTERLEDGER_CAPTURE,
           rejected_lane_mask,
@@ -9310,7 +9229,8 @@ static void update_pps_vclock_bridge_anchor(const pps_edge_snapshot_t& snap) {
   // DWT-at-edge coordinates and deliberately stays separate from the smoother
   // PPS/GPIO witness interval used for time projection and TimePop calibration.
   g_pps_vclock_dwt_cycles_between_edges = dwt_between_pps;
-  g_pps_vclock_dwt_cycles_between_edges_valid = (dwt_between_pps != 0U);
+  g_pps_vclock_dwt_cycles_between_edges_valid = alpha_measured_dwt_interval(dwt_between_pps) &&
+      snap.counter32_at_edge - g_counter32_at_pps_vclock == VCLOCK_COUNTS_PER_SECOND;
 
   uint64_t counter_identity_ns = 0;
   const bool counter_identity_valid =
@@ -9328,7 +9248,7 @@ static void update_pps_vclock_bridge_anchor(const pps_edge_snapshot_t& snap) {
   const uint32_t effective_dwt_cycles_per_second =
       g_pps_dwt_cycles_between_edges_valid
           ? (uint32_t)g_pps_dwt_cycles_between_edges
-          : dwt_between_pps;
+          : (g_pps_vclock_dwt_cycles_between_edges_valid ? dwt_between_pps : 0U);
 
   interrupt_integrity_note_vclock_pps_interval(
       snap.sequence,
@@ -9382,7 +9302,7 @@ static void update_pps_vclock_bridge_anchor(const pps_edge_snapshot_t& snap) {
   // clocks_apply_epoch_counter_edge().  Do not feed it from the smoother PPS
   // witness interval here; PPS now owns its own first-class prediction lane.
   dwt64_anchor_advance_to_dwt32(snap.dwt_at_edge);
-  g_dwt_calibration_valid = true;
+  g_dwt_calibration_valid = effective_dwt_cycles_per_second != 0U;
   clocks_feature_update_dwt_calibration();
   g_prev_pps_vclock_dwt_at_edge = snap.dwt_at_edge;
 

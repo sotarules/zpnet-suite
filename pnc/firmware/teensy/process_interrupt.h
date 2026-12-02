@@ -170,6 +170,8 @@ static constexpr uint32_t INTERRUPT_DELAY_SOURCE_BIT_CONTINUATION = 1U << 4;
 // priority captures can serialize one another; pending-at-exit names the blocker.
 static constexpr uint32_t INTERRUPT_DELAY_SOURCE_BIT_PHOTODIODE = 1U << 5;
 static constexpr uint32_t INTERRUPT_DELAY_SOURCE_BIT_ADC_HIGH = 1U << 6;
+// Additional evidence for the VCLOCK CH0 compare on the shared QTimer1 vector.
+static constexpr uint32_t INTERRUPT_DELAY_SOURCE_BIT_VCLOCK_CH0 = 1U << 7;
 
 // First-instruction testimony captured before handler work.  This is intentionally
 // scalar-only so Priority 0 can preserve it without allocation or borrowed state.
@@ -441,6 +443,18 @@ struct interrupt_event_t {
   bool     pps_coincidence_valid  = false;
 };
 
+// VCLOCK CH0's entry DWT is sampled before the live counter. The elapsed
+// cycles bound the part of the observed service offset incurred after entry.
+struct interrupt_vclock_service_t {
+  uint32_t pps_sequence = 0;
+  uint32_t entry_to_counter_cycles = 0;
+  uint16_t target_low16 = 0;
+  uint16_t compare_low16 = 0;
+  uint16_t counter_low16 = 0;
+  bool preempted_after_entry = false;
+  bool ch2_compare_pending = false;
+};
+
 struct interrupt_capture_diag_t {
   bool enabled = true;
 
@@ -460,6 +474,8 @@ struct interrupt_capture_diag_t {
   // Lossless first-instruction evidence.  The legacy SpinIdle fields above remain
   // compatibility aliases of this transcript's derived members.
   interrupt_arrival_forensics_t arrival{};
+
+  interrupt_vclock_service_t vclock_service{};
 
   // Lossless OCXO arm/compare transcript.  VCLOCK/PPS diagnostics leave this
   // defaulted; OCXO diagnostics carry both software intent and hardware readback.

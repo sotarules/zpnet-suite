@@ -3323,10 +3323,13 @@ struct vclock_capture_packet_t {
   uint32_t sequence = 0;
   uint32_t isr_entry_dwt_raw = 0;
   interrupt_arrival_capture_t arrival{};
-  bool preempted_after_entry = false;
   uint32_t target_counter32 = 0;
+  uint32_t entry_to_counter_cycles = 0;
   uint16_t target_low16 = 0;
   uint16_t service_low16 = 0;
+  uint16_t compare_low16 = 0;
+  bool preempted_after_entry = false;
+  bool ch2_compare_pending = false;
 };
 
 struct ch2_capture_packet_t {
@@ -4042,6 +4045,18 @@ static uint32_t interrupt_delay_pending_mask(void) {
   return mask;
 }
 
+static uint32_t interrupt_delay_arrival_pending_mask(void) {
+  uint32_t mask = interrupt_delay_pending_mask();
+  if ((mask & INTERRUPT_DELAY_SOURCE_BIT_QTIMER1) != 0U) {
+    const uint16_t csctrl = IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].CSCTRL;
+    constexpr uint16_t enabled_match = TMR_CSCTRL_TCF1 | TMR_CSCTRL_TCF1EN;
+    if ((csctrl & enabled_match) == enabled_match) {
+      mask |= INTERRUPT_DELAY_SOURCE_BIT_VCLOCK_CH0;
+    }
+  }
+  return mask;
+}
+
 static uint32_t interrupt_delay_lower_active_mask(
     interrupt_execution_source_t source) {
   uint32_t mask = 0U;
@@ -4130,7 +4145,10 @@ static void interrupt_delay_publish_blocker(
     uint32_t blocker_wall_cycles,
     uint32_t pending_mask_at_blocker_entry,
     uint32_t pending_mask_at_blocker_exit) {
-  const uint32_t target_bit = interrupt_delay_source_bit(target);
+  // CH1 and CH2 also pend QTimer1. Only an enabled CH0 match can witness
+  // a predecessor blocking this VCLOCK observation.
+  const uint32_t target_bit = target == interrupt_execution_source_t::QTIMER1
+      ? INTERRUPT_DELAY_SOURCE_BIT_VCLOCK_CH0 : interrupt_delay_source_bit(target);
   if (target_bit == 0U ||
       (pending_mask_at_blocker_exit & target_bit) == 0U) {
     return;
@@ -4170,7 +4188,7 @@ static interrupt_arrival_capture_t interrupt_delay_capture_entry_fast(
   interrupt_arrival_capture_t capture;
   capture.spinidle_running = g_timepop_idle_witness_running;
   capture.spinidle_shadow_dwt = g_timepop_idle_witness_shadow_dwt;
-  capture.pending_mask_at_entry = interrupt_delay_pending_mask();
+  capture.pending_mask_at_entry = interrupt_delay_arrival_pending_mask();
   capture.blocker = interrupt_execution_source_t::NONE;
   capture.blocker_exit_dwt = 0U;
   capture.blocker_wall_cycles = 0U;
@@ -4222,7 +4240,7 @@ static void interrupt_delay_note_isr_exit(
   // entered waited for the full blocker and may use SpinIdle as a fine ruler.
   // A target that appeared during the blocker is still attributed correctly,
   // but its duration remains unquantified without a request-time witness.
-  const uint32_t pending_mask_at_exit = interrupt_delay_pending_mask();
+  const uint32_t pending_mask_at_exit = interrupt_delay_arrival_pending_mask();
   const uint32_t exit_dwt = ARM_DWT_CYCCNT;
   const uint32_t blocker_wall_cycles = exit_dwt - entry_dwt;
 
@@ -5060,7 +5078,8 @@ static bool emit_observed_event(
     uint32_t pps_sequence,
     const interrupt_arrival_observation_t& arrival,
     const ocxo_capture_packet_t* ocxo_packet = nullptr,
-    bool preempted_after_entry = false) {
+    bool preempted_after_entry = false,
+    const vclock_capture_packet_t* vclock_packet = nullptr) {
   if (!rt.active || !rt.desc || dwt_at_event == 0U) return false;
 
   uint32_t write_sequence = 0U;
@@ -5087,6 +5106,18 @@ static bool emit_observed_event(
                      &arrival,
                      ocxo_packet,
                      preempted_after_entry);
+  if (vclock_packet) {
+    interrupt_vclock_service_t& service = rt.last_diag.vclock_service;
+    service.pps_sequence = pps_sequence;
+    service.entry_to_counter_cycles = vclock_packet->entry_to_counter_cycles;
+    service.target_low16 = target_low16;
+    service.compare_low16 = vclock_packet->compare_low16;
+    service.counter_low16 = ambient_low16;
+    service.preempted_after_entry = preempted_after_entry;
+    service.ch2_compare_pending = vclock_packet->ch2_compare_pending;
+  } else {
+    rt.last_diag.vclock_service = interrupt_vclock_service_t{};
+  }
   interrupt_delay_attach_interval_history(
       rt.delay_history,
       arrival.delay,
@@ -5276,7 +5307,8 @@ static void process_vclock_packet(const vclock_capture_packet_t& packet) {
                                 sequence,
                                 arrival,
                                 nullptr,
-                                packet.preempted_after_entry);
+                                packet.preempted_after_entry,
+                                &packet);
     }
   }
 }
@@ -5812,9 +5844,12 @@ static __attribute__((always_inline)) inline bool
 qtimer1_capture_vclock_priority16(
     uint32_t isr_entry_dwt_raw,
     uint16_t service_low16,
+    uint32_t counter_read_dwt,
+    bool ch2_compare_pending,
     const interrupt_arrival_capture_t& arrival) {
   const uint32_t target = g_vclock_heartbeat_next_counter32;
   const uint16_t target_low16 = g_vclock_heartbeat_target_low16;
+  const uint16_t compare_low16 = IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].COMP1;
   qtimer1_defuse_vclock_priority16();
 
   // Every member is assigned explicitly; avoid a compiler-generated packet
@@ -5828,6 +5863,9 @@ qtimer1_capture_vclock_priority16(
   packet.target_counter32 = target;
   packet.target_low16 = target_low16;
   packet.service_low16 = service_low16;
+  packet.compare_low16 = compare_low16;
+  packet.entry_to_counter_cycles = counter_read_dwt - isr_entry_dwt_raw;
+  packet.ch2_compare_pending = ch2_compare_pending;
   if (capture_ring_push_isr(g_vclock_capture_ring,
                                   g_handoff_vclock,
                                   packet)) {
@@ -5930,9 +5968,11 @@ static void qtimer1_isr(void) {
   if ((vclock_csctrl & TMR_CSCTRL_TCF1) != 0U) {
     const uint16_t service_low16 =
         IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].CNTR;
-    handoff_needed |=
-        qtimer1_capture_vclock_priority16(
-            isr_entry_dwt_raw, service_low16, arrival);
+    const uint32_t counter_read_dwt = ARM_DWT_CYCCNT;
+    constexpr uint16_t enabled_match = TMR_CSCTRL_TCF1 | TMR_CSCTRL_TCF1EN;
+    handoff_needed |= qtimer1_capture_vclock_priority16(
+        isr_entry_dwt_raw, service_low16, counter_read_dwt,
+        (ch2_csctrl & enabled_match) == enabled_match, arrival);
   }
   if ((ch2_csctrl & TMR_CSCTRL_TCF1) != 0U) {
     handoff_needed |=

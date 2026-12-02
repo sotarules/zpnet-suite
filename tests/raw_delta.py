@@ -21,18 +21,18 @@ For each OCXO lane the report shows:
         Positive means the OCXO clockface advanced fast.
 
     dc_res
-        Delta Cycles same-row science residual from
-        ``ocxoN.science.fast_residual_ns_exact``. Positive means the physical
+        Delta Cycles residual from the recorded reference and OCXO interval
+        counts, or the published residual on older rows. Positive means the physical
         OCXO second was short, hence the oscillator ran fast.
 
     ph_ppb
-        Campaign-wide PPB implied by all accepted PhaseLedger interval inputs
+        Campaign-wide PPB implied by all measured PhaseLedger interval inputs
         seen by this report:
 
             sum(phase_clock_advance) / sum(gnss_elapsed)
 
     dc_ppb
-        Campaign-wide PPB implied by all accepted Delta Cycles interval inputs
+        Campaign-wide PPB implied by all measured Delta Cycles interval inputs
         seen by this report:
 
             sum(gnss_interval) / sum(delta_clock_duration)
@@ -317,6 +317,19 @@ def _delta_interval_from_science(
     science: Dict[str, Any],
 ) -> Tuple[Optional[Decimal], Optional[Decimal], Optional[Decimal]]:
     """Return ``(fast_residual, gnss_interval, clock_duration)``."""
+    reference = i(science.get("delta_raw_reference_interval_cycles"))
+    clock = i(science.get("delta_raw_clock_interval_cycles"))
+    if "delta_raw_reference_interval_cycles" in science or "delta_raw_clock_interval_cycles" in science:
+        if reference is None or clock is None:
+            return None, None, None
+        if not (0 < reference < 0xFFFFFFFF and 0 < clock < 0xFFFFFFFF):
+            return None, None, None
+        duration = NS_PER_SECOND * clock / reference
+        return NS_PER_SECOND - duration, NS_PER_SECOND, duration
+
+    # Older formats without cycle testimony can supply a completed interval.
+    if b(science.get("delta_raw_valid", science.get("valid"))) is not True:
+        return None, None, None
     residual = first_decimal(
         science.get("fast_residual_ns_exact"),
         science.get("fast_residual_ns"),
@@ -408,13 +421,7 @@ def build_row(
     use_directive = str(disposition_obj.get("use") or "SCIENCE_AND_CONTROL").upper()
     timeline_valid = b(status.get("timeline_valid"))
 
-    row_permitted = (
-        disposition == "ACCEPT"
-        and use_directive not in {"DO_NOT_USE", "REJECT"}
-        and timeline_valid is not False
-        and not explicit_recovery_row(frag)
-    )
-    adjacent = delta == 1 and row_permitted
+    adjacent = delta == 1 and timeline_valid is not False
 
     current_gnss_ns = first_decimal(d(frag.get("clockfaces")).get("gnss_ns"))
     lanes: Dict[str, LaneRow] = {}
@@ -446,8 +453,7 @@ def build_row(
         antecedents_complete = b(science.get("antecedents_complete"))
 
         phase_usable = (
-            row_permitted
-            and adjacent
+            adjacent
             and clockface_valid is not False
             and phase_residual is not None
             and phase_gnss_interval is not None
@@ -465,11 +471,7 @@ def build_row(
         ) = _delta_interval_from_science(science)
 
         delta_usable = (
-            row_permitted
-            and delta_valid is True
-            and science_worthy is not False
-            and antecedents_complete is not False
-            and delta_residual is not None
+            delta_residual is not None
             and delta_gnss_interval is not None
             and delta_clock_interval is not None
         )
@@ -495,10 +497,9 @@ def build_row(
         # Always advance the observation baseline. A later row is considered a
         # usable PhaseLedger interval only when the scalar PPS identities are
         # adjacent and the row passes the gates above.
-        if observed_clock_ns is not None:
-            previous_clock_ns[lane_name] = observed_clock_ns
-        elif d(frag.get("clockfaces")).get(f"{lane_key}_ns") is None:
-            previous_clock_ns[lane_name] = None
+        previous_clock_ns[lane_name] = (
+            observed_clock_ns if timeline_valid is not False and clockface_valid is not False else None
+        )
 
         if observed_gnss_ns is not None:
             current_gnss_ns = observed_gnss_ns

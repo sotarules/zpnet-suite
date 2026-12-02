@@ -6,7 +6,7 @@ LANES = ("ocxo1", "ocxo2")
 CAMPAIGNS = ("PhoToNordic1", "NordicFresh2")
 
 QUERY = """
-SELECT id, ts, viable, payload->>'sequence' AS seq,
+SELECT id, ts, payload->>'sequence' AS seq,
        payload#>>'{clocks,stats,reset_count}' AS epoch,
        payload#>>'{campaign,public_count}' AS pps,
        payload#>'{campaign,clockfaces}' AS faces,
@@ -16,7 +16,7 @@ SELECT id, ts, viable, payload->>'sequence' AS seq,
        payload#>'{clocks,stats,ocxo2,ppb_buckets}' AS ocxo2,
        payload->>'holistic_restore_superseded' AS superseded,
        payload#>>'{campaign,status,timeline_valid}' AS timeline,
-       payload#>>'{campaign,disposition,science_eligible}' AS science
+       payload#>>'{campaign,status,ocxo_clockface_valid}' AS clockfaces_present
 FROM campaign_detail WHERE campaign_type = 'TEMPEST' AND campaign = %s
 ORDER BY id
 """
@@ -44,8 +44,8 @@ def report(rows, master):
     breaks = 0
     for n, row in enumerate(rows, 1):
         f = row["faces"] or {}
-        usable = (row["viable"] and row["superseded"] != "true"
-                  and row["timeline"] != "false" and row["science"] != "false"
+        usable = (row["superseded"] != "true"
+                  and row["timeline"] != "false" and row["clockfaces_present"] != "false"
                   and all(f.get(k) is not None for k in ("gnss_ns","ocxo1_ns","ocxo2_ns"))
                   and row["seq"] is not None and row["pps"] is not None)
         if prev is not None and (not usable or not window or

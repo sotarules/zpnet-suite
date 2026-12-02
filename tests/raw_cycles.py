@@ -29,7 +29,14 @@ Absolute interval plausibility uses the selected nominal DWT/CPU rate, defaultin
 to the current 600 MHz build. For historical 1.008 GHz campaigns, pass
 ``--cpu-hz 1008000000``. CLOCKS_V4 does not persist an independent nominal CPU
 rate, so the report never infers it from the measurements it is auditing.
-Residuals and their gates remain literal DWT cycles at either rate.
+The default report gate is 128 DWT cycles at either rate. VCLOCK can also
+trigger the report when its positive service offset still exceeds this gate
+after allowing for one timer tick and the measured ISR entry-to-counter time.
+On excursions the
+report shows the lane interval minus the same-row PPS interval. Opposite large
+offsets on adjacent rows include their two-second sum. These comparisons locate
+changes between the measured rails; delay ownership comes from firmware.
+VCLOCK service offset, when recorded, is in 10 MHz timer ticks at counter read.
 """
 
 from __future__ import annotations
@@ -44,9 +51,10 @@ from zpnet.shared.db import open_db
 
 RAILS: Tuple[str, ...] = ("PPS", "VCLOCK", "OCXO1", "OCXO2")
 RAIL_KEYS = {name: name.lower() for name in RAILS}
-DEFAULT_GATE_CYCLES = 500
+DEFAULT_GATE_CYCLES = 128
 EXPLANATION_GATE_CYCLES = 16
 DEFAULT_CPU_HZ = 600_000_000
+VCLOCK_TIMER_HZ = 10_000_000
 DEFAULT_BATCH_SIZE = 16
 CAMPAIGN_TYPE = "TEMPEST"
 PPS_COUNT_SQL = """
@@ -67,12 +75,13 @@ class Rail:
     previous_difference: Optional[int] = None
     residual_difference: Optional[int] = None
     valid: Optional[bool] = None
+    snapshot_ok: Optional[bool] = None
+    service: Optional[Dict[str, Any]] = None
     delay_status: str = "UNKNOWN"
     delay_by: str = "UNKNOWN"
     residual_delay_valid: Optional[bool] = None
     residual_delay_cycles: Optional[int] = None
     residual_delay_by: str = "UNKNOWN"
-    residual_after_delay_cycles: Optional[int] = None
     delay_explains_residual: Optional[bool] = None
 
 
@@ -102,6 +111,8 @@ class AuditRow:
     gnss: Optional[GnssWitness]
     gnss_status: str
     rails: Dict[str, Rail]
+    objection_reason: str
+    objection_lane_mask: int
 
 
 def d(v: Any) -> Dict[str, Any]:
@@ -413,9 +424,12 @@ def build_row(
 
     for name in RAILS:
         obj = d(raw.get(RAIL_KEYS[name]))
-        observed = i(obj.get("observed_cycles"))
+        snapshot_ok = b(obj.get("snapshot_ok"))
+        observed = i(obj.get("observed_cycles")) if snapshot_ok is not False else None
+        valid = b(obj.get("valid"))
         published_previous = i(obj.get("previous_observed_cycles"))
         published_residual = i(obj.get("residual_cycles"))
+        no_prediction = valid is False and published_previous == 0 and published_residual == 0
         computed_previous = None if gap else previous_observed[name]
         computed_residual = (
             observed - computed_previous
@@ -431,14 +445,6 @@ def build_row(
         residual_delay_by = str(obj.get("residual_delay_by") or "UNKNOWN").upper()
         delay_explains_residual = b(obj.get("delay_explains_residual"))
 
-        normalized = (
-            computed_residual - residual_delay_cycles
-            if computed_residual is not None
-            and residual_delay_valid is True
-            and residual_delay_cycles is not None
-            else None
-        )
-
         rails[name] = Rail(
             observed=observed,
             published_previous=published_previous,
@@ -447,21 +453,22 @@ def build_row(
             computed_residual=computed_residual,
             previous_difference=(
                 published_previous - computed_previous
-                if published_previous is not None and computed_previous is not None
+                if not no_prediction and published_previous is not None and computed_previous is not None
                 else None
             ),
             residual_difference=(
                 published_residual - computed_residual
-                if published_residual is not None and computed_residual is not None
+                if not no_prediction and published_residual is not None and computed_residual is not None
                 else None
             ),
-            valid=b(obj.get("valid")),
+            valid=valid,
+            snapshot_ok=snapshot_ok,
+            service=obj.get("service"),
             delay_status=delay_status,
             delay_by=delay_by,
             residual_delay_valid=residual_delay_valid,
             residual_delay_cycles=residual_delay_cycles,
             residual_delay_by=residual_delay_by,
-            residual_after_delay_cycles=normalized,
             delay_explains_residual=delay_explains_residual,
         )
         previous_observed[name] = observed
@@ -477,6 +484,8 @@ def build_row(
         gnss=gnss,
         gnss_status=gnss_status,
         rails=rails,
+        objection_reason=str(disposition.get("reason_name") or ""),
+        objection_lane_mask=i(disposition.get("lane_mask")) or 0,
     )
 
 
@@ -500,8 +509,14 @@ def row_note(
         return f"NON-ADJACENT GAP delta={row.count_delta}"
 
     notes: list[str] = []
-    if row.disposition != "ACCEPT":
-        notes.append(row.disposition)
+    if row.disposition != "ACCEPT" or row.objection_reason or row.objection_lane_mask:
+        rejection = row.disposition
+        if row.objection_reason:
+            rejection += " " + row.objection_reason
+        if row.objection_lane_mask:
+            lanes = [name for bit, name in enumerate(RAILS) if row.objection_lane_mask & (1 << bit)]
+            rejection += " lanes=" + (",".join(lanes) or hex(row.objection_lane_mask))
+        notes.append(rejection)
     if row.timeline_valid is False:
         notes.append("TIMELINE_INVALID")
     if row.gnss is None:
@@ -522,35 +537,66 @@ def row_note(
         elif not plausible_min <= rail.observed <= plausible_max:
             notes.append(f"{name}:IMPLAUSIBLE")
         if rail.valid is False:
-            notes.append(f"{name}:INVALID")
+            reseeded = (
+                rail.snapshot_ok is True
+                and rail.published_previous == 0
+                and rail.published_residual == 0
+                and rail.observed is not None
+                and plausible_min <= rail.observed <= plausible_max
+            )
+            notes.append(f"{name}:PREDICTOR_RESEED" if reseeded else f"{name}:INVALID")
         if rail.previous_difference not in (None, 0):
             notes.append(f"{name}:PREV_DIFF={rail.previous_difference:+d}")
         if rail.residual_difference not in (None, 0):
             notes.append(f"{name}:RES_DIFF={rail.residual_difference:+d}")
-        if rail.computed_residual is not None and abs(rail.computed_residual) > gate:
-            normalized = rail.residual_after_delay_cycles
-            explained = (
-                rail.residual_delay_valid is True
-                and normalized is not None
-                and (
-                    rail.delay_explains_residual is True
-                    or (
-                        rail.delay_explains_residual is None
-                        and abs(normalized) <= EXPLANATION_GATE_CYCLES
-                    )
-                )
-            )
-            if explained:
+        residual = rail.computed_residual
+        if residual is None and rail.valid:
+            residual = rail.published_residual
+        excursion = residual is not None and abs(residual) > gate
+        if excursion:
+            notes.append(f"{name}:RAW={residual:+d}")
+            if rail.residual_delay_valid and rail.residual_delay_cycles:
+                normalized = residual - rail.residual_delay_cycles
                 notes.append(
-                    f"{name}:RAW={rail.computed_residual:+d} EXPLAINED "
-                    f"NORM={normalized:+d}"
+                    f"DELAY={rail.residual_delay_cycles:+d} BY={rail.residual_delay_by} NORM={normalized:+d}"
                 )
-            else:
-                notes.append(f"{name}:RAW={rail.computed_residual:+d}")
+                if (
+                    rail.delay_explains_residual is not False
+                    and abs(normalized) <= EXPLANATION_GATE_CYCLES
+                    and rail.residual_difference in (None, 0)
+                ):
+                    notes.append("EXPLAINED")
+            pps = row.rails["PPS"]
+            if name != "PPS" and pps.observed is not None and rail.observed is not None:
+                offset = rail.observed - pps.observed
+                notes.append(f"{name}-PPS={offset:+d}")
+                if rail.computed_previous is not None and pps.computed_previous is not None:
+                    prior = rail.computed_previous - pps.computed_previous
+                    if abs(prior) > gate and abs(offset) > gate and prior * offset < 0:
+                        notes.append(f"2s_SUM={prior + offset:+d}")
         if rail.delay_status == "DELAYED":
             notes.append(f"{name}:DELAYED_BY_{rail.delay_by}")
         elif rail.delay_status not in {"ON_TIME", "UNKNOWN"}:
             notes.append(f"{name}:{rail.delay_status}")
+        elif excursion:
+            notes.append(f"{name}:ENTRY={rail.delay_status}")
+        service = rail.service
+        if service is not None:
+            # A 10 MHz counter read follows ISR entry. Allow a full tick of
+            # quantization and the whole measured entry-to-read interval.
+            pre_entry_over_gate = (
+                (service["offset_ticks"] - 1) * cpu_hz
+                > (gate + service["entry_to_counter_cycles"]) * VCLOCK_TIMER_HZ
+            )
+            annotated = row.objection_lane_mask & (1 << RAILS.index(name))
+            if not (excursion or pre_entry_over_gate or annotated or rail.delay_status == "DELAYED" or rail.valid is False):
+                continue
+            notes.append(
+                f"{name}:CNTR={service['counter_low16']} COMP1={service['compare_low16']} TARGET={service['target_low16']}"
+                f" OFFSET={service['offset_ticks']:+d}ticks ENTRY_TO_READ={service['entry_to_counter_cycles']}cy"
+                f" PREEMPTED_AFTER_ENTRY={int(service['preempted_after_entry'])}"
+                f" CH2_PENDING={int(service['ch2_compare_pending'])}"
+            )
 
     return " | ".join(notes) if notes else "OK"
 
@@ -655,7 +701,7 @@ def main(argv: Sequence[str]) -> None:
 
     print(
         f"Campaign: {campaign}  view={clock or 'ALL'}  "
-        f"server_batch={batch_size}  cpu_hz={cpu_hz:,}  "
+        f"server_batch={batch_size}  gate={gate}cy  cpu_hz={cpu_hz:,}  "
         f"plausible_cycles={plausible_min:,}..{plausible_max:,}"
     )
     header = [
@@ -714,7 +760,7 @@ def main(argv: Sequence[str]) -> None:
             rail = row.rails[name]
             fields += [
                 fmt(rail.observed, 13),
-                fmt(None if row.gap else rail.published_residual, 9, signed=True),
+                fmt(None if row.gap or rail.valid is False else rail.published_residual, 9, signed=True),
             ]
         fields.append(note)
         print("  ".join(fields))

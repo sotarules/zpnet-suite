@@ -521,7 +521,7 @@ def free_run_rows(campaign):
             rows = db.execute(
                 """
                 WITH parts AS MATERIALIZED (
-                    SELECT id, viable, payload -> 'campaign' AS camp,
+                    SELECT id, payload -> 'campaign' AS camp,
                            payload #> '{clocks,control}' AS ctrl,
                            payload #>> '{clocks,stats,reset_count}' AS epoch,
                            payload #>> '{clocks,gnss_time_utc}' AS utc
@@ -531,8 +531,9 @@ def free_run_rows(campaign):
                       AND payload -> 'holistic_restore_superseded' IS DISTINCT FROM 'true'::jsonb
                 )
                 SELECT id, utc, epoch, (camp ->> 'public_count')::bigint AS pps,
-                       viable AND (camp #>> '{status,timeline_valid}')::boolean
-                           AND (camp #>> '{disposition,science_eligible}')::boolean AS science,
+                       (camp #>> '{status,timeline_valid}')::boolean
+                           AND (camp #>> '{status,ocxo_clockface_valid}') IS DISTINCT FROM 'false'
+                           AS clockfaces_present,
                        (camp #>> '{clockfaces,gnss_ns}')::bigint AS gnss,
                        (camp #>> '{clockfaces,ocxo1_ns}')::bigint AS o1,
                        (camp #>> '{clockfaces,ocxo2_ns}')::bigint AS o2,
@@ -568,7 +569,7 @@ def free_run_blocks(rows):
                 else None)
         discontinuity = (
             previous is not None and step is not None and step > 0
-            and row["science"] and previous["science"]
+            and row["clockfaces_present"] and previous["clockfaces_present"]
             and all(row[k] is not None and previous[k] is not None for k in ("gnss", "o1", "o2"))
             and (row["gnss"] - previous["gnss"] != step * ns
                  or row["o1"] <= previous["o1"] or row["o2"] <= previous["o2"])
@@ -588,7 +589,7 @@ def free_run_blocks(rows):
             segment["gaps"] += 1
             first = None
         segment["last_pps"] = row["pps"]
-        if not row["science"] or any(row[k] is None for k in ("gnss", "o1", "o2")):
+        if not row["clockfaces_present"] or any(row[k] is None for k in ("gnss", "o1", "o2")):
             counts["unusable_endpoints"] += 1
             first = None
         else:

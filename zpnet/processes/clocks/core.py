@@ -3,7 +3,7 @@ ZPNet CLOCKS Process — CLOCKS_FRAGMENT TEMPEST Ingress + Generalized Campaign 
 
 Core contract:
 
-  CLOCKS is the final TEMPEST candidate arbiter. It owns no Teensy clock
+  CLOCKS records each TEMPEST measurement. It owns no Teensy clock
   state. It receives the always-on CLOCKS_FRAGMENT stream from the Teensy.
   During a TEMPEST campaign, CLOCKS_FRAGMENT carries an optional ``campaign``
   TEMPEST_FRAGMENT_V1 enrichment.  The always-on ``clocks`` object remains the
@@ -15,7 +15,7 @@ Core contract:
     • Teensy owns: physical PPS identity, GNSS/DWT/OCXO clockfaces,
       raw-cycle evidence, firmware statistics, and TEMPEST science.
     • Pi owns: GNSS_RAW, GF-8802 correlation, environment correlation,
-      campaign lifecycle, final acceptance court, recovery orchestration,
+      campaign lifecycle, identity checks, recovery orchestration,
       and PostgreSQL persistence.
     • SYSTEM owns: current Pi/GNSS/environment/power context and selected physical
       location, exposed by SYSTEM.REPORT and realized through GNSS.
@@ -44,13 +44,12 @@ Core contract:
     PostgreSQL history is never replayed to reconstruct firmware statistics. The Pi
     waits for exact N+1
     producer proof and the first accepted projected public row before opening ordinary
-    persistence. Timeline rows may be admitted while OCXO science is explicitly
-    degraded/quarantined, but the final court still rejects malformed or incoherent
-    candidates.
+    persistence. A campaign observation is attached by identity regardless of
+    oscillator quality annotations or missing lane measurements.
 
 Responsibilities:
   * Receive optional TEMPEST campaign enrichment from the unified CLOCKS_FRAGMENT stream.
-  * Adjudicate each candidate: persist coherent audit rows and recover on structural loss.
+  * Attach every identified campaign observation and recover on structural loss.
   * Subscribe to predictive GF-8802 announcements and bind them to PPS-aligned rows.
   * Augment accepted rows with environment, GNSS_RAW, and system time.
   * Publish canonical CLOCKS and attach adjudicated TEMPEST facts to unified state details.
@@ -198,11 +197,8 @@ GNSS_RAW_INFO_MAX_AGE_S = 2.5
 #
 # Cold START, Flash Cut, and zero-row cold recovery are readiness-gated.
 # Dead-producer recovery uses its narrower recovery-specific lifecycle contract.
-# The projected first public count is chronology identity, not a promise that the
-# corresponding row is scientifically admissible. Firmware may explicitly exclude
-# that row while preserving it as audit evidence; Pi may advance to a later admitted
-# row only when every intervening public identity is explicitly retired and the final
-# recovery receipt proves the admitted offset equals that retirement count.
+# The projected first public count identifies a position in the campaign.
+# A later recovery boundary requires a receipt accounting for intervening identities.
 RECOVERY_FIRST_PUBLIC_OFFSET = 1
 SYNC_FRAGMENT_TIMEOUT_S = 35.0
 SYNC_RECOVER_TIMEOUT_S = 45.0
@@ -236,12 +232,6 @@ RECOVERY_DEAD_PRODUCER_FIRST_ROW_TIMEOUT_S = 180.0
 AUTO_RECOVERY_MAX_ATTEMPTS = 3
 AUTO_RECOVERY_RETRY_DELAY_S = 1.0
 
-# Recovery admission is layered.  A truthful PPS/VCLOCK/GNSS/DWT timeline row
-# is persistable even while OCXO clockface or refined science is still
-# initializing.  The Teensy marks those rows explicitly; the Pi must not restart
-# RECOVER merely because science_valid is false.
-RECOVERY_ADMIT_DEGRADED_TIMELINE = True
-
 # RECOVER transaction watchdog.  A Teensy USB/firmware reboot after CLOCKS.RECOVER
 # has been accepted can erase the in-flight RECOVER lifecycle while the Pi is
 # still waiting for the first public row.  Poll REPORT_RECOVERY during that
@@ -265,13 +255,6 @@ CLOCKS_FRAGMENT_TOPIC = "CLOCKS_FRAGMENT"
 CLOCKS_TOPIC = "CLOCKS"
 CLOCKS_PREFLIGHT_MAX_AGE_S = 5.0
 CLOCKS_RECOVERY_STALLED_TOPIC = "CLOCKS_RECOVERY_STALLED"
-TIMEBASE_CANDIDATE_ACCEPT = "ACCEPT"
-TIMEBASE_CANDIDATE_SCIENCE_EXCLUDE = "SCIENCE_EXCLUDE"
-TIMEBASE_CANDIDATE_DISPOSITIONS = {
-    TIMEBASE_CANDIDATE_ACCEPT,
-    TIMEBASE_CANDIDATE_SCIENCE_EXCLUDE,
-}
-
 INVALID_TIMEBASE_LOG_PATH = os.environ.get(
     "ZPNET_INVALID_TIMEBASE_LOG_PATH",
     "/home/mule/zpnet/logs/clocks-invalid-timebase.jsonl",
@@ -279,37 +262,8 @@ INVALID_TIMEBASE_LOG_PATH = os.environ.get(
 INVALID_TIMEBASE_LOG_MAX_BYTES = 64 * 1024 * 1024
 INVALID_TIMEBASE_LOG_BACKUP_COUNT = 4
 
-# Final TIMEBASE courtroom.  This is the Pi-side last-mile acceptance gate:
-# it evaluates the fully assembled TIMEBASE dictionary immediately before the
-# row is published/persisted, so corruption introduced during final structure
-# formation is caught before it becomes durable campaign truth.
-TIMEBASE_FINAL_COURT_SOURCE = "PI_CLOCKS_FINAL_TEMPEST_COURT"
-TIMEBASE_FINAL_COURT_VIOLATION_REASON = "tempest_final_court_violation"
-
-# First final-court rule: if an OCXO Delta Raw interval is marked valid, then
-# the final JSON must contain physically plausible one-second DWT intervals.
-# Do not use a tight OCXO-vs-delayed-VCLOCK agreement gate as a fatal court:
-# a real OCXO can be hundreds of cycles away from VCLOCK during startup,
-# recovery, DAC settling, or servo correction.  Debug10 PPS 574 had
-# clock=1 against a ~1,007,995,428-cycle reference; the broad plausibility
-# band is the corruption trap that blocks that class before DB write.
-# Preserve the existing relative plausibility band at the configured DWT rate.
-TIMEBASE_FINAL_COURT_DWT_INTERVAL_MIN_CYCLES = (
-    DWT_EXPECTED_PER_PPS * 900 // 1008
-)
-TIMEBASE_FINAL_COURT_DWT_INTERVAL_MAX_CYCLES = (
-    DWT_EXPECTED_PER_PPS * 1100 // 1008
-)
-# Non-fatal witness threshold only: records notable OCXO-vs-reference raw
-# offsets for diagnostics, but never blocks TIMEBASE persistence by itself.
-TIMEBASE_FINAL_COURT_DELTA_RAW_INTERVAL_GATE_CYCLES = 500
-
-# Second final-court rule: after the first startup/recovery maturity rows, an
-# OCXO lane may not publish as an all-zero science/public ledger.  A warm
-# RECOVER can legitimately hide early private candidates while firmware
-# proves fresh OCXO custody, but once a public TIMEBASE row reaches the Pi,
-# zero OCXO ns plus zero endpoints/intervals is lane absence, not science.
-TIMEBASE_FINAL_COURT_OCXO_ZERO_MATURE_PUBLIC_COUNT = 2
+# Physical observation identity is required to attach it to a campaign.
+TIMEBASE_FINAL_COURT_SOURCE = "PI_CLOCKS_CAMPAIGN_IDENTITY"
 
 # GNSS_RAW recovery sanity gate.  GNSS_RAW is a Pi-owned synthetic clockface
 # accumulated from receiver drift_ppb.  Its accumulated tau/ppb should stay in
@@ -477,25 +431,15 @@ _diag: Dict[str, Any] = {
     "campaign_detail_attach_failures": 0,
     "last_campaign_detail_attach": {},
 
-    # TIMEBASE final acceptance court (processor thread — last gate)
+    # Campaign identity checks (legacy diagnostic key names).
     "timebase_final_court_checks": 0,
     "timebase_final_court_passed": 0,
     "timebase_final_court_blocked": 0,
     "timebase_final_court_event_enqueue_failures": 0,
     "timebase_final_court_recovery_started": 0,
     "last_timebase_final_court": {},
-    "timebase_final_court_delta_raw_offset_observed": 0,
-    "last_timebase_final_court_delta_raw_offset": {},
     "timebase_final_court_row_dropped": 0,
-    "timebase_final_court_degraded_recovery_admitted": 0,
-    "timebase_final_court_science_excluded": 0,
-    "timebase_final_court_science_exclusion_violations": 0,
     "last_timebase_final_court_row_drop": {},
-
-    # Firmware-authored whole-row science exclusions. Coherent rows are always
-    # persisted; these counters explain audit-only admissions.
-    "firmware_science_exclude_received": 0,
-    "last_firmware_science_exclude": {},
 
     # Dedicated invalid-TIMEBASE JSONL evidence log.
     "invalid_timebase_log_path": INVALID_TIMEBASE_LOG_PATH,
@@ -686,7 +630,6 @@ _diag: Dict[str, Any] = {
     # initiates RECOVER; restarting would destroy the evidence being awaited.
     "recovery_stalled_events_received": 0,
     "recovery_stalled_event_enqueue_failures": 0,
-    "recovery_proof_search_exclusions_suppressed": 0,
     "last_recovery_proof_warning": {},
     "last_recovery_stalled": {},
 
@@ -847,87 +790,6 @@ def _log_invalid_timebase(
         logging.exception(
             "⚠️ [clocks] failed to write rejected TIMEBASE evidence; row remains dropped"
         )
-
-
-def _candidate_disposition(fragment: Dict[str, Any]) -> str:
-    """Return the normalized firmware-authored candidate disposition."""
-    raw = str(fragment.get("candidate_disposition") or TIMEBASE_CANDIDATE_ACCEPT)
-    return raw.strip().upper()
-
-
-def _firmware_science_exclusion(fragment: Dict[str, Any]) -> Dict[str, Any]:
-    """Return the firmware objection transcript, or an empty dict if admitted."""
-    disposition = _candidate_disposition(fragment)
-    explicit_excluded = _timebase_final_court_bool(
-        fragment.get("science_excluded")
-    )
-    explicit_ineligible = (
-        "science_eligible" in fragment
-        and not _timebase_final_court_bool(fragment.get("science_eligible"))
-    )
-    explicit_control_ineligible = (
-        "control_eligible" in fragment
-        and not _timebase_final_court_bool(fragment.get("control_eligible"))
-    )
-    excluded = (
-        disposition == TIMEBASE_CANDIDATE_SCIENCE_EXCLUDE
-        or explicit_excluded
-        or explicit_ineligible
-        or explicit_control_ineligible
-    )
-    if not excluded:
-        return {}
-
-    return {
-        "source": str(fragment.get("candidate_source") or "TEENSY_CLOCKS"),
-        "reason_code": _as_int(fragment.get("candidate_reason_code")) or 0,
-        "reason_name": str(
-            fragment.get("candidate_reason_name")
-            or fragment.get("candidate_reason")
-            or "unspecified"
-        ),
-        "reason": str(fragment.get("candidate_reason") or "unspecified"),
-        "lane": _as_int(fragment.get("candidate_lane")) or 0,
-        "reject_mask": _as_int(fragment.get("candidate_reject_mask")) or 0,
-        "objection_count": _as_int(fragment.get("candidate_objection_count")) or 1,
-        "detail0": _as_int(fragment.get("candidate_detail0")) or 0,
-        "detail1": _as_int(fragment.get("candidate_detail1")) or 0,
-        "detail2": _as_int(fragment.get("candidate_detail2")) or 0,
-        "detail3": _as_int(fragment.get("candidate_detail3")) or 0,
-        "disposition": disposition,
-        "science_eligible": _timebase_final_court_bool(
-            fragment.get("science_eligible", not explicit_ineligible)
-        ),
-        "control_eligible": _timebase_final_court_bool(
-            fragment.get("control_eligible", not explicit_control_ineligible)
-        ),
-    }
-
-
-_EXPECTED_RECOVERY_PROOF_EXCLUSION_REASONS = {
-    "alpha_counterledger_capture",
-    "beta_recovery_science_hold",
-}
-
-def _firmware_exclusion_is_expected_recovery_proof_search(
-    fragment: Dict[str, Any],
-    exclusion: Dict[str, Any],
-) -> bool:
-    """True only for expected firmware custody holds during RECOVER proof search."""
-    reason = str(
-        exclusion.get("reason_name")
-        or exclusion.get("reason")
-        or ""
-    ).strip().lower()
-    if reason not in _EXPECTED_RECOVERY_PROOF_EXCLUSION_REASONS:
-        return False
-
-    # _tempest_candidate_view() adds recover_generation only when firmware
-    # attached recovery testimony to this exact row.  That includes the boundary
-    # row on which recovery state clears, so generation identity is a stronger and
-    # quieter discriminator than requiring one of the transient flags to remain true.
-    generation = _as_int(fragment.get("recover_generation"))
-    return generation is not None and generation > 0
 
 
 # ---------------------------------------------------------------------
@@ -2180,8 +2042,6 @@ def _dac_process_completed_row(
             f"reset_count={reset_count} update_count={update_count}"
         )
 
-    endpoint_admitted = bool(stats.get("rolling_ppb_endpoint_admitted"))
-
     with _dac_stats_epoch_lock:
         previous_reset = _dac_stats_reset_count
         previous_update = _dac_stats_update_count
@@ -2249,10 +2109,10 @@ def _dac_process_completed_row(
         _dac_stats_update_count = int(update_count)
         _dac_stats_last_sequence = int(sequence)
 
-        if not endpoint_admitted:
-            return
+        if update_count == 0:
+            return  # No completed statistics update yet.
 
-        # Statistical chronology above has already proved this is a new admitted
+        # Statistical chronology above has already proved this is a new
         # observation.  Do not gate population custody on physical sequence: that
         # identity restarts at a Teensy reboot while restored update_count continues.
         with _dac_lock:
@@ -2285,7 +2145,9 @@ def _dac_process_completed_row(
             observation["_dac_welfords"] = _dac_welford_snapshots()
             mode = _dac_servo_mode
 
-    if mode == "OFF":
+    # Read-only observations always count. Firmware's steering interlock is
+    # independent; older producers expressed it through endpoint admission.
+    if mode == "OFF" or not stats.get("control_eligible", stats.get("rolling_ppb_endpoint_admitted")):
         return observation
 
     for lane_name, lane in _dac_lanes.items():
@@ -8001,11 +7863,13 @@ def _canonical_restore_args(
 
 
 def _dac_restore_population_ancestry_court(clocks: Dict[str, Any]) -> Dict[str, Any]:
-    """Prove that Pi DAC Welfords cannot predate their corresponding OCXO population."""
+    """Check DAC populations against the recorded sampling basis for their epoch."""
     stats = clocks.get("stats") if isinstance(clocks, dict) else None
     stats = stats if isinstance(stats, dict) else {}
     auxiliary = stats.get("auxiliary_welford")
     auxiliary = auxiliary if isinstance(auxiliary, dict) else {}
+    update_count = _as_int(stats.get("update_count"))
+    independent = stats.get("dac_population_basis") == "COMPLETED_CLOCKS_UPDATE"
 
     lanes: Dict[str, Any] = {}
     for lane in ("ocxo1", "ocxo2"):
@@ -8020,25 +7884,30 @@ def _dac_restore_population_ancestry_court(clocks: Dict[str, Any]) -> Dict[str, 
             }
         ocxo_n = _as_int(ocxo_welford.get("n"))
         dac_n = _as_int(dac_welford.get("n"))
-        if ocxo_n is None or dac_n is None or ocxo_n < 0 or dac_n < 0:
+        if (ocxo_n is None or dac_n is None or ocxo_n < 0 or dac_n < 0
+                or (independent and update_count is None)):
             return {
                 "available": False,
                 "valid": False,
                 "reason": f"invalid_{lane}_population_witness",
                 "lanes": lanes,
             }
+        # An independently observed DAC target can outnumber physical OCXO
+        # intervals, but neither count can outnumber completed updates.
+        within_epoch = max(dac_n, ocxo_n) <= update_count if independent else dac_n <= ocxo_n
         lanes[lane] = {
             "ocxo_n": int(ocxo_n),
             "dac_n": int(dac_n),
             "dac_minus_ocxo": int(dac_n - ocxo_n),
-            "valid": bool(dac_n <= ocxo_n),
+            "valid": within_epoch,
         }
 
     impossible = [lane for lane, witness in lanes.items() if not witness["valid"]]
+    failure = "population_exceeds_completed_updates" if independent else "dac_population_exceeds_ocxo_population"
     return {
         "available": True,
         "valid": not impossible,
-        "reason": None if not impossible else "dac_population_exceeds_ocxo_population",
+        "reason": failure if impossible else None,
         "reset_count": _as_int(stats.get("reset_count")),
         "update_count": _as_int(stats.get("update_count")),
         "completed_pps_sequence": _as_int(clocks.get("completed_pps_sequence")),
@@ -10789,7 +10658,7 @@ def _tempest_adjudication(detail: Dict[str, Any]) -> Dict[str, Any]:
         "schema": "TEMPEST_ADJUDICATION_V1",
         "sequence": detail.get("sequence"),
         "public_count": detail.get("public_count"),
-        "viable": bool(detail.get("science_eligible")),
+        "viable": True,
         "science_eligible": bool(detail.get("science_eligible")),
         "control_eligible": bool(detail.get("control_eligible")),
         "science_excluded": bool(detail.get("science_excluded")),
@@ -10813,7 +10682,6 @@ def _campaign_dac_advance(
     detail_id: int,
     sequence: int,
     public_count: int,
-    science_eligible: bool,
 ) -> Dict[str, Any]:
     """Advance a passive recording of admitted Pi target observations.
 
@@ -10868,8 +10736,6 @@ def _campaign_dac_advance(
                     raise ValueError("DAC sample is outside actuator bounds")
         if observation is None:
             state["unsampled_observations"] += 1
-        elif not science_eligible:
-            state["excluded_observations"] += 1
         else:
             for name, accumulator in lanes.items():
                 accumulator.update(observation[name])
@@ -10886,7 +10752,7 @@ def _campaign_dac_advance(
         state["last_sequence"] = sequence
         state["last_public_count"] = public_count
         state["last_observation"] = copy.deepcopy(observation)
-        state["last_science_eligible"] = science_eligible
+        state.pop("last_science_eligible", None)  # Older CAMPAIGN_DAC_V1 receipts.
         return state
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise _CampaignDacIntegrityError(str(exc)) from exc
@@ -10894,7 +10760,7 @@ def _campaign_dac_advance(
 
 def _record_campaign_dac(
     cur: Any, *, campaign: str, detail_id: int, state: Dict[str, Any],
-    public_count: int, science_eligible: bool,
+    public_count: int,
 ) -> Dict[str, Any]:
     """Commit recorder state and its per-detail receipt in the caller's transaction.
 
@@ -10915,7 +10781,6 @@ def _record_campaign_dac(
     sample = state["clocks"]["dac_observation"]
     if previous is not None and previous["last_detail_id"] == detail_id:
         if (previous["last_observation"] != sample
-                or previous["last_science_eligible"] != science_eligible
                 or previous["last_sequence"] != state["sequence"]
                 or previous["last_public_count"] != public_count):
             raise _CampaignDacIntegrityError("committed DAC observation changed on retry")
@@ -10924,7 +10789,6 @@ def _record_campaign_dac(
         recording = _campaign_dac_advance(
             previous, sample, campaign=campaign, detail_id=detail_id,
             sequence=state["sequence"], public_count=public_count,
-            science_eligible=science_eligible,
         )
     encoded = json.dumps(recording)
     cur.execute(
@@ -10957,7 +10821,6 @@ def _attach_tempest_to_state_detail(detail: Dict[str, Any]) -> None:
     if public_count is None or public_count <= 0:
         raise ValueError("TEMPEST state-detail attachment missing campaign public_count")
 
-    viable = bool(detail.get("science_eligible"))
     campaign = str(detail["campaign"])
     adjudication = _tempest_adjudication(detail)
 
@@ -10983,7 +10846,7 @@ def _attach_tempest_to_state_detail(detail: Dict[str, Any]) -> None:
                 cur.execute(
                     """
                     UPDATE campaign_detail
-                    SET viable = %s,
+                    SET viable = true,
                         payload = jsonb_set(
                             payload,
                             '{campaign,adjudication}',
@@ -11002,7 +10865,6 @@ def _attach_tempest_to_state_detail(detail: Dict[str, Any]) -> None:
                     RETURNING id, payload
                     """,
                     (
-                        viable,
                         json.dumps(adjudication),
                         CAMPAIGN_TYPE_TEMPEST,
                         campaign,
@@ -11022,7 +10884,6 @@ def _attach_tempest_to_state_detail(detail: Dict[str, Any]) -> None:
                     report["campaign_dac"] = _record_campaign_dac(
                         cur, campaign=campaign, detail_id=int(attached["id"]),
                         state=attached["payload"], public_count=int(public_count),
-                        science_eligible=viable,
                     )
                     cur.execute(
                         """
@@ -11496,7 +11357,7 @@ def _end_sync_wait(
 
 
 def _signal_sync_candidate_if_needed(fragment: Dict[str, Any], pps_vclock_count: int) -> bool:
-    """Satisfy RECOVER sync after the final court preserves a candidate row."""
+    """Satisfy RECOVER sync after checking the campaign row identity."""
     global _sync_fragment
 
     with _sync_lock:
@@ -12141,18 +12002,10 @@ def _recovery_admission_verdict(
 ) -> Tuple[bool, Dict[str, Any]]:
     """Decide whether a recovered row is truthful enough to persist.
 
-    Timeline admission is intentionally weaker than OCXO science admission.
-    A degraded row is admissible only when the Teensy explicitly identifies the
-    transition; mere absence of science is never silently reclassified.
+    Campaign and recovery identity establish the timeline. Report OCXO
+    readiness separately so a missing or unusual lane cannot erase a row.
     """
     lane_science_clean, lanes = _fragment_ocxo_science_clean(fragment)
-    firmware_exclusion = _firmware_science_exclusion(fragment)
-    firmware_science_excluded = bool(firmware_exclusion)
-    # Per-lane OCXO science can remain internally coherent on a row that the
-    # firmware has explicitly excluded at the whole-row court (for example a
-    # cross-rail cycle excursion).  Recovery may retain such a row as audit
-    # evidence, but it may never call that row clean science.
-    science_clean = bool(lane_science_clean and not firmware_science_excluded)
     report_available = bool(status)
 
     fragment_active = _fragment_recovery_bool(
@@ -12286,9 +12139,7 @@ def _recovery_admission_verdict(
         state_reasons.append("ocxo_clockface_not_ready")
     if not science_ready:
         state_reasons.append("ocxo_science_not_ready")
-    if firmware_science_excluded:
-        state_reasons.append("firmware_science_excluded")
-    if not science_clean:
+    if not lane_science_clean:
         state_reasons.append("ocxo_science_not_clean")
     if stalled:
         state_reasons.append("ocxo_science_proof_stalled")
@@ -12296,18 +12147,12 @@ def _recovery_admission_verdict(
     science_complete = bool(
         clockface_ready
         and science_ready
-        and science_clean
+        and lane_science_clean
         and not quarantine_active
     )
-    degraded_timeline_admissible = bool(
-        RECOVERY_ADMIT_DEGRADED_TIMELINE
-        and explicit_degraded
-        and timeline_ready
-    )
-    admissible = bool(
-        not blocking_reasons
-        and (science_complete or degraded_timeline_admissible)
-    )
+    # Readiness of an oscillator is diagnostic. A public timeline with the
+    # expected campaign and recovery identity can resume immediately.
+    admissible = not blocking_reasons
     fully_clean = bool(
         admissible
         and science_complete
@@ -12326,7 +12171,7 @@ def _recovery_admission_verdict(
         "admissible": admissible,
         "admission_mode": admission_mode,
         "fully_clean": fully_clean,
-        "degraded_timeline_admissible": degraded_timeline_admissible,
+        "degraded_timeline_admissible": admissible and not fully_clean,
         "blocking_reasons": blocking_reasons,
         "state_reasons": state_reasons,
         # Compatibility alias retained for existing report consumers.
@@ -12345,9 +12190,7 @@ def _recovery_admission_verdict(
         "science_quarantine_active": quarantine_active,
         "science_quarantine_remaining": int(quarantine_remaining),
         "lane_science_clean": bool(lane_science_clean),
-        "firmware_science_excluded": firmware_science_excluded,
-        "firmware_science_exclusion": copy.deepcopy(firmware_exclusion),
-        "science_clean": science_clean,
+        "science_clean": lane_science_clean,
         "lanes": lanes,
         "report_reason": (
             fragment.get("recover_proof_reason")
@@ -12471,19 +12314,8 @@ def _recovery_project_ocxo_from_base(
 
 
 # ---------------------------------------------------------------------
-# Final TIMEBASE courtroom — last-mile persistence gate
+# TEMPEST campaign identity validation
 # ---------------------------------------------------------------------
-
-
-def _timebase_final_court_bool(value: Any) -> bool:
-    """Interpret a final JSON boolean-ish field without trusting its type."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return value != 0
-    if isinstance(value, str):
-        return value.strip().lower() in ("1", "true", "yes", "y", "on")
-    return False
 
 
 def _timebase_final_court_add_violation(
@@ -12520,19 +12352,6 @@ def _timebase_final_court_check_candidate_envelope(
         )
         return
 
-    disposition = _candidate_disposition(fragment)
-    if disposition not in TIMEBASE_CANDIDATE_DISPOSITIONS:
-        _timebase_final_court_add_violation(
-            violations,
-            rule="candidate_disposition_known",
-            lane="candidate",
-            message="candidate disposition is not recognized",
-            fields={
-                "candidate_disposition": fragment.get("candidate_disposition"),
-                "allowed": sorted(TIMEBASE_CANDIDATE_DISPOSITIONS),
-            },
-        )
-
     outer_count = _as_int(timebase.get("public_count"))
     fragment_count = _as_int(fragment.get("public_count"))
     if outer_count is None or fragment_count is None or outer_count != fragment_count:
@@ -12561,342 +12380,29 @@ def _timebase_final_court_check_candidate_envelope(
             },
         )
 
-def _timebase_final_court_check_delta_raw_interval(
-    timebase: Dict[str, Any],
-    violations: List[Dict[str, Any]],
-) -> None:
-    """Validate V4 Delta Raw intervals exactly as they would be persisted."""
-    public_count = _as_int(timebase.get("public_count"))
-    for lane in ("ocxo1", "ocxo2"):
-        science_path = f"fragment.{lane}.science"
-        science = _path_get(timebase, science_path)
-        if not isinstance(science, dict):
-            continue
-        if not _timebase_final_court_bool(science.get("delta_raw_valid")):
-            continue
-
-        clock_interval = _as_int(science.get("delta_raw_clock_interval_cycles"))
-        reference_interval = _as_int(science.get("delta_raw_reference_interval_cycles"))
-        common_fields: Dict[str, Any] = {
-            "path": science_path,
-            "public_count": public_count,
-            "clock_interval_cycles": clock_interval,
-            "reference_interval_cycles": reference_interval,
-            "gate_cycles": TIMEBASE_FINAL_COURT_DELTA_RAW_INTERVAL_GATE_CYCLES,
-            "min_plausible_cycles": TIMEBASE_FINAL_COURT_DWT_INTERVAL_MIN_CYCLES,
-            "max_plausible_cycles": TIMEBASE_FINAL_COURT_DWT_INTERVAL_MAX_CYCLES,
-        }
-
-        missing = [
-            name
-            for name, value in (
-                ("delta_raw_clock_interval_cycles", clock_interval),
-                ("delta_raw_reference_interval_cycles", reference_interval),
-            )
-            if value is None
-        ]
-        if missing:
-            fields = dict(common_fields)
-            fields["missing_fields"] = missing
-            _timebase_final_court_add_violation(
-                violations,
-                rule="delta_raw_interval_reasonable",
-                lane=lane,
-                message="delta_raw_valid is true but V4 science lacks required interval fields",
-                fields=fields,
-            )
-            continue
-
-        assert clock_interval is not None
-        assert reference_interval is not None
-        for name, value in (
-            ("delta_raw_clock_interval_cycles", clock_interval),
-            ("delta_raw_reference_interval_cycles", reference_interval),
-        ):
-            if (
-                value < TIMEBASE_FINAL_COURT_DWT_INTERVAL_MIN_CYCLES
-                or value > TIMEBASE_FINAL_COURT_DWT_INTERVAL_MAX_CYCLES
-            ):
-                fields = dict(common_fields)
-                fields["bad_field"] = name
-                fields["bad_value"] = value
-                _timebase_final_court_add_violation(
-                    violations,
-                    rule="delta_raw_interval_reasonable",
-                    lane=lane,
-                    message="valid Delta Raw interval is outside the broad one-second DWT plausibility band",
-                    fields=fields,
-                )
-
-        interval_error = int(clock_interval) - int(reference_interval)
-        if abs(interval_error) > TIMEBASE_FINAL_COURT_DELTA_RAW_INTERVAL_GATE_CYCLES:
-            _diag["timebase_final_court_delta_raw_offset_observed"] = (
-                _diag.get("timebase_final_court_delta_raw_offset_observed", 0) + 1
-            )
-            _diag["last_timebase_final_court_delta_raw_offset"] = {
-                **common_fields,
-                "rule": "delta_raw_interval_offset_observed",
-                "lane": lane,
-                "clock_minus_reference_cycles": interval_error,
-                "abs_clock_minus_reference_cycles": abs(interval_error),
-                "fatal": False,
-            }
-
-
-def _timebase_final_court_recovery_degraded_context(
-    timebase: Dict[str, Any],
-) -> bool:
-    """True only for an explicitly marked, timeline-valid recovery row."""
-    fragment = _path_get(timebase, "fragment")
-    if not isinstance(fragment, dict):
-        return False
-
-    timeline_ready = _fragment_recovery_bool(
-        fragment,
-        "recover_timeline_ready",
-        "timeline_valid",
-    )
-    degraded = _fragment_recovery_any_true(
-        fragment,
-        "recover_degraded_active",
-        "recover_science_quarantine_active",
-        "recover_transition_active",
-    )
-    recovery_generation = _fragment_int(
-        fragment,
-        "recover_generation",
-        default=0,
-    )
-    campaign_state = str(fragment.get("campaign_state") or "").upper()
-    return bool(
-        timeline_ready
-        and degraded
-        and recovery_generation > 0
-        and campaign_state == "STARTED"
-    )
-
-
-def _timebase_final_court_check_ocxo_lane_alive(
-    timebase: Dict[str, Any],
-    violations: List[Dict[str, Any]],
-) -> None:
-    """Reject mature V4 rows only when an OCXO lane has no truthful evidence."""
-    public_count = _as_int(timebase.get("public_count"))
-    if public_count is None or public_count <= TIMEBASE_FINAL_COURT_OCXO_ZERO_MATURE_PUBLIC_COUNT:
-        return
-
-    recovery_degraded = _timebase_final_court_recovery_degraded_context(timebase)
-    fragment = timebase.get("fragment")
-    if not isinstance(fragment, dict):
-        return
-    shared_clockface_valid_raw = fragment.get("ocxo_clockface_valid")
-    shared_clockface_valid = (
-        None
-        if shared_clockface_valid_raw is None
-        else _timebase_final_court_bool(shared_clockface_valid_raw)
-    )
-
-    for lane in ("ocxo1", "ocxo2"):
-        science_path = f"fragment.{lane}.science"
-        science = _path_get(timebase, science_path)
-        science = science if isinstance(science, dict) else {}
-        lane_ns = _as_int(fragment.get(f"{lane}_ns"))
-        clock_interval_ns = _as_int(science.get("clock_interval_ns"))
-        gnss_interval_ns = _as_int(science.get("gnss_interval_ns"))
-        delta_raw_clock_interval = _as_int(science.get("delta_raw_clock_interval_cycles"))
-        science_valid = _timebase_final_court_bool(science.get("valid"))
-        science_worthy = _timebase_final_court_bool(
-            science.get("science_worthy", science.get("valid"))
-        )
-        antecedents_complete = _timebase_final_court_bool(science.get("antecedents_complete"))
-        delta_raw_valid = _timebase_final_court_bool(science.get("delta_raw_valid"))
-
-        if not recovery_degraded and (not science_worthy or not antecedents_complete):
-            _timebase_final_court_add_violation(
-                violations,
-                rule="ocxo_science_valid",
-                lane=lane,
-                message="mature TEMPEST row lacks valid OCXO science custody",
-                fields={
-                    "path": f"fragment.{lane}",
-                    "science_path": science_path,
-                    "public_count": int(public_count),
-                    "lane_ns": lane_ns,
-                    "ocxo_clockface_valid": shared_clockface_valid,
-                    "recovery_degraded": recovery_degraded,
-                    "science_valid": science_valid,
-                    "science_worthy": science_worthy,
-                    "antecedents_complete": antecedents_complete,
-                    "clock_interval_ns": clock_interval_ns,
-                    "gnss_interval_ns": gnss_interval_ns,
-                    "delta_raw_valid": delta_raw_valid,
-                    "delta_raw_clock_interval_cycles": delta_raw_clock_interval,
-                    "bad_field": f"fragment.{lane}.science.valid",
-                    "bad_value": science.get("valid"),
-                },
-            )
-
-        lane_ns_zero = lane_ns is None or lane_ns == 0
-        has_nonzero_science_evidence = bool(
-            science_valid
-            or antecedents_complete
-            or (clock_interval_ns is not None and clock_interval_ns != 0)
-            or (delta_raw_clock_interval is not None and delta_raw_clock_interval != 0)
-        )
-        allow_missing_clockface = recovery_degraded and shared_clockface_valid is not True
-        if lane_ns_zero and not has_nonzero_science_evidence and not allow_missing_clockface:
-            _timebase_final_court_add_violation(
-                violations,
-                rule="ocxo_lane_alive",
-                lane=lane,
-                message="mature TEMPEST row contains an all-zero OCXO lane",
-                fields={
-                    "path": f"fragment.{lane}",
-                    "science_path": science_path,
-                    "public_count": int(public_count),
-                    "lane_ns": lane_ns,
-                    "ocxo_clockface_valid": shared_clockface_valid,
-                    "recovery_degraded": recovery_degraded,
-                    "allow_missing_clockface": allow_missing_clockface,
-                    "clock_interval_ns": clock_interval_ns,
-                    "gnss_interval_ns": gnss_interval_ns,
-                    "delta_raw_clock_interval_cycles": delta_raw_clock_interval,
-                    "science_valid": science_valid,
-                    "antecedents_complete": antecedents_complete,
-                    "bad_field": f"fragment.{lane}_ns",
-                    "bad_value": lane_ns,
-                },
-            )
-
-
 def _timebase_final_court_evaluate(timebase: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
-    """Return (structurally_accepted, verdict) under the mode-free contract."""
-    structural_violations: List[Dict[str, Any]] = []
-    science_violations: List[Dict[str, Any]] = []
-
-    # Structural failures mean the final object cannot truthfully identify the
-    # campaign second. They remain the only drop/recovery class.
-    _timebase_final_court_check_candidate_envelope(
-        timebase, structural_violations
-    )
-
-    # Scientific objections never bury a coherent row. They only remove science
-    # and control eligibility while preserving the complete audit record.
-    _timebase_final_court_check_delta_raw_interval(timebase, science_violations)
-    _timebase_final_court_check_ocxo_lane_alive(timebase, science_violations)
-
-    # A missing mature OCXO lane is not merely questionable science: the Pi can
-    # no longer prove that the lane/timeline identity survived. Promote only
-    # that rule to continuity surrender; ordinary science-custody failures stay
-    # in the persist-and-exclude class.
-    promoted = [
-        violation
-        for violation in science_violations
-        if violation.get("rule") == "ocxo_lane_alive"
-    ]
-    if promoted:
-        structural_violations.extend(promoted)
-        science_violations = [
-            violation
-            for violation in science_violations
-            if violation.get("rule") != "ocxo_lane_alive"
-        ]
-
-    for violation in structural_violations:
-        violation["severity"] = "continuity_fatal"
-    for violation in science_violations:
-        violation["severity"] = "science_exclude"
-
-    fragment = timebase.get("fragment")
-    firmware_exclusion = (
-        _firmware_science_exclusion(fragment)
-        if isinstance(fragment, dict)
-        else {}
-    )
-    science_excluded = bool(firmware_exclusion or science_violations)
-    accepted = not structural_violations
-
-    recovery_degraded = _timebase_final_court_recovery_degraded_context(timebase)
-    if recovery_degraded and accepted:
-        _diag["timebase_final_court_degraded_recovery_admitted"] = (
-            _diag.get("timebase_final_court_degraded_recovery_admitted", 0) + 1
-        )
-
-    public_count = _first_present_int_path(
-        timebase,
-        "public_count",
-        "fragment.public_count",
-    )
-    sequence = _as_int(timebase.get("sequence"))
-
-    if structural_violations:
-        primary = structural_violations[0]
-    elif firmware_exclusion:
-        primary = {
-            "rule": "firmware_row_objection",
-            "message": firmware_exclusion.get("reason") or "firmware excluded row",
-        }
-    elif science_violations:
-        primary = science_violations[0]
-    else:
-        primary = {}
-
-    classification = (
-        "DROP_CONTINUITY_FATAL"
-        if not accepted
-        else "ACCEPT_SCIENCE_EXCLUDE"
-        if science_excluded
-        else "ACCEPT"
-    )
-
-    verdict: Dict[str, Any] = {
-        "schema": "PI_TEMPEST_FINAL_COURT_V1",
+    """Check only the identity needed to attach one observation to its campaign."""
+    violations: List[Dict[str, Any]] = []
+    _timebase_final_court_check_candidate_envelope(timebase, violations)
+    accepted = not violations
+    primary = violations[0] if violations else {}
+    return accepted, {
+        "schema": "PI_TEMPEST_IDENTITY_V1",
         "valid": accepted,
         "continuity_valid": accepted,
-        "science_valid": not science_excluded,
-        "science_eligible": accepted and not science_excluded,
-        "control_eligible": accepted and not science_excluded,
+        "science_eligible": accepted,
+        "control_eligible": accepted and _path_get(timebase, "fragment.control_eligible") is True,
+        "science_excluded": False,
         "persist": accepted,
-        "science_excluded": science_excluded,
-        "candidate_use": "AUDIT_ONLY" if science_excluded else "SCIENCE_AND_CONTROL",
-        "classification": classification,
-        "reason": (
-            TIMEBASE_FINAL_COURT_VIOLATION_REASON
-            if not accepted
-            else "science_excluded"
-            if science_excluded
-            else "candidate_accepted"
-        ),
+        "classification": "ACCEPT" if accepted else "DROP_CONTINUITY_FATAL",
         "primary_rule": primary.get("rule"),
-        "rationale": primary.get("message") if primary else "candidate accepted",
+        "rationale": primary.get("message", "campaign identity matches"),
         "source": TIMEBASE_FINAL_COURT_SOURCE,
-        "source_process": "CLOCKS",
-        "source_report": "TEMPEST_FINAL_COURT",
         "campaign": timebase.get("campaign"),
-        "sequence": sequence,
-        "public_count": public_count,
-        "timebase_schema": timebase.get("schema"),
-        "fragment_schema": _path_get(timebase, "fragment.schema"),
-        "rule_count": 4,
-        "violation_count": (
-            len(structural_violations)
-            + len(science_violations)
-            + (1 if firmware_exclusion else 0)
-        ),
-        "fatal_violation_count": len(structural_violations),
-        "structural_violation_count": len(structural_violations),
-        "science_violation_count": len(science_violations),
-        "firmware_objection_count": int(
-            firmware_exclusion.get("objection_count") or 0
-        ),
-        "recovery_degraded_context": recovery_degraded,
-        "firmware_exclusion": firmware_exclusion,
-        "violations": structural_violations + science_violations,
-        "structural_violations": structural_violations,
-        "science_violations": science_violations,
+        "sequence": timebase.get("sequence"),
+        "public_count": timebase.get("public_count"),
+        "structural_violations": violations,
     }
-
-    return accepted, verdict
 
 
 def _timebase_final_court_block(
@@ -13602,7 +13108,6 @@ def _load_last_recoverable_tempest_detail(
             FROM campaign_detail
             WHERE campaign_type = %s
               AND campaign = %s
-              AND viable = true
               AND NOT (payload @> '{"holistic_restore_superseded":true}'::jsonb)
               AND payload #> '{campaign,adjudication}' IS NOT NULL
             """ + excluded_sql + """
@@ -14443,6 +13948,7 @@ def _build_canonical_clocks_state(
             auxiliary = {}
             stats["auxiliary_welford"] = auxiliary
         auxiliary.update(dac_welfords)
+        stats["dac_population_basis"] = "COMPLETED_CLOCKS_UPDATE"
 
         # Pi owns persistence/recovery orchestration. Keep the literal bounded
         # resurrection image private: it is committed to config.CLOCKS_RECOVERY
@@ -14526,16 +14032,6 @@ def _clocks_detail_campaign(state: Dict[str, Any]) -> Optional[str]:
         name = _tempest_campaign_name(campaign)
         return name or None
     return None
-
-
-def _clocks_detail_viable(state: Dict[str, Any]) -> bool:
-    campaign = _state_campaign(state)
-    if not campaign:
-        return True
-    disposition = campaign.get("disposition")
-    if not isinstance(disposition, dict):
-        return False
-    return bool(disposition.get("science_eligible"))
 
 
 def _set_clocks_persistence_worker_phase(
@@ -14771,7 +14267,6 @@ def _persist_clocks_state(
     sequence = state.get("sequence")
     pps_count = sequence
     campaign = _clocks_detail_campaign(state)
-    viable = _clocks_detail_viable(state)
     persist_recovery = _clocks_state_owns_recovery_config(state, checkpoint)
     _set_clocks_persistence_worker_phase("DB_OPEN", sequence=_as_int(sequence))
     with open_db() as conn:
@@ -14781,7 +14276,7 @@ def _persist_clocks_state(
             """
             UPDATE campaign_detail
             SET campaign = %s,
-                viable = %s,
+                viable = true,
                 payload = %s::jsonb,
                 sequence = %s,
                 pps_count = %s
@@ -14798,7 +14293,7 @@ def _persist_clocks_state(
             RETURNING id
             """,
             (
-                campaign, viable, encoded, sequence, pps_count,
+                campaign, encoded, sequence, pps_count,
                 CAMPAIGN_TYPE_TEMPEST, sequence, pps_count,
             ),
         )
@@ -14827,11 +14322,11 @@ def _persist_clocks_state(
             """
             INSERT INTO campaign_detail
                 (campaign_type, campaign, viable, payload, sequence, pps_count)
-            VALUES (%s, %s, %s, %s::jsonb, %s, %s)
+            VALUES (%s, %s, true, %s::jsonb, %s, %s)
             RETURNING id
             """,
             (
-                CAMPAIGN_TYPE_TEMPEST, campaign, viable, encoded, sequence, pps_count,
+                CAMPAIGN_TYPE_TEMPEST, campaign, encoded, sequence, pps_count,
             ),
         )
         _set_clocks_persistence_worker_phase("DB_INSERT_FETCH", sequence=_as_int(sequence))
@@ -15950,8 +15445,8 @@ def _process_loop() -> None:
             )
             continue
 
-        # Final court works on a transient normalized view.  Durable state keeps
-        # raw TEMPEST_FRAGMENT_V1 unchanged.
+        # Require a matching campaign and public count for attachment. The
+        # producer's original disposition remains part of its raw observation.
         court_timebase = {
             "schema": "TIMEBASE_COURT_V4",
             "campaign": campaign,
@@ -15959,66 +15454,6 @@ def _process_loop() -> None:
             "public_count": int(public_count),
             "fragment": frag,
         }
-
-        firmware_exclusion = _firmware_science_exclusion(frag)
-        if firmware_exclusion:
-            _diag["firmware_science_exclude_received"] += 1
-            _diag["last_firmware_science_exclude"] = {
-                "ts_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "campaign": campaign,
-                "public_count": int(public_count),
-                **firmware_exclusion,
-            }
-            expected_proof_search = (
-                _firmware_exclusion_is_expected_recovery_proof_search(
-                    frag, firmware_exclusion
-                )
-            )
-            if expected_proof_search:
-                # The row remains fully durable audit evidence.  Only the noisy
-                # per-second warning is suppressed while firmware searches for
-                # its first proof-driven post-recovery science interval.
-                _diag["recovery_proof_search_exclusions_suppressed"] = (
-                    _diag.get("recovery_proof_search_exclusions_suppressed", 0) + 1
-                )
-            else:
-                raw_cycles = _path_get(clocks_fragment, "clocks.raw_cycles")
-                raw_cycles = raw_cycles if isinstance(raw_cycles, dict) else {}
-
-                def _cycle_evidence(lane: str) -> str:
-                    sample = raw_cycles.get(lane)
-                    if not isinstance(sample, dict):
-                        return f"{lane}=missing"
-                    return (
-                        f"{lane}[obs={sample.get('observed_cycles')} "
-                        f"prev={sample.get('previous_observed_cycles')} "
-                        f"res={sample.get('residual_cycles')}]"
-                    )
-
-                # Routine interval rejection and its following antecedent hold
-                # are recorded in the durable row and diagnostics above. Keep
-                # their per-second detail available at DEBUG; other firmware
-                # objections still deserve an operator-visible warning.
-                exclusion_log_level = (
-                    logging.DEBUG
-                    if firmware_exclusion["reason_name"] in {
-                        "alpha_cycle_excursion",
-                        "beta_antecedent_science_hold",
-                    }
-                    else logging.WARNING
-                )
-                logging.log(
-                    exclusion_log_level,
-                    "🧪 [clocks] firmware science exclusion retained: "
-                    "campaign=%s public_count=%d reason=%s raw_cycles=%s",
-                    campaign,
-                    int(public_count),
-                    firmware_exclusion.get("reason"),
-                    " ".join(
-                        _cycle_evidence(lane)
-                        for lane in ("pps", "vclock", "ocxo1", "ocxo2")
-                    ),
-                )
 
         _diag["timebase_final_court_checks"] += 1
         court_ok, court_verdict = _timebase_final_court_evaluate(court_timebase)
@@ -16032,11 +15467,6 @@ def _process_loop() -> None:
 
         _diag["timebase_final_court_passed"] += 1
         _diag["last_timebase_final_court"] = court_verdict
-        if court_verdict.get("science_excluded"):
-            _diag["timebase_final_court_science_excluded"] += 1
-            _diag["timebase_final_court_science_exclusion_violations"] += int(
-                court_verdict.get("science_violation_count") or 0
-            )
 
         sync_matched = _signal_sync_candidate_if_needed(frag, public_count)
         if sync_matched and not _campaign_active:
@@ -16080,10 +15510,6 @@ def _process_loop() -> None:
                 )
                 continue
 
-        science_eligible = bool(court_verdict.get("science_eligible"))
-        control_eligible = bool(court_verdict.get("control_eligible"))
-        science_excluded = bool(court_verdict.get("science_excluded"))
-
         _diag["fragments_processed"] += 1
         _note_pps_vclock_count(public_count)
 
@@ -16105,10 +15531,8 @@ def _process_loop() -> None:
         gnss_info = _system_gnss_info(system_context)
         gnss_raw_drift_ppb = _gnss_raw_drift_from_info(gnss_info)
 
-        if science_eligible:
-            _gnss_raw_ns += NS_PER_SECOND + (
-                gnss_raw_drift_ppb if gnss_raw_drift_ppb is not None else 0.0
-            )
+        if gnss_raw_drift_ppb is not None:
+            _gnss_raw_ns += NS_PER_SECOND + gnss_raw_drift_ppb
             _gnss_raw_n += 1
             _gnss_raw_valid = True
 
@@ -16130,11 +15554,11 @@ def _process_loop() -> None:
             "sequence": int(state_sequence),
             "public_count": int(public_count),
             "campaign_elapsed": _seconds_to_hms(int(public_count)),
-            "science_eligible": science_eligible,
-            "control_eligible": control_eligible,
+            "science_eligible": True,
+            "control_eligible": court_verdict["control_eligible"],
             "persist": True,
-            "science_excluded": science_excluded,
-            "candidate_use": "AUDIT_ONLY" if science_excluded else "SCIENCE_AND_CONTROL",
+            "science_excluded": False,
+            "candidate_use": "SCIENCE_AND_CONTROL" if court_verdict["control_eligible"] else "SCIENCE_ONLY",
             "final_court": court_verdict,
             "location": campaign_payload.get("location"),
             "system_time_utc": system_time_str,
@@ -16180,9 +15604,7 @@ def _process_loop() -> None:
 
         if (
             _post_recovery_science_confirmation_pending
-            and science_eligible
-            and control_eligible
-            and not science_excluded
+            and _fragment_ocxo_science_clean(frag)[0]
             and (
                 _post_recovery_science_confirmation_campaign is None
                 or campaign == _post_recovery_science_confirmation_campaign
@@ -16194,7 +15616,7 @@ def _process_loop() -> None:
             _post_recovery_first_public_pps_vclock_count = None
             logging.info(
                 "🏁 [recovery] campaign '%s' fully recovered — first "
-                "science-and-control eligible row accepted at public_count=%d "
+                "row with both OCXO intervals at public_count=%d "
                 "(timeline resumed at public_count=%s)",
                 campaign,
                 int(public_count),
@@ -17906,7 +17328,7 @@ def cmd_report(_: Optional[dict]) -> Dict[str, Any]:
     contract = {
         "mode_free": True,
         "coherent_rows_persist": True,
-        "science_exclusions_are_audit_only": True,
+        "measured_clock_rows_included": True,
         "continuity_fatal_triggers_recovery": True,
         "unresurrectable_old_lineage_starts_fresh_alpha": True,
         "raw_postgresql_reconstruction_prohibited": True,
@@ -20030,7 +19452,7 @@ def cmd_clocks_info(_: Optional[dict]) -> Dict[str, Any]:
         "integrity_contract": {
             "mode_free": True,
             "coherent_rows_persist": True,
-            "science_exclusions_are_audit_only": True,
+            "measured_clock_rows_included": True,
             "continuity_fatal_triggers_recovery": True,
             "unprovable_continuity_latches_hard_failure": True,
         },

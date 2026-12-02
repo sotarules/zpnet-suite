@@ -9,9 +9,9 @@ moves with that excursion.
 For every TEMPEST row it compares the same OCXO DWT interval against two
 independent references:
 
-* VC60  — 60-second grand-ratio using the campaign Delta-Raw/selected-VCLOCK
-          reference interval.  This is the primitive frequency species that
-          drove D10 in ppb_relaxation_court.
+* VC60  — 60-second grand-ratio using the campaign Delta-Raw reference and
+          OCXO intervals. Where an archive withheld Delta-Raw, the report uses
+          the observed raw rails and identifies each substitution.
 * PP60  — 60-second grand-ratio using the physical PPS/GPIO raw-cycle interval
           as the reference against the same OCXO interval.
 
@@ -22,6 +22,7 @@ It also audits the reference geometry itself:
             dwt_cycles_per_second ruler.
 * V-P   — observed VCLOCK interval cycles minus physical PPS interval cycles.
 * REF-V — selected Delta-Raw reference cycles minus the raw VCLOCK rail.
+          REF-V and REF-CPS require an actual selected-reference observation.
 
 And it carries the shared context that may explain a common physical shift:
 ambient / GNSS / Pi temperature, pressure, GNSS receiver drift/clock quality,
@@ -243,6 +244,8 @@ def iter_rows(
             SELECT
                 id,
                 {PPS_COUNT_SQL} AS pps_count,
+                payload ->> 'sequence' AS row_sequence,
+                payload #>> '{{clocks,completed_pps_sequence}}' AS clock_sequence,
                 payload -> 'campaign' AS campaign_payload,
                 payload #> '{{clocks,anchor}}' AS anchor_payload,
                 payload #> '{{clocks,raw_cycles}}' AS raw_cycles_payload,
@@ -270,6 +273,9 @@ def iter_rows(
         cur.execute(sql, tuple(params))
 
         for row in cur:
+            if row["row_sequence"] is not None and row["clock_sequence"] is not None:
+                if int(row["row_sequence"]) != int(row["clock_sequence"]):
+                    raise ValueError(f"campaign_detail id={row['id']}: clock sample belongs to a different PPS")
             decoded: list[Any] = []
             for key in (
                 "campaign_payload",
@@ -334,20 +340,7 @@ def iter_rows(
 
 
 @dataclass(frozen=True)
-class RawRail:
-    valid: bool
-    observed_cycles: int
-    delay_status: str
-    delay_by: str
-    residual_delay_valid: bool
-    residual_delay_cycles: int
-
-
-@dataclass(frozen=True)
 class LaneScience:
-    valid: bool
-    science_worthy: bool
-    antecedents_complete: bool
     reference_cycles: int
     clock_cycles: int
 
@@ -386,63 +379,41 @@ class Row:
     science_eligible: bool
     disposition: str
     dwt_cps: int
-    pps: RawRail
-    vclock: RawRail
-    lanes: Dict[str, LaneScience]
+    observed: Dict[str, Optional[int]]
+    lanes: Dict[str, Optional[LaneScience]]
     dac: Dict[str, float]
     servo_mode: str
     dither_enabled: bool
     context: Context
 
 
-def parse_raw_rail(raw: Dict[str, Any], key: str) -> RawRail:
-    obj = req_dict(raw.get(key), f"clocks.raw_cycles.{key}")
-    return RawRail(
-        valid=req_bool(obj.get("valid"), f"clocks.raw_cycles.{key}.valid"),
-        observed_cycles=req_int(
-            obj.get("observed_cycles"),
-            f"clocks.raw_cycles.{key}.observed_cycles",
-            minimum=0,
-        ),
-        delay_status=str(obj.get("delay_status") or "UNKNOWN").upper(),
-        delay_by=str(obj.get("delay_by") or "UNKNOWN").upper(),
-        residual_delay_valid=req_bool(
-            obj.get("residual_delay_valid"),
-            f"clocks.raw_cycles.{key}.residual_delay_valid",
-        ),
-        residual_delay_cycles=req_int(
-            obj.get("residual_delay_cycles"),
-            f"clocks.raw_cycles.{key}.residual_delay_cycles",
-        ),
-    )
+def observed_cycles(raw: Dict[str, Any], key: str) -> Optional[int]:
+    rail = raw.get(key)
+    if rail is None:
+        return None
+    obj = req_dict(rail, f"clocks.raw_cycles.{key}")
+    if "snapshot_ok" in obj and not req_bool(obj["snapshot_ok"], f"clocks.raw_cycles.{key}.snapshot_ok"):
+        return None
+    if obj.get("observed_cycles") is None:
+        return None
+    # "valid" describes the adjacent prediction. Its reset can accompany a
+    # perfectly good, nonzero measurement of the current interval.
+    cycles = req_int(obj["observed_cycles"], f"clocks.raw_cycles.{key}.observed_cycles", minimum=0)
+    return cycles if 0 < cycles < 0xffffffff else None
 
 
-def parse_lane_science(campaign: Dict[str, Any], key: str) -> LaneScience:
-    lane = req_dict(campaign.get(key), f"campaign.{key}")
-    science = req_dict(lane.get("science"), f"campaign.{key}.science")
-    valid = req_bool(science.get("delta_raw_valid"), f"campaign.{key}.science.delta_raw_valid")
-    ref = req_int(
-        science.get("delta_raw_reference_interval_cycles"),
-        f"campaign.{key}.science.delta_raw_reference_interval_cycles",
-        minimum=0,
-    )
-    clk = req_int(
-        science.get("delta_raw_clock_interval_cycles"),
-        f"campaign.{key}.science.delta_raw_clock_interval_cycles",
-        minimum=0,
-    )
-    if valid and (ref == 0 or clk == 0):
-        raise ValueError(f"campaign.{key}.science claims Delta-Raw valid with zero cycles")
-    return LaneScience(
-        valid=valid,
-        science_worthy=req_bool(science.get("science_worthy"), f"campaign.{key}.science.science_worthy"),
-        antecedents_complete=req_bool(
-            science.get("antecedents_complete"),
-            f"campaign.{key}.science.antecedents_complete",
-        ),
-        reference_cycles=ref,
-        clock_cycles=clk,
-    )
+def parse_lane_science(campaign: Dict[str, Any], key: str) -> Optional[LaneScience]:
+    science = path(campaign, f"{key}.science")
+    if science is None:
+        return None
+    science = req_dict(science, f"campaign.{key}.science")
+    # Some archives set delta_raw_valid=false after measuring both cycle words.
+    # The unavailable interval sentinels are zero and uint32 max.
+    ref = opt_int(science.get("delta_raw_reference_interval_cycles"))
+    clk = opt_int(science.get("delta_raw_clock_interval_cycles"))
+    if ref is None or clk is None or not (0 < ref < 0xffffffff and 0 < clk < 0xffffffff):
+        return None
+    return LaneScience(ref, clk)
 
 
 def parse_context(environment: Dict[str, Any], gnss: Dict[str, Any]) -> Context:
@@ -515,8 +486,7 @@ def build_row(
     if not disposition_name:
         raise ValueError("campaign.disposition.status is missing")
 
-    pps = parse_raw_rail(raw, "pps")
-    vclock = parse_raw_rail(raw, "vclock")
+    observed = {name: observed_cycles(raw, name.lower()) for name in ("PPS", "VCLOCK", *LANES)}
     lanes = {
         name: parse_lane_science(campaign, LANE_KEYS[name])
         for name in LANES
@@ -525,7 +495,7 @@ def build_row(
     # Delta-Raw is defined against one selected VCLOCK reference.  Both OCXO
     # lanes on one row must therefore carry the exact same reference interval
     # whenever both are valid.
-    if lanes["OCXO1"].valid and lanes["OCXO2"].valid:
+    if lanes["OCXO1"] is not None and lanes["OCXO2"] is not None:
         if lanes["OCXO1"].reference_cycles != lanes["OCXO2"].reference_cycles:
             raise ValueError(
                 f"pps={count}: OCXO Delta-Raw reference disagreement "
@@ -551,8 +521,7 @@ def build_row(
             "clocks.anchor.dwt_cycles_per_second",
             minimum=1,
         ),
-        pps=pps,
-        vclock=vclock,
+        observed=observed,
         lanes=lanes,
         dac={
             "OCXO1": req_float(control_o1.get("target_code"), "clocks.control.ocxo1.target_code"),
@@ -593,7 +562,10 @@ class RatioWindow:
     def break_continuity(self) -> None:
         self.clear()
 
-    def add(self, count: int, reference_cycles: int, clock_cycles: int) -> None:
+    def add(self, count: int, reference_cycles: Optional[int], clock_cycles: Optional[int]) -> None:
+        if reference_cycles is None or clock_cycles is None:
+            self.clear()
+            return
         if reference_cycles <= 0 or clock_cycles <= 0:
             raise ValueError("ratio window cannot admit non-positive cycle testimony")
         if self.samples and count != self.samples[-1].count + 1:
@@ -632,7 +604,10 @@ class ScalarWindow:
         self.samples.clear()
         self.total = 0.0
 
-    def add(self, count: int, value: float) -> None:
+    def add(self, count: int, value: Optional[float]) -> None:
+        if value is None:
+            self.clear()
+            return
         if not math.isfinite(value):
             raise ValueError("scalar window cannot admit non-finite testimony")
         if self.samples and count != self.samples[-1].count + 1:
@@ -767,55 +742,46 @@ def update_state(state: CourtState, row: Row) -> Tuple[Derived, list[str]]:
         state.break_continuity()
         notes.append(f"GAP_AFTER={row.previous_count}")
 
-    o1 = row.lanes["OCXO1"]
-    o2 = row.lanes["OCXO2"]
-    both_delta = o1.valid and o2.valid and o1.science_worthy and o2.science_worthy
-    refs_equal = o1.reference_cycles == o2.reference_cycles
+    pps = row.observed["PPS"]
+    vclock = row.observed["VCLOCK"]
+    delta_ref = next((lane.reference_cycles for lane in row.lanes.values() if lane is not None), None)
+    ref = delta_ref if delta_ref is not None else vclock
+    fallback = []
+    if delta_ref is None and vclock is not None:
+        fallback.append("VCLOCK")
+    missing = []
+    if pps is None:
+        missing.append("PPS")
+    if vclock is None:
+        missing.append("VCLOCK")
+    for name in LANES:
+        lane = row.lanes[name]
+        clock = lane.clock_cycles if lane is not None else row.observed[name]
+        if clock is None:
+            missing.append(name)
+        elif lane is None:
+            fallback.append(name)
+        state.vc[name].add(row.count, ref, clock)
+        state.pp[name].add(row.count, pps, clock)
+    if fallback:
+        notes.append("RAW_FALLBACK=" + "+".join(fallback))
+    if missing:
+        notes.append("MISSING=" + "+".join(missing))
 
-    if both_delta and refs_equal and row.pps.valid and row.vclock.valid:
-        ref = o1.reference_cycles
-
-        # Check how the explicit Delta-Raw reference relates to the compact raw
-        # VCLOCK rail.  A persistent discrepancy is useful testimony; a large
-        # unexplained one is called out rather than silently equated.
-        ref_minus_v = ref - row.vclock.observed_cycles
-        if abs(ref_minus_v) > REF_VCLOCK_GATE_CYCLES:
-            notes.append(f"REF_V={ref_minus_v:+d}cy")
-
-        for name in LANES:
-            science = row.lanes[name]
-            state.vc[name].add(row.count, science.reference_cycles, science.clock_cycles)
-            state.pp[name].add(row.count, row.pps.observed_cycles, science.clock_cycles)
-
-        state.pv.add(row.count, row.pps.observed_cycles, row.vclock.observed_cycles)
-        state.ref_minus_cps.add(row.count, float(ref - row.dwt_cps))
-        state.v_minus_p.add(
-            row.count, float(row.vclock.observed_cycles - row.pps.observed_cycles)
-        )
-        state.ref_minus_v.add(row.count, float(ref_minus_v))
-        state.cps_delta.add(row.count, float(row.dwt_cps - DWT_EXPECTED_PER_PPS))
-        state.pps_delta.add(
-            row.count, float(row.pps.observed_cycles - DWT_EXPECTED_PER_PPS)
-        )
-        state.vclock_delta.add(
-            row.count, float(row.vclock.observed_cycles - DWT_EXPECTED_PER_PPS)
-        )
-
-        for key, window in state.context_windows.items():
-            window.add(row.count, getattr(row.context, key))
-    else:
-        # Do not bridge an excluded or incomplete physical/reference interval.
-        state.break_continuity()
-        missing: list[str] = []
-        if not both_delta:
-            missing.append("DELTA")
-        if not refs_equal:
-            missing.append("REF_SPLIT")
-        if not row.pps.valid:
-            missing.append("PPS")
-        if not row.vclock.valid:
-            missing.append("VCLOCK")
-        notes.append("COURT_BREAK=" + "+".join(missing))
+    state.pv.add(row.count, pps, vclock)
+    # These checks need the separately recorded Delta reference. Substituting
+    # VCLOCK on both sides of REF-V would manufacture perfect agreement.
+    ref_minus_v = delta_ref - vclock if delta_ref is not None and vclock is not None else None
+    if ref_minus_v is not None and abs(ref_minus_v) > REF_VCLOCK_GATE_CYCLES:
+        notes.append(f"REF_V={ref_minus_v:+d}cy")
+    state.ref_minus_v.add(row.count, ref_minus_v)
+    state.ref_minus_cps.add(row.count, delta_ref - row.dwt_cps if delta_ref is not None else None)
+    state.v_minus_p.add(row.count, vclock - pps if vclock is not None and pps is not None else None)
+    state.cps_delta.add(row.count, row.dwt_cps - DWT_EXPECTED_PER_PPS)
+    state.pps_delta.add(row.count, pps - DWT_EXPECTED_PER_PPS if pps is not None else None)
+    state.vclock_delta.add(row.count, vclock - DWT_EXPECTED_PER_PPS if vclock is not None else None)
+    for key, window in state.context_windows.items():
+        window.add(row.count, getattr(row.context, key))
 
     vc = {name: state.vc[name].ppb() for name in LANES}
     pp = {name: state.pp[name].ppb() for name in LANES}
@@ -979,7 +945,7 @@ def print_header(campaign: str, batch_size: int, every: int) -> None:
         flush=True,
     )
     print(
-        "VC60=Delta/VCLOCK common  PP60=physical-PPS/OCXO common  "
+        "VC60=Delta/VCLOCK common (RAW_FALLBACK uses measured rails)  PP60=physical-PPS/OCXO common  "
         "PV60=physical-PPS/VCLOCK ratio",
         flush=True,
     )

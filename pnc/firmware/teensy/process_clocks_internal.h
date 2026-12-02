@@ -17,14 +17,9 @@
 //   writer owner; Beta row authorship, CLOCKS_FRAGMENT serialization, and command
 //   Payload construction likewise retain custody for their complete transaction.
 //
-// Candidate disposition:
-//
-//   After public PPS1, every survivable campaign second is published and
-//   persisted. ACCEPT candidates may advance Welford/TAU/PPB state.
-//   SCIENCE_EXCLUDE candidates retain the same campaign identity and complete
-//   testimony, but no scientific accumulator or control path may consume them.
-//   WATCHDOG_ANOMALY is reserved for continuity surrender when timeline or
-//   counter identity can no longer be guaranteed and recovery is required.
+// Each completed measurement contributes to CLOCKS statistics, including late
+// captures. Diagnostic reasons remain attached to the archived campaign row.
+// A loss of timeline or counter identity still requires campaign recovery.
 //
 // Epoch authority:
 //
@@ -971,6 +966,7 @@ struct clocks_alpha_lane_forensics_t {
   // verbatim from process_interrupt.  The legacy SpinIdle aliases below remain
   // for existing reports.
   interrupt_arrival_forensics_t arrival{};
+  interrupt_vclock_service_t vclock_service{};
   interrupt_ocxo_compare_forensics_t ocxo_compare{};
 
   // SpinIdle / SpinCatch ISR-entry witness copied from interrupt_capture_diag_t.
@@ -1708,6 +1704,7 @@ struct clocks_instrument_stats_snapshot_t {
   // verdict.  Together they identify the 1 Hz checkpoint mutation boundary.
   uint32_t rolling_ppb_current_sequence = 0;
   bool     rolling_ppb_endpoint_admitted = false;
+  bool     control_eligible = false;
   bool     rolling_ppb_interval_advanced = false;
 
   // Same-row Better-Buckets sufficient state.  Alpha authors this under the
@@ -1852,7 +1849,7 @@ extern volatile uint32_t watchdog_anomaly_trigger_dwt;
 
 // Consume one immutable Alpha row after PPS, OCXO1, and OCXO2 all identify
 // completed_pps_sequence.  Publication latency is deliberately irrelevant.
-void clocks_beta_pps(uint32_t completed_pps_sequence);
+void clocks_beta_pps(uint32_t completed_pps_sequence, bool live_control_eligible = false);
 void clocks_beta_features_init(void);
 
 // System-level CLOCKS lifecycle. The physical timing substrate remains live

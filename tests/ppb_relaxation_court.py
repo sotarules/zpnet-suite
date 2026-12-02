@@ -306,19 +306,19 @@ class DeltaRaw:
     reference_cycles: int
     clock_cycles: int
 
+    @property
+    def measured(self) -> bool:
+        return 0 < self.reference_cycles < 0xFFFFFFFF and 0 < self.clock_cycles < 0xFFFFFFFF
+
     def interval_ppb(self) -> Optional[float]:
-        if not self.valid:
+        if not self.measured:
             return None
-        if self.reference_cycles <= 0 or self.clock_cycles <= 0:
-            raise ValueError(
-                "valid Delta-Raw interval has non-positive reference/clock cycles"
-            )
         return (
             float(self.reference_cycles) / float(self.clock_cycles) - 1.0
         ) * 1.0e9
 
     def clock_interval_ns_exact(self) -> Optional[float]:
-        if not self.valid:
+        if not self.measured:
             return None
         return (
             float(self.clock_cycles) * NS_PER_SECOND / float(self.reference_cycles)
@@ -1043,7 +1043,7 @@ def derive_lane(
     delta_raw_1s = lane_row.raw.interval_ppb()
 
     notes: list[str] = []
-    if row.science_eligible and lane_row.raw.valid:
+    if lane_row.raw.measured:
         state.raw_total.add(lane_row.raw)
         if state.raw_total.sample_count <= 60:
             state.first_60_raw.add(lane_row.raw)
@@ -1052,14 +1052,11 @@ def derive_lane(
             raise RuntimeError("valid Delta-Raw interval produced no clock interval")
         state.last_600_raw.append(clock_ns)
 
-    if row.interval_advanced:
-        if not lane_row.raw.valid:
-            raise ValueError(
-                f"pps={row.count} {lane_row.name}: Better-Buckets interval advanced "
-                "without Delta-Raw validity"
-            )
+    if row.interval_advanced and lane_row.raw.measured:
         state.raw_window.add(row.rolling_sequence, lane_row.raw)
     else:
+        if row.interval_advanced:
+            notes.append("DELTA_RAW_MISSING")
         state.raw_window.age_to(row.rolling_sequence)
 
     if row.endpoint_admitted:
@@ -1241,7 +1238,7 @@ def print_header(campaign: str, batch_size: int, every: int) -> None:
     )
     print(
         "FW10=firmware bucket  PH10=PhaseLedger endpoint slope  "
-        "D10=Delta-Raw admitted grand ratio  TOTAL=firmware TAU  DTOT=reconstructed TAU  CAMP=campaign clockface"
+        "D10=Delta-Raw admitted grand ratio  TOTAL=firmware TAU  DTOT=all measured Delta-Raw intervals  CAMP=campaign clockface"
     )
     print(
         "B10N=firmware 10-minute proof sample count  PH1=PhaseLedger 1s  "
