@@ -2549,6 +2549,7 @@ _clocks_persistence_lock = threading.Lock()
 # becoming future holistic-restore authority.
 _clocks_epoch_birth_pending = threading.Event()
 _clocks_epoch_birth_committed = threading.Event()
+_clocks_epoch_birth_detail_id = 0
 _clocks_epoch_birth_prior_reset_count = -1
 _clocks_epoch_birth_reset_count = -1
 _clocks_epoch_birth_last_seen_reset_count = -1
@@ -15151,7 +15152,7 @@ def _clocks_persistence_loop() -> None:
     """Persist CLOCKS in order, then release embedded TEMPEST candidates."""
     global _clocks_state_persisted, _clocks_state_inserted, _clocks_state_merged
     global _last_tempest_candidate_identity, _last_tempest_candidate_monotonic
-    global _clocks_holistic_restore_proof_detail_id
+    global _clocks_holistic_restore_proof_detail_id, _clocks_epoch_birth_detail_id
 
     logging.info("🚀 [clocks] CLOCKS persistence worker started")
     while True:
@@ -15214,6 +15215,7 @@ def _clocks_persistence_loop() -> None:
                         persisted_update_count == 1
                         and persisted_reset_count == _clocks_epoch_birth_reset_count
                     ):
+                        _clocks_epoch_birth_detail_id = persisted_detail_id
                         _clocks_epoch_birth_committed.set()
                     if (
                         _clocks_holistic_restore_proof_sequence is not None
@@ -16624,6 +16626,7 @@ def _establish_fresh_durable_stats_epoch(
     source: str = "HOLISTIC_RESTORE_EPOCH_BIRTH",
 ) -> Dict[str, Any]:
     """Align fresh Alpha epoch birth with the durable persistence boundary."""
+    global _clocks_epoch_birth_detail_id
     global _clocks_epoch_birth_prior_reset_count
     global _clocks_epoch_birth_reset_count
     global _clocks_epoch_birth_last_seen_reset_count
@@ -16638,6 +16641,7 @@ def _establish_fresh_durable_stats_epoch(
         canonical_prior_reset_count = None
     _clocks_epoch_birth_prior_reset_count = int(prior_reset_count)
     _clocks_epoch_birth_reset_count = -1
+    _clocks_epoch_birth_detail_id = 0
     _clocks_epoch_birth_last_seen_reset_count = -1
     _clocks_epoch_birth_last_seen_update_count = -1
     _clocks_epoch_birth_committed.clear()
@@ -16690,6 +16694,7 @@ def _establish_fresh_durable_stats_epoch(
         "persistence_open": True,
         "reset_count": int(_clocks_epoch_birth_reset_count),
         "first_durable_update_count": 1,
+        "first_durable_detail_id": _clocks_epoch_birth_detail_id,
         "stats_reset": response.get("payload") or {},
     }
 
@@ -16891,14 +16896,12 @@ def _repair_fresh_epoch_witness(epoch: Dict[str, Any]) -> Dict[str, Any]:
             """
             SELECT id, payload
             FROM campaign_detail
-            WHERE campaign_type = %s
+            WHERE id = %s AND campaign_type = %s
               AND payload #>> '{schema}' = 'CLOCKS_V4'
               AND (payload #>> '{clocks,stats,reset_count}')::bigint = %s
               AND (payload #>> '{clocks,stats,update_count}')::bigint = 1
-            ORDER BY id DESC
-            LIMIT 1
             """,
-            (CAMPAIGN_TYPE_TEMPEST, new_reset_count),
+            (epoch["first_durable_detail_id"], CAMPAIGN_TYPE_TEMPEST, new_reset_count),
         )
         row = cur.fetchone()
 
@@ -17127,6 +17130,7 @@ def _hard_failure_stats_repair_worker(
                 "success": False,
                 "error": str(exc),
                 "destructive_fallback_skipped": True,
+                "next_action": "Inspect the repair error before retrying preserve-history repair.",
             })
             _diag["repair_failures"] = _diag.get("repair_failures", 0) + 1
             _diag["last_repair"] = copy.deepcopy(repair_record)
