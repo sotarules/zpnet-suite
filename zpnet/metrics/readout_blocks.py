@@ -58,7 +58,7 @@ from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, se
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
     altitude_text as _altitude_text, fixed_fraction_cell as _fixed_fraction_cell,
-    ocxo_tau,
+    ocxo_tau, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
@@ -1318,7 +1318,7 @@ def _dwt_expected_cycles(r: dict):
 
 
 def _get_campaign_rows() -> list[dict]:
-    """Use the live or frozen minute on each row, with archived minutes at proven legacy bookends."""
+    """Show the recorded windows, using witnessed minutes for legacy ten-minute runs."""
     with open_db(row_dict=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -1328,14 +1328,17 @@ def _get_campaign_rows() -> list[dict]:
                            COALESCE(payload->>'ppb_bookend_window', '60_sec') AS win
                     FROM campaign_master WHERE campaign_type = 'TEMPEST'
                 )
-                SELECT r.id, r.campaign, r.active, '60_sec' AS ppb_bookend_window,
+                SELECT r.id, r.campaign, r.active,
+                       CASE WHEN r.win = '10_min' THEN '60_sec' ELSE r.win END AS ppb_bookend_window,
+                       CASE WHEN r.win = '10_min' THEN '60_sec'
+                            ELSE COALESCE(r.payload->>'ppb_start_window', r.win) END AS ppb_start_window,
                        r.payload ->> 'start_altitude_m' AS start_altitude_m,
                        CASE WHEN r.active THEN r.payload ->> 'latest_altitude_m'
                             ELSE r.payload ->> 'end_altitude_m' END AS end_altitude_m,
-                       CASE r.win WHEN '60_sec' THEN r.payload->'start_ppb'
-                                  WHEN '10_min' THEN archive.minutes->'start' END AS start_ppb,
-                       CASE r.win WHEN '60_sec' THEN r.payload->(CASE WHEN r.active THEN 'latest_ppb' ELSE 'end_ppb' END)
-                                  WHEN '10_min' THEN archive.minutes->'end' END AS end_ppb,
+                       CASE WHEN r.win = '10_min' THEN archive.minutes->'start'
+                            ELSE r.payload->'start_ppb' END AS start_ppb,
+                       CASE WHEN r.win = '10_min' THEN archive.minutes->'end'
+                            ELSE r.payload->(CASE WHEN r.active THEN 'latest_ppb' ELSE 'end_ppb' END) END AS end_ppb,
                        r.payload -> 'mean_ppb' AS mean_ppb,
                        COALESCE(CASE WHEN NOT r.active THEN NULLIF(r.payload->'end_ratio', 'null'::jsonb) END,
                                 r.payload -> 'ratio') AS ratio,
@@ -1419,10 +1422,6 @@ def _campaign_cells(start, end, start_alt, end_alt, mean, *, signed=False):
             _fmt(mean, fmt, 0), _fmt(delta, "+,.6f", 0), _altitude_text(altitude_delta, signed=True))
 
 
-def _window_label(window):
-    return {"60_sec": "60-SEC", "10_min": "10-MIN"}.get(window, "---")
-
-
 def _campaign_mean_ppb(campaign, lane):
     mean = campaign.get("mean_ppb")
     if mean is not None:
@@ -1438,15 +1437,17 @@ def _clock_campaign_cells(campaign, lane, end_ppb, end_alt):
 
 def _clock_campaign_lines(data, r=None):
     window = data.get("ppb_bookend_window", "60_sec")
+    start_window = data.get("ppb_start_window", window)
     reading = "LIVE" if r is not None else "END"
     name = data["name"] if r is not None else data["campaign"]
     altitude = _to_float(r.get("gnss_altitude_m") if r is not None else data.get("end_altitude_m"))
     ratio = data.get("ratio") or {}
-    table = [("CAMP", "OCXO", "PPB WIN", "START PPB", "START ALT", f"{reading} PPB", f"{reading} ALT",
-              "MEAN PPB", "DELTA PPB", "DELTA ALT", "OCXO NS", "VCLOCK NS", "TAU", "N")]
+    table = [("CAMP", "OCXO", "START WIN", "START PPB", "START ALT", f"{reading} PPB {_window_label(window)}",
+              f"{reading} ALT", "DELTA PPB", "DELTA ALT", "OCXO NS", "VCLOCK NS", "TAU", "N")]
     for lane in ("ocxo1", "ocxo2"):
         ppb = _ppb_bucket(r, lane, window) if r is not None else (data.get("end_ppb") or {}).get(lane)
-        table.append((name, lane.upper(), _window_label(window), *_clock_campaign_cells(data, lane, ppb, altitude),
+        start, start_alt, end, end_alt, _, delta, delta_alt = _clock_campaign_cells(data, lane, ppb, altitude)
+        table.append((name, lane.upper(), _window_label(start_window), start, start_alt, end, end_alt, delta, delta_alt,
                       _comma_int(ratio.get(lane + "_ns"), 0), _comma_int(ratio.get("gnss_ns"), 0),
                       (ocxo_tau(ratio, lane) if ratio else None) or "---", _comma_int(ratio.get("n"), 0)))
     return _campaign_table_lines(table, 2, separator="  ")
@@ -1468,8 +1469,8 @@ def campaigns_readout() -> list[str]:
 
     if not rows:
         return ["\0CAMPAIGN:EMPTY", "", "NO TEMPEST CAMPAIGNS"]
-    table = [("CAMPAIGN", "OCXO", "SEC", "PPB WIN", "START PPB", "START ALT",
-              "END PPB", "END ALT", "DELTA PPB", "DELTA ALT", "CAMP N", "CAMP PPB", "CAMP TAU")]
+    table = [("CAMPAIGN", "OCXO", "SEC", "START WIN", "START PPB", "START ALT",
+              "END WIN", "END PPB", "END ALT", "DELTA PPB", "DELTA ALT", "CAMP N", "CAMP PPB", "CAMP TAU")]
 
     for row in rows:
         active = bool(row.get("active"))
@@ -1484,11 +1485,13 @@ def campaigns_readout() -> list[str]:
         count = _fmt(ratio.get("n"), ",d", 0)
         seconds = _fmt(_to_int(row.get("pps_count")), "d", 0)
         name = _campaign_cell(name, active, 18).rstrip()
+        start_win = _window_label(row.get("ppb_start_window", "60_sec"))
+        end_win = _window_label(row.get("ppb_bookend_window", "60_sec"))
         for lane in ("ocxo1", "ocxo2"):
             start, start_alt, end, altitude, mean, delta, delta_alt = (
                 _clock_campaign_cells(row, lane, end_ppb.get(lane), end_alt))
             tau = ocxo_tau(ratio, lane) if ratio else None
-            table.append((name, lane.upper(), seconds, "60-SEC", start, start_alt, end, altitude,
+            table.append((name, lane.upper(), seconds, start_win, start, start_alt, end_win, end, altitude,
                           delta, delta_alt, count, mean, tau or "---"))
 
     lines = [f"\0CAMPAIGN:{rows[0]['id']}"]

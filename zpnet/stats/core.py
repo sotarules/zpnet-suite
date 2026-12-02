@@ -8,7 +8,7 @@ from pathlib import Path
 
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
-from zpnet.shared.display_format import altitude_text
+from zpnet.shared.display_format import altitude_text, window_label
 
 
 FONT = Path("/usr/share/fonts/truetype/3270/3270-Regular.ttf")
@@ -73,7 +73,7 @@ def tempest_snapshot(clocks):
     result = {
         "name": campaign["name" if active else "campaign"],
         "active": active,
-        "ppb_window": "10-MIN" if window == "10_min" else "60-SEC",
+        "ppb_window": window_label(window),
         "n": f"{ratio['n']:,}" if ratio is not None else None,
         "delta_alt": campaign_alt_delta(campaign, clocks, active),
     }

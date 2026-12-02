@@ -24,6 +24,10 @@ def ocxo_tau(ratio, lane):
     return fixed_fraction_cell(Fraction(ratio[lane + "_ns"], reference), 15, 0)
 
 
+def window_label(window):
+    return {"60_sec": "60-SEC", "10_min": "10-MIN", "60_min": "1-HOUR"}.get(window, "---")
+
+
 def altitude_text(altitude_m, *, signed=False) -> str:
     """Render GNSS or barometric altitude as integer meters (feet)."""
     if altitude_m is None:

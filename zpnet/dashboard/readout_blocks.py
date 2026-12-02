@@ -12,7 +12,7 @@ import math
 from collections.abc import Generator
 
 from zpnet.processes.processes import create_pubsub_cache, send_command
-from zpnet.shared.display_format import altitude_text
+from zpnet.shared.display_format import altitude_text, window_label
 
 VREF = 5.0
 DAC_CODE_SCALE = 65536.0
@@ -369,10 +369,11 @@ def clocks_comparison_readout() -> Generator[str, None, None]:
 
     yield f"CAMPAIGN: {report.get('campaign') or '?'}"
     yield f"START ALT: {altitude_text(campaign.get('start_altitude_m'))}"
-    yield f"{'CLK':<7}{'START':>10}{'60-SEC':>10}{'DELTA':>10}"
+    window = campaign.get("ppb_bookend_window", "60_sec")
+    yield f"{'CLK':<7}{'START':>10}{window_label(window):>10}{'DELTA':>10}"
     for label, lane in (("OCXO1", "ocxo1"), ("OCXO2", "ocxo2")):
         start = _to_float(_path_get(campaign, f"start_ppb.{lane}"))
-        _, now = _frequency(report, lane)
+        now = _to_float(_field(report, f"stats.{lane}.ppb_buckets.{window}"))
         delta = None if start is None or now is None else now - start
         yield f"{label:<7}{_num(start):>10}{_num(now):>10}{_num(delta, 3, True):>10}"
 

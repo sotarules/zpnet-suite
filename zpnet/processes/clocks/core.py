@@ -13280,6 +13280,7 @@ def _tempest_detail_from_state_snapshot(state: Dict[str, Any]) -> Dict[str, Any]
     fragment.pop("start_mean_at_utc", None)
     fragment.pop("start_ppb", None)
     fragment.pop("start_altitude_m", None)
+    fragment.pop("ppb_start_window", None)
     fragment.pop("ppb_bookend_window", None)
     public_count = _tempest_public_count(fragment)
     sequence = _as_int(state.get("sequence"))
@@ -13389,6 +13390,7 @@ def _recovery_timebase_from_clocks_state(
     fragment.pop("start_mean_at_utc", None)
     fragment.pop("start_ppb", None)
     fragment.pop("start_altitude_m", None)
+    fragment.pop("ppb_start_window", None)
     fragment.pop("ppb_bookend_window", None)
 
     extra_clocks = {
@@ -14499,6 +14501,7 @@ def _build_canonical_clocks_state(
     if "end_campaign" in clocks_fragment:
         state["end_campaign"] = clocks_fragment["end_campaign"]
         state["end_public_count"] = clocks_fragment["end_public_count"]
+        state["end_ppb_window"] = TEMPEST_PPB_BOOKEND_WINDOW
         state["end_ratio"] = _tempest_ratio(clocks_fragment["end_ratio"])
         if "end_campaign_start_sequence" in clocks_fragment:
             state["end_campaign_start_sequence"] = clocks_fragment["end_campaign_start_sequence"]
@@ -14553,13 +14556,15 @@ def _set_clocks_persistence_worker_phase(
     _diag["clocks_persistence_worker"] = snapshot
 
 
-# Freeze the same always-on minute shown in the live masthead. Each master
-# records its window so an existing campaign finishes on the window it started with.
-TEMPEST_PPB_BOOKEND_WINDOW = "60_sec"
+# The live hour supplies both boundaries. Resumed campaigns retain their original START.
+TEMPEST_PPB_START_WINDOW = "60_min"
+TEMPEST_PPB_BOOKEND_WINDOW = "60_min"
+_TEMPEST_WINDOW_SECONDS = {"60_sec": PPB_60_SEC_SECONDS, "10_min": PPB_10_MIN_SECONDS,
+                           "60_min": PPB_60_MIN_SECONDS}
 
 
 def _ocxo_bookend(state, window):
-    if window not in ("60_sec", "10_min"):
+    if window not in _TEMPEST_WINDOW_SECONDS:
         raise ValueError(f"unsupported TEMPEST PPB bookend window: {window!r}")
     values = {lane: _path_get(state, f"clocks.stats.{lane}.ppb_buckets.{window}")
               for lane in ("ocxo1", "ocxo2")}
@@ -14608,12 +14613,13 @@ def _tempest_start_boundary(state, checkpoint, window):
     end = next((e for e in reversed(checkpoint["second_history"])
                 if e["rolling_sequence"] == boundary_update), None)
     if end is not None and checkpoint["recoverable"]:
-        window_seconds = (PPB_10_MIN_SECONDS if window == "10_min"
-                          else PPB_60_SEC_SECONDS)
+        window_seconds = _TEMPEST_WINDOW_SECONDS[window]
+        # Alpha keeps minute-spaced anchors for its hour bucket.
+        exact_seconds = window != "60_min"
         anchor = _ppb_checkpoint_history_anchor_locked(
-            {**checkpoint, "current": end}, window_seconds, exact_second_history=True)
+            {**checkpoint, "current": end}, window_seconds, exact_second_history=exact_seconds)
         if (anchor is not None and end["interval_count"] > anchor["interval_count"]
-                and (boundary_update <= window_seconds
+                and (not exact_seconds or boundary_update <= window_seconds
                      or anchor["rolling_sequence"] == boundary_update - window_seconds)):
             return {lane: _ppb_window_value_from_endpoints(end, anchor, lane)
                     for lane in ("ocxo1", "ocxo2")}, None, None, None
@@ -14624,7 +14630,7 @@ def _persist_tempest_stop_boundary(cur, state):
     """Freeze the outgoing master's readings from the producer-tagged private PPS."""
     name = state["end_campaign"]
     cur.execute(
-        """SELECT id, COALESCE(payload->>'ppb_bookend_window', '60_sec')
+        """SELECT id, COALESCE(payload->>'ppb_bookend_window', '60_sec'), payload->>'ppb_start_window'
            FROM campaign_master WHERE campaign_type = %s AND campaign = %s
              AND NOT (payload ? 'stop_after_sequence')
              AND COALESCE((payload->>'latest_public_count')::bigint, 0) <= %s
@@ -14637,7 +14643,8 @@ def _persist_tempest_stop_boundary(cur, state):
     master = cur.fetchone()
     if master is None:
         return
-    master_id, window = master
+    master_id, previous_window, start_window = master
+    window = state.get("end_ppb_window", previous_window)
     ratio = state["end_ratio"]
     stop = {
         "stop_after_sequence": state["sequence"],
@@ -14650,6 +14657,8 @@ def _persist_tempest_stop_boundary(cur, state):
         "ratio": ratio,
         "mean_ppb": _tempest_ratio_ppb_pair(ratio),
     }
+    if "end_ppb_window" in state:
+        stop.update(ppb_start_window=start_window or previous_window, ppb_bookend_window=window)
     if state.get("end_campaign_start_sequence") is not None:
         stop["start_after_sequence"] = state["end_campaign_start_sequence"]
     cur.execute(
@@ -14693,6 +14702,9 @@ def _persist_tempest_endpoints(cur, state):
     # An unavailable mean must not erase the last measured campaign endpoint.
     measured = ({"latest_mean_ns": lanes, "latest_mean_at_utc": state["published_at_utc"]}
                 if lanes else {})
+    measured["ppb_bookend_window"] = window
+    if "ppb_start_window" in campaign:
+        measured["ppb_start_window"] = campaign["ppb_start_window"]
     finished = ({"end_mean_ns": lanes, "end_mean_at_utc": state["published_at_utc"]}
                 if lanes else {})
     ratio = campaign.get("ratio")
@@ -15326,7 +15338,8 @@ def _clocks_state_loop(active_master=None) -> None:
     start_mean_at = saved.get("start_mean_at_utc")
     start_ppb = saved.get("start_ppb")
     start_alt = saved.get("start_altitude_m")
-    bookend_window = saved.get("ppb_bookend_window", "60_sec")
+    saved_start_window = saved.get("ppb_start_window", saved.get("ppb_bookend_window", "60_sec"))
+    start_window = saved_start_window
     start_request = None
     _clocks_state_worker_started.set()
     logging.info("🚀 [clocks] canonical CLOCKS_V4 state worker started")
@@ -15518,22 +15531,21 @@ def _clocks_state_loop(active_master=None) -> None:
                     if new_request or (name != start_name and (
                             campaign.get("start_after_sequence") is not None or campaign.get("public_count") == 1)):
                         start_name, start_request = name, request
-                        # Preserve an active campaign's original window across a restart.
-                        bookend_window = (
-                            saved.get("ppb_bookend_window", "60_sec")
-                            if not new_request and active_master and active_master["campaign"] == name
-                            else TEMPEST_PPB_BOOKEND_WINDOW
+                        start_window = (
+                            saved_start_window if not new_request and active_master and active_master["campaign"] == name
+                            else TEMPEST_PPB_START_WINDOW
                         )
                         count_bookends = True
                         start_ppb, start_alt, start_mean, start_mean_at = (
-                            _tempest_start_boundary(state, ppb_restore_checkpoint, bookend_window)
+                            _tempest_start_boundary(state, ppb_restore_checkpoint, start_window)
                         )
                     if count_bookends and name == start_name:
                         campaign["start_mean_ns"] = start_mean
                         campaign["start_mean_at_utc"] = start_mean_at
                     campaign["start_ppb"] = start_ppb if name == start_name else None
                     campaign["start_altitude_m"] = start_alt if name == start_name else None
-                    campaign["ppb_bookend_window"] = bookend_window
+                    campaign["ppb_start_window"] = start_window
+                    campaign["ppb_bookend_window"] = TEMPEST_PPB_BOOKEND_WINDOW
                 if preclassification_newborn:
                     _diag["startup_preclassification_rows_non_authoritative"] = (
                         _diag.get("startup_preclassification_rows_non_authoritative", 0) + 1
@@ -16623,6 +16635,7 @@ def cmd_start(args: Optional[dict]) -> dict:
         "campaign_type": CAMPAIGN_TYPE_TEMPEST,
         "location": location,
         "started_at": cutover_ts,
+        "ppb_start_window": TEMPEST_PPB_START_WINDOW,
         "ppb_bookend_window": TEMPEST_PPB_BOOKEND_WINDOW,
         "end_boundary_source": "PRODUCER_PPS",
     }
@@ -19981,6 +19994,7 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
             "latest_ppb": payload.get("latest_ppb"),
             "end_ppb": None if active else payload.get("end_ppb"),
             "mean_ppb": _tempest_ratio_ppb_pair(ratio),
+            "ppb_start_window": payload.get("ppb_start_window", payload.get("ppb_bookend_window", "60_sec")),
             "ppb_bookend_window": payload.get("ppb_bookend_window", "60_sec"),
             "ratio": ratio,
             "end_ratio": end_ratio,

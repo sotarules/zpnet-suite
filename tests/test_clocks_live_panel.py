@@ -18,10 +18,11 @@ def test_live_shows_one_signed_row_per_ocxo():
 
 def test_campaign_totals_share_the_endpoint_rows():
     saved = {"campaign": "Pinos", "start_ppb": {"ocxo1": 1.0}, "end_ppb": {"ocxo1": 2.0},
-             "start_altitude_m": 10, "end_altitude_m": 15,
+             "start_altitude_m": 10, "end_altitude_m": 15, "mean_ppb": {"ocxo1": 8.125},
              "ratio": {"gnss_ns": 10**9, "ocxo1_ns": 10**9+3, "ocxo2_ns": 10**9-4, "n": 1}}
     header, one, two = [s for s in metrics._clock_campaign_lines(saved) if s]
     assert "END PPB" in header and "END ALT" in header and "OCXO NS" in header
+    assert "MEAN PPB" not in header and "+8.125000" not in one
     assert "Pinos" in " ".join((header, one, two))
     assert "+2.000000" in one and "+1.000000" in one and "+5 (+16)" in one
     assert one.split()[-4:] == ["1,000,000,003", "1,000,000,000", "1.000000003000000", "1"]

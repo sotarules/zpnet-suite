@@ -9,7 +9,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from zpnet.processes.clocks.core import _persist_tempest_endpoints, _tempest_ratio
+from zpnet.processes.clocks.core import TEMPEST_PPB_BOOKEND_WINDOW, _persist_tempest_endpoints, _tempest_ratio
 from zpnet.processes.clocks.ratio_history import backfill_ratio_bookends
 
 
@@ -39,7 +39,8 @@ class TestClocksRatioArchive(unittest.TestCase):
                     ("TEMPEST", "Ratio1", False, Jsonb({"ratio": old_capture(first)})),
                     ("LANTERN", "Drive", True, Jsonb({})),
                     ("TEMPEST", "Ratio2", False, Jsonb({"ppb_bookend_window": "10_min"})),
-                    ("TEMPEST", "Ratio3", True, Jsonb({"flash_cut_from": "Ratio2", "ppb_bookend_window": "60_sec"})),
+                    ("TEMPEST", "Ratio3", True, Jsonb({"flash_cut_from": "Ratio2", "ppb_bookend_window": "60_sec",
+                                                      "ppb_start_window": "60_min"})),
                 ])
                 # Ratio2's master lost its RATIO. Its latest detail is an older replay.
                 for reading in (second, capture(4, 100)):
@@ -104,18 +105,33 @@ class TestClocksRatioArchive(unittest.TestCase):
                     return {row["campaign"]: row for row in readout_blocks._get_campaign_rows()}
 
             listed = campaign_list()
+            self.assertEqual(listed["Ratio3"]["ppb_start_window"], "60_min")
+            self.assertEqual(listed["Ratio3"]["start_ppb"], {"ocxo1": 7, "ocxo2": -7})
             self.assertEqual(listed["Ratio3"]["end_ppb"], saved["Ratio3"]["latest_ppb"])
             self.assertEqual(float(listed["Ratio3"]["end_altitude_m"]), 2210)
             # Ratio2 has a ten-minute endpoint, but its detail has no one-minute reading.
             self.assertIsNone(listed["Ratio2"]["end_ppb"])
 
+            # The first hourly LIVE reading upgrades the open master, preserving its frozen start.
+            live = row("Ratio3", 2, second, TEMPEST_PPB_BOOKEND_WINDOW, 3, 6, 2400)
+            live["campaign"]["ppb_start_window"] = "60_min"
+            live["clocks"]["stats"]["ocxo1"]["ppb_buckets"].update({"60_sec": 90, "60_min": 1.25})
+            live["clocks"]["stats"]["ocxo2"]["ppb_buckets"]["60_min"] = 0.0
+            with conn.cursor() as cur:
+                _persist_tempest_endpoints(cur, live)
+            live_list = campaign_list()["Ratio3"]
+            self.assertEqual(live_list["ppb_bookend_window"], "60_min")
+            self.assertEqual(live_list["start_ppb"], listed["Ratio3"]["start_ppb"])
+            self.assertEqual(live_list["end_ppb"], {"ocxo1": 1.25, "ocxo2": 0.0})
+
             # A physical STOP may arrive before the Pi marks the master inactive.
             # It owns its own PPS, including its altitude, and is idempotent.
             marker = row("Ratio3", 3, second, "60_sec", -2, 4, 2530)
             del marker["campaign"]
-            marker.update(sequence=1004, end_campaign="Ratio3", end_public_count=3,
+            marker.update(sequence=1004, end_campaign="Ratio3", end_public_count=3, end_ppb_window=TEMPEST_PPB_BOOKEND_WINDOW,
                           end_ratio=second, published_at_utc="2026-12-01T08:00:04Z")
-            marker["clocks"]["stats"]["ocxo1"]["ppb_buckets"]["60_sec"] = -0.75
+            marker["clocks"]["stats"]["ocxo1"]["ppb_buckets"].update({"60_sec": -0.75, "60_min": -0.5})
+            marker["clocks"]["stats"]["ocxo2"]["ppb_buckets"]["60_min"] = 2.0
             with conn.cursor() as cur:
                 _persist_tempest_endpoints(cur, marker)
                 _persist_tempest_endpoints(cur, marker)
@@ -123,7 +139,19 @@ class TestClocksRatioArchive(unittest.TestCase):
             self.assertFalse(conn.execute("SELECT active FROM campaign_master WHERE campaign = 'Ratio3'").fetchone()[0])
             stopped = masters()["Ratio3"]
             self.assertEqual(stopped["stop_after_sequence"], 1004)
-            self.assertEqual(stopped["end_ppb"], {"ocxo1": -0.75, "ocxo2": 0})
+            self.assertEqual(stopped["end_ppb"], {"ocxo1": -0.5, "ocxo2": 2.0})
             self.assertEqual(campaign_list()["Ratio3"]["end_ppb"], stopped["end_ppb"])
             self.assertEqual(stopped["end_altitude_m"], 2530)
             self.assertEqual(stopped["end_ratio"], second)
+
+            # STOP can also be the first observation after upgrade. Keep the legacy start window.
+            conn.execute("INSERT INTO campaign_master (campaign_type,campaign,active,payload) "
+                         "VALUES ('TEMPEST','AtUpgrade',true,%s)", (Jsonb(
+                             {"ppb_bookend_window": "60_sec", "start_ppb": {"ocxo1": 2, "ocxo2": 1}}),))
+            with conn.cursor() as cur:
+                _persist_tempest_endpoints(cur, dict(marker, end_campaign="AtUpgrade"))
+            at_upgrade = campaign_list()["AtUpgrade"]
+            self.assertEqual(at_upgrade["ppb_start_window"], "60_sec")
+            self.assertEqual(at_upgrade["ppb_bookend_window"], "60_min")
+            self.assertEqual(at_upgrade["start_ppb"], {"ocxo1": 2, "ocxo2": 1})
+            self.assertEqual(at_upgrade["end_ppb"], stopped["end_ppb"])

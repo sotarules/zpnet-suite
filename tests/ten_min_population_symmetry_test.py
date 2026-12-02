@@ -127,7 +127,7 @@ def test_stats():
     ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference", "ocxo_window_snapshot",
                         "campaign_alt_delta", "tempest_snapshot", "lantern_snapshot", "snapshot"], {
         "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display["altitude_text"],
-        "last_lantern": Last(last_lantern), "last_tempest": Last(peninsula),
+        "last_lantern": Last(last_lantern), "last_tempest": Last(peninsula), "window_label": display["window_label"],
     })
     clocks = {
         "clocks": {"system_time_utc": "2026-11-29T20:00:00Z",
@@ -189,6 +189,9 @@ def test_stats():
     assert summit["n"] == "86,400" and summit["delta_alt"] == "+1 (+3)"
     assert summit["ocxo1"]["ppb"] == "+1.251157" and summit["ocxo1"]["bookend_delta_ppb"] == "-10.000000"
     assert summit["ocxo2"]["ppb"] == "-2.001157" and summit["ocxo2"]["bookend_delta_ppb"] == "-10.250000"
+    campaign["ppb_bookend_window"] = "60_min"
+    hourly = ns["snapshot"](cache)["tempest"]
+    assert hourly["ppb_window"] == "1-HOUR" and hourly["ocxo1"]["bookend_delta_ppb"] == "-9.875000"
     campaign["ppb_bookend_window"] = "10_min"
     assert ns["snapshot"](cache)["tempest"]["ocxo1"]["bookend_delta_ppb"] == "-9.828765"
     photons["campaign"]["lap_bookend_window"] = "60_sec"
@@ -380,9 +383,11 @@ def test_photons_campaign_metrics_decoder():
         "_altitude_text": lambda value, signed=False: "---" if value is None else f"{value:.1f}",
         "_fmt": fmt,
     }
+    namespace["_window_label"] = isolate(ast.parse(source("zpnet/shared/display_format.py")),
+                                         ["window_label"], {})["window_label"]
     isolate(tree, ["_photons_producer_lap_buckets", "_photons_summary",
                    "_photons_summary_line", "photons_campaigns_readout", "_campaign_mean_lap",
-                   "_window_label", "_campaign_cells", "_campaign_table_lines"], namespace)
+                   "_campaign_cells", "_campaign_table_lines"], namespace)
 
     decoded = namespace["_photons_producer_lap_buckets"](live)
     assert decoded == {"60_sec": 5155.123456, "10_min": 5147.456789,
