@@ -39,7 +39,7 @@ def main(_argv):
     dac.set_code(warm_code + 1)
     assert writes == [(WRITE_DAC_AND_INPUT, warm_code + 1)], "later servo writes must not reinitialize DAC"
 
-    cold_code = requested_code({"volts": 1.4})
+    cold_code = requested_code({"volts": 1.78})
     dac, writes = fixture([0, cold_code])
     servo = LaserServo(dac)
     servo.startup()

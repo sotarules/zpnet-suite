@@ -121,6 +121,69 @@ def test_continue_high1():
     assert result["gap_count"] == 0 and restored.state["public_count"] == 63
 
 
+def test_low1_checkpoint_and_windows():
+    import copy
+    import json
+    import math
+
+    # Start with older observations (no LOW testimony). Strip the newly empty
+    # lane to reproduce the previous checkpoint shape exactly.
+    acc = core.TemperatureAccumulator()
+    for seq in range(1, 61):
+        row = current_row(seq, 800)
+        row["temperature_stats"] = acc.ingest(row)
+    canonical = copy.deepcopy(row)
+    checkpoint = acc.rolling_checkpoint()
+    state = canonical["temperature_stats"]["checkpoint"]
+    for image in (state, checkpoint):
+        image["sensor_sources"].pop("low1")
+    state["sensor_label_history"].pop(core.LOW1_SOURCE)
+    for key in ("total", "camp"):
+        state[key].pop("low1")
+    checkpoint["short_population"].pop("low1")
+    for second in checkpoint["seconds"]:
+        second.pop("low1_mv")
+    for minute in checkpoint["minutes"] + ([checkpoint["open_minute"]] if checkpoint["open_minute"] else []):
+        minute["sensors"].pop("low1")
+    restored = core.TemperatureAccumulator()
+    restored.restore(canonical, json.loads(json.dumps(checkpoint)))
+
+    def sample(seq, code, high_count=800):
+        row = current_row(seq, high_count)
+        pd = row["photons"]["pd_out"]
+        pd.update(low_acquisition="PRELAUNCH_MEDIAN3_V1", low_sample_count=800,
+                  low_sum_counts=800 * code, low_sum_squares_counts=800 * code**2,
+                  low1_mv=round(code * 3300 / 4095, 6))
+        return row
+
+    row = sample(61, 350, 0)  # LOW remains a physical witness without HIGH/returns.
+    row["temperature_stats"] = restored.ingest(row)
+    surface = row["temperature_stats"]
+    assert surface["observed"]["high1"] is None
+    assert surface["windows"]["60"]["low1"]["n"] == 1
+    assert surface["windows"]["60"]["high1"]["n"] == 59
+    assert surface["total"]["low1"]["n"] == 1
+    assert math.isclose(surface["observed"]["low1"], 350 * 3300 / 4095)
+    assert core._pd_out_statistics(row["photons"])["low"]["sd"] == 0.0
+    assert surface["windows"]["3600"]["low1"]["n"] == 0
+    for seq in range(62, 121):
+        row = sample(seq, 350)
+        row["temperature_stats"] = restored.ingest(row)
+    surface = row["temperature_stats"]
+    for span in ("60", "600", "3600", "28800", "86400"):
+        window = surface["windows"][span]["low1"]
+        assert window["n"] == 60
+        assert math.isclose(window["mean_mv"], 350 * 3300 / 4095, abs_tol=1e-6)
+    resumed = core.TemperatureAccumulator()
+    resumed.restore(row, json.loads(json.dumps(restored.rolling_checkpoint())))
+    successor = sample(121, 351)
+    assert resumed.ingest(successor) == restored.ingest(successor)
+    broken = sample(122, 350)["photons"]["pd_out"]
+    broken["low1_mv"] += 1
+    with TestCase().assertRaisesRegex(ValueError, "LOW1 witness"):
+        core._pd_low_statistics(broken)
+
+
 def test_rolling_temperature_minute():
     def sample(second):
         row = current_row(second, 800)
@@ -191,6 +254,7 @@ def main(_argv):
     test_independent_cycle_witness()
     test_raw_campaign_mean_across_restart()
     test_continue_high1()
+    test_low1_checkpoint_and_windows()
     test_rolling_temperature_minute()
     test_cutover_old_campaign()
     print("PHOTONS HIGH1 checkpoint recovery and NOR11 acquisition cutover PASS")

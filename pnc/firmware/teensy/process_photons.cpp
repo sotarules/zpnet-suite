@@ -122,11 +122,6 @@ static_assert(PHOTONS_RACE_PULSE_NS > 0ULL &&
 static_assert((uint64_t)PHOTONS_RECEIVE_MAX_NS + PHOTONS_PD_OUT_ISR_BUDGET_NS <
                   PHOTONS_CADENCE_MIN_NS,
               "PHOTONS cadence must fit the full receive and ADC horizon");
-// LOW is scheduled relative to the learned return. Its target must remain inside
-// the TimePop precise-action contract (maximum 1 ms ahead of foreground).
-static_assert(PHOTONS_RECEIVE_MAX_NS < 1000000U,
-              "PHOTONS receive horizon must fit the LOW action scheduler");
-
 static constexpr uint32_t PHOTONS_RACE_HOLDOFF_NS = 0U; // retired wire field
 static bool g_photons_cadence_running = false;
 // A live request takes effect after the old shot is settled at its ordinary
@@ -2866,6 +2861,11 @@ static void photons_cadence_service(void*) {
     photons_cadence_apply_requested_rate();
   }
   auto& race = g_photons_race_foreground;
+  // The old shot is closed, the GPIO receive gate withdrawn, and MOD is LOW.
+  // Complete all baseline conversions BEFORE the quiet-window decision or any
+  // new timestamp/launch. CLOCKS retain their normal preemption rights.
+  if (digitalRead(LASER_MOD_PIN) != LOW) __builtin_trap();
+  const uint32_t low_vote = photons_pd_out_low_vote();
   // Complete the decision, physical launch, and receive arming as one bounded
   // transaction. Priority-0 clocks remain live; lower-priority work cannot hold
   // an already-returned detector edge pending beyond its admitted horizon.
@@ -2936,6 +2936,9 @@ static void photons_cadence_service(void*) {
   while ((uint32_t)(ARM_DWT_CYCCNT - launch_dwt) < g_photons_race_pulse_cycles) {}
   digitalWriteFast(LASER_MOD_PIN, LOW);
   interrupt_photons_launch_guard_exit(prior_basepri);
+  // The quiet-blocked branch never reaches here. A real launch contributes
+  // one LOW vote even if its optical return is absent or later excluded.
+  photons_pd_out_record_low(low_vote);
 }
 
 static void photons_cadence_stop(void) {
@@ -4300,6 +4303,15 @@ static Payload& photons_fragment_payload(
   // Exact per-fragment moments; Python computes sample SD/SE off the MCU.
   pd_out.add("high_sum_counts", f.pd_out.high_sum);
   pd_out.add("high_sum_squares_counts", f.pd_out.high_sum_squares);
+  pd_out.add("low_acquisition", "PRELAUNCH_MEDIAN3_V1");
+  pd_out.add("low_sample_count", f.pd_out.low_sample_count);
+  pd_out.add("low_sum_counts", f.pd_out.low_sum);
+  pd_out.add("low_sum_squares_counts", f.pd_out.low_sum_squares);
+  if (f.pd_out.low_sample_count != 0ULL) {
+    const Double low_mv = Double(f.pd_out.low_sum) / Double(f.pd_out.low_sample_count)
+        * 3300_D / 4095_D;
+    pd_out.add("low1_mv", toFixedDecimal(low_mv, 6));
+  }
   pd_out.add("busy_edges", f.pd_out.busy_edges);
   pd_out.add("high_start_count_total", f.pd_out.high_start_count_total);
   pd_out.add("high_complete_count_total", f.pd_out.high_complete_count_total);

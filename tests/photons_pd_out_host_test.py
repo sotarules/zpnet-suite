@@ -37,6 +37,7 @@ struct CycleCounter {
 } ARM_DWT_CYCCNT;
 static uint32_t ADC2_CFG, ADC2_GC;
 static uint32_t input_code, sampled_code, starts, reads, conversion_start;
+static const uint32_t* pending_inputs = nullptr;
 static uint32_t preempt_after_busy_cycles;
 static constexpr uint32_t conversion_cycles = 1020;
 static bool converting;
@@ -48,7 +49,7 @@ struct Control {
     assert(v == 9U && !converting);
     ++starts;
     conversion_start = ARM_DWT_CYCCNT.value;
-    sampled_code = input_code;
+    sampled_code = pending_inputs ? *pending_inputs++ : input_code;
     converting = true;
   }
   operator uint32_t() const { return value; }
@@ -117,6 +118,35 @@ int main() {
   assert(analog_pin == 40 && analog_mode == INPUT_DISABLE && adc_irq_enabled);
   assert(ADC2_GC == 0 && ADC2_HC0 == 31);
   photons_pd_out_rebase();
+
+  // No HIGH edge is necessary for a LOW vote. All three conversions finish
+  // before the caller may arm another shot; quiet-window rejections commit none.
+  const uint32_t permutations[][3] = {{0,321,4095}, {0,4095,321}, {321,0,4095},
+                                     {321,4095,0}, {4095,0,321}, {4095,321,0}};
+  for (const auto& codes : permutations) {
+    pending_inputs = codes;
+    const auto before = starts;
+    const auto vote = photons_pd_out_low_vote();
+    assert(pending_inputs == codes + 3 && starts == before + 3);
+    pending_inputs = nullptr;
+    assert(vote == 321 && starts == reads && !converting);
+    photons_pd_out_record_low(vote);
+  }
+  pending_inputs = permutations[0];
+  preempt_after_busy_cycles = late_service;
+  assert(photons_pd_out_low_vote() == 321); // sampled but not launched
+  pending_inputs = nullptr;
+  auto low = photons_pd_out_take_batch();
+  assert(low.sample_count == 0 && low.low_sample_count == 6);
+  assert(low.low_sum == 6 * 321 && low.low_sum_squares == 6ULL * 321 * 321);
+  assert(preempt_after_busy_cycles == 0);
+  photons_pd_out_record_low(4095);
+  photons_pd_out_rebase();
+  low = photons_pd_out_take_batch();
+  assert(low.low_sample_count == 0 && low.low_sum == 0 && low.low_sum_squares == 0);
+  // Reset only the simulated ADC bookkeeping before the existing HIGH tests.
+  assert(starts == reads && starts == 21);
+  starts = reads = 0;
 
   // A boundary sees completed conversions only, even if an edge already arrived.
   begin(0, 10000);

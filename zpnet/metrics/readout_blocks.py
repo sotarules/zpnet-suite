@@ -1180,6 +1180,12 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
             row = RtdTemperatureWarning(row)
         lines.append(row)
 
+    lines.extend(["", f"{'mV':<8} " + " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)])
+    for key, label in (("low1", "LOW1"), ("high1", "HIGH1")):
+        cells = [observed(_path_get(snapshot, f"temperature_stats.observed.{key}"), 3)]
+        cells.extend(observed(_path_get(windows, f"{span}.{key}.mean_mv"), 3) for span, _ in spans)
+        lines.append(f"{label:<8} " + " ".join(cells))
+
     # The SENSOR label column is four characters wider than TEMP's.
     rh_width = PHOTONS_MEAN_WIDTH - 4
     lines.extend(["", f"{'SENSOR':<12} {'RH(%)':>{rh_width}}"
@@ -2176,6 +2182,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             "altitude_m": (current.get("gnss") or {}).get("altitude_m"),
             "adjustment_ns": adjustment if n > 0 else None,
             "high1_mv": high1_mv,
+            "low1_mv": _path_get(current, "pd_out_statistics.low.mean"),
             "target_mv": servo.get("target_mv"),
             "dac_v": laser.get("commanded_dac_v"),
         })
@@ -2349,13 +2356,14 @@ def photons_detail_readout() -> list[str]:
              "",
              *_photons_lap_scatter_lines(live)]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
-                  f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'HIGH1':>9} "
+                  f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'HIGH1':>9} {'LOW1':>9} "
                   f"{'TARGET mV':>10} {'DAC V':>10} {'ADJ':>12}  ALT"])
     for row in rolling_rows:
         lines.append(
             _fmt(row["second"], 'd', 0).ljust(8)
             + " " + _fmt(row["normalized_mean"], f'>{PHOTONS_MEAN_WIDTH},.6f', PHOTONS_MEAN_WIDTH)
             + " " + _fmt(row["high1_mv"], ">9.3f", 9)
+            + " " + _fmt(row["low1_mv"], ">9.3f", 9)
             + " " + _fmt(row["target_mv"], '>10.3f', 10)
             + " " + _fmt(row["dac_v"], '>10.6f', 10)
             + " " + _fmt(row["adjustment_ns"], '>+12.6f', 12)

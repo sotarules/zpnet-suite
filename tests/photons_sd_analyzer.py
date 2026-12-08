@@ -240,7 +240,7 @@ def blocks_from(rows):
     return blocks, losses
 
 
-def scan(names, args):
+def scan(names, args, *, projection=PROJECTION):
     from zpnet.shared.db import DatabaseWorkerSession
     from zpnet.shared.report_db import _read
     # Same read-only short transactions, pacing and bounded work as the existing
@@ -273,7 +273,7 @@ def scan(names, args):
                 if delay:
                     time.sleep(min(delay, 30))
                 started = time.monotonic()
-                batch = read(PROJECTION, (name, after, ceiling, args.batch_size))
+                batch = read(projection, (name, after, ceiling, args.batch_size))
                 delay = max(args.batch_pause, args.read_backoff*(time.monotonic()-started))
                 if not batch:
                     break

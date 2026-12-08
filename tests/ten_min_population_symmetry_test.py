@@ -249,7 +249,7 @@ def test_photons_detail_lap_source():
     live = {"photons": {"voltage_normalization": {"model_id": "NOR11"}},
             "lap_scatter": {"windows": {"1_sec": {"n": 1, "sd_ps": None, "se_ps": None},
                                         "60_sec": {"n": 60, "sd_ps": 100.0, "se_ps": 12.909944}}}}
-    cadence = {"second": 20, "high1_mv": None, "target_mv": None,
+    cadence = {"second": 20, "high1_mv": 450.0, "low1_mv": 300.0, "target_mv": None,
                "dac_v": None, "adjustment_ns": None, "altitude_m": None}
     latest = dict(cadence, raw_mean=5100.0)
     rows = [dict(cadence, second=19, normalized_mean=5111.0), latest]
@@ -276,7 +276,7 @@ def test_photons_detail_lap_source():
         assert lines[header + 3].split()[:4] == ["LAP", "N", "1", "60"]
         assert lines[header + 4].split()[:4] == ["SD", "PS", "---", "100.000"]
         assert lines[header + 5].split()[:4] == ["SE", "PS", "---", "12.910"]
-        assert lines[-1].split()[:2] == ["20", expected]
+        assert lines[-1].split()[:4] == ["20", expected, "450.000", "300.000"]
         assert all("1-SEC RAW LAP" not in line for line in lines)
 
     del live["lap_scatter"]
@@ -313,6 +313,16 @@ def test_photons_temperature_windows():
         ["8.0000", "42.0000", "2.0000", "---", "22.0000", "32.0000"],
         ["34.0000", "43.0000", "3.0000", "13.0000", "23.0000", "33.0000"],
     ]
+    # Both optical voltage rows share the six existing period headings.
+    def voltage_row(label):
+        return next(line.split()[1:] for line in render(snapshot) if line.startswith(label))
+    assert voltage_row("LOW1") == ["---"] * 6
+    snapshot["temperature_stats"]["observed"] = {"low1": 300.0, "high1": 450.0}
+    for span, i in (("60", 1), ("600", 2), ("3600", 3), ("28800", 4), ("86400", 5)):
+        windows[span]["low1"] = {"mean_mv": 300.0 + i, "n": 60}
+        windows[span]["high1"] = {"mean_mv": 450.0 + i, "n": 60}
+    assert voltage_row("LOW1") == [f"{300+i:.3f}" for i in range(6)]
+    assert voltage_row("HIGH1") == [f"{450+i:.3f}" for i in range(6)]
     del windows["60"]
     assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "0.0000", "10.0000", "20.0000", "30.0000"]
     del snapshot["temperature_stats"]

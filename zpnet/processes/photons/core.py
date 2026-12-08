@@ -562,12 +562,13 @@ class StabilityAccumulator:
 # ======================================================================
 
 TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
-TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "high1", "adjustment")
+TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "high1", "adjustment", "low1")
 HIGH1_SOURCE = "TEENSY.PHOTONS.PD_OUT.HIGH1"
+LOW1_SOURCE = "TEENSY.PHOTONS.PD_OUT.LOW1.PRELAUNCH_MEDIAN3_V1"
 ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR11_MODEL
 # Each producer second contributes its sampled HIGH1. Accepted NOR11 races
 # contribute a recorded zero to the adjustment lane.
-SENSOR_UNITS = {name: {"high1": "mV", "adjustment": "ns"}.get(name, "C")
+SENSOR_UNITS = {name: {"high1": "mV", "low1": "mV", "adjustment": "ns"}.get(name, "C")
                 for name in TEMPERATURE_SENSORS}
 TEMPERATURE_WINDOWS = (60, 600, 3600, 28800, 86400)
 SHORT_LIMIT = 600
@@ -578,10 +579,11 @@ MISSING = -(1 << 31)
 
 def _sensor_sources():
     return {**{name: source for name, (_path, source) in THERMAL_SENSOR_PATHS.items()},
-            "high1": HIGH1_SOURCE, "adjustment": ADJUSTMENT_SOURCE}
+            "high1": HIGH1_SOURCE, "adjustment": ADJUSTMENT_SOURCE, "low1": LOW1_SOURCE}
 
 
-def _current_names(values, saved_sources=None, *, new_high1=None, new_adjustment=None):
+def _current_names(values, saved_sources=None, *, new_high1=None, new_adjustment=None,
+                   new_low1=None):
     """Project durable hardware identity onto today's readout names.
 
     Old images precede the explicit source map. Their four physical lanes are
@@ -599,20 +601,21 @@ def _current_names(values, saved_sources=None, *, new_high1=None, new_adjustment
     # while physical temperatures and same-model adjustments carry forward.
     by_source.setdefault(HIGH1_SOURCE, new_high1)
     by_source.setdefault(ADJUSTMENT_SOURCE, new_adjustment)
+    by_source.setdefault(LOW1_SOURCE, new_low1)
     return {name: copy.deepcopy(by_source[source])
             for name, source in _sensor_sources().items()}
 
 
 def _sum_key(name):
-    return {"high1": "sum_nanovolt", "adjustment": "sum_femtosecond"}.get(name, "sum_microdegree_c")
+    return {"high1": "sum_nanovolt", "low1": "sum_nanovolt", "adjustment": "sum_femtosecond"}.get(name, "sum_microdegree_c")
 
 
 def _mean_key(name):
-    return {"high1": "mean_mv", "adjustment": "mean_ns"}.get(name, "mean_c")
+    return {"high1": "mean_mv", "low1": "mean_mv", "adjustment": "mean_ns"}.get(name, "mean_c")
 
 
 def _sd_key(name):
-    return {"high1": "sd_mv", "adjustment": "sd_ns"}.get(name, "sd_c")
+    return {"high1": "sd_mv", "low1": "sd_mv", "adjustment": "sd_ns"}.get(name, "sd_c")
 
 
 def _minute_json(minute, sensors=TEMPERATURE_SENSORS):
@@ -630,7 +633,8 @@ def _minute_from_json(minute, sources):
         return None
     values = _current_names(minute["sensors"], sources,
                             new_high1={"n": 0, "sum_nanovolt": 0},
-                            new_adjustment={"n": 0, "sum_femtosecond": 0})
+                            new_adjustment={"n": 0, "sum_femtosecond": 0},
+                            new_low1={"n": 0, "sum_nanovolt": 0})
     return {"index": minute["index"], "slots": minute["slots"],
             "gaps": minute["gaps"],
             "counts": [values[name]["n"] for name in TEMPERATURE_SENSORS],
@@ -677,7 +681,7 @@ def _read_legacy_rolling(image):
                                if name in THERMAL_SENSOR_PATHS},
             "seconds": seconds, "minutes": minutes[:nm],
             "open_minute": minutes[nm] if no else None,
-            "short_population": _current_names(image["short_population"], new_high1=_empty(), new_adjustment=_empty()),
+            "short_population": _current_names(image["short_population"], new_high1=_empty(), new_adjustment=_empty(), new_low1=_empty()),
             "short_gaps": image["short_gaps"]}
 
 
@@ -689,8 +693,8 @@ def _quantized(values):
             out.append(MISSING)
             continue
         q = round(float(value) * TEMPERATURE_SCALE)
-        # HIGH1 uses nanovolts; applied ADJ uses signed femtoseconds.
-        bits = 64 if name in ("high1", "adjustment") else 32
+        # HIGH1/LOW1 use nanovolts; applied ADJ uses signed femtoseconds.
+        bits = 64 if name in ("high1", "low1", "adjustment") else 32
         if q == MISSING or not -(1 << (bits - 1)) < q <= (1 << (bits - 1)) - 1:
             raise ValueError(f"PHOTONS {name} reading exceeds the bounded rolling representation")
         out.append(q)
@@ -923,6 +927,7 @@ class TemperatureAccumulator:
                              "temperature_c": {name: value for name, value in _temperatures(q).items()
                                                if name in THERMAL_SENSOR_PATHS},
                              "high1_mv": _temperatures(q)["high1"],
+                             "low1_mv": _temperatures(q)["low1"],
                              "adjustment_ns": _temperatures(q)["adjustment"]}
                             for sequence, update_count, gap, q in self.second_tail],
                 "minutes": [_minute_json(minute) for minute in self.minutes],
@@ -942,6 +947,8 @@ class TemperatureAccumulator:
             readings = dict(entry["temperature_c"])
             if HIGH1_SOURCE in sources.values():
                 readings["high1"] = entry["high1_mv"]
+            if LOW1_SOURCE in sources.values():
+                readings["low1"] = entry["low1_mv"]
             if ADJUSTMENT_SOURCE in sources.values():
                 readings["adjustment"] = entry["adjustment_ns"]
             values = _current_names(readings, sources)
@@ -949,7 +956,8 @@ class TemperatureAccumulator:
             self.second_tail.append((sequence, update_count, int(gap), _quantized(values)))
             self.short.entries.append((sequence, values, bool(gap)))
         self.short.populations = _current_names(image["short_population"], sources,
-                                                new_high1=_empty(), new_adjustment=_empty())
+                                                new_high1=_empty(), new_adjustment=_empty(),
+                                                new_low1=_empty())
         self.short.gaps = image["short_gaps"]
         self.minutes = deque((_minute_from_json(m, sources) for m in image["minutes"]),
                              maxlen=MINUTE_LIMIT)
@@ -1003,8 +1011,8 @@ class TemperatureAccumulator:
                 if name not in names:
                     names.append(name)
             state["sensor_label_history"] = {source: labels[source] for source in current_sources.values()}
-            state["total"] = _current_names(state["total"], sources, new_high1=_empty(), new_adjustment=_empty())
-            state["camp"] = _current_names(state["camp"], sources, new_high1=_empty(), new_adjustment=_empty())
+            state["total"] = _current_names(state["total"], sources, new_high1=_empty(), new_adjustment=_empty(), new_low1=_empty())
+            state["camp"] = _current_names(state["camp"], sources, new_high1=_empty(), new_adjustment=_empty(), new_low1=_empty())
             state["sensor_sources"] = _sensor_sources()
             self.state = state
         else:
@@ -1042,7 +1050,10 @@ class TemperatureAccumulator:
         public_count = campaign.get("public_count")
         values = _observations(canonical.get("environment") or {}, canonical.get("rtd") or {})
         normalization = canonical["photons"]["voltage_normalization"]
-        values["high1"] = fragment_high1(normalization, canonical["photons"]["pd_out"])
+        pd = canonical["photons"]["pd_out"]
+        values["high1"] = fragment_high1(normalization, pd)
+        low = _pd_low_statistics(pd)
+        values["low1"] = low["mean"] if low is not None else None
         adjustment = float(normalization["adjustment_ns"])
         if not math.isfinite(adjustment):
             raise ValueError("PHOTONS applied adjustment must be finite")
@@ -5166,6 +5177,26 @@ def _pd_sample_moments(n, total, squares, scale):
             "sd": sd, "se": sd / math.sqrt(n) if sd is not None else None}
 
 
+def _pd_low_statistics(pd):
+    """Decode the independent median-of-three baseline witness; old rows have none."""
+    keys = {"low_acquisition", "low_sample_count", "low_sum_counts", "low_sum_squares_counts"}
+    if not (keys | {"low1_mv"}).intersection(pd):
+        return None
+    if not keys.issubset(pd) or pd["low_acquisition"] != "PRELAUNCH_MEDIAN3_V1":
+        raise ValueError("PHOTONS LOW1 acquisition contract mismatch")
+    n, total, squares = (pd[key] for key in ("low_sample_count", "low_sum_counts", "low_sum_squares_counts"))
+    if (any(type(v) is not int or v < 0 for v in (n, total, squares))
+            or total > 4095 * n or squares > 4095 * total):
+        raise ValueError("PHOTONS LOW1 ADC moments/custody mismatch")
+    moments = _pd_sample_moments(n, total, squares, 3300.0 / 4095.0)
+    if n:
+        if not math.isclose(float(pd["low1_mv"]), moments["mean"], rel_tol=0, abs_tol=1e-6):
+            raise ValueError("PHOTONS LOW1 witness differs from its exact ADC mean")
+    elif "low1_mv" in pd:
+        raise ValueError("PHOTONS empty LOW1 fragment carries voltage")
+    return moments
+
+
 def _pd_out_statistics(instrument):
     """Interpret each fragment independently; never alter recovery or correction."""
     pd = instrument["pd_out"]
@@ -5177,6 +5208,7 @@ def _pd_out_statistics(instrument):
         "se_policy": "SD_DIV_SQRT_N_IID_ONLY_NOT_CALIBRATION_OR_DRIFT_UNCERTAINTY",
         "high": _pd_sample_moments(pd["sample_count"], pd["high_sum_counts"],
                                    pd["high_sum_squares_counts"], scale),
+        "low": _pd_low_statistics(pd),
     }
 
 

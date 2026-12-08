@@ -12,6 +12,10 @@ struct photons_pd_out_batch_t {
   uint64_t high_sum = 0;
   uint64_t high_sum_squares = 0; // exact raw-code second moment for HIGH witness
   uint64_t high_delay_cycles_sum = 0;
+  // Independent prelaunch baseline votes; never inferred from a return edge.
+  uint64_t low_sample_count = 0;
+  uint64_t low_sum = 0;
+  uint64_t low_sum_squares = 0;
   uint32_t busy_edges = 0;
   // Lifetime stage counters and live foreground register observations.
   // These are diagnostic observations, not an atomic hardware snapshot.
@@ -24,6 +28,10 @@ struct photons_pd_out_batch_t {
 
 // Boot, before activation. ADC2 hardware interrupt generation stays disabled.
 void photons_pd_out_init();
+// Foreground only: previous receive window withdrawn, ADC2 idle, laser LOW.
+// Capture before launch admission, then record only if that launch takes place.
+uint32_t photons_pd_out_low_vote();
+void photons_pd_out_record_low(uint32_t vote);
 // Physical GPIO ISR only, after its immutable timestamp and entry diagnostics.
 void photons_pd_out_high_isr(uint32_t edge_entry_dwt);
 // Software-pended ADC2 IRQ only. All CLOCKS tiers can preempt this wait.
