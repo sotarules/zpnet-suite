@@ -57,7 +57,7 @@ def ocxo_window_snapshot(clocks):
             lane: number(field(stats, lane, "ppb_buckets", window), "+.6f")
             for lane in ("ocxo1", "ocxo2")
         }
-        for window in ("60_sec", "10_min", "60_min")
+        for window in ("60_sec", "10_min", "60_min", "8_hour", "24_hour")
     }
 
 

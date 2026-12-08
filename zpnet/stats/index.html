@@ -89,15 +89,15 @@
   <section aria-labelledby="tempest-title">
     <p class="campaign-name" id="tempest-title">TEMPEST</p>
     <dl class="clock-ppb" aria-labelledby="ocxo1-title">
-      <div><dt id="ocxo1-title">OCXO1 · 60-SEC PPB</dt><dd class="masthead" id="ocxo1_60_sec">---</dd></div>
-      <div><dt>10-MIN</dt><dd id="ocxo1_10_min">---</dd></div>
-      <div><dt>1-HOUR</dt><dd id="ocxo1_60_min">---</dd></div>
+      <div><dt id="ocxo1-title">OCXO1 · 1-HOUR PPB</dt><dd class="masthead" id="ocxo1_60_min">---</dd></div>
+      <div><dt>8-HOUR</dt><dd id="ocxo1_8_hour">---</dd></div>
+      <div><dt>24-HOUR</dt><dd id="ocxo1_24_hour">---</dd></div>
       <div><dt id="ocxo1_delta_label">Δ PPB</dt><dd id="ocxo1_delta_ppb">---</dd></div>
     </dl>
     <dl class="clock-ppb" aria-labelledby="ocxo2-title">
-      <div><dt id="ocxo2-title">OCXO2 · 60-SEC PPB</dt><dd class="masthead" id="ocxo2_60_sec">---</dd></div>
-      <div><dt>10-MIN</dt><dd id="ocxo2_10_min">---</dd></div>
-      <div><dt>1-HOUR</dt><dd id="ocxo2_60_min">---</dd></div>
+      <div><dt id="ocxo2-title">OCXO2 · 1-HOUR PPB</dt><dd class="masthead" id="ocxo2_60_min">---</dd></div>
+      <div><dt>8-HOUR</dt><dd id="ocxo2_8_hour">---</dd></div>
+      <div><dt>24-HOUR</dt><dd id="ocxo2_24_hour">---</dd></div>
       <div><dt id="ocxo2_delta_label">Δ PPB</dt><dd id="ocxo2_delta_ppb">---</dd></div>
     </dl>
     <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
@@ -131,7 +131,7 @@
     for (const lane of ["ocxo1", "ocxo2"]) {
       setText(lane + "_delta_label", tempest?.ppb_window ? ppbLabel + " · " + tempest.ppb_window : ppbLabel);
       setText(lane + "_delta_ppb", tempest?.[lane]?.bookend_delta_ppb);
-      for (const period of ["60_sec", "10_min", "60_min"]) {
+      for (const period of ["60_min", "8_hour", "24_hour"]) {
         setText(lane + "_" + period, stats.ocxo_ppb?.[period]?.[lane]);
       }
     }
