@@ -36,6 +36,7 @@ from zpnet.processes.processes import (
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.laser_servo import LaserServo
+from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
 from zpnet.shared.constants import Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
@@ -1262,7 +1263,8 @@ class CheckpointStore:
             return source_row(saved)
 
     def write(self, cur, checkpoint, temperature_rolling=None, *,
-              canonical=None, source_detail_id=None, normalization_state=None):
+              canonical=None, source_detail_id=None, normalization_state=None,
+              lap_scatter=None):
         """Called in the SAME transaction as the canonical row INSERT.
 
         All arguments are immutable snapshots captured by the single state
@@ -1293,6 +1295,10 @@ class CheckpointStore:
             saved["canonical"] = copy.deepcopy(canonical)
             saved["durable_source_detail_id"] = source_detail_id
             saved["normalization_state"] = copy.deepcopy(normalization_state)
+            if lap_scatter is not None:
+                saved["lap_scatter"] = copy.deepcopy(lap_scatter)
+            else:
+                saved.pop("lap_scatter", None)
         if temperature_rolling is not None:
             saved["temperature_rolling"] = copy.deepcopy(temperature_rolling)
         if prior is not None:
@@ -1560,11 +1566,13 @@ class AnalysisState:
         self.normalizer = Normalizer()
         self.stability = StabilityAccumulator()
         self.temperature = TemperatureAccumulator()
+        self.lap_scatter = LapScatter()
 
     def reset(self):
         self.normalizer.restore(None)
         self.stability.reset()
         self.temperature.reset()
+        self.lap_scatter.reset()
 
     def restore(self, canonical, checkpoint):
         """Restore the complete Pi part before authorizing the next observation."""
@@ -1573,15 +1581,17 @@ class AnalysisState:
             checkpoint.get("temperature_rolling") if checkpoint is not None else None))
         self.normalizer.restore(
             checkpoint.get("normalization_state") if checkpoint is not None else None)
+        self.lap_scatter.restore(canonical, (checkpoint or {}).get("lap_scatter"))
 
     def memory(self):
         """Private transaction savepoint; not another persistence representation."""
         return copy.deepcopy((self.normalizer.__dict__, self.stability.__dict__,
-                              self.temperature.__dict__))
+                              self.temperature.__dict__, self.lap_scatter.__dict__))
 
     def rollback(self, saved):
         # Keep the object identities used by the core's single-owner aliases.
-        for component, state in zip((self.normalizer, self.stability, self.temperature), saved):
+        for component, state in zip((self.normalizer, self.stability, self.temperature,
+                                     self.lap_scatter), saved):
             component.__dict__.clear()
             component.__dict__.update(state)
 
@@ -4254,12 +4264,13 @@ def _normalize_saved_ppb_checkpoint(value: Any) -> Dict[str, Any]:
 
 def _write_photons_recovery_config(
     cur: Any, checkpoint: Dict[str, Any], temperature_rolling: Optional[Dict[str, Any]] = None,
-    *, canonical=None, source_detail_id=None, normalization_state=None,
+    *, canonical=None, source_detail_id=None, normalization_state=None, lap_scatter=None,
 ) -> None:
     """Commit the complete literal continuation with its exact observation owner."""
     _checkpoint_store.write(
         cur, checkpoint, temperature_rolling, canonical=canonical,
         source_detail_id=source_detail_id, normalization_state=normalization_state,
+        lap_scatter=lap_scatter,
     )
 
 
@@ -9067,7 +9078,8 @@ def _lantern_report_from_photons(photons: Payload) -> Dict[str, Any]:
 def _persist_photons(
     photons: Payload, checkpoint: Dict[str, Any],
     temperature_rolling: Dict[str, Any], normalization_state: Dict[str, Any],
-    *, db_session: Optional[DatabaseWorkerSession] = None,
+    *, lap_scatter: Optional[Dict[str, Any]] = None,
+    db_session: Optional[DatabaseWorkerSession] = None,
 ) -> int:
     """Persist one canonical PHOTONS row and advance the LANTERN read model.
 
@@ -9091,6 +9103,12 @@ def _persist_photons(
             or cumulative["sequence"] != photons["sequence"]
             or cumulative["reset_count"] != stats["reset_count"]):
         raise RuntimeError("PHOTONS temperature/firmware recovery identity mismatch")
+    # Pre-upgrade staged observations contain neither scatter surface nor image.
+    # Newly produced observations must carry both at the same cursor.
+    if ("lap_scatter" in photons) != (lap_scatter is not None):
+        raise RuntimeError("PHOTONS LAP scatter publication/checkpoint mismatch")
+    if lap_scatter is not None and lap_scatter["identity"] != lap_scatter_identity(photons):
+        raise RuntimeError("PHOTONS LAP scatter recovery identity mismatch")
     sequence = photons["sequence"]
     pps_count = photons.get("pps_count")
     campaign = photons.get("campaign")
@@ -9251,7 +9269,7 @@ def _persist_photons(
         _write_photons_recovery_config(
             cur, checkpoint, temperature_rolling,
             canonical=photons_for_storage, source_detail_id=detail_id,
-            normalization_state=normalization_state,
+            normalization_state=normalization_state, lap_scatter=lap_scatter,
         )
 
     # Crossing the open_db context is the irreversible durability boundary.
@@ -9631,6 +9649,9 @@ def _state_loop() -> None:
                         photons, prepared=temperature_input
                     )
                     _cadence_mark(timing, "temperature_ingest")
+                    photons["lap_scatter"] = _analysis.lap_scatter.ingest(photons)
+                    lap_scatter = _analysis.lap_scatter.checkpoint()
+                    _cadence_mark(timing, "lap_scatter")
                     # Snapshot the rolling image NOW, under the single state
                     # worker. The persist worker may lag by seconds or minutes;
                     # querying its live calculator later would splice cursors.
@@ -9694,6 +9715,7 @@ def _state_loop() -> None:
                     "ppb_restore_checkpoint": ppb_restore_checkpoint,
                     "temperature_rolling_checkpoint": temperature_rolling,
                     "normalization_state": normalization_state,
+                    "lap_scatter": lap_scatter,
                 }
                 _cadence_mark(timing, "persistence_item_copy")
                 try:
@@ -9789,6 +9811,7 @@ def _persistence_loop_with_session(db_session: DatabaseWorkerSession) -> None:
                         detail_id = _persist_photons(
                             photons, checkpoint, temperature_rolling,
                             persist_item["normalization_state"],
+                            lap_scatter=persist_item.get("lap_scatter"),
                             db_session=db_session,
                         )
                         with _state_lock:
@@ -12788,7 +12811,6 @@ def _laser_canonical_feedback_snapshot():
             # they never reconstruct RAW from a candidate normalization model.
             "raw_flight_ns": copy.deepcopy(row["measurement"]["raw_flight_ns"]),
             "published_flight_ns": copy.deepcopy(row["measurement"]["normalized_flight_ns"]),
-            "attempts": row["photons"]["race"]["attempts_this_fragment"],
             "snapshot_ok": row["photons"]["snapshot_ok"],
             "acquisition_signature": copy.deepcopy(row["measurement"]["acquisition_signature"]),
             "fragment_period_ns": row["photons"]["fragment_period_ns"],

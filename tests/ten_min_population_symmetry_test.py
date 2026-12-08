@@ -246,14 +246,15 @@ def test_metrics_html():
 def test_photons_detail_lap_source():
     tree = ast.parse(source("zpnet/metrics/readout_blocks.py"))
     buckets = dict.fromkeys(("60_sec", "10_min", "60_min", "8_hour", "24_hour"), 5148.5)
-    live = {"photons": {"voltage_normalization": {"model_id": "NOR11"}}}
+    live = {"photons": {"voltage_normalization": {"model_id": "NOR11"}},
+            "lap_scatter": {"windows": {"1_sec": {"n": 1, "sd_ps": None, "se_ps": None},
+                                        "60_sec": {"n": 60, "sd_ps": 100.0, "se_ps": 12.909944}}}}
     cadence = {"second": 20, "high1_mv": None, "target_mv": None,
                "dac_v": None, "adjustment_ns": None, "altitude_m": None}
     latest = dict(cadence, raw_mean=5100.0)
     rows = [dict(cadence, second=19, normalized_mean=5111.0), latest]
     ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
-                        "_photons_lap_scatter_line", "_fmt"], {
-        "math": math, "PHOTONS_ROLLING_ROWS": 20,
+                        "_photons_lap_scatter_lines", "_fmt"], {
         "NOR11_MODEL": "NOR11", "NOR10_MODEL": "NOR10", "NOR9_1_MODEL": "NOR9.1",
         "PPB_BUCKET_KEYS": tuple(buckets), "PHOTONS_MEAN_WIDTH": 14,
         "_get_system_snapshot": dict, "_gnss_status_line": lambda _: "",
@@ -272,19 +273,15 @@ def test_photons_detail_lap_source():
         header = lines.index(ns["_photons_summary_header"]())
         assert lines[header + 1].split()[:3] == ["20", expected, "5,148.500000"]
         assert lines[header + 2] == ""
-        if published == 5100.0:
-            assert lines[header + 3] == "LAP 1-SEC MEANS (LAST 20): N 2  SD 7,778.175 PS  SE 5,500.000 PS"
-        elif published is None:
-            assert lines[header + 3] == "LAP 1-SEC MEANS (LAST 20): N 1  SD --- PS  SE --- PS"
+        assert lines[header + 3].split()[:4] == ["LAP", "N", "1", "60"]
+        assert lines[header + 4].split()[:4] == ["SD", "PS", "---", "100.000"]
+        assert lines[header + 5].split()[:4] == ["SE", "PS", "---", "12.910"]
         assert lines[-1].split()[:2] == ["20", expected]
         assert all("1-SEC RAW LAP" not in line for line in lines)
 
-    scatter = ns["_photons_lap_scatter_line"]
-    def samples(*values):
-        return [{"normalized_mean": value} for value in values]
-    assert scatter(samples()) == "LAP 1-SEC MEANS (LAST 20): N 0  SD --- PS  SE --- PS"
-    assert scatter(samples(5135.0, None, 5135.0)) == "LAP 1-SEC MEANS (LAST 20): N 2  SD 0.000 PS  SE 0.000 PS"
-    assert scatter(samples(5134.9, 5135.0, 5135.1)) == "LAP 1-SEC MEANS (LAST 20): N 3  SD 100.000 PS  SE 57.735 PS"
+    del live["lap_scatter"]
+    scatter = ns["_photons_lap_scatter_lines"](live)
+    assert all(line.split()[2:] == ["---"] * 6 for line in scatter)
 
 
 def test_photons_temperature_windows():

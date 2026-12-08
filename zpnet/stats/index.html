@@ -15,20 +15,21 @@
     background: #000;
     color: #00ff00;
     font: 16px "IBM 3270", monospace;
-    --reading-size: clamp(1rem, 5vw, 2rem);
-    --label-size: clamp(0.95rem, 4.4vw, 1.5rem);
+    --reading-size: clamp(1rem, min(5vw, 3dvh), 2rem);
+    --label-size: clamp(0.95rem, min(4.4vw, 2.4dvh), 1.5rem);
+    --masthead-size: clamp(1.5rem, min(8vw, 4.2dvh), 2.85rem);
   }
   body { margin: 0; }
   main {
     max-width: 40rem;
     margin: auto;
-    padding: max(0.85rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right))
-             max(0.85rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
+    padding: max(0.5rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right))
+             max(0.5rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
     font-size: var(--reading-size);
-    line-height: 1.25;
+    line-height: 1.1;
   }
   dl, dd, p { margin: 0; }
-  .facts { display: grid; row-gap: 0.65rem; }
+  .facts { display: grid; row-gap: 0.2rem; }
   .facts div, .clock-ppb div, .campaign-alt {
     display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem;
   }
@@ -36,16 +37,18 @@
   .facts dt, .campaign-name, .unit { color: #85ff85; }
   .unit, .lap dt, .clock-ppb dt { font-size: var(--label-size); }
   dd { white-space: nowrap; }
-  section { margin-top: 1rem; border-top: 1px solid #285428; padding-top: 0.75rem; }
-  .campaign-name { margin-bottom: 0.5rem; overflow-wrap: anywhere; }
-  .campaign-alt { margin-top: 0.65rem; }
+  section { margin-top: 0.45rem; border-top: 1px solid #285428; padding-top: 0.35rem; }
+  .campaign-name { margin-bottom: 0.2rem; overflow-wrap: anywhere; }
+  .campaign-alt { margin-top: 0.2rem; }
   .campaign-alt span { white-space: nowrap; }
   .lap div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
-  .lap div + div { margin-top: 0.55rem; }
-  .lap dd, .clock-ppb .masthead { text-align: right; font-size: clamp(1.5rem, 8vw, 2.85rem); line-height: 1.15; }
+  .lap div + div { margin-top: 0.15rem; }
+  .lap dd, .clock-ppb .masthead { text-align: right; font-size: var(--masthead-size); line-height: 1.05; }
+  .lap dt, .clock-ppb dt { min-width: 0; }
+  .lap dd, .clock-ppb dd { flex-shrink: 0; }
   .lap .rolling dd { font-size: inherit; }
   .clock-ppb { line-height: 1.1; }
-  .clock-ppb + .clock-ppb { margin-top: 0.5rem; }
+  .clock-ppb + .clock-ppb { margin-top: 0.3rem; }
   #status { margin-top: 0.5rem; color: #ffdc67; }
   #status:empty { display: none; }
   @media (max-height: 26rem) and (orientation: landscape) {
@@ -55,15 +58,18 @@
     .campaign-name { margin-bottom: 0.15rem; font-size: 1rem; }
     .campaign-alt { margin-top: 0; font-size: 1rem; }
     .lap div + div { margin-top: 0; }
-    .lap dd, .clock-ppb .masthead { font-size: clamp(1.65rem, 9.3dvh, 2.85rem); }
-  }
-  @media (max-width: 32rem) {
-    .lap div:not(.rolling) { display: block; }
+    main { --masthead-size: clamp(1.65rem, 9.3dvh, 2.85rem); }
   }
   @media (max-width: 32rem) and (orientation: portrait) {
-    .facts { row-gap: 0.35rem; }
-    section { margin-top: 0.75rem; padding-top: 0.5rem; }
-    .lap div + div, .campaign-alt { margin-top: 0.35rem; }
+    main {
+      --reading-size: clamp(0.95rem, 4.2vw, 1.4rem);
+      --label-size: clamp(0.8rem, 3.6vw, 1.1rem);
+      --masthead-size: clamp(1.25rem, 6.5vw, 2rem);
+      line-height: 1.05;
+    }
+    .facts { row-gap: 0.1rem; }
+    section { margin-top: 0.35rem; padding-top: 0.25rem; }
+    .lap div + div, .campaign-alt { margin-top: 0.1rem; }
   }
 </style>
 <main>
@@ -71,7 +77,6 @@
     <div><dt>SYSTEM TIME</dt><dd><span id="system_time">---</span> <span class="unit">UTC</span></dd></div>
     <div><dt>ALT</dt><dd id="altitude">---</dd></div>
     <div><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
-    <div><dt>DRV200</dt><dd><span id="drv200_v">---</span> <span class="unit">V</span></dd></div>
     <div><dt>BME PD</dt><dd><span id="bme_pd">---</span> <span class="unit">°C</span></dd></div>
     <div><dt>BME OUT</dt><dd><span id="bme_out">---</span> <span class="unit">°C</span></dd></div>
   </dl>
@@ -81,6 +86,8 @@
       <div><dt>PHOTON LAP · 1-SEC RAW</dt><dd id="lap_raw_1s">---</dd></div>
       <div class="rolling"><dt>60-SEC</dt><dd id="lap_60s">---</dd></div>
       <div class="rolling"><dt>10-MIN</dt><dd id="lap">---</dd></div>
+      <div class="rolling"><dt>DRV200</dt><dd><span id="drv200_v">---</span> <span class="unit">V</span></dd></div>
+      <div class="rolling"><dt>SD · 60-SEC</dt><dd><span id="lap_sd_60s_ps">---</span> <span class="unit">PS</span></dd></div>
       <div><dt id="lap-delta-label">LAP DELTA</dt><dd id="lap_delta">---</dd></div>
     </dl>
     <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
@@ -92,13 +99,13 @@
       <div><dt id="ocxo1-title">OCXO1 · 1-HOUR PPB</dt><dd class="masthead" id="ocxo1_60_min">---</dd></div>
       <div><dt>8-HOUR</dt><dd id="ocxo1_8_hour">---</dd></div>
       <div><dt>24-HOUR</dt><dd id="ocxo1_24_hour">---</dd></div>
-      <div><dt id="ocxo1_delta_label">Δ PPB</dt><dd id="ocxo1_delta_ppb">---</dd></div>
+      <div><dt id="ocxo1_delta_label">Δ PPB</dt><dd class="masthead" id="ocxo1_delta_ppb">---</dd></div>
     </dl>
     <dl class="clock-ppb" aria-labelledby="ocxo2-title">
       <div><dt id="ocxo2-title">OCXO2 · 1-HOUR PPB</dt><dd class="masthead" id="ocxo2_60_min">---</dd></div>
       <div><dt>8-HOUR</dt><dd id="ocxo2_8_hour">---</dd></div>
       <div><dt>24-HOUR</dt><dd id="ocxo2_24_hour">---</dd></div>
-      <div><dt id="ocxo2_delta_label">Δ PPB</dt><dd id="ocxo2_delta_ppb">---</dd></div>
+      <div><dt id="ocxo2_delta_label">Δ PPB</dt><dd class="masthead" id="ocxo2_delta_ppb">---</dd></div>
     </dl>
     <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
       <span id="tempest_delta_alt">---</span></footer>
@@ -107,7 +114,7 @@
 </main>
 <script>
   const fields = ["system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
-                  "lap_raw_1s", "lap_60s", "lap"];
+                  "lap_raw_1s", "lap_60s", "lap", "lap_sd_60s_ps"];
   function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
 
   function campaignTitle(label, run) {

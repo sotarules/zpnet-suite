@@ -2182,17 +2182,18 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     return rows[-PHOTONS_ROLLING_ROWS:]
 
 
-def _photons_lap_scatter_line(rows: list[dict]) -> str:
-    """Sample scatter of the displayed one-second LAP means, not single races."""
-    means = [row["normalized_mean"] for row in rows if row["normalized_mean"] is not None]
-    n = len(means)
-    sd_ps = se_ps = None
-    if n >= 2:
-        mean = math.fsum(means) / n
-        sd_ps = 1000.0 * math.sqrt(math.fsum((value - mean) ** 2 for value in means) / (n - 1))
-        se_ps = sd_ps / math.sqrt(n)
-    return (f"LAP 1-SEC MEANS (LAST {PHOTONS_ROLLING_ROWS}): N {n}"
-            f"  SD {_fmt(sd_ps, ',.3f', 0)} PS  SE {_fmt(se_ps, ',.3f', 0)} PS")
+def _photons_lap_scatter_lines(payload: dict) -> list[str]:
+    """Render PHOTONS-owned statistics; older publications have no scatter."""
+    windows = (payload.get("lap_scatter") or {}).get("windows", {})
+    keys = ("1_sec", *PPB_BUCKET_KEYS)
+    lines = []
+    for label, field, spec in (("LAP N", "n", ",d"),
+                               ("SD PS", "sd_ps", ",.3f"),
+                               ("SE PS", "se_ps", ",.3f")):
+        cells = [_fmt(windows.get(key, {}).get(field), spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH)
+                 for key in keys]
+        lines.append(f"{label:<8} " + " ".join(cells))
+    return lines
 
 
 class _PhotonsReadModel:
@@ -2346,7 +2347,7 @@ def photons_detail_readout() -> list[str]:
     lines = [line, "", _photons_summary_header(),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"]),
              "",
-             _photons_lap_scatter_line(rolling_rows)]
+             *_photons_lap_scatter_lines(live)]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
                   f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'HIGH1':>9} "
                   f"{'TARGET mV':>10} {'DAC V':>10} {'ADJ':>12}  ALT"])

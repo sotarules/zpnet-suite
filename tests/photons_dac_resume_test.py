@@ -34,7 +34,7 @@ def main(_argv):
     assert state["startup_policy"] == "RETAINED_LIVE_DAC_INPUT"
     assert state["write_count"] == 0 and state["last_write_at_utc"] is None
     assert servo.snapshot()["startup_source"] == "RETAINED_LIVE_DAC_INPUT"
-    assert servo.snapshot()["mode"] == "AUTO"
+    assert servo.snapshot()["mode"] == "MANUAL"
     assert writes == [], "warm process restart must not glitch the DAC"
     dac.set_code(warm_code + 1)
     assert writes == [(WRITE_DAC_AND_INPUT, warm_code + 1)], "later servo writes must not reinitialize DAC"

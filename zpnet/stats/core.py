@@ -119,6 +119,7 @@ def snapshot(cache):
         "bme_pd": temperature(field(facts, "environment", "pd")),
         "bme_out": temperature(field(facts, "environment", "out")),
         "drv200_v": number(field(photons, "laser_dac", "commanded_dac_v"), ".3f"),
+        "lap_sd_60s_ps": number(field(photons, "lap_scatter", "windows", "60_sec", "sd_ps"), ",.3f"),
         "lap_raw_1s": number(raw.get("mean"), ",.6f") if raw.get("n", 0) > 0 else None,
         "lap_60s": number(field(buckets, "60_sec", "mean_lap_ns"), ",.6f"),
         "lap": number(field(buckets, "10_min", "mean_lap_ns"), ",.6f"),

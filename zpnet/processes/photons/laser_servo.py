@@ -1,16 +1,15 @@
-"""Pi-owned optical-amplitude control and bounded LAP SD commissioning.
+"""One-second Pi-owned optical-amplitude control; LAP never enters this controller.
 
 Operator commands (DAC volts and detector millivolts are different units):
     pc photons servo_info
     pc photons servo_start target_mv=440
-    pc photons servo_start objective=sd
     pc photons servo_stop
     pc photons set_dac volts=1.4  # also stops automatic control
 
 Startup retains the powered DAC input code across Pi-only process restarts;
 only a zero-scale, physically reset DAC is commissioned at 1.4 V.
-Automatic mode is volatile and starts enabled by default. STOP campaign does
-not stop this instrument controller; SERVO_STOP holds the last DAC setting.
+Startup is manual: retain the powered DAC setting without hunting. HIGH1
+regulation remains available only by explicit SERVO_START; SERVO_STOP holds it.
 Temperature normalization is independent of the amplitude controller.
 """
 
@@ -22,12 +21,11 @@ import time
 
 from zpnet.processes.photons.voltage_sweep import VoltageSweep
 from zpnet.processes.photons.laser_dac import MAX_CODE, REFERENCE_V, CODE_SCALE, requested_code
-from zpnet.processes.photons.sd_optimizer import SDOptimizer
 
 # Commissioning policy: edit here, not in firmware. Positive gain assumes that
 # increasing modulation amplitude increases measured PD OUT HIGH1.
 STARTUP_DAC_V = 1.4
-STARTUP_SERVO_ENABLED = True
+STARTUP_SERVO_ENABLED = False
 TARGET_MV = 440.0
 DEADBAND_MV = 0.5
 # One completed first-sample HIGH population per second supplies the feedback.
@@ -57,7 +55,6 @@ class LaserServo:
     def __init__(self, dac):
         self.dac = dac
         self._sweep = VoltageSweep()
-        self._sd = SDOptimizer(MAX_CODE, CODE_SCALE / REFERENCE_V)
         self._control = threading.RLock()
         # Snapshot readers never acquire the actuator lock or wait for I2C.
         self._lock = threading.Lock()
@@ -92,7 +89,6 @@ class LaserServo:
         with self._lock:
             state = copy.deepcopy(self._state)
         state["sweep"] = self._sweep.brief()
-        state["sd_optimizer"] = self._sd.brief()
         return state
 
     def _update(self, **fields):
@@ -113,7 +109,6 @@ class LaserServo:
         # Shared DAC transfers already perform bounded retries. Do not keep
         # reinitializing/zeroing a failed actuator once per feedback tick.
         self._sweep.cancel("DAC_OR_CONTROLLER_FAULT")
-        self._sd.cancel("DAC_OR_CONTROLLER_FAULT")
         self._update(mode="FAULT", status="FAULT", last_error=str(exc))
         logging.exception("[photons/servo] latched; explicit SET_DAC then SERVO_START required")
 
@@ -143,7 +138,6 @@ class LaserServo:
     def manual(self, code):
         with self._control:
             self._sweep.cancel("MANUAL_DAC_COMMAND")
-            self._sd.cancel("MANUAL_DAC_COMMAND")
             self._started = True  # An early explicit command supersedes startup.
             self._update(mode="MANUAL", status="MANUAL", last_error=None)
             self._settle()
@@ -155,10 +149,8 @@ class LaserServo:
 
     def start(self, args):
         args = args or {}
-        if args == {"objective": "sd"}:
-            return self._start_sd()
         if set(args) - {"target_mv"}:
-            raise ValueError("SERVO_START accepts objective=sd or target_mv=<PD OUT millivolts>")
+            raise ValueError("SERVO_START accepts only target_mv=<PD OUT millivolts>")
         value = args.get("target_mv", self.snapshot()["target_mv"])
         if isinstance(value, bool):
             raise ValueError("target_mv must be numeric")
@@ -169,31 +161,15 @@ class LaserServo:
             if self.dac.snapshot()["state"] != "CONFIGURED":
                 raise ValueError("configure the DAC with SET_DAC before SERVO_START")
             self._sweep.cancel("EXPLICIT_SERVO_START")
-            self._sd.cancel("EXPLICIT_SERVO_START")
             self._started = True
             self._settle()
-            self._update(mode="AUTO", status="SETTLING", target_mv=target, last_error=None,
-                         control_law="HIGH1_FAST_GAIN_V1", feedback_source="PD_OUT_HIGH1_MV")
+            self._update(mode="AUTO", status="SETTLING", target_mv=target, last_error=None)
             logging.info("[photons/servo] enabled target=%.3f mV", target)
-            return self.snapshot()
-
-    def _start_sd(self):
-        with self._control:
-            dac = self.dac.snapshot()
-            if dac["state"] != "CONFIGURED":
-                raise ValueError("configure the DAC with SET_DAC before SERVO_START")
-            self._sweep.cancel("SD_SERVO_START")
-            self._started = True
-            self._sd.start(dac["commanded_code"], time.monotonic())
-            self._update(mode="SD", status="SD_SETTLING", last_error=None,
-                         control_law="LAP_SD_SEARCH_V1", feedback_source="RAW_LAP_1SEC_MEAN",
-                         effective_gain_v_per_mv=None, error_mv=None)
             return self.snapshot()
 
     def stop(self):
         with self._control:
             self._sweep.cancel("SERVO_STOP")
-            self._sd.cancel("SERVO_STOP")
             # Stop does not write, zero the output, or clear a DAC fault.
             self._started = True
             self._update(mode="MANUAL", status="HOLDING")
@@ -226,15 +202,11 @@ class LaserServo:
 
     def tick(self, feedback, hold_reason, *, sweep_feedback):
         with self._control:
-            mode = self.snapshot()["mode"]
-            if mode not in ("AUTO", "SD"):
+            if self.snapshot()["mode"] != "AUTO":
                 return
             try:
                 if self.dac.snapshot()["state"] != "CONFIGURED":
                     raise RuntimeError("DAC is not configured")
-                if mode == "SD":
-                    self._tick_sd(sweep_feedback() if not hold_reason else None, hold_reason)
-                    return
                 # Sweep scoring requires canonical timing/temperature witnesses. A
                 # delayed science stream cancels a sweep, but cannot starve the
                 # ordinary amplitude servo of fresh producer HIGH1 feedback.
@@ -250,21 +222,6 @@ class LaserServo:
                 self._tick(feedback, hold_reason)
             except Exception as exc:
                 self._fault(exc)
-
-    def _tick_sd(self, feedback, hold_reason):
-        code = self._sd.observe(feedback, hold_reason, time.monotonic())
-        if code is not None:
-            old = self.dac.snapshot()
-            if code != old["commanded_code"]:
-                result = self.dac.set_code(code)
-                self._update(adjustment_count=self.snapshot()["adjustment_count"] + 1,
-                             last_servo_step_v=result["commanded_dac_v"] - old["commanded_dac_v"])
-        state = self._sd.brief()
-        phase = state["phase"]
-        self._update(mode="MANUAL" if phase in ("COMPLETE", "INTERRUPTED") else "SD",
-                     status="SD_" + phase,
-                     high1_mv=feedback["high1_mv"] if feedback is not None else None,
-                     sequence=feedback["sequence"] if feedback is not None else None)
 
     def _tick(self, feedback, hold_reason):
         now = time.monotonic()
