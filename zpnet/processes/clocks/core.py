@@ -3113,6 +3113,41 @@ def _flash_cut_pre_cut_tail_authority(
     return None
 
 
+def _retire_flash_cut_tail(
+    firmware_campaign: str, campaign: str, campaign_payload: Dict[str, Any],
+    state_sequence: int, public_count: int,
+) -> bool:
+    """Retire an already persisted predecessor only while its child cut is pending."""
+    pre_cut_tail_authority = _flash_cut_pre_cut_tail_authority(
+        firmware_campaign=firmware_campaign,
+        active_campaign=campaign,
+        active_campaign_payload=campaign_payload,
+    )
+    if pre_cut_tail_authority is None:
+        return False
+
+    _diag["flash_cut_pre_cut_tail_retired"] = (
+        _diag.get("flash_cut_pre_cut_tail_retired", 0) + 1
+    )
+    tail = {
+        "ts_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "from": firmware_campaign,
+        "to": campaign,
+        "state_sequence": int(state_sequence),
+        "public_count": int(public_count),
+        "classification": "LAWFUL_PRE_CUT_TAIL",
+        "authority": pre_cut_tail_authority,
+    }
+    _diag["last_flash_cut_pre_cut_tail"] = tail
+    logging.info(
+        "⚡ [flash cut] retiring lawful pre-cut tail after canonical persistence: "
+        "from=%s to=%s sequence=%d public_count=%d authority=%s",
+        firmware_campaign, campaign, int(state_sequence), int(public_count),
+        pre_cut_tail_authority,
+    )
+    return True
+
+
 def _mark_flash_cut_committed_if_needed(*, campaign: str, pps_vclock_count: int) -> None:
     """Clear durable/local Flash Cut pending state once the first row is accepted."""
     global _flash_cut_pending
@@ -12461,8 +12496,8 @@ def _timebase_final_court_block(
 
     logging.error(
         "💥 [clocks] structurally incoherent TIMEBASE candidate dropped: "
-        "campaign=%s pps=%s rule=%s rationale=%s recovery_started=%s",
-        verdict.get("campaign"),
+        "campaign=%s firmware_campaign=%s pps=%s rule=%s rationale=%s recovery_started=%s",
+        verdict.get("campaign"), raw_record.get("name"),
         verdict.get("public_count"),
         verdict.get("primary_rule"),
         verdict.get("rationale"),
@@ -15420,31 +15455,9 @@ def _process_loop() -> None:
         campaign = row["campaign"] if row is not None else firmware_campaign
         campaign_payload = row["payload"] if row is not None else {}
 
-        pre_cut_tail_authority = _flash_cut_pre_cut_tail_authority(
-            firmware_campaign=firmware_campaign,
-            active_campaign=campaign,
-            active_campaign_payload=campaign_payload,
-        )
-        if pre_cut_tail_authority is not None:
-            _diag["flash_cut_pre_cut_tail_retired"] = (
-                _diag.get("flash_cut_pre_cut_tail_retired", 0) + 1
-            )
-            tail = {
-                "ts_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "from": firmware_campaign,
-                "to": campaign,
-                "state_sequence": int(state_sequence),
-                "public_count": int(public_count),
-                "classification": "LAWFUL_PRE_CUT_TAIL",
-                "authority": pre_cut_tail_authority,
-            }
-            _diag["last_flash_cut_pre_cut_tail"] = tail
-            logging.info(
-                "⚡ [flash cut] retiring lawful pre-cut tail after canonical persistence: "
-                "from=%s to=%s sequence=%d public_count=%d authority=%s",
-                firmware_campaign, campaign, int(state_sequence), int(public_count),
-                pre_cut_tail_authority,
-            )
+        if _retire_flash_cut_tail(
+            firmware_campaign, campaign, campaign_payload, state_sequence, public_count
+        ):
             continue
 
         # Require a matching campaign and public count for attachment. The
@@ -15501,6 +15514,11 @@ def _process_loop() -> None:
         campaign = row["campaign"]
         campaign_payload = row["payload"]
         if firmware_campaign and firmware_campaign != campaign:
+            # The active master may have changed while this fragment was in flight.
+            if _retire_flash_cut_tail(
+                firmware_campaign, campaign, campaign_payload, state_sequence, public_count
+            ):
+                continue
             court_timebase["campaign"] = campaign
             _diag["timebase_final_court_checks"] += 1
             court_ok, court_verdict = _timebase_final_court_evaluate(court_timebase)
