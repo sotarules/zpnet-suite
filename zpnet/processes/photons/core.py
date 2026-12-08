@@ -12788,6 +12788,7 @@ def _laser_canonical_feedback_snapshot():
             # they never reconstruct RAW from a candidate normalization model.
             "raw_flight_ns": copy.deepcopy(row["measurement"]["raw_flight_ns"]),
             "published_flight_ns": copy.deepcopy(row["measurement"]["normalized_flight_ns"]),
+            "attempts": row["photons"]["race"]["attempts_this_fragment"],
             "snapshot_ok": row["photons"]["snapshot_ok"],
             "acquisition_signature": copy.deepcopy(row["measurement"]["acquisition_signature"]),
             "fragment_period_ns": row["photons"]["fragment_period_ns"],

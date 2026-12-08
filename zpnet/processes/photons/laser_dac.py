@@ -18,9 +18,9 @@ DAC_BUS = I2C_BUS_EXPANDED
 DAC_ADDRESS = 0x4C
 REFERENCE_V = 2.5
 CODE_SCALE = 65536
-# Bench ceiling: 1.8 V before the 47 ohm resistor is about 0.928 V
+# Bench ceiling: 1.85 V before the 47 ohm resistor is about 0.954 V
 # into 50 ohms. This is a nominal circuit estimate, not an overshoot limit.
-MAX_OUTPUT_V = 1.8
+MAX_OUTPUT_V = 1.85
 MAX_CODE = int(MAX_OUTPUT_V / REFERENCE_V * CODE_SCALE)
 WRITE_DAC_AND_INPUT = 0x30
 WRITE_CONTROL = 0x40

@@ -251,7 +251,9 @@ def test_photons_detail_lap_source():
                "dac_v": None, "adjustment_ns": None, "altitude_m": None}
     latest = dict(cadence, raw_mean=5100.0)
     rows = [dict(cadence, second=19, normalized_mean=5111.0), latest]
-    ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line", "_fmt"], {
+    ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
+                        "_photons_lap_scatter_line", "_fmt"], {
+        "math": math, "PHOTONS_ROLLING_ROWS": 20,
         "NOR11_MODEL": "NOR11", "NOR10_MODEL": "NOR10", "NOR9_1_MODEL": "NOR9.1",
         "PPB_BUCKET_KEYS": tuple(buckets), "PHOTONS_MEAN_WIDTH": 14,
         "_get_system_snapshot": dict, "_gnss_status_line": lambda _: "",
@@ -269,8 +271,20 @@ def test_photons_detail_lap_source():
         lines = ns["photons_detail_readout"]()
         header = lines.index(ns["_photons_summary_header"]())
         assert lines[header + 1].split()[:3] == ["20", expected, "5,148.500000"]
+        assert lines[header + 2] == ""
+        if published == 5100.0:
+            assert lines[header + 3] == "LAP 1-SEC MEANS (LAST 20): N 2  SD 7,778.175 PS  SE 5,500.000 PS"
+        elif published is None:
+            assert lines[header + 3] == "LAP 1-SEC MEANS (LAST 20): N 1  SD --- PS  SE --- PS"
         assert lines[-1].split()[:2] == ["20", expected]
         assert all("1-SEC RAW LAP" not in line for line in lines)
+
+    scatter = ns["_photons_lap_scatter_line"]
+    def samples(*values):
+        return [{"normalized_mean": value} for value in values]
+    assert scatter(samples()) == "LAP 1-SEC MEANS (LAST 20): N 0  SD --- PS  SE --- PS"
+    assert scatter(samples(5135.0, None, 5135.0)) == "LAP 1-SEC MEANS (LAST 20): N 2  SD 0.000 PS  SE 0.000 PS"
+    assert scatter(samples(5134.9, 5135.0, 5135.1)) == "LAP 1-SEC MEANS (LAST 20): N 3  SD 100.000 PS  SE 57.735 PS"
 
 
 def test_photons_temperature_windows():
