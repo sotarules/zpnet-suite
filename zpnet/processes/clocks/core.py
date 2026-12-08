@@ -9795,6 +9795,78 @@ def _rearm_surviving_clocks_campaign(
         raise
 
 
+class _MissingTempestStateDetail(LookupError):
+    """This campaign has no eligible adjudicated row."""
+
+
+def _adopt_campaign_clockface(
+    campaign: str, master: Dict[str, Any], fragment: Dict[str, Any], first_count: int,
+) -> Tuple[Dict[str, Any], int, Optional[Dict[str, Any]]]:
+    """Restore the Pi campaign clockface at the surviving producer boundary."""
+    seed_pps_vclock_count = first_count - 1
+    try:
+        last_tb, recovery_snapshot, skipped = _load_last_recoverable_tempest_detail(campaign)
+    except _MissingTempestStateDetail:
+        if not (
+            _campaign_payload_is_pending_flash_cut(master)
+            and not master.get("campaign_dac")
+            and fragment.get("campaign") == campaign
+            and fragment.get("campaign_state") == "STARTED"
+            and not _recovery_custody_snapshot().get("active")
+        ):
+            raise
+
+        # No child observations exist from which to project its GNSS_RAW clockface.
+        # Start counting observed drift here, as at START. Alpha and instrument
+        # GNSS_RAW populations have already been adopted and are independent.
+        _gnss_raw_clock_reset()
+        logging.info(
+            "[clocks/recovery] adopted pending flash cut %s -> %s at public_count=%d; "
+            "campaign GNSS_RAW begins with this observation",
+            master["flash_cut_from"], campaign, first_count,
+        )
+        return {"source": "FIRST_OBSERVED_FLASH_CUT_ROW", "first_public_count": first_count}, 0, None
+
+    if not recovery_snapshot.get("recoverable"):
+        raise RuntimeError(
+            "surviving CLOCKS campaign lacks a recoverable Pi GNSS_RAW baseline"
+        )
+    last_durable_count = int(recovery_snapshot["last_pps_vclock_count"])
+    if seed_pps_vclock_count < last_durable_count:
+        raise RuntimeError(
+            "surviving CLOCKS campaign baseline regressed behind durable state"
+        )
+    gnss_raw_projection = _gnss_raw_recovery_project_seed(
+        last_tb=last_tb,
+        last_pps_vclock_count=last_durable_count,
+        seed_pps_vclock_count=seed_pps_vclock_count,
+    )
+    seed_gnss_ns = seed_pps_vclock_count * NS_PER_SECOND
+    if not _restore_gnss_raw_from_last_timebase(
+        last_tb=last_tb,
+        projected_gnss_ns=int(seed_gnss_ns),
+        projected_gnss_raw_ns=int(
+            gnss_raw_projection.get("seed_raw_ns") or 0
+        ),
+        projected_gnss_raw_ref_ns=int(
+            gnss_raw_projection.get("seed_ref_ns") or seed_gnss_ns
+        ),
+        projection_details=gnss_raw_projection,
+    ):
+        raise RuntimeError("surviving CLOCKS campaign GNSS_RAW projection failed")
+
+    recovery_custody = None
+    if _recovery_custody_snapshot().get("active"):
+        recovery_custody = _finalize_recovery_clocks_custody(
+            last_tb=last_tb,
+            campaign_name=campaign,
+            first_public_count=first_count,
+            recover_mode="LIVE_PRODUCER_ADOPT",
+        )
+
+    return gnss_raw_projection, skipped, recovery_custody
+
+
 def _adopt_surviving_clocks_producer(
     *,
     snapshot_detail: Dict[str, Any],
@@ -9999,44 +10071,9 @@ def _adopt_surviving_clocks_producer_pi_state(
                 )
 
             seed_pps_vclock_count = int(first_public_count) - 1
-            last_tb, recovery_snapshot, skipped = (
-                _load_last_recoverable_tempest_detail(campaign_name)
+            gnss_raw_projection, skipped, recovery_custody = _adopt_campaign_clockface(
+                campaign_name, active_campaign["payload"], frag, int(first_public_count),
             )
-            if not recovery_snapshot.get("recoverable"):
-                raise RuntimeError(
-                    "surviving CLOCKS campaign lacks a recoverable Pi GNSS_RAW baseline"
-                )
-            last_durable_count = int(recovery_snapshot["last_pps_vclock_count"])
-            if seed_pps_vclock_count < last_durable_count:
-                raise RuntimeError(
-                    "surviving CLOCKS campaign baseline regressed behind durable state"
-                )
-            gnss_raw_projection = _gnss_raw_recovery_project_seed(
-                last_tb=last_tb,
-                last_pps_vclock_count=last_durable_count,
-                seed_pps_vclock_count=seed_pps_vclock_count,
-            )
-            seed_gnss_ns = seed_pps_vclock_count * NS_PER_SECOND
-            if not _restore_gnss_raw_from_last_timebase(
-                last_tb=last_tb,
-                projected_gnss_ns=int(seed_gnss_ns),
-                projected_gnss_raw_ns=int(
-                    gnss_raw_projection.get("seed_raw_ns") or 0
-                ),
-                projected_gnss_raw_ref_ns=int(
-                    gnss_raw_projection.get("seed_ref_ns") or seed_gnss_ns
-                ),
-                projection_details=gnss_raw_projection,
-            ):
-                raise RuntimeError("surviving CLOCKS campaign GNSS_RAW projection failed")
-
-            if _recovery_custody_snapshot().get("active"):
-                recovery_custody = _finalize_recovery_clocks_custody(
-                    last_tb=last_tb,
-                    campaign_name=campaign_name,
-                    first_public_count=int(first_public_count),
-                    recover_mode="LIVE_PRODUCER_ADOPT",
-                )
 
             _accepted_pps_vclock_count = seed_pps_vclock_count
             _last_pps_vclock_count_seen = seed_pps_vclock_count
@@ -10924,12 +10961,20 @@ def _attach_tempest_to_state_detail(detail: Dict[str, Any]) -> None:
                     cur.execute(
                         """
                         UPDATE campaign_master
-                        SET payload = payload || jsonb_build_object('report', %s::jsonb)
+                        SET payload = (payload - 'flash_cut_pending')
+                            || jsonb_build_object('report', %s::jsonb)
+                            || CASE WHEN payload->'flash_cut_pending' = 'true'::jsonb
+                                    THEN jsonb_build_object(
+                                        'flash_cut_committed_at', CURRENT_TIMESTAMP,
+                                        'flash_cut_first_pps_vclock_count', %s::bigint,
+                                        'flash_cut_first_pps_count', %s::bigint)
+                                    ELSE '{}'::jsonb END
                         WHERE campaign_type = %s
                           AND campaign = %s
                           AND active = true
                         """,
-                        (json.dumps(report), CAMPAIGN_TYPE_TEMPEST, campaign),
+                        (json.dumps(report), public_count, public_count,
+                         CAMPAIGN_TYPE_TEMPEST, campaign),
                     )
 
             if attached is not None:
@@ -13160,7 +13205,7 @@ def _load_last_recoverable_tempest_detail(
         rows = cur.fetchall()
 
     if not rows:
-        raise LookupError("missing_tempest_state_detail")
+        raise _MissingTempestStateDetail("missing_tempest_state_detail")
 
     newest_detail: Optional[Dict[str, Any]] = None
     newest_snapshot: Optional[Dict[str, Any]] = None
