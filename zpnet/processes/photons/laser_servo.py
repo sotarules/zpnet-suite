@@ -2,14 +2,14 @@
 
 Operator commands (DAC volts and detector millivolts are different units):
     pc photons servo_info
-    pc photons servo_start target_mv=440
+    pc photons servo_start target_mv=340
     pc photons servo_stop
     pc photons set_dac volts=1.78  # also stops automatic control
 
 Startup retains the powered DAC input code across Pi-only process restarts;
 only a zero-scale, physically reset DAC is commissioned at 1.78 V.
-Startup is manual: retain the powered DAC setting without hunting. HIGH1
-regulation remains available only by explicit SERVO_START; SERVO_STOP holds it.
+HIGH1 regulation starts automatically after settling with fresh feedback.
+SERVO_STOP holds the current DAC setting.
 Temperature normalization is independent of the amplitude controller.
 """
 
@@ -25,12 +25,12 @@ from zpnet.processes.photons.laser_dac import MAX_CODE, REFERENCE_V, CODE_SCALE,
 # Commissioning policy: edit here, not in firmware. Positive gain assumes that
 # increasing modulation amplitude increases measured PD OUT HIGH1.
 STARTUP_DAC_V = 1.78
-STARTUP_SERVO_ENABLED = False
-TARGET_MV = 440.0
+STARTUP_SERVO_ENABLED = True
+TARGET_MV = 340.0
 DEADBAND_MV = 0.5
 # One completed first-sample HIGH population per second supplies the feedback.
 # These are bounded DAC volts per measured detector millivolt, not a calibrated
-# physical inverse. The incremental law may cross 440 mV on successive seconds.
+# physical inverse. The incremental law may cross the target on successive seconds.
 GAIN_V_PER_MV = 0.005
 FAR_GAIN_V_PER_MV = 0.010
 NEAR_ERROR_MV = 1.0

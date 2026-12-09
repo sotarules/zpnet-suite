@@ -1152,6 +1152,11 @@ class RtdTemperatureWarning(str):
     now_end = now_start + PHOTONS_MEAN_WIDTH
 
 
+def _photons_delta_mv(high, low):
+    high, low = _to_float(high), _to_float(low)
+    return high - low if high is not None and low is not None else None
+
+
 def photons_temperature_block(snapshot: dict) -> list[str]:
     """Show current probe temperatures alongside the rolling PHOTONS means."""
     environment = snapshot.get("environment") or {}
@@ -1181,10 +1186,15 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
         lines.append(row)
 
     lines.extend(["", f"{'mV':<8} " + " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)])
-    for key, label in (("low1", "LOW1"), ("high1", "HIGH1")):
-        cells = [observed(_path_get(snapshot, f"temperature_stats.observed.{key}"), 3)]
-        cells.extend(observed(_path_get(windows, f"{span}.{key}.mean_mv"), 3) for span, _ in spans)
-        lines.append(f"{label:<8} " + " ".join(cells))
+
+    def voltage_cells(key):
+        current = _path_get(snapshot, f"temperature_stats.observed.{key}")
+        return [current, *(_path_get(windows, f"{span}.{key}.mean_mv") for span, _ in spans)]
+
+    low, high = voltage_cells("low1"), voltage_cells("high1")
+    delta = map(_photons_delta_mv, high, low)
+    for label, values in (("LOW1", low), ("HIGH1", high), ("DELTA", delta)):
+        lines.append(f"{label:<8} " + " ".join(observed(value, 3) for value in values))
 
     # The SENSOR label column is four characters wider than TEMP's.
     rh_width = PHOTONS_MEAN_WIDTH - 4
@@ -2123,11 +2133,7 @@ def _get_photons_rolling_payloads() -> list[dict]:
 
 
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
-    """Show the published LAP and its recorded correction for each second.
-
-    ADJ is the signed offset added to RAW.
-    Metrics checks that testimony but never applies a second correction.
-    """
+    """Collect each published LAP with its voltage and control readings."""
     # A retained UI tail can straddle a firmware/model restart. Show only the
     # newest model's contiguous suffix under its normalization heading.
     start = len(payloads)
@@ -2180,7 +2186,6 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             "second": seconds,
             "normalized_mean": stats["mean"] if n > 0 else None,
             "altitude_m": (current.get("gnss") or {}).get("altitude_m"),
-            "adjustment_ns": adjustment if n > 0 else None,
             "high1_mv": high1_mv,
             "low1_mv": _path_get(current, "pd_out_statistics.low.mean"),
             "target_mv": servo.get("target_mv"),
@@ -2357,16 +2362,16 @@ def photons_detail_readout() -> list[str]:
              *_photons_lap_scatter_lines(live)]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
                   f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'HIGH1':>9} {'LOW1':>9} "
-                  f"{'TARGET mV':>10} {'DAC V':>10} {'ADJ':>12}  ALT"])
+                  f"{'DELTA':>9} {'TARGET mV':>10} {'DAC V':>10}  ALT"])
     for row in rolling_rows:
         lines.append(
             _fmt(row["second"], 'd', 0).ljust(8)
             + " " + _fmt(row["normalized_mean"], f'>{PHOTONS_MEAN_WIDTH},.6f', PHOTONS_MEAN_WIDTH)
             + " " + _fmt(row["high1_mv"], ">9.3f", 9)
             + " " + _fmt(row["low1_mv"], ">9.3f", 9)
+            + " " + _fmt(_photons_delta_mv(row["high1_mv"], row["low1_mv"]), ">9.3f", 9)
             + " " + _fmt(row["target_mv"], '>10.3f', 10)
             + " " + _fmt(row["dac_v"], '>10.6f', 10)
-            + " " + _fmt(row["adjustment_ns"], '>+12.6f', 12)
             + "  " + _altitude_text(row["altitude_m"]))
     footer = campaign or last_lantern.get()
     if footer:
