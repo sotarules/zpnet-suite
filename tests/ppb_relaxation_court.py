@@ -55,6 +55,7 @@ from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, Iterator, Optional, Sequence, Tuple
 
 from zpnet.shared.db import open_db
+from zpnet.shared.ocxo_servo_modes import RECORDED_ACTIVE_SERVO_MODES
 
 
 CAMPAIGN_TYPE = "TEMPEST"
@@ -866,7 +867,7 @@ def build_row(
     )
 
     servo_mode = str(control.get("servo_mode") or "").upper()
-    if servo_mode not in {"OFF", "TOTAL", "CAMP", "10-MIN"}:
+    if servo_mode != "OFF" and servo_mode not in RECORDED_ACTIVE_SERVO_MODES:
         raise ValueError(f"clocks.control.servo_mode={servo_mode!r} is invalid")
     servo_active = req_bool(control.get("servo_active"), "clocks.control.servo_active")
     dither_enabled = req_bool(

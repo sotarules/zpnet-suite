@@ -52,6 +52,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from zpnet.shared.db import open_db
+from zpnet.shared.ocxo_servo_modes import RECORDED_ACTIVE_SERVO_MODES
 
 
 CAMPAIGN_TYPE = "TEMPEST"
@@ -578,7 +579,7 @@ def free_run_blocks(rows):
             counts["clock_discontinuities"] += 1
         if (segment is None or segment["identity"] != identity or step is None
                 or step <= 0 or discontinuity):
-            release = (step == 1 and previous["mode"] in ("10-MIN", "TOTAL", "CAMP")
+            release = (step == 1 and previous["mode"] in RECORDED_ACTIVE_SERVO_MODES
                        and previous["epoch"] == row["epoch"])
             segment = dict(anchor=row, identity=identity, blocks=[], last_pps=row["pps"],
                            gaps=0, release=release)

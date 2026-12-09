@@ -2,6 +2,7 @@
 
     zt photons_low_high HighLow1
     zt photons_low_high HighLow1 --threshold-mv 390
+    zt photons_low_high Pinos1 ValenciaPinos1 --environment
     zt photons_low_high HighLow1 --fast
     zt photons_low_high --self-test
 
@@ -44,6 +45,18 @@ PROJECTION = sd.PROJECTION.replace(
        photons #>> '{pd_out,high_sum_counts}' AS high_sum,
        photons #>> '{pd_out,high_sum_squares_counts}' AS high_squares,
        photons #>> '{pd_out,high1_mv}' AS high1_mv,""", 1)
+
+
+# Read the same status-qualified witnesses as the PHOTONS instrument display.
+BME_FIELDS = {
+    f'{sensor}_{unit}': f"CASE WHEN environment #>> '{{{sensor},status}}' = 'OK' "
+                       f"THEN environment #>> '{{{sensor},{field}}}' END"
+    for sensor in ('out', 'pd', 'pi')
+    for field, unit in (('pressure_hpa', 'hpa'), ('humidity_pct', 'rh'))
+}
+ENV_PROJECTION = PROJECTION.replace(
+    '       lap_scatter->', ''.join(f'       {sql} AS {key},\n' for key, sql in BME_FIELDS.items())
+    + '       lap_scatter->', 1)
 
 
 def adc_mean(row, lane):
@@ -117,6 +130,13 @@ def make_block(rows, threshold, deadband):
         within_sd[key] = spread(xs)
     for key in SENSORS:
         values[key] = average(series(rows, key))
+    if 'out_hpa' in rows[0]:
+        for key in BME_FIELDS:
+            values[key] = average(series(rows, key))
+        altitude = series(rows, 'altitude_m')
+        values['altitude_m'] = average(altitude)
+        values['alt_change_m'] = (average(altitude[-15:]) - average(altitude[:15])
+                                  if altitude else None)
     values['lap_mean_ns'] = timing.features['lap_mean_ns']
     values['sd60_ps'] = timing.sd_ps
     values['race_sd_ps'] = timing.features['race_sd_ps']
@@ -251,7 +271,52 @@ def report_group(blocks):
               f'{fmt(v["sd60_ps"],2):>8}  {b.direction}')
 
 
-def report(blocks, losses, threshold, deadband):
+def environment_report(blocks):
+    print('\n  ENVIRONMENT — equal-weight complete 60-second blocks')
+    print('  OUT = external sensor, PD = enclosure air by spool, PI = floor under Pi.')
+    print('  hPa = measured pressure, RH = relative humidity (%), altitude = GNSS metres.')
+    print('  Each sensor requires 60 populated seconds per block. N shows coverage.')
+    print('  Slopes per predictor unit. Correlations are descriptive; time, altitude, RH and temperature can co-vary.')
+    print(f'  {"PREDICTOR":12} {"N":>5} {"MIN":>9} {"MAX":>9} {"LOW mV":>9} {"HIGH mV":>9} '
+          f'{"MID mV":>9} {"SWING mV":>9} {"LAP ns":>9} {"SD ps":>10} {"r(MID)":>8}')
+    for key in (*BME_FIELDS, 'altitude_m', *SENSORS):
+        group = [b for b in blocks if b.values[key] is not None]
+        xs = [b.values[key] for b in group]
+        fields = [min(xs) if xs else None, max(xs) if xs else None]
+        for target in ('low1', 'high1', 'midpoint', 'swing', 'lap_mean_ns', 'sd60_ps'):
+            fields.append(slope(xs, [b.values[target] for b in group]))
+        fields.append(sd.corr(xs, [b.values['midpoint'] for b in group]))
+        print(f'  {key:12} {len(xs):5} ' + ' '.join(f'{fmt(x):>9}' for x in fields))
+
+    print('\n  RETURN AT COMPARABLE PRESSURE — 10 hPa external-pressure bands')
+    print('  Up/down requires >5 m GNSS change between first/last 15-second means in a block.')
+    print('  Deltas are descending minus ascending block means in the same band and settings.')
+    bands = defaultdict(lambda: defaultdict(list))
+    for b in blocks:
+        pressure, change = b.values['out_hpa'], b.values['alt_change_m']
+        if pressure is not None and change is not None and abs(change) > 5:
+            bands[10 * math.floor(pressure / 10)]['up' if change > 0 else 'down'].append(b)
+    print('  hPa lower   N up N down    d hPa   d LOW   d HIGH   d MID  d SWING   d LAP ns')
+    matched = 0
+    for band, legs in sorted(bands.items()):
+        if 'up' in legs and 'down' in legs:
+            up, down = legs['up'], legs['down']
+            deltas = [average([b.values[k] for b in down]) - average([b.values[k] for b in up])
+                      for k in ('out_hpa', 'low1', 'high1', 'midpoint', 'swing', 'lap_mean_ns')]
+            print(f'  {band:9} {len(up):6} {len(down):6} ' + ' '.join(f'{v:8.3f}' for v in deltas))
+            matched += 1
+    if not matched:
+        print('  No band contained both a climbing and a descending block.')
+
+    print('\n  ROUTE HISTORY — every complete minute, including stops and return')
+    keys = ('altitude_m', 'out_hpa', 'out_rh', 'pd_rh', 'pi_rh', 'rtd_c', 'pd_c',
+            'low1', 'high1', 'midpoint', 'swing', 'high_margin', 'lap_mean_ns', 'sd60_ps')
+    print(f'  {"END UTC":27} ' + ' '.join(f'{key:>11}' for key in keys))
+    for b in blocks:
+        print(f'  {b.end_time:27} ' + ' '.join(f'{fmt(b.values[key]):>11}' for key in keys))
+
+
+def report(blocks, losses, threshold, deadband, environment=False):
     print('LANTERN LOW/HIGH WAVEFORM REPORT — READ ONLY')
     print(f'Assumed comparator={threshold:.3f} mV; RTD direction deadband={deadband:.4f} C')
     print('Voltage units nominal mV; fraction_pct is mean of per-second relative positions.')
@@ -266,6 +331,8 @@ def report(blocks, losses, threshold, deadband):
         print(f'\nCAMPAIGN {name}#{cid} reset={reset} acquisition={acq} model={model} DAC={dac:.6f} {mode}')
         print(f'  LOW={low} HIGH={high}')
         report_group(group)
+        if environment:
+            environment_report(group)
     if not groups:
         print('No complete new LOW1/HIGH1 populations; collect more data.')
     print('\nNotes: SD BLOCKS describes dispersion between 60-second means; MEDIAN SD60 describes within-block')
@@ -335,6 +402,24 @@ def self_test():
     for marker in ('SWING mV/C','WARMING','COOLING','TARGET: sd60_ps','CHRONOLOGICAL WITNESSES'):
         assert marker in buf.getvalue()
     assert 'AS low_acquisition' in PROJECTION and 'AS high_squares' in PROJECTION
+    # Match climbing and descending minutes at one pressure. A partial RH
+    # channel must drop only its own statistic, never a waveform or route row.
+    for i, row in enumerate(rows):
+        row.update(dict.fromkeys(BME_FIELDS, 40))
+        row['out_hpa'] = 1002 + i // 60
+        row['altitude_m'] = (i if i < 60 else 119-i if i < 120 else 0)
+    rows[0]['pd_rh'] = None
+    enriched, _ = blocks_from(rows, 390, .005)
+    assert enriched[0].values['pd_rh'] is None and enriched[1].values['pd_rh'] == 40
+    assert enriched[0].values['alt_change_m'] == 45 and enriched[1].values['alt_change_m'] == -45
+    assert all(ENV_PROJECTION.count(f' AS {key},') == 1 for key in BME_FIELDS)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        environment_report(enriched)
+    lines = [line.split() for line in buf.getvalue().splitlines()]
+    assert any(line[:2] == ['pd_rh', '2'] for line in lines)
+    assert any(line[:4] == ['1000', '1', '1', '1.000'] for line in lines)
+    assert sum(line[:1] == ['synthetic'] for line in lines) == 3
     print('PHOTONS LOW/HIGH: ADC moments, constant swing, translation, direction, gaps, DAC boundaries, geometry and report PASS')
 
 
@@ -343,6 +428,8 @@ def main(argv):
     parser.add_argument('campaigns',nargs='*',help='explicit new LOW1 campaign names')
     parser.add_argument('--threshold-mv',type=float,default=390.0,help='physical comparator setting, assumed (default 390)')
     parser.add_argument('--direction-deadband-c',type=float,default=.005,help='RTD first/last 15-second mean difference deadband')
+    parser.add_argument('--environment', action='store_true',
+                        help='include pressure, humidity, GNSS route history and return comparisons')
     parser.add_argument('--self-test',action='store_true')
     if '--self-test' in argv[1:]:
         parser.parse_args(argv[1:])
@@ -358,9 +445,10 @@ def main(argv):
         parser.error('--threshold-mv must be finite and 0..3300')
     if not math.isfinite(args.direction_deadband_c) or args.direction_deadband_c<0:
         parser.error('--direction-deadband-c must be finite and nonnegative')
-    blocks,losses=blocks_from(sd.scan(args.campaigns,args,projection=PROJECTION),
+    projection = ENV_PROJECTION if args.environment else PROJECTION
+    blocks,losses=blocks_from(sd.scan(args.campaigns,args,projection=projection),
                              args.threshold_mv,args.direction_deadband_c)
-    report(blocks,losses,args.threshold_mv,args.direction_deadband_c)
+    report(blocks,losses,args.threshold_mv,args.direction_deadband_c,args.environment)
     return 0
 
 

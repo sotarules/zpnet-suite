@@ -86,6 +86,7 @@ from fractions import Fraction
 from logging.handlers import RotatingFileHandler
 from typing import Dict, Any, List, Optional, Tuple
 
+from zpnet.shared.ocxo_servo_modes import SERVO_MODES, SERVO_WINDOWS
 from zpnet.shared.ocxo_means import IntervalHistory, OcxoSource, RecoveredOcxoMeans
 from zpnet.shared.clocks_decay import DecayProfiler, rational, fraction
 from zpnet.processes.clocks.ratio_history import backfill_ratio_bookends
@@ -1640,12 +1641,13 @@ def _dac_set_servo_mode(mode: str) -> Tuple[str, str]:
     # A direct operator request for CAMP is rejected by cmd_servos below.
     if normalized == "CAMP":
         normalized = "10-MIN"
-    if normalized not in {"OFF", "TOTAL", "10-MIN"}:
-        raise ValueError("SERVOS mode must be OFF, TOTAL, or 10-MIN")
+    if normalized not in SERVO_MODES:
+        raise ValueError("SERVOS mode must be one of " + ", ".join(SERVO_MODES))
     with _dac_lock:
         previous = _dac_servo_mode
         if previous != normalized:
             for lane in _dac_lanes.values():
+                _dac_clear_pending_locked(lane)
                 _dac_reset_servo_predictor_locked(lane)
             _dac_servo_mode = normalized
             with _decay_lock:
@@ -1954,6 +1956,7 @@ def _servo_total(
 def _dac_servo_inputs(
     clocks: Dict[str, Any],
     lane_name: str,
+    mode: str,
 ) -> Dict[str, Any]:
     stats = clocks.get("stats") if isinstance(clocks, dict) else None
     raw_cycles = clocks.get("raw_cycles") if isinstance(clocks, dict) else None
@@ -1987,18 +1990,19 @@ def _dac_servo_inputs(
         if interval_valid
         else 0.0
     )
+    if mode == "1-SEC":
+        value = clocks.get(f"{lane_name}_interval_ns")
+    else:
+        key = "total" if mode == "TOTAL" else SERVO_WINDOWS[mode][0]
+        value = buckets.get(key)
     try:
-        ten_min_ppb = float(buckets.get("10_min"))
-        ten_min_finite = math.isfinite(ten_min_ppb)
+        selected_ppb = float(value)
+        if mode == "1-SEC":
+            selected_ppb -= NS_PER_SECOND
+        selected_finite = math.isfinite(selected_ppb)
     except (TypeError, ValueError):
-        ten_min_ppb = 0.0
-        ten_min_finite = False
-    try:
-        total_ppb = float(buckets.get("total"))
-        total_finite = math.isfinite(total_ppb)
-    except (TypeError, ValueError):
-        total_ppb = 0.0
-        total_finite = False
+        selected_ppb = 0.0
+        selected_finite = False
     try:
         population = int(tau_state.get("sample_count") or 0)
     except (TypeError, ValueError):
@@ -2007,12 +2011,11 @@ def _dac_servo_inputs(
     return {
         "interval_valid": interval_valid,
         "interval_ppb": interval_ppb,
-        "10_min_valid": interval_valid and ten_min_finite,
-        "10_min_ppb": ten_min_ppb,
-        "total_valid": (
-            interval_valid and total_finite and population >= SERVO_TOTAL_MIN_SAMPLES
+        "selected_valid": (
+            interval_valid and selected_finite
+            and (mode != "TOTAL" or population >= SERVO_TOTAL_MIN_SAMPLES)
         ),
-        "total_ppb": total_ppb,
+        "selected_ppb": selected_ppb,
         "total_population_seconds": population,
     }
 
@@ -2150,29 +2153,37 @@ def _dac_process_completed_row(
     if mode == "OFF" or not stats.get("control_eligible", stats.get("rolling_ppb_endpoint_admitted")):
         return observation
 
-    for lane_name, lane in _dac_lanes.items():
-        inputs = _dac_servo_inputs(teensy_clocks, lane_name)
-        if mode == "TOTAL":
-            _servo_total(
-                lane,
-                total_valid=bool(inputs["total_valid"]),
-                total_ppb=float(inputs["total_ppb"]),
-                population_seconds=int(inputs["total_population_seconds"]),
-                interval_valid=bool(inputs["interval_valid"]),
-                interval_ppb=float(inputs["interval_ppb"]),
-            )
-        elif mode == "10-MIN":
-            with _dac_lock:
+    with _dac_lock:
+        if mode != _dac_servo_mode:
+            return observation
+        # Long windows retain pre-adjustment readings. Spread the ten-minute
+        # controller's correction over the longer feedback horizon.
+        slope_gain = SERVO_10_MIN_GAIN
+        if mode in SERVO_WINDOWS:
+            window_seconds = SERVO_WINDOWS[mode][1]
+            slope_gain *= min(1.0, PPB_10_MIN_SECONDS / window_seconds)
+        for lane_name, lane in _dac_lanes.items():
+            inputs = _dac_servo_inputs(teensy_clocks, lane_name, mode)
+            if mode == "TOTAL":
+                _servo_total(
+                    lane,
+                    total_valid=bool(inputs["selected_valid"]),
+                    total_ppb=float(inputs["selected_ppb"]),
+                    population_seconds=int(inputs["total_population_seconds"]),
+                    interval_valid=bool(inputs["interval_valid"]),
+                    interval_ppb=float(inputs["interval_ppb"]),
+                )
+            else:
                 lane.servo_settle_count = 0
-            _servo_slope(
-                lane,
-                selected_valid=bool(inputs["10_min_valid"]),
-                selected_ppb=float(inputs["10_min_ppb"]),
-                filter_alpha=SERVO_10_MIN_FILTER_ALPHA,
-                gain=SERVO_10_MIN_GAIN,
-                deadband_ppb=SERVO_10_MIN_DEADBAND_PPB,
-                use_soft_landing=False,
-            )
+                _servo_slope(
+                    lane,
+                    selected_valid=bool(inputs["selected_valid"]),
+                    selected_ppb=float(inputs["selected_ppb"]),
+                    filter_alpha=SERVO_10_MIN_FILTER_ALPHA,
+                    gain=slope_gain,
+                    deadband_ppb=SERVO_10_MIN_DEADBAND_PPB,
+                    use_soft_landing=False,
+                )
 
     return observation
 
@@ -2260,7 +2271,7 @@ def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -
     if mode == "CAMP":
         logging.warning("[clocks/recovery] migrating legacy CAMP servo to always-on 10-MIN")
         mode = "10-MIN"
-    if mode not in {"OFF", "TOTAL", "10-MIN"}:
+    if mode not in SERVO_MODES:
         raise ValueError(f"invalid restored servo mode {mode!r}")
     dither = bool(control.get("dither_operator_enabled"))
 
@@ -7889,7 +7900,7 @@ def _canonical_restore_args(
 
     if include_control:
         mode = str(control.get("servo_mode") or "OFF").upper()
-        if mode not in {"OFF", "TOTAL", "CAMP", "10-MIN"}:
+        if mode != "CAMP" and mode not in SERVO_MODES:
             raise ValueError(f"canonical CLOCKS restore has invalid servo mode {mode!r}")
 
     missing = [key for key, value in out.items() if value is None]
@@ -19689,7 +19700,7 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
 
 
 def cmd_servos(args: Optional[dict]) -> Dict[str, Any]:
-    """Set the Pi-owned always-on OCXO servo mode: OFF, TOTAL, or 10-MIN."""
+    """Select the always-on OCXO feedback population, or turn steering off."""
     args = args or {}
     _, raw = _arg_first_present(
         args,
@@ -19698,12 +19709,12 @@ def cmd_servos(args: Optional[dict]) -> Dict[str, Any]:
     if raw is None:
         return {
             "success": False,
-            "message": "SERVOS requires OFF, TOTAL, or 10-MIN",
+            "message": "SERVOS requires one of " + ", ".join(SERVO_MODES),
             "payload": {"servo_mode": _dac_servo_mode},
         }
     if str(raw).strip().upper() == "CAMP":
         return {"success": False,
-                "message": "CAMP servo was retired: use 10-MIN (always-on), TOTAL, or OFF",
+                "message": "CAMP servo was retired; select an always-on population or OFF",
                 "payload": {"servo_mode": _dac_servo_mode}}
     try:
         previous, requested = _dac_set_servo_mode(str(raw))

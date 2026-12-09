@@ -11,11 +11,12 @@ from statistics import median
 from time import sleep
 from typing import Iterator
 
+from zpnet.shared.ocxo_servo_modes import RECORDED_ACTIVE_SERVO_MODES, SERVO_WINDOWS
+
 
 LANES = ("ocxo1", "ocxo2")
 APPLIED = "Pi-timed DAC exposure"
 LEGACY = "legacy requested DAC targets"
-SERVO_MODES = {"10-MIN", "TOTAL", "CAMP"}
 BILLION = 1_000_000_000
 VOLTS_PER_CODE = Decimal(5) / 65536
 UV_PER_CODE = VOLTS_PER_CODE * 1_000_000
@@ -122,8 +123,8 @@ def clocks_command(command: str, args: dict | None = None) -> dict:
 
 def calibration_dac_info() -> dict:
     info = clocks_command("DAC_INFO")
-    if info["servo_mode"] != "10-MIN" or not info["dither_operator_enabled"]:
-        raise RuntimeError("Run the DAC sequence with the 10-MIN servo and dithering enabled")
+    if info["servo_mode"] not in ("1-SEC", *SERVO_WINDOWS) or not info["dither_operator_enabled"]:
+        raise RuntimeError("Run the DAC sequence with a time-window servo and dithering enabled")
     return info
 
 
@@ -198,7 +199,7 @@ def extract_samples(row: dict) -> tuple[str, dict[str, Sample]]:
             return source, {}
 
     mode = evidence.get("servo_mode")
-    if mode not in SERVO_MODES or not row["campaign_count"] or row["stats_epoch"] is None:
+    if mode not in RECORDED_ACTIVE_SERVO_MODES or not row["campaign_count"] or row["stats_epoch"] is None:
         return source, {}
 
     raw = row["raw_cycles"] or {}

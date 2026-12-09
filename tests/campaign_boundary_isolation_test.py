@@ -14,6 +14,8 @@ import math
 import sys
 from pathlib import Path
 
+from zpnet.shared.ocxo_servo_modes import SERVO_WINDOWS
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -126,7 +128,7 @@ def test_cold_start_gate():
 def test_servo():
     core = ast.parse(source('zpnet/processes/clocks/core.py'))
     inputs = fn(core, '_dac_servo_inputs')
-    assert [arg.arg for arg in inputs.args.args] == ['clocks', 'lane_name']
+    assert [arg.arg for arg in inputs.args.args] == ['clocks', 'lane_name', 'mode']
     assert not any('camp' in s.lower() for s in literal_strings(inputs))
     process = fn(core, '_dac_process_completed_row')
     assert [arg.arg for arg in process.args.args] == ['teensy_clocks', 'sequence']
@@ -136,15 +138,15 @@ def test_servo():
                                      fn(core, 'cmd_servos'))
     assert 'CAMP servo was retired' in command
 
-    ns = {'math': math, 'SERVO_TOTAL_MIN_SAMPLES': 10}
+    ns = {'math': math, 'SERVO_TOTAL_MIN_SAMPLES': 10, 'SERVO_WINDOWS': SERVO_WINDOWS}
     calculate = isolated_function(core, '_dac_servo_inputs', ns)
     data = {'stats': {'ocxo1': {'ppb_buckets': {'10_min': 1.25, 'total': 1.1}},
                       'ocxo1_tau_state': {'sample_count': 700}},
             'raw_cycles': {'vclock': {'valid': True, 'observed_cycles': 10000000},
                            'ocxo1': {'valid': True, 'observed_cycles': 9999999}}}
-    result = calculate(data, 'ocxo1')
-    assert result['10_min_valid'] and result['total_valid']
-    assert result['10_min_ppb'] == 1.25
+    result = calculate(data, 'ocxo1', '10-MIN')
+    assert result['selected_valid'] and calculate(data, 'ocxo1', 'TOTAL')['selected_valid']
+    assert result['selected_ppb'] == 1.25
     assert 'camp_ppb' not in result
 
 
