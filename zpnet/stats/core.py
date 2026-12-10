@@ -110,6 +110,9 @@ def snapshot(cache):
     # Both instruments carry the Pi's SYSTEM observation.
     facts = clocks if clocks is not None else photons
     system_time = field(clocks, "clocks", "system_time_utc") or field(facts, "published_at_utc")
+    observed = field(photons, "temperature_stats", "observed")
+    high1 = field(observed, "high1")
+    low1 = field(observed, "low1")
     raw = field(photons, "measurement", "raw_flight_ns") or {}
     buckets = field(photons, "photons", "stats", "lap_buckets")
     return {
@@ -119,6 +122,9 @@ def snapshot(cache):
         "bme_pd": temperature(field(facts, "environment", "pd")),
         "bme_out": temperature(field(facts, "environment", "out")),
         "drv200_v": number(field(photons, "laser_dac", "commanded_dac_v"), ".3f"),
+        "high1_mv": number(high1, ".3f"),
+        "low1_mv": number(low1, ".3f"),
+        "delta_mv": number(difference(low1, high1), ".3f"),
         "lap_sd_60s_ps": number(field(photons, "lap_scatter", "windows", "60_sec", "sd_ps"), ",.3f"),
         "lap_raw_1s": number(raw.get("mean"), ",.6f") if raw.get("n", 0) > 0 else None,
         "lap_60s": number(field(buckets, "60_sec", "mean_lap_ns"), ",.6f"),

@@ -47,6 +47,8 @@
   .lap dt, .clock-ppb dt { min-width: 0; }
   .lap dd, .clock-ppb dd { flex-shrink: 0; }
   .lap .rolling dd { font-size: inherit; }
+  .waveform { display: grid; grid-template-columns: repeat(3, 1fr); margin: 0.2rem 0; }
+  .waveform dt { color: #85ff85; font-size: var(--label-size); }
   .clock-ppb { line-height: 1.1; }
   .clock-ppb + .clock-ppb { margin-top: 0.3rem; }
   #status { margin-top: 0.5rem; color: #ffdc67; }
@@ -87,6 +89,13 @@
       <div class="rolling"><dt>60-SEC</dt><dd id="lap_60s">---</dd></div>
       <div class="rolling"><dt>10-MIN</dt><dd id="lap">---</dd></div>
       <div class="rolling"><dt>DRV200</dt><dd><span id="drv200_v">---</span> <span class="unit">V</span></dd></div>
+    </dl>
+    <dl class="waveform" aria-label="One-second waveform in millivolts">
+      <div><dt>HIGH1 <span class="unit">mV</span></dt><dd id="high1_mv">---</dd></div>
+      <div><dt>LOW1 <span class="unit">mV</span></dt><dd id="low1_mv">---</dd></div>
+      <div><dt>DELTA <span class="unit">mV</span></dt><dd id="delta_mv">---</dd></div>
+    </dl>
+    <dl class="lap">
       <div class="rolling"><dt>SD · 60-SEC</dt><dd><span id="lap_sd_60s_ps">---</span> <span class="unit">PS</span></dd></div>
       <div><dt id="lap-delta-label">LAP DELTA</dt><dd id="lap_delta">---</dd></div>
     </dl>
@@ -114,7 +123,7 @@
 </main>
 <script>
   const fields = ["system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
-                  "lap_raw_1s", "lap_60s", "lap", "lap_sd_60s_ps"];
+                  "high1_mv", "low1_mv", "delta_mv", "lap_raw_1s", "lap_60s", "lap", "lap_sd_60s_ps"];
   function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
 
   function campaignTitle(label, run) {
