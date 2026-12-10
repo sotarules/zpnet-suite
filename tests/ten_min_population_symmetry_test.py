@@ -127,6 +127,7 @@ def test_stats():
     ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference", "ocxo_window_snapshot",
                         "campaign_alt_delta", "tempest_snapshot", "lantern_snapshot", "snapshot"], {
         "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display["altitude_text"],
+        "optical_heater_text": display["optical_heater_text"],
         "last_lantern": Last(last_lantern), "last_tempest": Last(peninsula), "window_label": display["window_label"],
     })
     clocks = {
@@ -156,6 +157,12 @@ def test_stats():
     assert drive["system_time"] == "20:00:00" and drive["altitude"] == "2,531 (8,304)"
     assert (drive["max31865"], drive["bme_pd"], drive["bme_out"]) == ("33.25", "32.50", "19.75")
     assert drive["drv200_v"] == "1.649"
+    assert drive["optical_heater"] == "UNAVAILABLE"
+    photons["rtd"] = {"heater": {"status": "HEATING", "relay_on": True, "target_c": 29.5}}
+    assert ns["snapshot"](cache)["optical_heater"] == "HEATING / CMD ON / SET 29.500 C"
+    cache.ages["PHOTONS"] = 10
+    assert ns["snapshot"](cache)["optical_heater"] == "UNAVAILABLE"
+    cache.ages["PHOTONS"] = 0
     assert drive["lap"] == "5,147.500000" and drive["lantern"]["delta"] == "+0.400000"
     assert drive["lap_raw_1s"] == "5,149.125000" and drive["lap_60s"] == "5,110.000000"
     assert drive["lantern"]["active"] and drive["lantern"]["name"] == "Ascent"
@@ -235,7 +242,7 @@ def test_metrics_html():
     assert "PHOTON LAP · 1-SEC RAW" in html
     for name in ("system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
                  "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt",
-                 "bme_pi", "photons-band", "clocks-band", "lantern_delta_temp", "tempest_delta_temp"):
+                 "bme_pi", "photons-band", "clocks-band", "optical_heater", "lantern_delta_temp", "tempest_delta_temp"):
         assert f'id="{name}"' in html
     for lane in ("ocxo1", "ocxo2"):
         assert f'class="masthead" id="{lane}_60_min"' in html
@@ -256,6 +263,7 @@ def test_photons_detail_lap_source():
                "dac_v": None, "altitude_m": None}
     latest = dict(cadence, raw_mean=5100.0)
     rows = [dict(cadence, second=19, normalized_mean=5111.0), latest]
+    display = isolate(ast.parse(source("zpnet/shared/display_format.py")), ["optical_heater_text"], {})
     ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
                         "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt",
                         "_temperature_status_line"], {
@@ -268,6 +276,7 @@ def test_photons_detail_lap_source():
         "last_lantern": SimpleNamespace(get=lambda: None),
         "_PHOTONS_LIVE_TAP": SimpleNamespace(stale=lambda: False),
         "TemperatureStatusWarning": str,
+        "optical_heater_text": display["optical_heater_text"],
         "_seconds_to_hms": str, "_altitude_text": lambda _: "---", "photons_temperature_block": lambda _: [],
     })
     for model, published, expected in (("NOR11", 5100.0, "5,100.000000"),
@@ -287,11 +296,15 @@ def test_photons_detail_lap_source():
         assert all("1-SEC RAW LAP" not in line for line in lines)
 
     assert lines[1].startswith("MAX31865 (C): NO_DATA")
+    assert lines[2] == "OPTICAL HEATER: UNAVAILABLE"
+    live["rtd"] = {"heater": {"status": "RTD_FAULT", "relay_on": False}}
+    assert ns["photons_detail_readout"]()[2] == "OPTICAL HEATER: RTD_FAULT / CMD OFF"
     live["temperature_monitor"] = {"current_c": 29.4, "target_c": 29.5, "tolerance_c": .01,
                                    "error_c": -.1, "status": "LOW"}
     assert "ERROR -0.1000" in ns["photons_detail_readout"]()[1]
     ns["_PHOTONS_LIVE_TAP"].stale = lambda: True
     assert "STALE  NOW ---" in ns["photons_detail_readout"]()[1]
+    assert ns["photons_detail_readout"]()[2] == "OPTICAL HEATER: UNAVAILABLE"
 
     del live["lap_scatter"]
     scatter = ns["_photons_lap_scatter_lines"](live)

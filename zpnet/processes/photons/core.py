@@ -1762,6 +1762,8 @@ _normalizer = _analysis.normalizer
 _stability = _analysis.stability
 _temperature_stats = _analysis.temperature
 _temperature_target = TemperatureTarget("PHOTONS")
+_heater_command_lock = threading.Lock()
+_heater_target_changed = threading.Event()
 _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
@@ -12960,16 +12962,81 @@ def cmd_sweep_report(_: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": payload}
 
 
-def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:
+def _heater_rpc(command, target_c=None):
+    """Relay commands have one wire attempt. Only the setpoint worker retries."""
     try:
-        settings = _temperature_target.configure(args or {})
-    except ValueError as exc:
-        return {"success": False, "message": str(exc)}
-    return {"success": True, "message": "OK", "payload": settings}
+        reply = send_command(machine="TEENSY", subsystem="PHOTONS", command=command,
+                             args={"target_c": target_c} if target_c is not None else {},
+                             retries=1)
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"success": False, "message": f"{command}: {exc}"}
+    payload = reply.get("payload") or {}
+    if payload.get("error") or not reply.get("success") or payload.get("schema") != "PHOTONS_OPTICAL_HEATER_V1":
+        return {"success": False, "message": f"{command}: {payload.get('error') or reply.get('message')}",
+                "payload": payload}
+    return reply
+
+
+def _heater_target_sync():
+    # START and setpoint edits share this lock. A delayed retry uses the latest
+    # committed reference. HEATER_TARGET cannot arm a stopped or rebooted Teensy.
+    with _heater_command_lock:
+        _heater_target_changed.clear()
+        return _heater_rpc("HEATER_TARGET", _temperature_target.settings()["target_c"])
+
+
+def _heater_target_worker():
+    # Reconcile once after Pi startup (the Teensy may still be running), then
+    # only when the reference changes or delivery was not acknowledged.
+    _heater_target_changed.set()
+    while True:
+        _heater_target_changed.wait()
+        reply = _heater_target_sync()
+        if not reply["success"]:
+            logging.warning("[photons/heater] setpoint synchronization: %s", reply["message"])
+            payload = reply.get("payload") or {}
+            if payload.get("error") == "unknown command" or payload.get("armed") is False:
+                continue  # Older firmware or confirmed disarm. Neither can heat at a stale target.
+            _heater_target_changed.wait(timeout=10)
+            _heater_target_changed.set()
+
+
+def cmd_heater_start(args: Optional[dict]) -> Dict[str, Any]:
+    if args:
+        return {"success": False, "message": "HEATER_START uses the PHOTONS TEMPERATURE_TARGET"}
+    with _heater_command_lock:
+        # The command server opens before startup finishes loading configuration.
+        target = _temperature_target.load()["target_c"]
+        return _heater_rpc("HEATER_START", target)
+
+
+def cmd_heater_stop(_: Optional[dict]) -> Dict[str, Any]:
+    with _heater_command_lock:
+        return _heater_rpc("HEATER_STOP")
+
+
+def cmd_heater_info(_: Optional[dict]) -> Dict[str, Any]:
+    return _heater_rpc("HEATER_INFO")
+
+
+def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:
+    args = args or {}
+    with _heater_command_lock:
+        try:
+            settings = _temperature_target.configure(args)
+        except ValueError as exc:
+            return {"success": False, "message": str(exc)}
+        if "target_c" in args:
+            _heater_target_changed.set()
+    message = "Target saved for optical heater synchronization" if "target_c" in args else "OK"
+    return {"success": True, "message": message, "payload": settings}
 
 
 COMMANDS = {
     "TEMPERATURE_TARGET": cmd_temperature_target,
+    "HEATER_START": cmd_heater_start,
+    "HEATER_STOP": cmd_heater_stop,
+    "HEATER_INFO": cmd_heater_info,
     "SWEEP_START": cmd_sweep_start,
     "SWEEP_STOP": cmd_sweep_stop,
     "SWEEP_REPORT": cmd_sweep_report,
@@ -12999,6 +13066,7 @@ COMMANDS = {
 }
 
 _HARD_FAILURE_READ_ONLY_COMMANDS = {
+    "HEATER_INFO",
     "SWEEP_REPORT",
     "SERVO_INFO",
     "DAC_INFO",
@@ -13012,7 +13080,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
 }
 
 
-_STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {"STATS_RESET", "REPAIR", "SERVO_STOP", "SWEEP_STOP"}
+_STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {"STATS_RESET", "REPAIR", "SERVO_STOP", "SWEEP_STOP", "HEATER_STOP"}
 
 
 def _stats_reset_guard_command(
@@ -13045,7 +13113,7 @@ def _hard_failure_guard_command(
         if (
             _hard_failure_active()
             and command not in _HARD_FAILURE_READ_ONLY_COMMANDS
-            and command not in {"REPAIR", "DISABLE", "SERVO_STOP", "SWEEP_STOP"}
+            and command not in {"REPAIR", "DISABLE", "SERVO_STOP", "SWEEP_STOP", "HEATER_STOP"}
         ):
             return {
                 "success": False,
@@ -13504,6 +13572,8 @@ def run() -> None:
     _wait_for_startup_infrastructure()
 
     _temperature_target.load()
+    threading.Thread(target=_heater_target_worker, name="photons-heater-target",
+                     daemon=True).start()
 
     # Establish optical amplitude before recovery may need returning photons.
     # A DAC fault remains observable and needs an explicit SET_DAC to recover.

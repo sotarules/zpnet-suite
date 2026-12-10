@@ -86,8 +86,12 @@ def accept_temperature(name: str, reading: dict, sample_key: tuple,
 
 def _source_snapshot(name: str, now: float) -> dict:
     item = copy.deepcopy(_READINGS[name])
+    elapsed_ms = max(0, int((now - _OBSERVED_AT[name]) * 1000))
+    # The GPIO command is sampled at RTD_REPORT time, even on an RTD fault.
+    if name == "rtd" and elapsed_ms > _SOURCES[name]["maximum_age_ms"]:
+        item.pop("heater", None)
     if item["status"] == "OK":
-        item["age_ms"] += max(0, int((now - _OBSERVED_AT[name]) * 1000))
+        item["age_ms"] += elapsed_ms
         if item["age_ms"] > _SOURCES[name]["maximum_age_ms"]:
             item["status"] = "STALE"
             item.pop("temperature_c", None)

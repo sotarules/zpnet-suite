@@ -165,7 +165,7 @@ The three-wire PT1000 requires the MAX31865 three-wire solder-jumper setup.
 
 
 /*=============================================================================
- OPTICAL ENCLOSURE HEATER — OONO F-1085 CH1 (reserved assignment)
+ OPTICAL ENCLOSURE HEATER — OONO F-1085 CH1
 -------------------------------------------------------------------------------
 
 OONO control terminal    Teensy terminal    Wire color    Signal
@@ -177,7 +177,7 @@ CH1 (-)                  GND                Black         Logic return
 Active HIGH (3.3 V); LOW is OFF. Keep the input deasserted during reset/boot
 with a hardware pull-down. Independent heater overtemperature protection is
 required. CH2 remains unassigned.
-This ledger reserves wiring only; actuator firmware is a subsequent change.
+PHOTONS.HEATER_START arms the local MAX31865 thermostat after boot.
 =============================================================================*/
 
 

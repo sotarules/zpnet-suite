@@ -12,12 +12,24 @@ from psycopg.rows import dict_row
 
 from zpnet.processes.clocks import core as clocks
 from zpnet.processes.photons import core as photons
+from zpnet.processes.system import temperature as system_temperature
 from zpnet.shared import temperature_monitor as thermal
 from zpnet.shared.temperature_monitor import live_temperature, new_campaign_temperature
 from zpnet.stats import core as stats
 
 
 class TemperatureIntegrationTest(TestCase):
+    def test_heater_command_expires_even_when_the_last_rtd_report_was_a_fault(self):
+        for status, relay_on in (("OK", True), ("RTD_FAULT", False)):
+            heater = {"status": "HEATING" if relay_on else "RTD_FAULT", "relay_on": relay_on}
+            reading = {"status": status, "age_ms": 500, "heater": heater}
+            with (patch.dict(system_temperature._READINGS, rtd=reading),
+                  patch.dict(system_temperature._OBSERVED_AT, rtd=10.0)):
+                # The command was observed when the Pi queried the RTD, even if
+                # the temperature conversion itself was already 0.5 s old.
+                self.assertEqual(system_temperature._source_snapshot("rtd", 12.9)["heater"], heater)
+                self.assertNotIn("heater", system_temperature._source_snapshot("rtd", 13.1))
+
     def test_lantern_freezes_raw_start_and_survives_restart_and_missing_final(self):
         frozen = {"target_c": 30.0, "tolerance_c": 0.125}
         changed = {"target_c": 29.0, "tolerance_c": 0.01}

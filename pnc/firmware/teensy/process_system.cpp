@@ -15,6 +15,7 @@
 // =============================================================
 
 #include "process_system.h"
+#include "optical_heater.h"
 #include "max31865.h"
 #include "crash_forensics.h"
 #include "execution_trace.h"
@@ -2635,7 +2636,8 @@ static FLASHMEM void enter_bootloader_cb(timepop_ctx_t*, timepop_diag_t*, void*)
 
   system_bootloader = true;
 
-  // Irreversible transition
+  // HalfKay inherits peripheral state. Release the pad before halting service.
+  optical_heater_stop();
   enter_bootloader_cleanly();
 
   // Absolute fallback (should never return)
@@ -2712,6 +2714,7 @@ void system_reboot_service(void) {
   // passed, the next foreground loop iteration resets immediately.
   if ((int32_t)(now - system_reboot_deadline_dwt) < 0) return;
 
+  optical_heater_stop();
   system_reboot_now();
 }
 
@@ -2731,6 +2734,7 @@ void system_request_shutdown(void) {
 // Terminal quiescence (no return)
 // --------------------------------------------------------------
 void system_enter_quiescence(void) {
+  optical_heater_stop();
   while (true) {
     delay(1000);
   }
@@ -2813,6 +2817,7 @@ static FLASHMEM Payload cmd_rtd_report(const Payload& /*args*/) {
   Payload p;
   p.add("schema", "PT1000_MAX31865_V1");
   p.add("source", "TEENSY.SPI1.MAX31865");
+  p.add_object("heater", optical_heater_report());
   const uint32_t age = (uint32_t)millis() - rtd.sampled_at_ms;
   const bool stale = rtd.status == rtd_status_t::OK && age > 3000U;
   p.add("status", stale ? "STALE" : max31865_status_name(rtd.status));

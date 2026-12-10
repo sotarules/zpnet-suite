@@ -58,7 +58,7 @@ from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, se
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
     altitude_text as _altitude_text, fixed_fraction_cell as _fixed_fraction_cell,
-    ocxo_tau, window_label as _window_label,
+    ocxo_tau, optical_heater_text, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
@@ -2400,8 +2400,9 @@ def photons_detail_readout() -> list[str]:
         if isinstance(normalized, dict):
             line += f"  NORM: {_fmt(normalized.get('mean'), ',.6f', 0)} NS"
     feed_stale = _PHOTONS_LIVE_TAP.stale()
+    heater = None if feed_stale else (live.get("rtd") or {}).get("heater")
     lines = [line, _temperature_status_line("MAX31865", live.get("temperature_monitor"), stale=feed_stale),
-             "", _photons_summary_header(),
+             f"OPTICAL HEATER: {optical_heater_text(heater)}", _photons_summary_header(),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"]),
              "",
              *_photons_lap_scatter_lines(live)]

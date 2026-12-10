@@ -141,7 +141,7 @@ static const int LASER_MOD_PIN      = 35;
 // --------------------------------------------------------------
 // Former EV5491 pin 30: ORANGE -> CH1 (+), BLACK GND -> CH1 (-).
 // Active HIGH; normally-off receptacle. LOW is OFF, including reset/boot
-// via an external pull-down. Reservation only; no output is driven here.
+// via an external pull-down. The PHOTONS thermostat owns the running output.
 static constexpr int OPTICAL_HEATER_EN_PIN = 30;
 
 // --------------------------------------------------------------

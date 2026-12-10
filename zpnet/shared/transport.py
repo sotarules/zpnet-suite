@@ -381,11 +381,11 @@ def _dispatch_frame(traffic: int, frame: bytes) -> None:
 # Physical primitives
 # ---------------------------------------------------------------------
 
-def _serial_write_all(data: bytes) -> None:
+def _serial_write_all(data: bytes, port=None) -> None:
     offset = 0
 
     while offset < len(data):
-        ser = _ser
+        ser = _ser if port is None else port
         if ser is None:
             raise RuntimeError("SERIAL transport is not open")
 
@@ -413,8 +413,8 @@ def _serial_read_some() -> bytes:
 # TX path
 # ---------------------------------------------------------------------
 
-def _serial_tx_send(wire: bytes) -> None:
-    _serial_write_all(wire)
+def _serial_tx_send(wire: bytes, port=None) -> None:
+    _serial_write_all(wire, port)
     _log_wire("Pi -> Teensy", wire)
 
 # ---------------------------------------------------------------------
@@ -612,18 +612,26 @@ def transport_diagnostics() -> dict:
         }
 
 
-def transport_send(traffic: int, payload: Payload) -> None:
+def transport_send(traffic: int, payload: Payload, *, ready_generation: Optional[int] = None) -> None:
     if not _transport_supervisor_started:
         raise RuntimeError("transport not initialized")
 
-    if not transport_wait_ready(_READY_SEND_TIMEOUT_S):
+    if ready_generation is None and not transport_wait_ready(_READY_SEND_TIMEOUT_S):
         raise RuntimeError("SERIAL transport is not ready")
 
     raw = payload_to_json_bytes(payload)
     wire = _make_wire_message(traffic, raw)
 
     with _tx_lock:
-        _serial_tx_send(wire)
+        if ready_generation is None:
+            _serial_tx_send(wire)
+        else:
+            # Physical actuator requests cannot wait through unplug/replug. Pin
+            # the opened serial object even if the device changes mid-frame.
+            port = _ser
+            if port is None or not _transport_ready.is_set() or ready_generation != _transport_ready_generation:
+                raise RuntimeError("SERIAL transport is not ready")
+            _serial_tx_send(wire, port)
 
 
 def transport_init() -> None:

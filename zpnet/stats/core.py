@@ -8,7 +8,7 @@ from pathlib import Path
 
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
-from zpnet.shared.display_format import altitude_text, window_label
+from zpnet.shared.display_format import altitude_text, optical_heater_text, window_label
 
 
 FONT = Path("/usr/share/fonts/truetype/3270/3270-Regular.ttf")
@@ -123,6 +123,7 @@ def snapshot(cache):
         "max31865": temperature(field(facts, "rtd")),
         "bme_pi": temperature(field(facts, "environment", "pi")),
         "photons_temperature": field(photons, "temperature_monitor"),
+        "optical_heater": optical_heater_text(field(photons, "rtd", "heater")),
         "clocks_temperature": field(clocks, "temperature_monitor"),
         "bme_pd": temperature(field(facts, "environment", "pd")),
         "bme_out": temperature(field(facts, "environment", "out")),

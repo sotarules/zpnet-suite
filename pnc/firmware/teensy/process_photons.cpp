@@ -1,6 +1,7 @@
 #include "integer_only.h"
 #include "double.h"
 #include "process_photons.h"
+#include "optical_heater.h"
 
 #include "config.h"
 #include "payload.h"
@@ -3167,6 +3168,9 @@ static void photons_pulse_wait_long(
     fractional_cycles += (uint32_t)(now - previous_dwt);
     previous_dwt = now;
     if (fractional_cycles >= dwt_cycles_per_second) {
+      // Long manual PULSE/WAVE blocks RTD conversions in foreground. Keep the
+      // stale-sample cutoff alive once per second with interrupts enabled.
+      optical_heater_service();
       const uint64_t elapsed_seconds =
           fractional_cycles / dwt_cycles_per_second;
       if (elapsed_seconds > seconds_left) return;
@@ -7738,6 +7742,10 @@ static FLASHMEM Payload cmd_off(const Payload& /*args*/) {
 // ============================================================================
 
 static const process_command_entry_t PHOTONS_COMMANDS[] = {
+  { "HEATER_START",        cmd_heater_start        },
+  { "HEATER_TARGET",       cmd_heater_target       },
+  { "HEATER_STOP",         cmd_heater_stop         },
+  { "HEATER_INFO",         cmd_heater_info         },
   { "REPORT_HISTOGRAM",    cmd_report_histogram    },
   { "REPORT_ENVELOPE",     cmd_report_envelope     },
   { "REPORT_CORE",         cmd_report_core         },

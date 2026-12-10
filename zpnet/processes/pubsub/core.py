@@ -477,6 +477,17 @@ def _teensy_rpc_exchange(
         raise ValueError("RPC timeout and stable-timeout limit must be positive")
     stable_timeouts = 0
     bound_generation: Optional[int] = None
+    physical_generation = None
+    if subsystem == "PHOTONS" and command in {"HEATER_START", "HEATER_STOP", "HEATER_TARGET", "HEATER_INFO"}:
+        # A delayed or replayed START could re-arm after an RTD trip. Send these
+        # requests once on the currently attached instrument, or fail promptly.
+        link = transport_module.transport_diagnostics()
+        ready, bound_generation = _transport_state_snapshot()
+        if not ready or not link["ready"]:
+            return {"success": False, "message": "Heater command requires a live Teensy connection", "payload": {}}
+        physical_generation = link["ready_generation"]
+        timeout_limit = 1
+        timeout_s = min(timeout_s, 3.0)
 
     while stable_timeouts < timeout_limit:
         if bound_generation is None:
@@ -512,7 +523,10 @@ def _teensy_rpc_exchange(
         )
 
         try:
-            transport_send(TRAFFIC_REQUEST_RESPONSE, req)
+            if physical_generation is None:
+                transport_send(TRAFFIC_REQUEST_RESPONSE, req)
+            else:
+                transport_send(TRAFFIC_REQUEST_RESPONSE, req, ready_generation=physical_generation)
             if bound_generation is None:
                 bound_generation = generation
         except RuntimeError as exc:
@@ -520,6 +534,8 @@ def _teensy_rpc_exchange(
                 _retire_pending_reply(req_id, "SEND_FAILURE")
                 raise
             _retire_pending_reply(req_id, "SEND_TRANSPORT_NOT_READY")
+            if physical_generation is not None:
+                return {"success": False, "message": "Teensy disconnected before heater command", "payload": {}}
             continue
         except Exception:
             _retire_pending_reply(req_id, "SEND_FAILURE")

@@ -28,6 +28,16 @@ def window_label(window):
     return {"60_sec": "60-SEC", "10_min": "10-MIN", "60_min": "1-HOUR"}.get(window, "---")
 
 
+def optical_heater_text(heater):
+    """Show the Teensy's relay command and applied setpoint."""
+    if not heater:
+        return "UNAVAILABLE"
+    command = "ON" if heater["relay_on"] else "OFF"
+    text = f"{heater['status']} / CMD {command}"
+    target = heater.get("target_c")
+    return text if target is None else f"{text} / SET {target:.3f} C"
+
+
 def altitude_text(altitude_m, *, signed=False) -> str:
     """Render GNSS or barometric altitude as integer meters (feet)."""
     if altitude_m is None:

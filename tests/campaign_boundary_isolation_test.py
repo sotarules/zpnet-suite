@@ -171,7 +171,10 @@ def test_photons():
         invoked = calls(node)
         assert not (invoked & {'set_code', 'manual', 'start', 'stop',
                                'cmd_stats_reset', 'cmd_set_dac',
-                               'cmd_servo_start', 'cmd_servo_stop'}), name
+                               'cmd_servo_start', 'cmd_servo_stop',
+                               'cmd_heater_start', 'cmd_heater_stop',
+                               'cmd_temperature_target'}), name
+        assert not (literal_strings(node) & {'HEATER_START', 'HEATER_STOP', 'HEATER_TARGET'}), name
     servo = fn(core, '_laser_servo_hold_reason')
     assert '_active_campaign' not in ast.get_source_segment(
         source('zpnet/processes/photons/core.py'), servo)
@@ -182,7 +185,8 @@ def test_photons():
         body = cpp_body(firmware, signature)
         for forbidden in ('photons_instrument_statistics_reset_commit(',
                           'photons_stats_reset_commit_after_publish(',
-                          'photons_laser_initialize_hardware('):
+                          'photons_laser_initialize_hardware(', 'optical_heater_stop(',
+                          'cmd_heater_start(', 'cmd_heater_stop(', 'cmd_heater_target('):
             assert forbidden not in body, signature
 
 

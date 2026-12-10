@@ -92,6 +92,7 @@
     <div><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
     <div class="thermal-band" id="photons-band"><dt>Target <span data-target>---</span> ± <span data-tolerance>---</span></dt>
       <dd>Δ <span data-error>---</span> · <span data-status>---</span></dd></div>
+    <div class="thermal-band"><dt>OPTICAL HEATER</dt><dd id="optical_heater">---</dd></div>
     <div><dt>BME PI</dt><dd><span id="bme_pi">---</span> <span class="unit">°C</span></dd></div>
     <div class="thermal-band" id="clocks-band"><dt>Target <span data-target>---</span> ± <span data-tolerance>---</span></dt>
       <dd>Δ <span data-error>---</span> · <span data-status>---</span></dd></div>
@@ -150,7 +151,7 @@
   <p id="status" role="status">CONNECTING TO ZPNET</p>
 </main>
 <script>
-  const fields = ["system_time", "altitude", "bme_pd", "bme_out", "drv200_v",
+  const fields = ["system_time", "altitude", "bme_pd", "bme_out", "optical_heater", "drv200_v",
                   "high1_mv", "low1_mv", "delta_mv", "lap_raw_1s", "lap_60s", "lap", "lap_sd_60s_ps"];
   function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
 
