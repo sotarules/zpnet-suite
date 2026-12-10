@@ -41,6 +41,9 @@ from zpnet.processes.photons.persistence_queue import PersistenceQueue
 from zpnet.shared.constants import Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
+from zpnet.shared.temperature_monitor import (
+    TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
+)
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL, VOLTAGE_MODELS,
     fragment_high1, voltage_coefficient_fields, voltage_coefficients,
@@ -118,6 +121,11 @@ def acquisition_signature(state):
     }
 
 
+def _aligned_temperature_context(timing):
+    return (0 <= timing["context_after_ingress_ms"] <= THERMAL_FEATURE_POLICY["maximum_context_delay_ms"]
+            and 0 <= timing["round_trip_ms"] <= THERMAL_FEATURE_POLICY["maximum_context_round_trip_ms"])
+
+
 class ThermalHistory:
     """Bounded causal state, keyed by physical source rather than display label."""
 
@@ -145,9 +153,7 @@ class ThermalHistory:
                 THERMAL_FEATURE_POLICY["maximum_gap_seconds"]))
         self.previous = cursor
         values, witnesses = {}, {}
-        aligned = (0 <= timing["context_after_ingress_ms"] <= THERMAL_FEATURE_POLICY["maximum_context_delay_ms"]
-                   and 0 <= timing["round_trip_ms"] <= THERMAL_FEATURE_POLICY["maximum_context_round_trip_ms"])
-        if not aligned:
+        if not _aligned_temperature_context(timing):
             # Keep the last mathematical state. Its timestamps will expose the
             # observation gap when an aligned physical sample next arrives.
             return {"feature_id": THERMAL_FEATURE_ID, "values": {}, "sensors": {},
@@ -758,6 +764,17 @@ def _surface(p, name):
         _mean_key(name): p["mean"] if n else None,
         _sd_key(name): math.sqrt(max(0.0, p["m2"] / (n - 1))) if n > 1 else None,
     }
+
+
+def _instantaneous_rtd(state):
+    """Return the latest raw RTD conversion aligned to this producer second."""
+    rtd = state.get("rtd") or {}
+    timing = state.get("context_timing")
+    if rtd.get("status") != "OK" or not timing or not _aligned_temperature_context(timing):
+        return None
+    if rtd["age_ms"] + timing["round_trip_ms"] > THERMAL_FEATURE_POLICY["maximum_sample_age_ms"]:
+        return None
+    return rtd["raw_temperature_c"]
 
 
 def _observations(environment, rtd):
@@ -1744,6 +1761,7 @@ _analysis = AnalysisState()
 _normalizer = _analysis.normalizer
 _stability = _analysis.stability
 _temperature_stats = _analysis.temperature
+_temperature_target = TemperatureTarget("PHOTONS")
 _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
@@ -5253,6 +5271,9 @@ def _make_photons(
     # Preserve the existing PHOTONS_V1 thermal-report witness path while SYSTEM
     # groups all three environmental devices under their physical locations.
     state["receiver"] = copy.deepcopy(system_context["environment"]["pd"])
+    state["temperature_monitor"] = live_temperature(
+        _instantaneous_rtd(state), _temperature_target.settings()
+    )
 
     # Keep raw acquisition and recovery testimony intact. Pi interpretation
     # lives in measurement, independently of the firmware accumulators.
@@ -7248,7 +7269,7 @@ def _rehydrate_pi_campaign(
             "lap_bookend_window": master_payload.get("lap_bookend_window", "60_sec"),
             "mean_lap_ns": _master_campaign_mean_lap(master_payload),
         }
-        for key in ("start_lap_ns", "start_altitude_m"):
+        for key in ("start_lap_ns", "start_altitude_m", "temperature_monitor"):
             if key in master_payload:
                 window[key] = master_payload[key]
         if allow_first_public_count_splice:
@@ -8920,7 +8941,8 @@ def _campaign_public_decoration(window: Dict[str, Any]) -> Dict[str, Any]:
     }
     if window.get("stopped_at"):
         out["stopped_at"] = str(window["stopped_at"])
-    for key in ("start_lap_ns", "start_altitude_m", "end_lap_ns", "end_altitude_m"):
+    for key in ("start_lap_ns", "start_altitude_m", "end_lap_ns", "end_altitude_m",
+                "temperature_monitor"):
         if key in window:
             out[key] = window[key]
     start_after = window.get("start_after_sequence")
@@ -9010,6 +9032,8 @@ def _campaign_decoration_from_firmware(
             if predecessor.get("sequence") == start_after:
                 window["start_lap_ns"] = _lap_bookend(predecessor, bookend_window)
                 window["start_altitude_m"] = predecessor["gnss"].get("altitude_m")
+                if "temperature_monitor" in window:
+                    window["temperature_monitor"]["start_c"] = _instantaneous_rtd(predecessor)
             else:
                 # A delayed first public row may still have both exact anchors.
                 boundary_update = checkpoint["update_count"] - public_count
@@ -9017,6 +9041,11 @@ def _campaign_decoration_from_firmware(
                     checkpoint, boundary_update, bookend_window
                 )
                 window["start_altitude_m"] = None
+
+        if "temperature_monitor" in window:
+            window["temperature_monitor"] = next_campaign_temperature(
+                window["temperature_monitor"], photons["temperature_monitor"]["current_c"]
+            )
 
         if final:
             stop_after = int(firmware_campaign["stop_after_sequence"])
@@ -9240,6 +9269,8 @@ def _persist_photons(
                 "start_lap_ns": campaign.get("start_lap_ns"),
                 "start_altitude_m": campaign.get("start_altitude_m"),
             }
+            if "temperature_monitor" in campaign:
+                boundary_payload["temperature_monitor"] = campaign["temperature_monitor"]
             if campaign.get("final") is True:
                 boundary_payload["end_lap_ns"] = campaign.get("end_lap_ns")
                 boundary_payload["end_altitude_m"] = campaign.get("end_altitude_m")
@@ -10625,6 +10656,7 @@ def cmd_start(args: Optional[dict]) -> dict:
 
         started_at = _utc_now_z()
         start_location = copy.deepcopy(latest_photons.get("location") or {})
+        temperature_monitor = new_campaign_temperature(None, _temperature_target.settings())
 
         try:
             with open_db(row_dict=True) as conn:
@@ -10710,6 +10742,7 @@ def cmd_start(args: Optional[dict]) -> dict:
                     "instrument_always_on": True,
                     "starts_physical_measurement": False,
                     "location": start_location,
+                    "temperature_monitor": temperature_monitor,
                 }
                 if flash_cut:
                     master_payload.update({
@@ -10759,6 +10792,7 @@ def cmd_start(args: Optional[dict]) -> dict:
             "start_after_sequence": None,
             "firmware_public_count": 0,
             "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
+            "temperature_monitor": temperature_monitor,
             **({"flash_cut_from": previous["campaign"]} if flash_cut else {}),
         }
 
@@ -11329,6 +11363,7 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
                 "end_lap_ns": payload.get("end_lap_ns"),
                 "latest_lap_ns": payload.get("latest_lap_ns"),
                 "latest_altitude_m": payload.get("latest_altitude_m"),
+                "temperature_monitor": payload.get("temperature_monitor"),
                 "mean_lap_ns": _master_campaign_mean_lap(payload),
                 "lap_bookend_window": payload.get("lap_bookend_window", "60_sec"),
                 "interrupted_at": payload.get("interrupted_at"),
@@ -12925,7 +12960,16 @@ def cmd_sweep_report(_: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": payload}
 
 
+def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:
+    try:
+        settings = _temperature_target.configure(args or {})
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
+    return {"success": True, "message": "OK", "payload": settings}
+
+
 COMMANDS = {
+    "TEMPERATURE_TARGET": cmd_temperature_target,
     "SWEEP_START": cmd_sweep_start,
     "SWEEP_STOP": cmd_sweep_stop,
     "SWEEP_REPORT": cmd_sweep_report,
@@ -13458,6 +13502,8 @@ def run() -> None:
     # PHOTONS_FRAGMENT ingress is unbounded, but durable reads and Teensy commands
     # are forbidden until SYSTEM proves both application planes NOMINAL.
     _wait_for_startup_infrastructure()
+
+    _temperature_target.load()
 
     # Establish optical amplitude before recovery may need returning photons.
     # A DAC fault remains observable and needs an explicit SET_DAC to recover.

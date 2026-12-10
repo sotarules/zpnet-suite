@@ -129,14 +129,20 @@ static const unsigned long GNSSDO_BAUD     = 38400;
 // --------------------------------------------------------------
 // Laser control pins
 // --------------------------------------------------------------
-// Pin 30 was the EV5491 LD_ON/EN control. The EV5491 is retired and pin 30
-// is intentionally free; do not assign a firmware constant until it is reused.
 static const int LASER_MONITOR_PIN  = 20;
 
 // Active-high DRV200 modulation command through the TC4427 MDM.
 // LOW is the safe/idle modulation level; HIGH applies positive modulation.
 // This pin does not enable/disable the DRV200 bias current or hardware switch.
 static const int LASER_MOD_PIN      = 35;
+
+// --------------------------------------------------------------
+// Optical enclosure heater relay — OONO F-1085 CH1
+// --------------------------------------------------------------
+// Former EV5491 pin 30: ORANGE -> CH1 (+), BLACK GND -> CH1 (-).
+// Active HIGH; normally-off receptacle. LOW is OFF, including reset/boot
+// via an external pull-down. Reservation only; no output is driven here.
+static constexpr int OPTICAL_HEATER_EN_PIN = 30;
 
 // --------------------------------------------------------------
 // Koheron PD200T optical receiver

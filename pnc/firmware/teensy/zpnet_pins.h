@@ -108,7 +108,7 @@ GND           Black         GND                Battery branching ground         
 39            Blue          MAX31865_MISO      MAX31865 SDO                         SPI1 data from sensor
 40            Coax          PHOTODIODE_ANALOG  Koheron PD200T PD OUT                 A16; ADC2 channel 9 HIGH/LOW acquisition
 
-30            --            FREE               --                                   Released 2026-09-13; EV5491 retired
+30            Orange        OPTICAL_HEATER_EN  OONO F-1085 CH1 control (+)           Active HIGH; normally-off 6 x 8 inch heater
 
 -------------------------------------------------------------------------------
 Timer hardware binding summary:
@@ -161,6 +161,23 @@ No existing clock or optical signal needs to move.
 
 Hardware is installed; sensor acquisition firmware is a separate change.
 The three-wire PT1000 requires the MAX31865 three-wire solder-jumper setup.
+=============================================================================*/
+
+
+/*=============================================================================
+ OPTICAL ENCLOSURE HEATER — OONO F-1085 CH1 (reserved assignment)
+-------------------------------------------------------------------------------
+
+OONO control terminal    Teensy terminal    Wire color    Signal
+-------------------------------------------------------------------------------
+CH1 (+)                  30                 Orange        OPTICAL_HEATER_EN
+CH1 (-)                  GND                Black         Logic return
+
+6 x 8 inch optical heater uses the CH1 normally-OFF AC receptacle.
+Active HIGH (3.3 V); LOW is OFF. Keep the input deasserted during reset/boot
+with a hardware pull-down. Independent heater overtemperature protection is
+required. CH2 remains unassigned.
+This ledger reserves wiring only; actuator firmware is a subsequent change.
 =============================================================================*/
 
 
@@ -400,7 +417,7 @@ Notes:
   does not materially change a DMM IMON reading; use static PHOTONS.ON/OFF when
   verifying the modulation-current delta.
 • The retired EV5491/MP5491 I2C controller and MOSFET daughterboard are removed.
-• Teensy pin 30 (former EV5491 EN / LD_ON) is free.
+• Teensy pin 30 (former EV5491 EN / LD_ON) is reassigned to OPTICAL_HEATER_EN.
 • The DRV200 has no ZPNet I2C connection.
 =============================================================================*/
 

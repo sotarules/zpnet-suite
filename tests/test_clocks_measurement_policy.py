@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from unittest.mock import patch
 
 import psycopg
+from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row, tuple_row
 
 from zpnet.processes.clocks import core
@@ -67,8 +68,10 @@ class TestClocksMeasurementPolicy(unittest.TestCase):
             conn.execute("""CREATE TEMP TABLE campaign_detail (id serial PRIMARY KEY,
                 ts timestamptz DEFAULT now(), campaign_type text, campaign text, viable bool,
                 sequence bigint, pps_count bigint, payload jsonb)""")
+            settings = {"target_c": 30.0, "tolerance_c": 0.125}
+            monitor = core.new_campaign_temperature(30.0, settings)
             conn.execute("""INSERT INTO campaign_master(campaign_type,campaign,active,payload)
-                VALUES ('TEMPEST','Latency',true,'{}')""")
+                VALUES ('TEMPEST','Latency',true,%s)""", (Jsonb({"temperature_monitor": monitor}),))
             # Keep the original record of an old firmware hold with no measured intervals.
             conn.execute("""INSERT INTO campaign_detail(campaign_type,campaign,viable,sequence,pps_count,payload)
                 VALUES ('TEMPEST','Archived',false,1,1,'{"campaign":{"disposition":{"status":"SCIENCE_EXCLUDE"}}}')""")
@@ -88,7 +91,9 @@ class TestClocksMeasurementPolicy(unittest.TestCase):
                         clocks["ocxo1_interval_ns"] = lane1
                     state = {"schema": "CLOCKS_V4", "sequence": sequence,
                              "published_at_utc": "2026-12-02T19:26:48Z",
-                             "campaign": campaign_row(count, reason), "clocks": clocks}
+                             "campaign": campaign_row(count, reason), "clocks": clocks,
+                             "temperature_monitor": core.live_temperature(
+                                 {3742: 29.875, 3743: None, 3744: 30.25}[count], settings)}
                     inserted, detail_id = core._persist_clocks_state(state, {})
                     self.assertEqual(inserted, "inserted")
                     self.assertEqual(core._persist_clocks_state(state, {}), ("merged", detail_id))
@@ -96,6 +101,19 @@ class TestClocksMeasurementPolicy(unittest.TestCase):
                               "clocks": clocks, "science_eligible": True, "control_eligible": reason is None}
                     core._attach_tempest_to_state_detail(detail)
                     core._attach_tempest_to_state_detail(detail)  # A retry must preserve the same receipt.
+                # A strengthening copy after adjudication retains the archived
+                # thermal receipt even if its cached SYSTEM temperature changed.
+                replay = dict(state, temperature_monitor=core.live_temperature(32.0, settings))
+                self.assertEqual(core._persist_clocks_state(replay, {}), ("merged", detail_id))
+                payload = conn.execute("SELECT payload FROM campaign_detail WHERE id=%s",
+                                       (detail_id,)).fetchone()[0]
+                self.assertTrue(payload["campaign"]["adjudication"]["science_eligible"])
+                self.assertEqual(payload["campaign_dac"]["last_detail_id"], detail_id)
+                stored = payload["campaign"]["temperature_monitor"]
+                self.assertEqual((stored["n"], stored["min_error_c"], stored["max_error_c"],
+                                  stored["in_band_n"], stored["current_c"]), (2, -.125, .25, 1, 30.25))
+                self.assertEqual(stored, conn.execute(
+                    "SELECT payload->'temperature_monitor' FROM campaign_master").fetchone()[0])
                 history = core._read_ocxo_history(None)
 
             self.assertEqual(conn.execute("SELECT viable FROM campaign_detail ORDER BY id").fetchall(),

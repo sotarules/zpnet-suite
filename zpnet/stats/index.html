@@ -33,13 +33,24 @@
   .facts div, .clock-ppb div, .campaign-alt {
     display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem;
   }
-  .facts dd, .clock-ppb dd, .campaign-alt > :last-child { margin-inline-start: auto; }
+  .facts dd, .clock-ppb dd { margin-inline-start: auto; }
+  .thermal-band, .thermal-detail { font-size: var(--label-size); }
+  .thermal-band dt { font-size: inherit; }
+  [data-status="LOW"], [data-status="HIGH"] { color: #ffdc67; }
+  [data-status="NO_DATA"] { color: #bbb; }
+  .thermal-detail summary { cursor: pointer; color: #85ff85; }
+  .thermal-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(7.4rem, 1fr));
+    gap: 0.25rem 0.5rem; padding: 0.25rem 0;
+  }
+  .thermal-grid dt { color: #85ff85; }
+  .thermal-grid dd { font-size: var(--reading-size); }
   .facts dt, .campaign-name, .unit { color: #85ff85; }
   .unit, .lap dt, .clock-ppb dt { font-size: var(--label-size); }
   dd { white-space: nowrap; }
   section { margin-top: 0.45rem; border-top: 1px solid #285428; padding-top: 0.35rem; }
   .campaign-name { margin-bottom: 0.2rem; overflow-wrap: anywhere; }
-  .campaign-alt { margin-top: 0.2rem; }
+  .campaign-alt { margin-top: 0.2rem; justify-content: space-between; }
   .campaign-alt span { white-space: nowrap; }
   .lap div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
   .lap div + div { margin-top: 0.15rem; }
@@ -64,7 +75,7 @@
   }
   @media (max-width: 32rem) and (orientation: portrait) {
     main {
-      --reading-size: clamp(0.95rem, 4.2vw, 1.4rem);
+      --reading-size: clamp(0.94rem, 4vw, 1.35rem);
       --label-size: clamp(0.8rem, 3.6vw, 1.1rem);
       --masthead-size: clamp(1.25rem, 6.5vw, 2rem);
       line-height: 1.05;
@@ -79,6 +90,11 @@
     <div><dt>SYSTEM TIME</dt><dd><span id="system_time">---</span> <span class="unit">UTC</span></dd></div>
     <div><dt>ALT</dt><dd id="altitude">---</dd></div>
     <div><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
+    <div class="thermal-band" id="photons-band"><dt>Target <span data-target>---</span> ± <span data-tolerance>---</span></dt>
+      <dd>Δ <span data-error>---</span> · <span data-status>---</span></dd></div>
+    <div><dt>BME PI</dt><dd><span id="bme_pi">---</span> <span class="unit">°C</span></dd></div>
+    <div class="thermal-band" id="clocks-band"><dt>Target <span data-target>---</span> ± <span data-tolerance>---</span></dt>
+      <dd>Δ <span data-error>---</span> · <span data-status>---</span></dd></div>
     <div><dt>BME PD</dt><dd><span id="bme_pd">---</span> <span class="unit">°C</span></dd></div>
     <div><dt>BME OUT</dt><dd><span id="bme_out">---</span> <span class="unit">°C</span></dd></div>
   </dl>
@@ -99,8 +115,14 @@
       <div class="rolling"><dt>SD · 60-SEC</dt><dd><span id="lap_sd_60s_ps">---</span> <span class="unit">PS</span></dd></div>
       <div><dt id="lap-delta-label">LAP DELTA</dt><dd id="lap_delta">---</dd></div>
     </dl>
-    <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
-      <span id="lantern_delta_alt">---</span></footer>
+    <footer class="campaign-alt">
+      <span><span class="unit">ALT DELTA</span> <span id="lantern_delta_alt">---</span></span>
+      <span><span class="unit">Δ FROM START °C</span> <span id="lantern_delta_temp">---</span></span>
+    </footer>
+    <details class="thermal-detail" id="lantern-thermal">
+      <summary>Campaign temperature statistics · °C</summary>
+      <dl class="thermal-grid"></dl>
+    </details>
   </section>
   <section aria-labelledby="tempest-title">
     <p class="campaign-name" id="tempest-title">TEMPEST</p>
@@ -116,13 +138,19 @@
       <div><dt>24-HOUR</dt><dd id="ocxo2_24_hour">---</dd></div>
       <div><dt id="ocxo2_delta_label">Δ PPB</dt><dd class="masthead" id="ocxo2_delta_ppb">---</dd></div>
     </dl>
-    <footer class="campaign-alt"><span class="unit">ALT DELTA</span>
-      <span id="tempest_delta_alt">---</span></footer>
+    <footer class="campaign-alt">
+      <span><span class="unit">ALT DELTA</span> <span id="tempest_delta_alt">---</span></span>
+      <span><span class="unit">Δ FROM START °C</span> <span id="tempest_delta_temp">---</span></span>
+    </footer>
+    <details class="thermal-detail" id="tempest-thermal">
+      <summary>Campaign temperature statistics · °C</summary>
+      <dl class="thermal-grid"></dl>
+    </details>
   </section>
   <p id="status" role="status">CONNECTING TO ZPNET</p>
 </main>
 <script>
-  const fields = ["system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
+  const fields = ["system_time", "altitude", "bme_pd", "bme_out", "drv200_v",
                   "high1_mv", "low1_mv", "delta_mv", "lap_raw_1s", "lap_60s", "lap", "lap_sd_60s_ps"];
   function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
 
@@ -131,9 +159,61 @@
     return (run.active ? label : "LAST " + label) + " · " + run.name;
   }
 
+  function celsius(value, signed = false) {
+    if (!Number.isFinite(value)) return "---";
+    return (signed && value >= 0 ? "+" : "") + value.toFixed(3);
+  }
+
+  function renderBand(id, monitor) {
+    const row = document.getElementById(id);
+    row.querySelector("[data-target]").textContent = celsius(monitor?.target_c);
+    row.querySelector("[data-tolerance]").textContent = celsius(monitor?.tolerance_c);
+    row.querySelector("[data-error]").textContent = celsius(monitor?.error_c, true);
+    const status = row.querySelector("[data-status]");
+    status.dataset.status = monitor?.status || "NO_DATA";
+    status.textContent = status.dataset.status.replace("_", " ");
+  }
+
+  const campaignTemperatures = [
+    ["Start", "start_c"], ["Target", "target_c"], ["Band ±", "tolerance_c"],
+    ["Min error", "min_error_c", true], ["Mean error", "mean_error_c", true],
+    ["Max error", "max_error_c", true], ["SD", "sd_c"], ["SE", "se_c"], ["RMS error", "rms_error_c"],
+    ["Samples", "n"], ["In band %", "in_band_pct"],
+  ];
+  for (const grid of document.querySelectorAll(".thermal-grid")) {
+    for (const [label, key] of campaignTemperatures) {
+      const item = document.createElement("div");
+      const name = document.createElement("dt");
+      name.textContent = label;
+      const reading = document.createElement("dd");
+      reading.dataset.field = key;
+      reading.textContent = "---";
+      item.append(name, reading);
+      grid.append(item);
+    }
+  }
+  function renderCampaignTemperature(id, monitor) {
+    setText(id + "_delta_temp", celsius(monitor?.delta_start_c, true));
+    const grid = document.getElementById(id + "-thermal");
+    for (const [, key, signed] of campaignTemperatures) {
+      const value = monitor?.[key];
+      let reading = celsius(value, signed);
+      if (Number.isFinite(value) && key === "n") reading = value.toLocaleString();
+      if (Number.isFinite(value) && key === "in_band_pct") reading = value.toFixed(1);
+      grid.querySelector('[data-field="' + key + '"]').textContent = reading;
+    }
+  }
+
   function render(stats, message) {
     for (const name of fields) setText(name, stats[name]);
+    const photonsTemp = stats.photons_temperature;
+    const clocksTemp = stats.clocks_temperature;
+    setText("max31865", photonsTemp ? celsius(photonsTemp.current_c) : stats.max31865);
+    setText("bme_pi", clocksTemp ? celsius(clocksTemp.current_c) : stats.bme_pi);
+    renderBand("photons-band", photonsTemp);
+    renderBand("clocks-band", clocksTemp);
     const lantern = stats.lantern;
+    renderCampaignTemperature("lantern", lantern?.temperature_monitor);
     setText("lantern-title", campaignTitle("LANTERN", lantern));
     setText("lantern_delta_alt", lantern?.delta_alt);
     setText("lap_delta", lantern?.delta);
@@ -141,6 +221,7 @@
     setText("lap-delta-label", lantern?.lap_window ? deltaLabel + " · " + lantern.lap_window : deltaLabel);
 
     const tempest = stats.tempest;
+    renderCampaignTemperature("tempest", tempest?.temperature_monitor);
     setText("tempest-title", campaignTitle("TEMPEST", tempest));
     setText("tempest_delta_alt", tempest?.delta_alt);
     const ppbLabel = tempest?.active === false ? "LAST Δ PPB" : "Δ PPB";

@@ -183,6 +183,7 @@ class _RollingPubSubTap:
         self._reconnect_s = float(reconnect_s)
         self._lock = threading.Lock()
         self._payloads = deque(maxlen=int(max_payloads))
+        self._last_received = 0.0
         self._error = None
         self._thread = None
 
@@ -207,6 +208,10 @@ class _RollingPubSubTap:
         self.start()
         with self._lock:
             return [dict(payload) for payload in self._payloads]
+
+    def stale(self) -> bool:
+        with self._lock:
+            return time.monotonic() - self._last_received > 4.0
 
     def error(self) -> str | None:
         self.start()
@@ -251,6 +256,7 @@ class _RollingPubSubTap:
                                 last_lantern.remember_final(campaign)
                             with self._lock:
                                 self._payloads.append(dict(payload))
+                                self._last_received = time.monotonic()
                                 self._error = None
             except Exception as exc:
                 with self._lock:
@@ -321,6 +327,7 @@ def _get_pi_clocks_report() -> dict:
     state = str(campaign.get("state") or "STOPPED").upper()
 
     report["gnss_altitude_m"] = (root.get("gnss") or {}).get("altitude_m")
+    report["temperature_monitor"] = root.get("temperature_monitor")
     report["campaign_delta"] = campaign
     report["campaign_present"] = bool(campaign) and state != "STOPPED"
     report["campaign_state"] = state
@@ -1152,6 +1159,38 @@ class RtdTemperatureWarning(str):
     now_end = now_start + PHOTONS_MEAN_WIDTH
 
 
+class TemperatureStatusWarning(str):
+    """Live temperature annunciator shown in the terminal's advisory color."""
+
+
+def _temperature_status_line(sensor, monitor, *, stale=False):
+    monitor = monitor or {}
+    status = "STALE" if stale else monitor.get("status", "NO_DATA")
+    now = None if stale else monitor.get("current_c")
+    error = None if stale else monitor.get("error_c")
+    line = (f"{sensor} (C): {status}  NOW {_fmt(now, '.4f', 0)}"
+            f"  TARGET {_fmt(monitor.get('target_c'), '.4f', 0)}"
+            f" +/- {_fmt(monitor.get('tolerance_c'), '.4f', 0)}"
+            f"  ERROR {_fmt(error, '+.4f', 0)}")
+    return line if status == "IN_BAND" else TemperatureStatusWarning(line)
+
+
+def _campaign_temperature_lines(monitor):
+    if not monitor:
+        return []
+
+    def cell(key, fmt=".4f"):
+        return _fmt(monitor.get(key), fmt, 0)
+
+    return [
+        (f"CAMP TEMP (C): TARGET {cell('target_c')} +/- {cell('tolerance_c')}"
+         f"  N {cell('n', ',d')}  IN BAND {cell('in_band_pct', '.2f')}%"),
+        (f"TARGET ERROR (C): MIN {cell('min_error_c', '+.4f')}  MAX {cell('max_error_c', '+.4f')}"
+         f"  MEAN {cell('mean_error_c', '+.4f')}  SD {cell('sd_c')}  SE {cell('se_c')}"
+         f"  RMS {cell('rms_error_c')}"),
+    ]
+
+
 def _photons_delta_mv(high, low):
     high, low = _to_float(high), _to_float(low)
     return high - low if high is not None and low is not None else None
@@ -1458,15 +1497,18 @@ def _clock_campaign_lines(data, r=None):
     name = data["name"] if r is not None else data["campaign"]
     altitude = _to_float(r.get("gnss_altitude_m") if r is not None else data.get("end_altitude_m"))
     ratio = data.get("ratio") or {}
-    table = [("CAMP", "OCXO", "START WIN", "START PPB", "START ALT", f"{reading} PPB {_window_label(window)}",
-              f"{reading} ALT", "DELTA PPB", "DELTA ALT", "OCXO NS", "VCLOCK NS", "TAU", "N")]
+    temperature = data.get("temperature_monitor") or {}
+    table = [("CAMP", "OCXO", "START C", "DELTA C", "START WIN", "START PPB", "START ALT",
+              f"{reading} PPB {_window_label(window)}", f"{reading} ALT", "DELTA PPB", "DELTA ALT", "OCXO NS", "VCLOCK NS", "TAU", "N")]
     for lane in ("ocxo1", "ocxo2"):
         ppb = _ppb_bucket(r, lane, window) if r is not None else (data.get("end_ppb") or {}).get(lane)
         start, start_alt, end, end_alt, _, delta, delta_alt = _clock_campaign_cells(data, lane, ppb, altitude)
-        table.append((name, lane.upper(), _window_label(start_window), start, start_alt, end, end_alt, delta, delta_alt,
+        table.append((name, lane.upper(), _fmt(temperature.get("start_c"), ".4f", 0),
+                      _fmt(temperature.get("delta_start_c"), "+.4f", 0),
+                      _window_label(start_window), start, start_alt, end, end_alt, delta, delta_alt,
                       _comma_int(ratio.get(lane + "_ns"), 0), _comma_int(ratio.get("gnss_ns"), 0),
                       (ocxo_tau(ratio, lane) if ratio else None) or "---", _comma_int(ratio.get("n"), 0)))
-    return _campaign_table_lines(table, 2, separator="  ")
+    return _campaign_table_lines(table, 2, separator="  ") + _campaign_temperature_lines(temperature)
 
 
 def _campaign_table_lines(table, left_columns, *, separator=" "):
@@ -1616,6 +1658,7 @@ def clocks_combined_readout() -> list[str]:
         + f"    SERVO: {servo_str}"
         + f"    RECOVERABLE: {recoverable_str}"
     )
+    lines.append(_temperature_status_line("BME PI", r.get("temperature_monitor")))
     lines.append("")
 
     # Span the first two LIVE buckets including their separator.
@@ -2356,7 +2399,9 @@ def photons_detail_readout() -> list[str]:
         normalized = measurement.get("normalized_flight_ns")
         if isinstance(normalized, dict):
             line += f"  NORM: {_fmt(normalized.get('mean'), ',.6f', 0)} NS"
-    lines = [line, "", _photons_summary_header(),
+    feed_stale = _PHOTONS_LIVE_TAP.stale()
+    lines = [line, _temperature_status_line("MAX31865", live.get("temperature_monitor"), stale=feed_stale),
+             "", _photons_summary_header(),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"]),
              "",
              *_photons_lap_scatter_lines(live)]
@@ -2378,7 +2423,7 @@ def photons_detail_readout() -> list[str]:
         window = footer.get("lap_bookend_window", "60_sec")
         label = _window_label(window)
         if campaign and not campaign.get("final"):
-            reading = "LIVE"
+            reading = "LAST" if feed_stale else "LIVE"
             end = summary["buckets"][window]
             end_alt = (live.get("gnss") or {}).get("altitude_m")
         else:
@@ -2387,10 +2432,13 @@ def photons_detail_readout() -> list[str]:
             end_alt = footer.get("end_altitude_m")
         cells = _campaign_cells(footer.get("start_lap_ns"), end, footer.get("start_altitude_m"),
                                 end_alt, _campaign_mean_lap(footer))
-        table = [("CAMP", "WINDOW", "START LAP", "START ALT", f"{reading} LAP", f"{reading} ALT",
+        temperature = footer.get("temperature_monitor") or {}
+        table = [("CAMP", "WINDOW", "START C", "DELTA C", "START LAP", "START ALT", f"{reading} LAP", f"{reading} ALT",
                   "MEAN LAP", "DELTA LAP", "DELTA ALT"),
-                 (footer["campaign"], label, *cells)]
-        lines.extend(["", *_campaign_table_lines(table, 1, separator="  ")])
+                 (footer["campaign"], label, _fmt(temperature.get("start_c"), ".4f", 0),
+                  _fmt(temperature.get("delta_start_c"), "+.4f", 0), *cells)]
+        lines.extend(["", *_campaign_table_lines(table, 1, separator="  "),
+                      *_campaign_temperature_lines(temperature)])
     return lines
 
 

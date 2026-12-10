@@ -91,6 +91,11 @@ from zpnet.shared.ocxo_means import IntervalHistory, OcxoSource, RecoveredOcxoMe
 from zpnet.shared.clocks_decay import DecayProfiler, rational, fraction
 from zpnet.processes.clocks.ratio_history import backfill_ratio_bookends
 from zpnet.shared.display_format import ocxo_tau
+from zpnet.shared.temperature import TEMPERATURE_POLICY
+from zpnet.shared.temperature_monitor import (
+    TemperatureTarget, live_temperature, new_campaign_temperature,
+    next_campaign_temperature, campaign_temperature_view,
+)
 
 from zpnet.shared.ad5693r import read_input, write_register
 from zpnet.shared.i2c_identity import I2C_BUS_LEGACY
@@ -127,6 +132,9 @@ AD5693R_SAFE_MAX_OUTPUT_VOLTAGE = 3.3
 AD5693R_CODE_SCALE = 65536.0
 CLOCKS_DAC_BASELINE_CONFIG_KEY = "CLOCKS_DAC_BASELINE"
 CLOCKS_DECAY_CONFIG_KEY = "CLOCKS_DECAY_PROFILE"
+_temperature_target = TemperatureTarget("CLOCKS")
+# Replaced only after the master and its detail receipt commit together.
+_committed_temperature = (None, None)
 AD5693R_SAFE_MAX_HW_CODE = int(
     (AD5693R_SAFE_MAX_OUTPUT_VOLTAGE / AD5693R_OUTPUT_FULL_SCALE_VOLTAGE)
     * AD5693R_CODE_SCALE
@@ -4947,7 +4955,7 @@ def _get_active_campaign() -> Optional[Dict[str, Any]]:
         cur = conn.cursor()
         cur.execute(
             """
-            SELECT campaign_type, campaign, payload
+            SELECT id, campaign_type, campaign, payload
             FROM campaign_master
             WHERE campaign_type = %s
               AND active = true
@@ -4966,6 +4974,7 @@ def _get_active_campaign() -> Optional[Dict[str, Any]]:
         payload = json.loads(payload)
 
     return {
+        "id": row["id"],
         "campaign_type": row["campaign_type"],
         "campaign": row["campaign"],
         "payload": payload,
@@ -8256,6 +8265,12 @@ def _seed_clocks_from_detail(detail: Dict[str, Any]) -> None:
     seed_clocks["ocxo_mean_ns"] = {}
     seed_clocks.pop("ocxo_measured_seconds", None)
     seed_clocks["ocxo_last_measured"] = dict(_ocxo_history_source.last)
+    # The restore image is historical. Keep the campaign population, but wait
+    # for a fresh BME PI conversion before showing a live error or START delta.
+    seeded["temperature_monitor"] = live_temperature(None, _temperature_target.settings())
+    campaign = seeded.get("campaign") or {}
+    if campaign.get("temperature_monitor") is not None:
+        campaign["temperature_monitor"] = campaign_temperature_view(campaign["temperature_monitor"], None)
     seeded["restored_display_seed"] = True
     seeded["restored_display_seed_at_utc"] = (
         datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -10842,10 +10857,33 @@ def _campaign_dac_advance(
         raise _CampaignDacIntegrityError(str(exc)) from exc
 
 
-def _record_campaign_dac(
+def _bme_pi_temperature(context, ingress_utc):
+    sensor = (context.get("environment") or {}).get("pi") or {}
+    if sensor.get("status") != "OK":
+        return None
+    # A fresh SYSTEM response after a queue backlog may be from a much later
+    # second. Match the physical BME conversion to this fragment's ingress.
+    received = _parse_utc(ingress_utc)
+    sampled = _parse_utc(sensor.get("sampled_at_utc"))
+    if received is None or sampled is None:
+        return None
+    separation_ms = abs((sampled - received).total_seconds()) * 1000
+    if separation_ms > TEMPERATURE_POLICY["sources"]["environment"]["maximum_age_ms"]:
+        return None
+    return sensor.get("raw_temperature_c")
+
+
+def _tempest_temperature_sample(previous, value_c, public_count):
+    # A strengthening copy or a replay of a public second has no new exposure.
+    if public_count <= previous.get("last_public_count", 0):
+        return previous
+    return {**next_campaign_temperature(previous, value_c), "last_public_count": public_count}
+
+
+def _record_campaign_instruments(
     cur: Any, *, campaign: str, detail_id: int, state: Dict[str, Any],
     public_count: int,
-) -> Dict[str, Any]:
+) -> tuple[dict, int]:
     """Commit recorder state and its per-detail receipt in the caller's transaction.
 
     The non-key master lock serializes payload updates while allowing detail
@@ -10874,30 +10912,37 @@ def _record_campaign_dac(
             previous, sample, campaign=campaign, detail_id=detail_id,
             sequence=state["sequence"], public_count=public_count,
         )
-    encoded = json.dumps(recording)
+    master_receipt = {"campaign_dac": recording}
+    detail_receipt = dict(master_receipt)
+    thermal = _tempest_saved_temperature(master["payload"])
+    if thermal is not None:
+        if previous is None or previous["last_detail_id"] != detail_id:
+            value = (state.get("temperature_monitor") or {}).get("current_c")
+            thermal = _tempest_temperature_sample(thermal, value, public_count)
+        master_receipt["temperature_monitor"] = thermal
+        detail_receipt["campaign"] = {**state["campaign"], "temperature_monitor": thermal}
     cur.execute(
-        "UPDATE campaign_detail SET payload = "
-        "jsonb_set(payload, '{campaign_dac}', %s::jsonb, true) WHERE id = %s",
-        (encoded, detail_id),
+        "UPDATE campaign_detail SET payload = payload || %s::jsonb WHERE id = %s",
+        (json.dumps(detail_receipt), detail_id),
     )
     if cur.rowcount != 1:
         raise _CampaignDacIntegrityError("DAC receipt did not update exactly one detail")
     cur.execute(
-        "UPDATE campaign_master SET payload = "
-        "jsonb_set(payload, '{campaign_dac}', %s::jsonb, true) WHERE id = %s",
-        (encoded, master["id"]),
+        "UPDATE campaign_master SET payload = payload || %s::jsonb WHERE id = %s",
+        (json.dumps(master_receipt), master["id"]),
     )
     if cur.rowcount != 1:
         raise _CampaignDacIntegrityError("DAC recording did not update exactly one master")
-    return recording
+    return master_receipt, master["id"]
 
 
 def _attach_tempest_to_state_detail(detail: Dict[str, Any]) -> None:
     """Attach Pi adjudication to the already-persisted same-sequence V4 campaign.
 
-    The firmware-authored ``campaign`` delta remains intact.  CLOCKS adds one
-    ``campaign.adjudication`` child; it does not replace or clone the campaign.
+    The firmware campaign fields remain intact. The adjudication and instrument
+    receipts are committed alongside their campaign master in one transaction.
     """
+    global _committed_temperature
     sequence = _as_int(detail.get("sequence"))
     public_count = _as_int(detail.get("public_count"))
     if sequence is None or sequence <= 0:
@@ -10965,10 +11010,11 @@ def _attach_tempest_to_state_detail(detail: Dict[str, Any]) -> None:
                     )
                     report["clocks"]["decay"] = copy.deepcopy(
                         attached["payload"]["clocks"].get("decay"))
-                    report["campaign_dac"] = _record_campaign_dac(
+                    receipt, master_id = _record_campaign_instruments(
                         cur, campaign=campaign, detail_id=int(attached["id"]),
                         state=attached["payload"], public_count=int(public_count),
                     )
+                    report.update(receipt)
                     cur.execute(
                         """
                         UPDATE campaign_master
@@ -10989,6 +11035,7 @@ def _attach_tempest_to_state_detail(detail: Dict[str, Any]) -> None:
                     )
 
             if attached is not None:
+                _committed_temperature = (master_id, receipt.get("temperature_monitor"))
                 _diag["campaign_detail_attach_success"] += 1
                 _diag["campaign_detail_attach_retries"] += max(0, attempts - 1)
                 _diag["last_campaign_detail_attach"] = {
@@ -12878,6 +12925,7 @@ def _tempest_detail_from_state_snapshot(state: Dict[str, Any]) -> Dict[str, Any]
     fragment.pop("start_mean_at_utc", None)
     fragment.pop("start_ppb", None)
     fragment.pop("start_altitude_m", None)
+    fragment.pop("temperature_monitor", None)
     fragment.pop("ppb_start_window", None)
     fragment.pop("ppb_bookend_window", None)
     public_count = _tempest_public_count(fragment)
@@ -12988,6 +13036,7 @@ def _recovery_timebase_from_clocks_state(
     fragment.pop("start_mean_at_utc", None)
     fragment.pop("start_ppb", None)
     fragment.pop("start_altitude_m", None)
+    fragment.pop("temperature_monitor", None)
     fragment.pop("ppb_start_window", None)
     fragment.pop("ppb_bookend_window", None)
 
@@ -13965,21 +14014,29 @@ def _tempest_ratio_start_fields(payload):
             if key in payload}
 
 
-def _tempest_ratio_start_for_campaign(name):
+def _tempest_campaign_references(name):
     with open_db() as conn:
-        cur = conn.execute(
-            """SELECT payload->>'start_ratio_campaign', payload->'start_ratio', payload->'start_ratio_ppb'
-               FROM campaign_master
-               WHERE campaign_type = %s AND campaign = %s AND payload ? 'start_ratio_ppb'""",
-            (CAMPAIGN_TYPE_TEMPEST, name))
-        row = cur.fetchone()
-    return {"start_ratio_campaign": row[0], "start_ratio": row[1], "start_ratio_ppb": row[2]} if row else {}
+        row = conn.execute(
+            "SELECT id, payload FROM campaign_master WHERE campaign_type = %s AND campaign = %s",
+            (CAMPAIGN_TYPE_TEMPEST, name)).fetchone()
+    if not row:
+        return {}, None, None
+    master_id, payload = row
+    return _tempest_ratio_start_fields(payload), master_id, _tempest_saved_temperature(payload)
+
+
+def _tempest_saved_temperature(payload):
+    monitor = payload.get("temperature_monitor")
+    if monitor is not None and "start_temperature_c" in payload:
+        return {**monitor, "start_c": payload["start_temperature_c"]}
+    return monitor
 
 
 def _build_canonical_clocks_state(
     clocks_fragment: Dict[str, Any],
     system_context: Dict[str, Any],
     *,
+    ingress_utc: Optional[str] = None,
     mutate_alpha_custody: bool = True,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Build canonical CLOCKS_V4 from one exact CLOCKS_FRAGMENT_V4 observation.
@@ -14069,6 +14126,8 @@ def _build_canonical_clocks_state(
         "source_schema": clocks_fragment.get("schema"),
         "sequence": int(sequence),
         "published_at_utc": published_at_utc,
+        "temperature_monitor": live_temperature(
+            _bme_pi_temperature(system_context, ingress_utc), _temperature_target.settings()),
         # SYSTEM-owned source payloads remain transitive and structurally intact.
         "pi": copy.deepcopy(system_context.get("pi") or {}),
         "network": copy.deepcopy(system_context.get("network") or {}),
@@ -14161,22 +14220,27 @@ def _ocxo_bookend(state, window):
     return values
 
 
-def _tempest_start_boundary(state, checkpoint, window):
-    """Snapshot the private PPS preceding the first public TEMPEST row."""
+def _tempest_start_identity(state, checkpoint):
     campaign = _state_campaign(state)
     boundary = campaign.get("start_after_sequence")
     if boundary is None:
-        # Older firmware provides no physical START sequence beyond its first row.
         if campaign.get("public_count") != 1:
-            return None, None, None, None
+            return None
         boundary = state["sequence"] - 1
     age = state["sequence"] - boundary
     if age <= 0:
+        return None
+    update = checkpoint["update_count"] - age
+    epoch = checkpoint["reset_count"] - int(update == 0)
+    return boundary, update, epoch
+
+
+def _tempest_start_boundary(state, checkpoint, window):
+    """Snapshot the private PPS preceding the first public TEMPEST row."""
+    identity = _tempest_start_identity(state, checkpoint)
+    if identity is None:
         return None, None, None, None
-    boundary_update = checkpoint["update_count"] - age
-    previous_epoch = checkpoint["reset_count"]
-    if boundary_update == 0:
-        previous_epoch -= 1
+    boundary, boundary_update, previous_epoch = identity
     with _clocks_lock:
         prior = _latest_clocks
         if (prior.get("sequence") == boundary
@@ -14241,6 +14305,7 @@ def _persist_tempest_stop_boundary(cur, state):
         "end_altitude_m": _path_get(state, "gnss.altitude_m"),
         "end_mean_ns": _path_get(state, f"clocks.ocxo_mean_ns.{window}"),
         "end_mean_at_utc": state["published_at_utc"],
+        "end_temperature_c": (state.get("temperature_monitor") or {}).get("current_c"),
         "end_ratio": ratio,
         "ratio": ratio,
         "mean_ppb": _tempest_ratio_ppb_pair(ratio),
@@ -14291,6 +14356,8 @@ def _persist_tempest_endpoints(cur, state):
     measured = ({"latest_mean_ns": lanes, "latest_mean_at_utc": state["published_at_utc"]}
                 if lanes else {})
     measured["ppb_bookend_window"] = window
+    if (campaign.get("temperature_monitor") or {}).get("start_c") is not None:
+        measured["start_temperature_c"] = campaign["temperature_monitor"]["start_c"]
     if "ppb_start_window" in campaign:
         measured["ppb_start_window"] = campaign["ppb_start_window"]
     finished = ({"end_mean_ns": lanes, "end_mean_at_utc": state["published_at_utc"]}
@@ -14340,7 +14407,9 @@ def _persist_tempest_endpoints(cur, state):
         # Recovery may deliver PPS1 after its closing marker. Fill its frozen
         # START only when both observations identify the same physical PPS0.
         cur.execute(
-            """UPDATE campaign_master SET payload = payload || jsonb_build_object(
+            """UPDATE campaign_master SET payload = payload || jsonb_strip_nulls(jsonb_build_object(
+                   'start_temperature_c', COALESCE(payload->'start_temperature_c', %s::jsonb)))
+               || jsonb_build_object(
                    'start_ppb', COALESCE(NULLIF(payload->'start_ppb', 'null'), %s::jsonb),
                    'start_altitude_m', COALESCE(NULLIF(payload->'start_altitude_m', 'null'), %s::jsonb),
                    'start_mean_ns', COALESCE(NULLIF(payload->'start_mean_ns', 'null'), %s::jsonb),
@@ -14348,8 +14417,8 @@ def _persist_tempest_endpoints(cur, state):
                WHERE campaign_type = %s AND campaign = %s AND payload ? 'stop_after_sequence'
                  AND (payload->>'start_after_sequence')::bigint = %s
                  AND (payload->>'stop_after_sequence')::bigint > %s""",
-            (start, start_alt, start_mean, campaign.get("start_mean_at_utc"),
-             CAMPAIGN_TYPE_TEMPEST, name, campaign["start_after_sequence"], state["sequence"]))
+            (json.dumps(measured.get("start_temperature_c")), start, start_alt, start_mean,
+             campaign.get("start_mean_at_utc"), CAMPAIGN_TYPE_TEMPEST, name, campaign["start_after_sequence"], state["sequence"]))
 
 
 def _persist_clocks_state(
@@ -14366,12 +14435,25 @@ def _persist_clocks_state(
         _set_clocks_persistence_worker_phase("DB_MERGE_UPDATE", sequence=_as_int(sequence))
         cur.execute(
             """
-            UPDATE campaign_detail
+            WITH incoming AS (SELECT %s::jsonb AS image)
+            UPDATE campaign_detail AS d
             SET campaign = %s,
                 viable = true,
-                payload = %s::jsonb,
+                payload = CASE
+                    WHEN d.payload ? 'campaign_dac'
+                     AND d.payload #> '{campaign,name}' = incoming.image #> '{campaign,name}'
+                     AND d.payload #> '{campaign,temperature_monitor,last_public_count}'
+                         = incoming.image #> '{campaign,public_count}'
+                    THEN incoming.image || jsonb_build_object(
+                         'temperature_monitor', d.payload->'temperature_monitor',
+                         'campaign_dac', d.payload->'campaign_dac',
+                         'campaign', (incoming.image->'campaign') || jsonb_build_object(
+                             'temperature_monitor', d.payload #> '{campaign,temperature_monitor}',
+                             'adjudication', d.payload #> '{campaign,adjudication}'))
+                    ELSE incoming.image END,
                 sequence = %s,
                 pps_count = %s
+            FROM incoming
             WHERE id = (
                 SELECT id
                 FROM campaign_detail
@@ -14385,7 +14467,7 @@ def _persist_clocks_state(
             RETURNING id
             """,
             (
-                campaign, encoded, sequence, pps_count,
+                encoded, campaign, sequence, pps_count,
                 CAMPAIGN_TYPE_TEMPEST, sequence, pps_count,
             ),
         )
@@ -14919,6 +15001,12 @@ def _clocks_state_loop(active_master=None) -> None:
     start_name = active_master["campaign"] if "start_ppb" in saved else None
     ratio_identity = (active_master["campaign"], None) if active_master else None
     ratio_start = _tempest_ratio_start_fields(saved)
+    thermal_master_id = active_master.get("id") if active_master else None
+    thermal_seed = _tempest_saved_temperature(saved)
+    # Alpha can publish a bare PPS followed by a strengthened copy for Beta.
+    # Keep the previous distinct PPS available after both copies of the new one.
+    thermal_endpoints = deque(maxlen=2)
+    thermal_start = (thermal_seed or {}).get("start_c")
     means = RecoveredOcxoMeans()
     count_bookends = "start_mean_ns" in saved
     start_mean = saved.get("start_mean_ns")
@@ -14978,7 +15066,8 @@ def _clocks_state_loop(active_master=None) -> None:
                     identity = (name, request)
                     if identity != ratio_identity:
                         _wait_for_clocks_persistence_barrier()
-                        ratio_start = _tempest_ratio_start_for_campaign(name)
+                        ratio_start, thermal_master_id, thermal_seed = _tempest_campaign_references(name)
+                        thermal_start = (thermal_seed or {}).get("start_c")
                         ratio_identity = identity
                 system_context = _fetch_system_report()
                 break
@@ -15100,11 +15189,18 @@ def _clocks_state_loop(active_master=None) -> None:
                 state, ppb_restore_checkpoint = _build_canonical_clocks_state(
                     clocks_fragment,
                     system_context,
+                    ingress_utc=ingress_utc,
                     mutate_alpha_custody=not preclassification_newborn,
                 )
                 if preclassification_newborn:
                     means = RecoveredOcxoMeans()
+                    thermal_endpoints.clear()
                 else:
+                    pps = (sequence, ppb_restore_checkpoint["reset_count"])
+                    if thermal_endpoints and sequence < thermal_endpoints[-1][0][0]:
+                        thermal_endpoints.clear()
+                    if not thermal_endpoints or thermal_endpoints[-1][0] != pps:
+                        thermal_endpoints.append((pps, state["temperature_monitor"]["current_c"]))
                     means.publish(state, _ocxo_history_source, startup=startup_unresolved,
                                   ingress_utc=ingress_utc)
                 campaign = _state_campaign(state)
@@ -15126,6 +15222,16 @@ def _clocks_state_loop(active_master=None) -> None:
                         start_ppb, start_alt, start_mean, start_mean_at = (
                             _tempest_start_boundary(state, ppb_restore_checkpoint, start_window)
                         )
+                        if thermal_seed is not None and thermal_start is None:
+                            start_pps = _tempest_start_identity(state, ppb_restore_checkpoint)
+                            if start_pps is not None:
+                                thermal_start = dict(thermal_endpoints).get((start_pps[0], start_pps[2]))
+                    if thermal_seed is not None:
+                        committed_id, recorded = _committed_temperature
+                        thermal = (recorded if committed_id == thermal_master_id and recorded is not None
+                                   else thermal_seed)
+                        campaign["temperature_monitor"] = campaign_temperature_view(
+                            {**thermal, "start_c": thermal_start}, state["temperature_monitor"]["current_c"])
                     if count_bookends and name == start_name:
                         campaign["start_mean_ns"] = start_mean
                         campaign["start_mean_at_utc"] = start_mean_at
@@ -16133,6 +16239,7 @@ def cmd_start(args: Optional[dict]) -> dict:
         "campaign_type": CAMPAIGN_TYPE_TEMPEST,
         "location": location,
         "started_at": cutover_ts,
+        "temperature_monitor": new_campaign_temperature(None, _temperature_target.settings()),
         "ppb_start_window": TEMPEST_PPB_START_WINDOW,
         "ppb_bookend_window": TEMPEST_PPB_BOOKEND_WINDOW,
         "end_boundary_source": "PRODUCER_PPS",
@@ -19476,6 +19583,9 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
         end_ratio = None if active else (payload.get("end_ratio") or latest_ratio)
         ratio = latest_ratio if active else end_ratio
 
+        thermal = _tempest_saved_temperature(payload)
+        if thermal is not None and not active and "end_temperature_c" in payload:
+            thermal = campaign_temperature_view(thermal, payload["end_temperature_c"])
         entry: Dict[str, Any] = {
             "campaign_type": row["campaign_type"],
             "campaign": row["campaign"],
@@ -19483,6 +19593,7 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
             "started_at": payload.get("started_at"),
             "stopped_at": payload.get("stopped_at"),
             "resumed_at": payload.get("resumed_at"),
+            "temperature_monitor": thermal,
             "start_altitude_m": payload.get("start_altitude_m"),
             "latest_altitude_m": payload.get("latest_altitude_m"),
             "end_altitude_m": None if active else payload.get("end_altitude_m"),
@@ -19924,6 +20035,14 @@ def cmd_decay_profile(args: Optional[dict]) -> Dict[str, Any]:
             "payload": {"decay": snapshot}}
 
 
+def cmd_temperature_target(args):
+    try:
+        settings = _temperature_target.configure(args or {})
+    except (TypeError, ValueError) as exc:
+        return {"success": False, "message": str(exc)}
+    return {"success": True, "message": "OK", "payload": settings}
+
+
 COMMANDS = {
     # Lifecycle handlers are defined later in this module. Late-bind them so
     # command-table construction at import time does not depend on definition
@@ -19953,6 +20072,7 @@ COMMANDS = {
     "DITHER_DISABLE": cmd_dither_disable,
     "DAC_INFO": cmd_dac_info,
     "LIST_CAMPAIGNS": cmd_list_campaigns,
+    "TEMPERATURE_TARGET": cmd_temperature_target,
     "CLOCKS_INFO": cmd_clocks_info,
 }
 
@@ -20259,6 +20379,7 @@ def run() -> None:
     # restore images. Load it before any live observation can be published.
     _dac_load_baseline()
     _decay_load()
+    _temperature_target.load()
 
     # Firmware boots enabled, but a Pi-only restart may find an explicit DISABLE.
     # Keep the command socket alive without starting workers against deliberate

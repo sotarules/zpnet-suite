@@ -52,7 +52,7 @@ class TestPendingChild(TestCase):
                          "campaign text, active bool, payload jsonb)")
             conn.execute("INSERT INTO campaign_master VALUES (1,'TEMPEST','HighLow1',true,%s)", (Jsonb(master),))
             with (patch.object(core, "open_db", return_value=nullcontext(conn)),
-                  patch.object(core, "_record_campaign_dac", return_value={}),
+                  patch.object(core, "_record_campaign_instruments", return_value=({"campaign_dac": {}}, 1)),
                   patch.object(core, "_clocks_restore_superseded_sql", return_value=("", ()))):
                 for count in (2278, 2279):
                     conn.execute("INSERT INTO campaign_detail VALUES (%s,%s,'TEMPEST','HighLow1',true,%s)",

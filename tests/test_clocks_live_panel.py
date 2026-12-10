@@ -31,3 +31,16 @@ def test_campaign_totals_share_the_endpoint_rows():
     header, one, two = [s for s in metrics._clock_campaign_lines(dict(saved, name="Next", ratio=None), live) if s]
     assert "LIVE PPB" in header and "-3.250000" in one and "+20 (+66)" in one
     assert one.split()[-4:] == two.split()[-4:] == ["---"] * 4
+
+
+def test_campaign_temperature_footer_uses_stored_endpoint_and_target():
+    thermal = {"start_c": 30.211, "current_c": 30.125, "delta_start_c": -.086,
+               "target_c": 30.0, "tolerance_c": .1, "n": 4, "in_band_pct": 75.0,
+               "mean_error_c": .066, "min_error_c": -.021, "max_error_c": .211,
+               "sd_c": .1, "se_c": .05, "rms_error_c": .112}
+    saved = {"campaign": "Pinos", "temperature_monitor": thermal}
+    header, one, _, band, errors = metrics._clock_campaign_lines(saved)
+    assert "START C" in header and "DELTA C" in header
+    assert one.split()[2:4] == ["30.2110", "-0.0860"]
+    assert "TARGET 30.0000 +/- 0.1000" in band and "N 4  IN BAND 75.00%" in band
+    assert "MIN -0.0210  MAX +0.2110" in errors and "SE 0.0500" in errors

@@ -76,6 +76,7 @@ def tempest_snapshot(clocks):
         "ppb_window": window_label(window),
         "n": f"{ratio['n']:,}" if ratio is not None else None,
         "delta_alt": campaign_alt_delta(campaign, clocks, active),
+        "temperature_monitor": campaign.get("temperature_monitor"),
     }
     for lane in ("ocxo1", "ocxo2"):
         ppb = field(ratio, lane + "_ppb")
@@ -100,6 +101,7 @@ def lantern_snapshot(photons):
            if active else campaign.get("end_lap_ns"))
     return {"name": campaign["campaign"], "active": active,
             "delta_alt": campaign_alt_delta(campaign, photons, active),
+            "temperature_monitor": campaign.get("temperature_monitor"),
             "lap_window": "10-MIN" if window == "10_min" else "60-SEC",
             "delta": number(difference(campaign.get("start_lap_ns"), end), "+.6f")}
 
@@ -119,6 +121,9 @@ def snapshot(cache):
         "system_time": system_time[11:19] if system_time else None,
         "altitude": altitude_text(field(facts, "gnss", "altitude_m")),
         "max31865": temperature(field(facts, "rtd")),
+        "bme_pi": temperature(field(facts, "environment", "pi")),
+        "photons_temperature": field(photons, "temperature_monitor"),
+        "clocks_temperature": field(clocks, "temperature_monitor"),
         "bme_pd": temperature(field(facts, "environment", "pd")),
         "bme_out": temperature(field(facts, "environment", "out")),
         "drv200_v": number(field(photons, "laser_dac", "commanded_dac_v"), ".3f"),

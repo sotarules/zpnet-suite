@@ -167,7 +167,9 @@ def test_stats():
     assert drive["tempest"]["delta_alt"] == "+2 (+7)"
     expected_ppb = {"60_sec": {"ocxo1": "+0.000000", "ocxo2": "-15.250000"},
                     "10_min": {"ocxo1": "+0.171235", "ocxo2": "-0.456789"},
-                    "60_min": {"ocxo1": "+0.125000", "ocxo2": None}}
+                    "60_min": {"ocxo1": "+0.125000", "ocxo2": None},
+                    "8_hour": {"ocxo1": None, "ocxo2": None},
+                    "24_hour": {"ocxo1": None, "ocxo2": None}}
     assert drive["ocxo_ppb"] == expected_ppb
     ns["last_tempest"].row = None
     no_campaign = ns["snapshot"](cache)
@@ -232,11 +234,12 @@ def test_metrics_html():
     html = source("zpnet/stats/index.html")
     assert "PHOTON LAP · 1-SEC RAW" in html
     for name in ("system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
-                 "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt"):
+                 "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt",
+                 "bme_pi", "photons-band", "clocks-band", "lantern_delta_temp", "tempest_delta_temp"):
         assert f'id="{name}"' in html
     for lane in ("ocxo1", "ocxo2"):
-        assert f'class="masthead" id="{lane}_60_sec"' in html
-        for reading in ("delta_ppb", "10_min", "60_min"):
+        assert f'class="masthead" id="{lane}_60_min"' in html
+        for reading in ("delta_ppb", "8_hour", "24_hour"):
             assert f'id="{lane}_{reading}"' in html
     assert '<th scope="col">N</th>' not in html
 
@@ -254,7 +257,8 @@ def test_photons_detail_lap_source():
     latest = dict(cadence, raw_mean=5100.0)
     rows = [dict(cadence, second=19, normalized_mean=5111.0), latest]
     ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
-                        "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt"], {
+                        "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt",
+                        "_temperature_status_line"], {
         "NOR11_MODEL": "NOR11", "NOR10_MODEL": "NOR10", "NOR9_1_MODEL": "NOR9.1",
         "PPB_BUCKET_KEYS": tuple(buckets), "PHOTONS_MEAN_WIDTH": 14,
         "_get_system_snapshot": dict, "_gnss_status_line": lambda _: "",
@@ -262,6 +266,8 @@ def test_photons_detail_lap_source():
         "_photons_summary": lambda _: {"seconds": 20, "buckets": buckets},
         "_PHOTONS_READ_MODEL": SimpleNamespace(get=lambda: (None, None, "NOMINAL")),
         "last_lantern": SimpleNamespace(get=lambda: None),
+        "_PHOTONS_LIVE_TAP": SimpleNamespace(stale=lambda: False),
+        "TemperatureStatusWarning": str,
         "_seconds_to_hms": str, "_altitude_text": lambda _: "---", "photons_temperature_block": lambda _: [],
     })
     for model, published, expected in (("NOR11", 5100.0, "5,100.000000"),
@@ -279,6 +285,13 @@ def test_photons_detail_lap_source():
         assert lines[-3].split() == ["SEC", "LAP", "HIGH1", "LOW1", "DELTA", "TARGET", "mV", "DAC", "V", "ALT"]
         assert lines[-1].split()[:5] == ["20", expected, "450.000", "300.000", "150.000"]
         assert all("1-SEC RAW LAP" not in line for line in lines)
+
+    assert lines[1].startswith("MAX31865 (C): NO_DATA")
+    live["temperature_monitor"] = {"current_c": 29.4, "target_c": 29.5, "tolerance_c": .01,
+                                   "error_c": -.1, "status": "LOW"}
+    assert "ERROR -0.1000" in ns["photons_detail_readout"]()[1]
+    ns["_PHOTONS_LIVE_TAP"].stale = lambda: True
+    assert "STALE  NOW ---" in ns["photons_detail_readout"]()[1]
 
     del live["lap_scatter"]
     scatter = ns["_photons_lap_scatter_lines"](live)
