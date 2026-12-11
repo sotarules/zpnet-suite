@@ -12,10 +12,82 @@ from psycopg.rows import dict_row
 
 from zpnet.processes.clocks import core as clocks
 from zpnet.processes.photons import core as photons
+from zpnet.processes.system import core as system
 from zpnet.processes.system import temperature as system_temperature
 from zpnet.shared import temperature_monitor as thermal
 from zpnet.shared.temperature_monitor import live_temperature, new_campaign_temperature
 from zpnet.stats import core as stats
+
+
+class HeaterExchangeTest(TestCase):
+    def setUp(self):
+        self.reading = {"status": "OK", "sample_sequence": 42, "age_ms": 500,
+                        "raw_temperature_c": 29.0, "temperature_c": 28.5}
+        self.heater = {"schema": "PHOTONS_OPTICAL_HEATER_V1", "owner": "PI.PHOTONS",
+                       "armed": True, "status": "HEATING", "relay_on": True,
+                       "relay_state_ms": 5000, "target_c": 29.5}
+        for p in (patch.dict(system_temperature._READINGS, rtd=self.reading),
+                  patch.dict(system_temperature._OBSERVED_AT, rtd=10.0),
+                  patch.object(system_temperature, "_PI_HEATER", None),
+                  patch.object(system, "_PI_FEATURES", {"PI": {}}),
+                  patch.object(system, "_EXTERNAL_FEATURE_META", {}),
+                  patch.object(system, "get_ssid", return_value=""),
+                  patch.object(system, "get_cpu_temp_c", return_value=None)):
+            self.enterContext(p)
+
+    def exchange(self, observed_at):
+        return system.RTD_COMMANDS["HEATER_EXCHANGE"](
+            {"heater": self.heater, "observed_at": observed_at})
+
+    def test_exchange_preserves_sample_age_and_expires_independently(self):
+        with patch.object(system_temperature.time, "monotonic", return_value=11.0) as now:
+            result = self.exchange(10.75)
+            self.assertEqual(result, {"success": True, "message": "OK",
+                                      "payload": dict(self.reading, age_ms=1500)})
+            self.assertNotIn("heater", self.exchange(11.0)["payload"])
+            self.assertNotIn("heater", self.reading)
+            self.assertFalse(self.exchange(10.5)["success"])
+            self.assertFalse(self.exchange(12.0)["success"])
+            now.return_value = 13.5
+            for command in ("REPORT", "REPORT_METRICS"):
+                rtd = system.COMMANDS[command](None)["payload"]["rtd"]
+                self.assertEqual(rtd["status"], "STALE")
+                self.assertEqual(rtd["heater"], self.heater)
+            system_temperature._OBSERVED_AT["rtd"] = 14.0
+            now.return_value = 14.1
+            self.assertFalse(self.exchange(11.0)["success"])
+            fresh = system_temperature.build_sensor_status("rtd")
+            self.assertEqual(fresh["status"], "OK")
+            self.assertNotIn("heater", fresh)
+
+    def test_missing_rtd_still_reports_pi_fault(self):
+        system_temperature._READINGS["rtd"] = {"status": "UNAVAILABLE"}
+        self.heater.pop("target_c")
+        self.heater.update(status="RTD_FAULT", armed=False, relay_on=False)
+        with patch.object(system_temperature.time, "monotonic", return_value=15.0):
+            self.assertEqual(self.exchange(15.0)["payload"], {"status": "UNAVAILABLE"})
+            self.assertEqual(system_temperature.build_sensor_status("rtd")["heater"], self.heater)
+
+    def test_unknown_gpio_state_survives_rejected_owner(self):
+        self.heater.pop("target_c")
+        self.heater.update(status="GPIO_FAULT", armed=False, relay_on=None, relay_state_ms=None)
+        original = self.heater.copy()
+        with patch.object(system_temperature.time, "monotonic", return_value=11.0):
+            self.assertTrue(self.exchange(10.5)["success"])
+            self.heater.update(owner="TEENSY", relay_on=True)
+            self.assertFalse(self.exchange(11.0)["success"])
+            self.assertEqual(system_temperature.build_sensor_status("rtd")["heater"], original)
+
+    def test_legacy_teensy_blocks_exchange_and_preserves_its_own_telemetry(self):
+        legacy = {"status": "HOLD", "relay_on": False}
+        with patch.object(system_temperature.time, "monotonic", return_value=11.0) as now:
+            self.assertTrue(self.exchange(10.75)["success"])
+            self.reading["heater"] = legacy
+            self.assertFalse(self.exchange(11.0)["success"])
+            self.assertEqual(system_temperature.build_sensor_status("rtd")["heater"], legacy)
+            now.return_value = 14.0
+            self.assertFalse(self.exchange(14.0)["success"])
+            self.assertNotIn("heater", system_temperature.build_sensor_status("rtd"))
 
 
 class TemperatureIntegrationTest(TestCase):

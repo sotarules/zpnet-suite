@@ -222,6 +222,7 @@ def send_command(
     args: Optional[Dict[str, Any]] = None,
     retries: int = 5,
     retry_delay_s: float = 0.25,
+    timeout_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Send a single command and return a single response.
@@ -295,6 +296,8 @@ def send_command(
     for attempt in range(1, retries + 1):
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                if timeout_s is not None:
+                    sock.settimeout(timeout_s)
                 sock.connect(sock_path)
                 sock.sendall(raw)
                 sock.shutdown(socket.SHUT_WR)

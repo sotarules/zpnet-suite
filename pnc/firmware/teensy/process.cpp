@@ -370,12 +370,11 @@ FLASHMEM void process_command(const Payload& request) {
     // merely to add the RPC envelope: transport writes the four small metadata
     // fields and the handler JSON directly into the final queued wire image.
     // This keeps peak RAM2 demand to the handler Payload plus one TX allocation.
-    // Rate-setting and heater command rejections reach the operator/RPC surface.
+    // Rate-setting rejections reach the operator/RPC surface.
     // Preserve the existing envelope convention for every other command.
     const bool rejected = strcmp(subsystem_c, "PHOTONS") == 0 &&
-        (strcmp(command_c, "LAPS") == 0 || strcmp(command_c, "ENABLE") == 0 ||
-         strcmp(command_c, "HEATER_START") == 0 ||
-         strcmp(command_c, "HEATER_TARGET") == 0) && payload.has("error");
+        (strcmp(command_c, "LAPS") == 0 || strcmp(command_c, "ENABLE") == 0) &&
+        payload.has("error");
     if (!transport_send_response(req_id, req_ts_ms, !rejected,
                                  rejected ? "BAD" : "OK", payload)) {
         send_overflow_response(request);

@@ -1,20 +1,203 @@
-"""Run the Teensy optical heater policy against RTD samples on a host compiler."""
-import os
+"""Exercise the real PHOTONS thermostat with a simulated GPIO and monotonic clock."""
+
 from pathlib import Path
-import subprocess
-import tempfile
-import unittest
+from threading import Event, Thread
+from unittest import TestCase
+from unittest.mock import MagicMock, Mock, call, patch
+
+from zpnet.processes.photons import optical_heater as control
+from zpnet.shared.display_format import optical_heater_text
+from zpnet.shared.pi_pins import OPTICAL_FAN_PWM, OPTICAL_HEATER_EN
 
 
-class TestOpticalHeaterControl(unittest.TestCase):
-    def test_relay_transitions(self):
-        tests = Path(__file__).resolve().parent
-        firmware = tests.parent / "pnc/firmware/teensy"
-        with tempfile.TemporaryDirectory() as work:
-            binary = Path(work) / "optical-heater"
-            subprocess.run([
-                os.environ.get("CXX", "g++"), "-std=c++17", "-iquote", str(firmware),
-                str(tests / "optical_heater_control_test.cpp"), str(firmware / "double.cpp"),
-                "-o", str(binary),
-            ], check=True)
-            subprocess.run([str(binary)], check=True)
+def reading(seq, temp=22.0, **changes):
+    return {"schema": "PT1000_MAX31865_V1", "source": "TEENSY.SPI1.MAX31865",
+            "sample_sequence": seq, "sampled_at_ms32": seq * 1000, "age_ms": 0,
+            "status": "OK", "errors": 0, "raw_temperature_c": temp,
+            "temperature_c": 35.0, **changes}
+
+
+class HeaterTest(TestCase):
+    def setUp(self):
+        self.now = 0
+        self.h = control.OpticalHeater(lambda: self.now)
+        self.relay = Mock()
+        with patch.object(control, "HeaterRelay", return_value=self.relay):
+            self.h.open()
+        self.addCleanup(self.h.close)
+
+    def advance(self, temp, seconds=1):
+        for _ in range(seconds):
+            self.now += 1
+            self.h.observe(reading(self.now, temp), self.now)
+
+    def arm(self, target=29.5):
+        return self.h.target(target, arm=True)
+
+    def heating(self):
+        self.now = 30
+        self.advance(21)
+        self.assertEqual(self.arm()["status"], "HEATING")
+
+    def test_boot_raw_hysteresis_and_minimum_off(self):
+        self.assertEqual(self.h.snapshot()["status"], "OFF")
+        self.assertFalse(self.arm()["armed"])
+        self.advance(21)
+        for target in (14.99, 40.01):
+            self.assertFalse(self.arm(target)["armed"])
+        self.assertEqual(self.arm()["status"], "HOLD")
+        self.advance(21, 28)
+        self.relay.write.assert_not_called()
+        self.advance(29.45)
+        self.advance(29.49, 10)
+        self.assertTrue(self.h.snapshot()["relay_on"])
+        self.advance(29.5)
+        self.assertEqual(self.h.snapshot()["status"], "HOLD")
+        self.advance(29.4, 10)
+        self.h.stop()
+        self.assertFalse(self.arm()["relay_on"])
+        self.advance(29.45, 19)
+        self.assertFalse(self.h.snapshot()["relay_on"])
+        self.advance(29.45)
+        self.assertTrue(self.h.snapshot()["relay_on"])
+        self.assertEqual(self.h.target(29)["status"], "HOLD")
+        self.assertEqual(self.relay.write.call_args_list,
+                         [call(True), call(False), call(True), call(False)])
+
+    def test_overtemp_and_faults_latch_until_explicit_start(self):
+        self.heating()
+        self.advance(42)
+        self.assertEqual(self.arm()["status"], "OVERTEMP")
+        self.advance(21, 35)
+        self.assertEqual(self.h.target(30)["status"], "OVERTEMP")
+        self.assertTrue(self.arm()["relay_on"])
+        for change in ({"status": "SPI_ERROR"}, {"raw_temperature_c": float("nan")},
+                       {"heater": {}}, {"age_ms": -1}, {"source": "wrong"}):
+            self.h.observe(reading(100, **change), self.now)
+            self.assertEqual(self.h.snapshot()["status"], "RTD_FAULT")
+            self.assertFalse(self.arm()["armed"])
+            self.advance(21, 30)
+            self.assertFalse(self.h.snapshot()["relay_on"])
+            self.assertTrue(self.arm()["relay_on"])
+        self.assertFalse(self.h.target(42)["armed"])
+
+    def test_duplicate_age_latency_and_late_recovery(self):
+        self.heating()
+        self.now += 2
+        self.h.observe(reading(31, 21), self.now)
+        self.now += 1.01
+        self.h.observe(reading(32), self.now)
+        self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+        self.assertFalse(self.h.snapshot()["relay_on"])
+        self.assertTrue(self.arm()["armed"])
+        self.h.observe(reading(33, age_ms=2850), self.now - 0.2)
+        self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+        self.assertFalse(self.arm()["armed"])
+
+    def test_clock_wrap_restart_and_missed_fault(self):
+        self.now = 32
+        self.h.observe(reading(50, sampled_at_ms32=0xFFFFFFFE), self.now)
+        self.assertTrue(self.arm()["relay_on"])
+        self.h.observe(reading(51, sampled_at_ms32=998), self.now)
+        self.assertTrue(self.h.snapshot()["relay_on"])
+        self.h.observe(reading(1), self.now)
+        self.assertFalse(self.h.snapshot()["armed"])
+        self.assertTrue(self.arm()["armed"])
+        self.h.observe(reading(2, errors=1), self.now)
+        self.assertEqual(self.h.snapshot()["status"], "RTD_FAULT")
+
+    def test_changed_value_under_same_identity_cannot_keep_heat_on(self):
+        self.heating()
+        self.h.observe(reading(31, 42), self.now)
+        self.assertEqual(self.h.snapshot()["status"], "OVERTEMP")
+        self.assertFalse(self.h.snapshot()["relay_on"])
+
+    def test_gpio_fault_never_reports_unknown_as_off(self):
+        self.heating()
+        self.relay.write.side_effect = OSError("GPIO lost")
+        result = self.h.stop()
+        self.assertIsNone(result["relay_on"])
+        self.assertIn("CMD UNKNOWN", optical_heater_text(result))
+        self.assertFalse(self.arm()["armed"])
+        self.relay.write.side_effect = None
+        self.assertIs(self.h.stop()["relay_on"], False)
+        self.assertEqual(self.arm()["status"], "HOLD")
+
+    def test_write_high_failure_forces_low_and_requires_rearm(self):
+        self.now = 40
+        self.advance(21)
+        self.relay.write.side_effect = [OSError("failed"), None]
+        self.assertEqual(self.arm()["status"], "GPIO_FAULT")
+        self.assertEqual(self.relay.write.call_args_list, [call(True), call(False)])
+        self.advance(21, 31)
+        self.assertFalse(self.h.snapshot()["armed"])
+
+    def test_blocked_rpc_cannot_hold_relay_high(self):
+        self.heating()
+        blocked, release, low = Event(), Event(), Event()
+        self.relay.write.side_effect = lambda on: None if on else low.set()
+
+        def exchange(**kwargs):
+            blocked.set()
+            release.wait(3)
+            return {"success": True, "payload": reading(32)}
+
+        poll = Thread(target=self.h._poll, args=(exchange,))
+        guard = Thread(target=self.h._watchdog)
+        poll.start()
+        guard.start()
+        try:
+            self.assertTrue(blocked.wait(1))
+            self.now += 3.01
+            self.assertTrue(low.wait(1))
+            self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+        finally:
+            self.h.close()
+            release.set()
+            poll.join(2)
+            guard.join(2)
+        self.assertFalse(self.h.snapshot()["armed"])
+
+    def test_shutdown_and_no_chatter(self):
+        self.now = 40
+        self.advance(29.5)
+        self.arm()
+        for n in range(600):
+            self.advance(29.48 if n % 2 else 29.51)
+        self.relay.write.assert_not_called()
+        self.advance(28)
+        self.h.close()
+        self.assertEqual(self.relay.mock_calls, [call.write(True), call.write(False), call.close()])
+        self.assertFalse(self.arm()["armed"])
+
+
+class RelayTest(TestCase):
+    def test_exclusive_low_acquisition_only_claims_heater(self):
+        gpio, line = MagicMock(), MagicMock()
+        chip = gpio.Chip.return_value.__enter__.return_value
+        chip.get_info.return_value.num_lines = 54
+        chip.get_line_info.return_value.name = "GPIO27"
+        self.assertEqual((OPTICAL_HEATER_EN, OPTICAL_FAN_PWM), (27, 13))
+        with (patch.dict("sys.modules", {"gpiod": gpio, "gpiod.line": line}),
+              patch.object(Path, "glob", return_value=[Path("/dev/gpiochip4")])):
+            relay = control.HeaterRelay()
+            chip.get_line_info.return_value.name = "unrelated"
+            with self.assertRaises(RuntimeError):
+                control.HeaterRelay()
+        gpio.LineSettings.assert_called_once_with(direction=line.Direction.OUTPUT,
+                                                  output_value=line.Value.INACTIVE)
+        chip.request_lines.assert_called_once_with(consumer="zpnet-photons-heater",
+                                                   config={27: gpio.LineSettings.return_value})
+        relay.write(True)
+        relay.write(False)
+        relay.close()
+        self.assertEqual(chip.request_lines.return_value.mock_calls, [
+            call.set_value(27, line.Value.ACTIVE), call.set_value(27, line.Value.INACTIVE), call.release()])
+
+    def test_gpio_unavailable_fails_closed(self):
+        h = control.OpticalHeater()
+        with (patch.object(control, "HeaterRelay", side_effect=OSError("busy")),
+              self.assertLogs(level="ERROR")):
+            h.open()
+        self.assertEqual(h.target(29.5, arm=True)["status"], "GPIO_FAULT")
+        self.assertIsNone(h.stop()["relay_on"])

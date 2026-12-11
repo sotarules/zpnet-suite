@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import logging
 import math
 import queue
+import signal
 import sys
 import threading
 import time
@@ -37,6 +38,7 @@ from zpnet.processes.processes import (
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.laser_servo import LaserServo
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
+from zpnet.processes.photons.optical_heater import OpticalHeater
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
 from zpnet.shared.constants import Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
@@ -1763,7 +1765,7 @@ _stability = _analysis.stability
 _temperature_stats = _analysis.temperature
 _temperature_target = TemperatureTarget("PHOTONS")
 _heater_command_lock = threading.Lock()
-_heater_target_changed = threading.Event()
+_heater = OpticalHeater()
 _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
@@ -10119,7 +10121,9 @@ def _runtime_reconcile_teensy_generation(previous_generation: int,
             # Ambient recovery must not override the operator or mistake silence
             # for an enabled producer awaiting detector activation and restore.
             _subsystem_lifecycle_known.set()
-            _subsystem_enabled.clear()
+            with _heater_command_lock:
+                _subsystem_enabled.clear()
+                _heater.stop()
             _campaign_control_ready.clear()
             _runtime_recovery_hold.set()
             _ppb_checkpoint_reacquire_requested.clear()
@@ -10468,7 +10472,9 @@ def cmd_enable(args: Optional[dict]) -> Dict[str, Any]:
                 logging.exception(
                     "⚠️ [photons] ENABLE rollback could not prove Teensy DISABLE"
                 )
-            _subsystem_enabled.clear()
+            with _heater_command_lock:
+                _subsystem_enabled.clear()
+                _heater.stop()
             _subsystem_lifecycle_known.set()
             _campaign_control_ready.clear()
             _runtime_recovery_hold.set()
@@ -10538,6 +10544,8 @@ def cmd_disable(_: Optional[dict]) -> Dict[str, Any]:
                         ),
                     }
 
+        # Subsystem DISABLE is distinct from a campaign STOP. Drop heat first.
+        _heater.stop()
         prior_hold = _runtime_recovery_hold.is_set()
         prior_campaign_ready = _campaign_control_ready.is_set()
         _campaign_control_ready.clear()
@@ -10560,7 +10568,9 @@ def cmd_disable(_: Optional[dict]) -> Dict[str, Any]:
             # to the Pi before administrative queue cleanup so a cleanup error
             # can never resurrect ambient recovery against a physically disabled
             # producer.
-            _subsystem_enabled.clear()
+            with _heater_command_lock:
+                _subsystem_enabled.clear()
+                heater = _heater.stop()
             _subsystem_lifecycle_known.set()
             _campaign_control_ready.clear()
             _runtime_recovery_hold.set()
@@ -10604,11 +10614,12 @@ def cmd_disable(_: Optional[dict]) -> Dict[str, Any]:
             "success": True,
             "message": (
                 "PHOTONS DISABLED"
-                if retirement_error is None
-                else "PHOTONS DISABLED; Pi queue cleanup reported a warning"
+                + ("; Pi queue cleanup reported a warning" if retirement_error else "")
+                + ("; heater GPIO LOW unconfirmed" if heater["relay_on"] is None else "")
             ),
             "payload": {
                 "status": "disabled",
+                "heater": heater,
                 "firmware": copy.deepcopy(firmware),
                 "fragment_ingress_retired": int(ingress_retired),
                 "pending_persistence_retired": int(persistence_retired),
@@ -12962,73 +12973,42 @@ def cmd_sweep_report(_: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": payload}
 
 
-def _heater_rpc(command, target_c=None):
-    """Relay commands have one wire attempt. Only the setpoint worker retries."""
-    try:
-        reply = send_command(machine="TEENSY", subsystem="PHOTONS", command=command,
-                             args={"target_c": target_c} if target_c is not None else {},
-                             retries=1)
-    except (OSError, RuntimeError, ValueError) as exc:
-        return {"success": False, "message": f"{command}: {exc}"}
-    payload = reply.get("payload") or {}
-    if payload.get("error") or not reply.get("success") or payload.get("schema") != "PHOTONS_OPTICAL_HEATER_V1":
-        return {"success": False, "message": f"{command}: {payload.get('error') or reply.get('message')}",
-                "payload": payload}
-    return reply
-
-
-def _heater_target_sync():
-    # START and setpoint edits share this lock. A delayed retry uses the latest
-    # committed reference. HEATER_TARGET cannot arm a stopped or rebooted Teensy.
-    with _heater_command_lock:
-        _heater_target_changed.clear()
-        return _heater_rpc("HEATER_TARGET", _temperature_target.settings()["target_c"])
-
-
-def _heater_target_worker():
-    # Reconcile once after Pi startup (the Teensy may still be running), then
-    # only when the reference changes or delivery was not acknowledged.
-    _heater_target_changed.set()
-    while True:
-        _heater_target_changed.wait()
-        reply = _heater_target_sync()
-        if not reply["success"]:
-            logging.warning("[photons/heater] setpoint synchronization: %s", reply["message"])
-            payload = reply.get("payload") or {}
-            if payload.get("error") == "unknown command" or payload.get("armed") is False:
-                continue  # Older firmware or confirmed disarm. Neither can heat at a stale target.
-            _heater_target_changed.wait(timeout=10)
-            _heater_target_changed.set()
-
-
 def cmd_heater_start(args: Optional[dict]) -> Dict[str, Any]:
     if args:
         return {"success": False, "message": "HEATER_START uses the PHOTONS TEMPERATURE_TARGET"}
     with _heater_command_lock:
-        # The command server opens before startup finishes loading configuration.
-        target = _temperature_target.load()["target_c"]
-        return _heater_rpc("HEATER_START", target)
+        if not _subsystem_enabled.is_set():
+            return {"success": False, "message": "PHOTONS is starting or disabled"}
+        # The configuration is loaded before ENABLE. No RPC or DB wait on ARM.
+        heater = _heater.target(_temperature_target.settings()["target_c"], arm=True)
+    reason = heater.get("error") or heater["status"]
+    if reason == "TARGET_RANGE":
+        reason = "Heater target_c must be between 15 and 40 C inclusive"
+    return {"success": heater["armed"], "message": "OK" if heater["armed"] else reason,
+            "payload": heater}
 
 
 def cmd_heater_stop(_: Optional[dict]) -> Dict[str, Any]:
-    with _heater_command_lock:
-        return _heater_rpc("HEATER_STOP")
+    heater = _heater.stop()
+    off = heater["relay_on"] is False
+    return {"success": off, "message": "OK" if off else "GPIO LOW unconfirmed", "payload": heater}
 
 
 def cmd_heater_info(_: Optional[dict]) -> Dict[str, Any]:
-    return _heater_rpc("HEATER_INFO")
+    return {"success": True, "message": "OK", "payload": _heater.snapshot()}
 
 
 def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:
     args = args or {}
+    message = "OK"
     with _heater_command_lock:
         try:
             settings = _temperature_target.configure(args)
         except ValueError as exc:
             return {"success": False, "message": str(exc)}
         if "target_c" in args:
-            _heater_target_changed.set()
-    message = "Target saved for optical heater synchronization" if "target_c" in args else "OK"
+            heater = _heater.target(settings["target_c"])
+            message = f"Target saved. Optical heater {heater['status']}"
     return {"success": True, "message": message, "payload": settings}
 
 
@@ -13532,7 +13512,19 @@ def _startup_phase5_recovery_with_generation_retry(
         _wait_for_startup_infrastructure()
 
 
+def _terminate(signum, frame):
+    raise SystemExit(0)
+
+
 def run() -> None:
+    signal.signal(signal.SIGTERM, _terminate)
+    try:
+        _run()
+    finally:
+        _heater.close()
+
+
+def _run() -> None:
     setup_logging()
     _hard_failure_event.clear()
     _repair_event.clear()
@@ -13558,6 +13550,8 @@ def run() -> None:
         CAMPAIGN_TYPE_LANTERN,
     )
 
+    # Claim LOW even if the DB or the Teensy is down during startup.
+    _heater.startup(send_command)
     server_setup(
         subsystem=SUBSYSTEM,
         commands=COMMANDS,
@@ -13572,8 +13566,6 @@ def run() -> None:
     _wait_for_startup_infrastructure()
 
     _temperature_target.load()
-    threading.Thread(target=_heater_target_worker, name="photons-heater-target",
-                     daemon=True).start()
 
     # Establish optical amplitude before recovery may need returning photons.
     # A DAC fault remains observable and needs an explicit SET_DAC to recover.

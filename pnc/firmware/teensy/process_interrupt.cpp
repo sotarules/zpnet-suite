@@ -7484,9 +7484,6 @@ FLASHMEM static void qtimer1_init_ch2_scheduler(void) {
 // Preload LOW while the pad is still an input, then enable output drive so
 // earliest boot custody never deliberately authors a positive MOD pulse.
 FLASHMEM void process_interrupt_init_safe_outputs(void) {
-  // The fast form writes the output latch even while the pin is an input.
-  digitalWriteFast(OPTICAL_HEATER_EN_PIN, LOW);
-  pinMode(OPTICAL_HEATER_EN_PIN, OUTPUT);
   digitalWrite(LASER_MOD_PIN, LOW);
   pinMode(LASER_MOD_PIN, OUTPUT);
 }

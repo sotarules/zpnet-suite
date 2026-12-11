@@ -29,10 +29,10 @@ def window_label(window):
 
 
 def optical_heater_text(heater):
-    """Show the Teensy's relay command and applied setpoint."""
+    """Show the relay command and applied setpoint, including legacy recordings."""
     if not heater:
         return "UNAVAILABLE"
-    command = "ON" if heater["relay_on"] else "OFF"
+    command = {True: "ON", False: "OFF", None: "UNKNOWN"}[heater["relay_on"]]
     text = f"{heater['status']} / CMD {command}"
     target = heater.get("target_c")
     return text if target is None else f"{text} / SET {target:.3f} C"

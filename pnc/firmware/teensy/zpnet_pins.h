@@ -41,6 +41,8 @@ Rail #    Color            Signal Name    Meaning / Notes
  RASPBERRY PI PIN ASSIGNMENTS
 -------------------------------------------------------------------------------
 
+Pi GPIO assignments use BCM numbering. See zpnet/shared/pi_pins.py for constants.
+
 Pi Label / Pin    Wire Color    Signal Name        Connected To / Rail           Notes
 ---------------------------------------------------------------------------------------
 5V                White         PI_5V              INA260 0x40 (Bus 2)            Dedicated Pi 5V power domain
@@ -52,6 +54,12 @@ RXD               Blue          PI_RXD             GF-8802 TX (Pin 13)          
 IO18 (GPIO18)     Orange        GNSS_PPS_RELAY     GF-8802 PPS via Teensy         GNSS PPS relay
 IO23 (GPIO23)     Green         SDA2               Rail SDA2 (Green)              Secondary I2C data (Bus 2)
 IO24 (GPIO24)     Orange        SCL2               Rail SCL2 (Orange)             Secondary I2C clock (Bus 2)
+GPIO27 (pin 13)   Orange        OPTICAL_HEATER_EN  OONO F-1085 CH1 (+)            Active HIGH, normally-OFF outlet
+GND (pin 14)      Black         GND                OONO F-1085 CH1 (-)            Logic return
+GPIO13 (pin 33)   —             OPTICAL_FAN_PWM    Noctua NF-F12 5V PWM           Reserved for fan control
+
+Pi PHOTONS controls the 6 x 8 inch optical heater. Use a hardware pull-down
+for boot/reset and independent overtemperature protection. CH2 is unassigned.
 
 =============================================================================*/
 
@@ -108,8 +116,6 @@ GND           Black         GND                Battery branching ground         
 39            Blue          MAX31865_MISO      MAX31865 SDO                         SPI1 data from sensor
 40            Coax          PHOTODIODE_ANALOG  Koheron PD200T PD OUT                 A16; ADC2 channel 9 HIGH/LOW acquisition
 
-30            Orange        OPTICAL_HEATER_EN  OONO F-1085 CH1 control (+)           Active HIGH; normally-off 6 x 8 inch heater
-
 -------------------------------------------------------------------------------
 Timer hardware binding summary:
 
@@ -161,23 +167,6 @@ No existing clock or optical signal needs to move.
 
 Hardware is installed; sensor acquisition firmware is a separate change.
 The three-wire PT1000 requires the MAX31865 three-wire solder-jumper setup.
-=============================================================================*/
-
-
-/*=============================================================================
- OPTICAL ENCLOSURE HEATER — OONO F-1085 CH1
--------------------------------------------------------------------------------
-
-OONO control terminal    Teensy terminal    Wire color    Signal
--------------------------------------------------------------------------------
-CH1 (+)                  30                 Orange        OPTICAL_HEATER_EN
-CH1 (-)                  GND                Black         Logic return
-
-6 x 8 inch optical heater uses the CH1 normally-OFF AC receptacle.
-Active HIGH (3.3 V); LOW is OFF. Keep the input deasserted during reset/boot
-with a hardware pull-down. Independent heater overtemperature protection is
-required. CH2 remains unassigned.
-PHOTONS.HEATER_START arms the local MAX31865 thermostat after boot.
 =============================================================================*/
 
 
@@ -417,7 +406,7 @@ Notes:
   does not materially change a DMM IMON reading; use static PHOTONS.ON/OFF when
   verifying the modulation-current delta.
 • The retired EV5491/MP5491 I2C controller and MOSFET daughterboard are removed.
-• Teensy pin 30 (former EV5491 EN / LD_ON) is reassigned to OPTICAL_HEATER_EN.
+• Teensy pin 30 is unassigned. The Pi owns the optical heater output.
 • The DRV200 has no ZPNet I2C connection.
 =============================================================================*/
 

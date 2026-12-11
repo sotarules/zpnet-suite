@@ -18,7 +18,6 @@
 #include "process_interrupt.h"
 #include "process_clocks.h"
 #include "process_photons.h"
-#include "optical_heater.h"
 #include "process_timepop.h"
 #include "process_system.h"
 #include "max31865.h"
@@ -286,7 +285,6 @@ void loop() {
   // RPC acknowledgment and the DWT deadline has passed, reset before entering
   // any timing or subsystem service that may itself be unhealthy.
   system_reboot_service();
-  optical_heater_service();
 
   transport_note_runtime_loop();
 

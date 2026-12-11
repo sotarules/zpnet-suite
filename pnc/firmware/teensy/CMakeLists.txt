@@ -63,7 +63,6 @@ set(ZPNET_SOURCES
     debug.cpp
     double.cpp
     max31865.cpp
-    optical_heater.cpp
     memory_info.cpp
     payload.cpp
     process.cpp
@@ -92,8 +91,6 @@ set(ZPNET_HEADERS
     double.h
     integer_only.h
     max31865.h
-    optical_heater.h
-    optical_heater_control.h
     memory_info.h
     payload.h
     process.h

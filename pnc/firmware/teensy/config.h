@@ -137,14 +137,6 @@ static const int LASER_MONITOR_PIN  = 20;
 static const int LASER_MOD_PIN      = 35;
 
 // --------------------------------------------------------------
-// Optical enclosure heater relay — OONO F-1085 CH1
-// --------------------------------------------------------------
-// Former EV5491 pin 30: ORANGE -> CH1 (+), BLACK GND -> CH1 (-).
-// Active HIGH; normally-off receptacle. LOW is OFF, including reset/boot
-// via an external pull-down. The PHOTONS thermostat owns the running output.
-static constexpr int OPTICAL_HEATER_EN_PIN = 30;
-
-// --------------------------------------------------------------
 // Koheron PD200T optical receiver
 // --------------------------------------------------------------
 //

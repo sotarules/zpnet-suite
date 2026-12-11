@@ -92,9 +92,6 @@
 //     no statistical advancement and no PHOTONS_FRAGMENT publication.
 //
 // Commands:
-//   • HEATER_START target_c=N — arm the independent MAX31865 enclosure thermostat
-//   • HEATER_TARGET target_c=N — retarget an armed heater
-//   • HEATER_STOP / HEATER_INFO — disarm or inspect the pad relay
 //   • INIT                — reinitialize PHOTONS-owned optical I/O and force the
 //                           active-high DRV200 MOD command LOW/idle
 //   • DETECTOR_ACTIVATE   — commissioning-only activation of the already-subscribed PD200T

@@ -46,7 +46,7 @@ from smbus2 import SMBus
 from zpnet.processes.processes import send_command, server_setup
 from zpnet.processes.system.rtd import rtd_monitor
 from zpnet.processes.system.temperature import (
-    accept_temperature, build_temperature_context,
+    accept_temperature, build_temperature_context, exchange_heater,
     feature_status as temperature_feature_status,
 )
 from zpnet.shared.temperature import BME280_DEVICES, TEMPERATURE_POLICY
@@ -1710,6 +1710,15 @@ def _location_context(gnss_payload: Dict[str, Any]) -> Dict[str, Any]:
 # ------------------------------------------------------------------
 
 
+def cmd_heater_exchange(args: Optional[dict]) -> Dict:
+    """One local cache exchange. SYSTEM never calls back into PHOTONS."""
+    try:
+        rtd = exchange_heater(args["heater"], args["observed_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        return {"success": False, "message": str(exc), "payload": {}}
+    return {"success": True, "message": "OK", "payload": rtd}
+
+
 def cmd_report_metrics(_: Optional[dict]) -> Dict:
     """Fresh title-bar telemetry without network speed tests or DB access."""
     try:
@@ -2068,6 +2077,8 @@ def cmd_set_feature(args: Optional[dict]) -> Dict:
         },
     }
 
+RTD_COMMANDS = {"HEATER_EXCHANGE": cmd_heater_exchange}
+
 COMMANDS = {
     "REPORT": cmd_report,
     "REPORT_METRICS": cmd_report_metrics,
@@ -2099,6 +2110,10 @@ def run() -> None:
         set_pi_feature("SYSTEM", f"BME280_{device['key'].upper()}", "INITIALIZING")
     set_pi_feature("SYSTEM", "TEMPERATURE", "INITIALIZING")
     set_pi_feature("PUBSUB", "TEENSY_RPC", "INITIALIZING")
+
+    # Location operations can occupy the serial SYSTEM command socket for
+    # minutes. Keep the RTD cache available to PHOTONS on its own socket.
+    server_setup(subsystem="SYSTEM_RTD", commands=RTD_COMMANDS, blocking=False)
 
     # Expose SYSTEM before touching PostgreSQL.  Database startup/restart is a
     # normal infrastructure state underneath this long-lived application process.
