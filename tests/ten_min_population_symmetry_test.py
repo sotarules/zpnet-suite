@@ -316,7 +316,7 @@ def test_photons_detail_lap_source():
     assert display.photons_model_label(voltage.NOR9_1_MODEL) == "NOR9.1"
     archive = ns["photons_detail_readout"]()
     assert "NOR11 (RAW)" in archive[0]
-    assert archive[-1].split()[:4] == ["18", "5,100.000000", "+0.000000", "5,100.000000"]
+    assert archive[-1].split()[:3] == ["18", "5,100.000000", "+0.000000"]
     tail.append(cadence(19, 370, -1.9714))
     for n, adjustment, expected in ((1, 1.9714, "5,101.971400"), (0, 0.0, "---")):
         live = cadence(20, 390, adjustment, n)
@@ -331,10 +331,13 @@ def test_photons_detail_lap_source():
         assert lines[header + 3].split()[:4] == ["LAP", "N", str(n), "60"]
         assert lines[header + 4].split()[:4] == ["SD", "PS", "---", "100.000"]
         assert lines[header + 5].split()[:4] == ["SE", "PS", "---", "12.910"]
-        assert lines[-3].split() == ["SEC", "RAW", "ADJ", "(ns)", "LAP", "HIGH1", "LOW1", "DELTA", "DAC", "V", "ALT"]
-        assert lines[-2].split()[:4] == ["19", "5,100.000000", "-1.971400", "5,098.028600"]
-        assert lines[-1].split() == ["20", "5,100.000000" if n else "---", "+1.971400" if n else "---",
-                                     expected, "390.000", "300.000", "90.000", "1.649000", "---"]
+        assert lines[-3].split() == ["SEC", "LAP", "ADJ", "(ns)", "HIGH1", "LOW1", "DELTA", "DAC", "V", "ALT"]
+        lap_end = lines[header].index("1-SEC") + len("1-SEC")
+        assert lines[-3][:lap_end].endswith(" LAP")
+        assert lines[-1][:lap_end] == lines[header + 1][:lap_end]
+        assert lines[-2].split()[:3] == ["19", "5,098.028600", "-1.971400"]
+        assert lines[-1].split() == ["20", expected, "+1.971400" if n else "---",
+                                     "390.000", "300.000", "90.000", "1.649000", "---"]
         assert visible(lines, len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert visible(lines + ["", "CAMP", "Trial"], len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert all("1-SEC RAW LAP" not in line for line in lines)

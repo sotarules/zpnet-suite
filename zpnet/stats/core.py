@@ -1,10 +1,11 @@
-"""HTTP service for the ZPNet field display."""
+"""HTTP and WebSocket service for the ZPNet field display."""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 from pathlib import Path
+import threading
 
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
@@ -148,6 +149,13 @@ def snapshot(cache):
     }
 
 
+def _run_relay(read_frame):
+    # Keep the phone's HTTP service independent of WebSocket startup.
+    import asyncio
+    from zpnet.stats.relay import serve
+    asyncio.run(serve(read_frame))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="0.0.0.0")
@@ -164,11 +172,14 @@ def main():
         "/3270.ttf": ("font/ttf", font),
     }
 
+    def read_frame():
+        return json.dumps(snapshot(cache))
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/stats.json":
                 content_type = "application/json"
-                body = json.dumps(snapshot(cache)).encode()
+                body = read_frame().encode()
             elif self.path in assets:
                 content_type, body = assets[self.path]
             else:
@@ -188,5 +199,7 @@ def main():
 
     cache = create_pubsub_cache("CLOCKS", "PHOTONS")
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        threading.Thread(target=_run_relay, args=(read_frame,),
+                         name="stats-websocket", daemon=True).start()
         print(f"ZPNet STATS listening on {args.host}:{server.server_port}", flush=True)
         server.serve_forever()

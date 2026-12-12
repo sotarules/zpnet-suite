@@ -31,7 +31,7 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 import pygame
 import websockets
 
-from zpnet.stats.relay import stream_stats
+from zpnet.stats.relay import DASHBOARD_HOST, DASHBOARD_PORT
 
 # ---------------------------------------------------------------------
 # Signal Handling
@@ -58,9 +58,6 @@ TEXT_COLOR = (0, 255, 0)
 
 READOUT_DELAY = 3.0
 LOCKED_REFRESH_S = 1
-
-WS_HOST = "0.0.0.0"
-WS_PORT = 8765
 
 # ---------------------------------------------------------------------
 # SYSTEM Snapshot Source (authoritative)
@@ -212,11 +209,6 @@ _ws_loop: asyncio.AbstractEventLoop | None = None
 
 
 async def _ws_handler(ws):
-    # websockets 14+ puts the handshake path on ws.request.
-    if getattr(ws, "request", ws).path == "/stats":
-        await stream_stats(ws)
-        return
-
     _ws_clients.add(ws)
     try:
         await ws.wait_closed()
@@ -225,7 +217,8 @@ async def _ws_handler(ws):
 
 
 async def _ws_server():
-    async with websockets.serve(_ws_handler, WS_HOST, WS_PORT):
+    # Only the local STATS relay needs the screen's header/body frames.
+    async with websockets.serve(_ws_handler, DASHBOARD_HOST, DASHBOARD_PORT):
         await asyncio.Future()  # run forever
 
 
@@ -289,9 +282,10 @@ def main() -> None:
             if locked:
                 if combined != last_rendered:
                     render_panel(screen, font, header, body)
-                    ws_broadcast(payload)
                     last_rendered = combined
 
+                # A new relay connection also needs an unchanged locked screen.
+                ws_broadcast(payload)
                 time.sleep(LOCKED_REFRESH_S)
                 continue
 

@@ -2220,9 +2220,8 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         # Use the DAC command captured at fragment receipt, never a later setting.
         rows.append({
             "second": seconds,
-            "raw_mean": raw_mean if n > 0 else None,
-            "adjustment_ns": adjustment if n > 0 else None,
             "normalized_mean": stats["mean"] if n > 0 else None,
+            "adjustment_ns": adjustment if n > 0 else None,
             "altitude_m": (current.get("gnss") or {}).get("altitude_m"),
             "high1_mv": high1_mv,
             "low1_mv": pd_out.get("low1_mv"),
@@ -2393,14 +2392,13 @@ def photons_detail_readout() -> list[str]:
              "",
              *_photons_lap_scatter_lines(live)]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
-                  f"{'SEC':<8} {'RAW':>12} {'ADJ (ns)':>11} {'LAP':>12} "
+                  f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'ADJ (ns)':>11} "
                   f"{'HIGH1':>8} {'LOW1':>8} {'DELTA':>8} {'DAC V':>8}  ALT"])
     for row in rolling_rows:
         lines.append(
             _fmt(row["second"], 'd', 0).ljust(8)
-            + " " + _fmt(row["raw_mean"], ">12,.6f", 12)
+            + " " + _fmt(row["normalized_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH)
             + " " + _fmt(row["adjustment_ns"], ">+11.6f", 11)
-            + " " + _fmt(row["normalized_mean"], ">12,.6f", 12)
             + " " + _fmt(row["high1_mv"], ">8.3f", 8)
             + " " + _fmt(row["low1_mv"], ">8.3f", 8)
             + " " + _fmt(_photons_delta_mv(row["high1_mv"], row["low1_mv"]), ">8.3f", 8)
