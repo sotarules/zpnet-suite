@@ -19,8 +19,8 @@ The relay state is a command. There is no physical contact feedback.
    CH1 (−). Use an external pull-down on the control input. Reserve GPIO13
    (pin 33, blue) for fan PWM and GPIO6 (pin 31, green) for fan TACH.
    The fan uses +5 V from the backplane (yellow factory wire, white ZPNet
-   rail) and GND on pin 34 (black). Use a transistor interface for PWM and
-   a 3.3 V pull-up for TACH. Fan control software is pending. CH2 is unused.
+   rail) and GND on pin 34 (black). See [FAN.md](FAN.md) for manual cooling,
+   PWM polarity and the 3.3 V tach pull-up. CH2 is unused.
 3. In the PHOTONS Python environment install the libgpiod 2.x bindings
    with `python -m pip install 'gpiod>=2.2,<3'` if needed. The service account
    needs access to the GPIO character devices. The driver requires a unique

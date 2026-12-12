@@ -40,14 +40,71 @@ def window_label(window):
     return {"60_sec": "60-SEC", "10_min": "10-MIN", "60_min": "1-HOUR"}.get(window, "---")
 
 
+def _fan_readings(fan, rpm_digits):
+    """Keep the commanded duty separate from the corrected tachometer reading."""
+    duty, rpm = fan["duty_percent"], fan["rpm"]
+    pwm = "PWM UNSET" if duty is None else f"{duty:g}%"
+    if fan["pwm_error"]:
+        pwm = "PWM FAULT"
+    tach = fan["tach_status"].replace("_", " ")
+    if fan["tach_error"]:
+        tach = "TACH FAULT"
+    elif rpm is not None and (rpm or duty == 0):
+        tach = f"{rpm:.{rpm_digits}f} RPM"
+    return pwm, tach
+
+
+def optical_fan_text(fan):
+    if not fan:
+        return "UNAVAILABLE"
+    pwm, tach = _fan_readings(fan, 0)
+    return f"{pwm} / {tach}"
+
+
+def _relay_command(heater):
+    return {True: "ON", False: "OFF", None: "UNKNOWN"}[heater["relay_on"]]
+
+
 def optical_heater_text(heater):
     """Show the relay command and applied setpoint, including legacy recordings."""
     if not heater:
         return "UNAVAILABLE"
-    command = {True: "ON", False: "OFF", None: "UNKNOWN"}[heater["relay_on"]]
+    command = _relay_command(heater)
     text = f"{heater['status']} / CMD {command}"
     target = heater.get("target_c")
     return text if target is None else f"{text} / SET {target:.3f} C"
+
+
+def optical_summary(photons, fallback_rtd=None):
+    """Live optical readings for both mastheads, independent of campaign settings."""
+    photons = photons or {}
+    rtd = photons.get("rtd") or fallback_rtd or {}
+    heater = rtd.get("heater") or {}
+    monitor = photons.get("temperature_monitor")
+    if monitor is None:
+        # SYSTEM also supplies the instantaneous conversion if PHOTONS pauses.
+        current = rtd.get("raw_temperature_c") if rtd.get("status") == "OK" else None
+        target = heater.get("target_c")
+    else:
+        current, target = monitor["current_c"], monitor["target_c"]
+
+    heat, detail = "UNAVAILABLE", ""
+    if heater:
+        status = heater["status"]
+        command = _relay_command(heater)
+        if status in ("HEATING", "HOLD", "OFF"):
+            heat = command + (" (HOLD)" if status == "HOLD" else "")
+            # Elapsed command time exposes cycling without inferring a pulse mode.
+            elapsed = heater.get("relay_state_ms")
+            if elapsed is not None and heater["relay_on"] is not None:
+                detail = f"{elapsed // 1000}s"
+        else:
+            heat, detail = status.replace("_", " "), command
+
+    fan = photons.get("optical_fan")
+    pwm, speed = _fan_readings(fan, 1) if fan else ("", "UNAVAILABLE")
+    return {"current_c": current, "target_c": target, "heater": heat,
+            "heater_detail": detail, "fan": speed, "pwm": pwm}
 
 
 def altitude_text(altitude_m, *, signed=False) -> str:

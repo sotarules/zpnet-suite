@@ -1,13 +1,11 @@
 """Pi PHOTONS thermostat. Only live SYSTEM samples may drive the optical pad."""
 
-from contextlib import ExitStack
 import logging
 import math
-from pathlib import Path
 import threading
 import time
 
-from zpnet.shared.pi_pins import OPTICAL_HEATER_EN
+from zpnet.shared.pi_pins import OPTICAL_HEATER_EN, request_header_line
 from zpnet.shared.temperature import TEMPERATURE_POLICY
 
 
@@ -22,27 +20,13 @@ class HeaterRelay:
     """One exclusive, active-high BCM line on the Pi header. Never claim the fan."""
 
     def __init__(self):
-        import gpiod
         from gpiod.line import Direction, Value
 
         self._value = Value
-        # gpiochip numbers differ across Pi generations. Require a unique
-        # header line matching both its Linux name and BCM offset.
-        name = f"GPIO{OPTICAL_HEATER_EN}"
-        with ExitStack() as stack:
-            matches = []
-            for path in {p.resolve() for p in Path("/dev").glob("gpiochip*")}:
-                chip = stack.enter_context(gpiod.Chip(str(path)))
-                if (chip.get_info().num_lines > OPTICAL_HEATER_EN
-                        and chip.get_line_info(OPTICAL_HEATER_EN).name == name):
-                    matches.append(chip)
-            if len(matches) != 1:
-                raise RuntimeError(f"Expected one {name} line, found {len(matches)}")
-            self._request = matches[0].request_lines(
-                consumer="zpnet-photons-heater",
-                config={OPTICAL_HEATER_EN: gpiod.LineSettings(
-                    direction=Direction.OUTPUT, output_value=Value.INACTIVE)},
-            )
+        self._request = request_header_line(
+            OPTICAL_HEATER_EN, "zpnet-photons-heater",
+            dict(direction=Direction.OUTPUT, output_value=Value.INACTIVE),
+        )
 
     def write(self, on):
         self._request.set_value(OPTICAL_HEATER_EN, self._value.ACTIVE if on else self._value.INACTIVE)

@@ -38,6 +38,7 @@ from zpnet.processes.processes import (
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
+from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
 from zpnet.processes.photons.optical_heater import OpticalHeater
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
 from zpnet.shared.constants import Payload
@@ -1779,6 +1780,7 @@ _temperature_stats = _analysis.temperature
 _temperature_target = TemperatureTarget("PHOTONS")
 _heater_command_lock = threading.Lock()
 _heater = OpticalHeater()
+_fan = OpticalFan()
 _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
@@ -5297,6 +5299,11 @@ def _make_photons(
     state["pd_out_statistics"] = _pd_out_statistics(instrument)
     # Pi observation at receipt, never a claim about every race in this fragment.
     # Recovery probes are not ingress and have no corresponding actuator snapshot.
+    if "_pi_optical_fan" in fragment:
+        state["optical_fan"] = {
+            **fragment["_pi_optical_fan"],
+            "observation_at_utc": ingress["utc"],
+        }
     if "_pi_laser_dac" in fragment:
         state["laser_dac"] = {
             **copy.deepcopy(fragment["_pi_laser_dac"]),
@@ -9132,6 +9139,7 @@ def _lantern_report_from_photons(photons: Payload) -> Dict[str, Any]:
         "environment": copy.deepcopy(photons.get("environment") or {}),
         "receiver": copy.deepcopy(photons.get("receiver") or {}),
         "rtd": copy.deepcopy(photons.get("rtd") or {}),
+        "optical_fan": copy.deepcopy(photons.get("optical_fan")),
         "temperature": copy.deepcopy(photons.get("temperature") or {}),
         **({"normalization": copy.deepcopy(photons["normalization"])}
            if "normalization" in photons else {}),
@@ -9524,6 +9532,7 @@ def on_photons_fragment(fragment: Payload) -> None:
     ingress_utc = _utc_now_z()
     copied["_pi_ingress"] = {"monotonic": ingress_monotonic, "utc": ingress_utc}
     copied["_pi_laser_dac"] = _laser_dac.snapshot()
+    copied["_pi_optical_fan"] = _fan.snapshot()
     with _state_lock:
         _fragments_received += 1
         _latest_fragment = copied
@@ -11829,6 +11838,7 @@ def _pi_report_surface() -> Dict[str, Any]:
             "active_campaign": copy.deepcopy(_active_campaign),
             "closing_campaigns": copy.deepcopy(_closing_campaigns),
         }
+    state["optical_fan"] = _fan.snapshot()
     state["recovery"] = _recovery_report_surface()
     state["ppb_checkpoint"] = _ppb_checkpoint_report_surface()
     return state
@@ -12410,6 +12420,7 @@ def cmd_photons_info(_: Optional[dict]) -> Dict[str, Any]:
             "last_structural_rejection": copy.deepcopy(_last_structural_rejection),
         }
     payload["laser_dac"] = _laser_dac.snapshot()
+    payload["optical_fan"] = _fan.snapshot()
     payload["recovery"] = _recovery_report_surface()
     with _campaign_lock:
         payload["lantern"] = {
@@ -12479,6 +12490,7 @@ def cmd_report(_: Optional[dict]) -> dict:
 
     payload["cadence_timing"] = _cadence_report()
     payload["laser_dac"] = _laser_dac.snapshot()
+    payload["optical_fan"] = _fan.snapshot()
     payload["recovery"] = _recovery_report_surface()
     with _campaign_lock:
         payload["lantern"] = {
@@ -12812,6 +12824,32 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": payload}
 
 
+def cmd_fan_info(args: Optional[dict]) -> Dict[str, Any]:
+    trace = 0
+    if args:
+        value = str(args["trace"]) if set(args) == {"trace"} else ""
+        if not (value.isascii() and value.isdigit() and len(value) <= 2 and 1 <= int(value) <= TRACE_WINDOWS):
+            return {"success": False, "message": f"FAN_INFO takes optional trace=1..{TRACE_WINDOWS}"}
+        trace = int(value)
+    # A tach reading remains useful even with no PWM overlay.
+    return {"success": True, "message": "OK", "payload": _fan.control(trace=trace)}
+
+
+def cmd_fan_speed(args: Optional[dict]) -> Dict[str, Any]:
+    value = str(args["percent"]) if isinstance(args, dict) and set(args) == {"percent"} else ""
+    if not (value.isascii() and value.isdigit() and len(value) <= 3 and int(value) <= 100):
+        return {"success": False, "message": "FAN_SPEED requires percent=<integer 0..100>"}
+    fan = _fan.control(int(value))
+    error = fan["pwm_error"]
+    return {"success": error is None, "message": error or "OK", "payload": fan}
+
+
+def cmd_fan_stop(args: Optional[dict]) -> Dict[str, Any]:
+    if args:
+        return {"success": False, "message": "FAN_STOP takes no arguments"}
+    return cmd_fan_speed({"percent": 0})
+
+
 def cmd_heater_start(args: Optional[dict]) -> Dict[str, Any]:
     if args:
         return {"success": False, "message": "HEATER_START uses the PHOTONS TEMPERATURE_TARGET"}
@@ -12856,6 +12894,9 @@ COMMANDS = {
     "HEATER_START": cmd_heater_start,
     "HEATER_STOP": cmd_heater_stop,
     "HEATER_INFO": cmd_heater_info,
+    "FAN_INFO": cmd_fan_info,
+    "FAN_SPEED": cmd_fan_speed,
+    "FAN_STOP": cmd_fan_stop,
     "SET_DAC": cmd_set_dac,
     "DAC_INFO": cmd_dac_info,
     "ENABLE": cmd_enable,
@@ -12880,6 +12921,7 @@ COMMANDS = {
 
 _HARD_FAILURE_READ_ONLY_COMMANDS = {
     "HEATER_INFO",
+    "FAN_INFO",
     "DAC_INFO",
     "REPORT_HISTOGRAM",
     "REPORT",
@@ -12891,7 +12933,9 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
 }
 
 
-_STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {"STATS_RESET", "REPAIR", "HEATER_STOP"}
+_STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {
+    "STATS_RESET", "REPAIR", "HEATER_STOP", "FAN_STOP",
+}
 
 
 def _stats_reset_guard_command(
@@ -12924,7 +12968,7 @@ def _hard_failure_guard_command(
         if (
             _hard_failure_active()
             and command not in _HARD_FAILURE_READ_ONLY_COMMANDS
-            and command not in {"REPAIR", "DISABLE", "HEATER_STOP"}
+            and command not in {"REPAIR", "DISABLE", "HEATER_STOP", "FAN_STOP"}
         ):
             return {
                 "success": False,
@@ -13362,7 +13406,10 @@ def run() -> None:
     try:
         _run()
     finally:
-        _heater.close()
+        try:
+            _heater.close()
+        finally:
+            _fan.close()
 
 
 def _run() -> None:
@@ -13393,6 +13440,7 @@ def _run() -> None:
 
     # Claim LOW even if the DB or the Teensy is down during startup.
     _heater.startup(send_command)
+    _fan.startup()
     server_setup(
         subsystem=SUBSYSTEM,
         commands=COMMANDS,

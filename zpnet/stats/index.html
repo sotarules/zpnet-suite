@@ -29,6 +29,17 @@
     line-height: 1.1;
   }
   dl, dd, p { margin: 0; }
+  .optics {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.4rem 1rem; margin-bottom: 0.35rem;
+  }
+  .optics dt {
+    display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap;
+    font-size: var(--label-size); color: #85ff85;
+  }
+  .optics dd { font-size: var(--masthead-size); line-height: 1.05; }
+  .optics .actuator dd { font-size: calc(1.15 * var(--reading-size)); white-space: normal; }
+  #photons-band { border-bottom: 1px solid #285428; padding-bottom: 0.3rem; margin-bottom: 0.15rem; }
   .facts { display: grid; row-gap: 0.2rem; }
   .facts div, .clock-ppb div, .campaign-alt {
     display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem;
@@ -86,13 +97,19 @@
   }
 </style>
 <main>
+  <dl class="optics" aria-label="Optical temperature and cooling">
+    <div><dt>MAX31865 <span>°C</span></dt><dd id="max31865">---</dd></div>
+    <div><dt>TARGET <span>°C</span></dt><dd id="optical_target">---</dd></div>
+    <div class="actuator"><dt>HEATER <span id="heater_detail"></span></dt>
+      <dd id="optical_heater">---</dd></div>
+    <div class="actuator"><dt>FAN <span id="fan_pwm"></span></dt>
+      <dd id="optical_fan">---</dd></div>
+  </dl>
   <dl class="facts">
+    <div class="thermal-band" id="photons-band"><dt>Band ± <span data-tolerance>---</span> °C</dt>
+      <dd>Δ <span data-error>---</span> · <span data-status>---</span></dd></div>
     <div><dt>SYSTEM TIME</dt><dd><span id="system_time">---</span> <span class="unit">UTC</span></dd></div>
     <div><dt>ALT</dt><dd id="altitude">---</dd></div>
-    <div><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
-    <div class="thermal-band" id="photons-band"><dt>Target <span data-target>---</span> ± <span data-tolerance>---</span></dt>
-      <dd>Δ <span data-error>---</span> · <span data-status>---</span></dd></div>
-    <div class="thermal-band"><dt>OPTICAL HEATER</dt><dd id="optical_heater">---</dd></div>
     <div><dt>BME PI</dt><dd><span id="bme_pi">---</span> <span class="unit">°C</span></dd></div>
     <div class="thermal-band" id="clocks-band"><dt>Target <span data-target>---</span> ± <span data-tolerance>---</span></dt>
       <dd>Δ <span data-error>---</span> · <span data-status>---</span></dd></div>
@@ -153,7 +170,7 @@
   <p id="status" role="status">CONNECTING TO ZPNET</p>
 </main>
 <script>
-  const fields = ["system_time", "altitude", "bme_pd", "bme_out", "optical_heater", "drv200_v",
+  const fields = ["system_time", "altitude", "bme_pd", "bme_out", "drv200_v",
                   "high1_mv", "low1_mv", "delta_mv", "lap_1s", "lap_raw_1s", "lap_model", "lap_adj_1s",
                   "lap_60s", "lap", "lap_sd_60s_ps"];
   function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
@@ -170,7 +187,8 @@
 
   function renderBand(id, monitor) {
     const row = document.getElementById(id);
-    row.querySelector("[data-target]").textContent = celsius(monitor?.target_c);
+    const target = row.querySelector("[data-target]");
+    if (target) target.textContent = celsius(monitor?.target_c);
     row.querySelector("[data-tolerance]").textContent = celsius(monitor?.tolerance_c);
     row.querySelector("[data-error]").textContent = celsius(monitor?.error_c, true);
     const status = row.querySelector("[data-status]");
@@ -212,7 +230,13 @@
     for (const name of fields) setText(name, stats[name]);
     const photonsTemp = stats.photons_temperature;
     const clocksTemp = stats.clocks_temperature;
-    setText("max31865", photonsTemp ? celsius(photonsTemp.current_c) : stats.max31865);
+    const optics = stats.optical;
+    setText("max31865", celsius(optics?.current_c));
+    setText("optical_target", celsius(optics?.target_c));
+    setText("optical_heater", optics?.heater);
+    setText("heater_detail", optics?.heater_detail ?? "");
+    setText("optical_fan", optics?.fan);
+    setText("fan_pwm", optics?.pwm ?? "");
     setText("bme_pi", clocksTemp ? celsius(clocksTemp.current_c) : stats.bme_pi);
     renderBand("photons-band", photonsTemp);
     renderBand("clocks-band", clocksTemp);

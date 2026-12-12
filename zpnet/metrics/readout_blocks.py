@@ -58,7 +58,7 @@ from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, se
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
     altitude_text as _altitude_text, fixed_fraction_cell as _fixed_fraction_cell,
-    ocxo_tau, optical_heater_text, photons_model_label, window_label as _window_label,
+    ocxo_tau, optical_summary, photons_model_label, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
@@ -327,7 +327,6 @@ def _get_pi_clocks_report() -> dict:
     state = str(campaign.get("state") or "STOPPED").upper()
 
     report["gnss_altitude_m"] = (root.get("gnss") or {}).get("altitude_m")
-    report["temperature_monitor"] = root.get("temperature_monitor")
     report["campaign_delta"] = campaign
     report["campaign_present"] = bool(campaign) and state != "STOPPED"
     report["campaign_state"] = state
@@ -1116,10 +1115,36 @@ def _header_temperature(value, digits: int = 2) -> str:
     return f"{temperature:.{digits}f}°C"
 
 
+def _optical_header(optics, width):
+    now = _header_temperature(optics["current_c"], 3)
+    target = _header_temperature(optics["target_c"], 3)
+    state = f"HEAT {optics['heater']}"
+    heat = f"{state} {optics['heater_detail']}".rstrip()
+    fan = f"FAN {optics['fan']}"
+    if optics["pwm"] == "PWM FAULT":
+        fan += " PWM!"
+    temps = f"MAX31865 {now}  TARGET {target}"
+    if width is None or width >= 64:
+        line = f"{temps}  {heat}  {fan}"
+        if width is None or len(line) <= width:
+            return line
+        compact = f"MAX31865 {now}/{target} {heat} {fan}"
+        if len(compact) <= width:
+            return compact
+    # Below 64 columns the platform row no longer fits alongside the optics.
+    if len(heat) + 2 + len(fan) > width:
+        heat = state
+    return f"{temps}\n{heat}  {fan}"
+
+
 def status_header(width: int | None = None) -> str:
-    """Show both CLOCKS timestamps and independent system telemetry on every panel."""
+    """Lead every panel with optical telemetry from the existing live feeds."""
     try:
         s = _HEADER_PI.get()
+        live = None if _PHOTONS_LIVE_TAP.stale() else _PHOTONS_LIVE_TAP.latest()
+        optical = _optical_header(optical_summary(live, s.get("rtd")), width)
+        if "\n" in optical:
+            return optical
         teensy = _HEADER_TEENSY.get()
         net = s.get("network", {}).get("ssid") or "?"
         pi_temperature = _header_temperature(s.get("pi", {}).get("cpu_temp_c"), 1)
@@ -1137,17 +1162,19 @@ def status_header(width: int | None = None) -> str:
                     if volts is not None:
                         bat_v = f"{volts:.2f}V"
 
-        telemetry = (f"NET: {net}  BAT: {bat_v}  PI: {pi_temperature}"
-                     f"  TEENSY: {teensy_temperature}  ALT: {altitude}")
-        age = _LIVE_CACHE.age_s(CLOCKS_TOPIC)
-        report = {} if age is not None and age > 4 else _get_pi_clocks_report()
-        gnss = report.get("gnss_time_utc") or _field(report, "time.gnss", default="---")
-        system = (report.get("system_time_utc") or report.get("published_at_utc")
-                  or _field(report, "time.system", default="---"))
-        times = f"GNSS: {gnss}  SYSTEM: {system}"
-        header = f"{times}  {telemetry}"
+        platform = (f"BAT: {bat_v}  PI: {pi_temperature}"
+                    f"  TEENSY: {teensy_temperature}  ALT: {altitude}")
+        if width is not None:
+            # Keep altitude visible even with a long hotspot name.
+            if len(platform) + 8 > width:
+                platform = platform.replace(": ", ":").replace("  ", " ")
+            room = width - len(platform) - 7  # "NET: " and two spaces
+            if len(net) > room:
+                net = net[:max(0, room - 1)].rstrip() + "…"
+        telemetry = f"NET: {net}  {platform}"
+        header = f"{optical}  {telemetry}"
         if width is not None and len(header) > width:
-            return f"{times}\n{telemetry}"
+            return f"{optical}\n{telemetry}"
         return header
     except Exception:
         return " STATUS: UNAVAILABLE"
@@ -1157,22 +1184,6 @@ class RtdTemperatureWarning(str):
     """Temperature row whose 1-SEC field needs the advisory color."""
     now_start = 9  # Eight-character sensor label plus separator
     now_end = now_start + PHOTONS_MEAN_WIDTH
-
-
-class TemperatureStatusWarning(str):
-    """Live temperature annunciator shown in the terminal's advisory color."""
-
-
-def _temperature_status_line(sensor, monitor, *, stale=False):
-    monitor = monitor or {}
-    status = "STALE" if stale else monitor.get("status", "NO_DATA")
-    now = None if stale else monitor.get("current_c")
-    error = None if stale else monitor.get("error_c")
-    line = (f"{sensor} (C): {status}  NOW {_fmt(now, '.4f', 0)}"
-            f"  TARGET {_fmt(monitor.get('target_c'), '.4f', 0)}"
-            f" +/- {_fmt(monitor.get('tolerance_c'), '.4f', 0)}"
-            f"  ERROR {_fmt(error, '+.4f', 0)}")
-    return line if status == "IN_BAND" else TemperatureStatusWarning(line)
 
 
 def _campaign_temperature_lines(monitor):
@@ -1655,7 +1666,6 @@ def clocks_combined_readout() -> list[str]:
         + f"    SERVO: {servo_str}"
         + f"    RECOVERABLE: {recoverable_str}"
     )
-    lines.append(_temperature_status_line("BME PI", r.get("temperature_monitor")))
     lines.append("")
 
     # Span the first two LIVE buckets including their separator.
@@ -2384,10 +2394,7 @@ def photons_detail_readout() -> list[str]:
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")
     line += f"  RECOVERABLE: {str(recoverable).upper()}"
-    feed_stale = _PHOTONS_LIVE_TAP.stale()
-    heater = None if feed_stale else (live.get("rtd") or {}).get("heater")
-    lines = [line, _temperature_status_line("MAX31865", live.get("temperature_monitor"), stale=feed_stale),
-             f"OPTICAL HEATER: {optical_heater_text(heater)}", _photons_summary_header(),
+    lines = [line, _photons_summary_header(),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"]),
              "",
              *_photons_lap_scatter_lines(live)]
@@ -2409,7 +2416,7 @@ def photons_detail_readout() -> list[str]:
         window = footer.get("lap_bookend_window", "60_sec")
         label = _window_label(window)
         if campaign and not campaign.get("final"):
-            reading = "LAST" if feed_stale else "LIVE"
+            reading = "LAST" if _PHOTONS_LIVE_TAP.stale() else "LIVE"
             end = summary["buckets"][window]
             end_alt = (live.get("gnss") or {}).get("altitude_m")
         else:

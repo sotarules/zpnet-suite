@@ -57,13 +57,13 @@ IO24 (GPIO24)     Orange        SCL2               Rail SCL2 (Orange)           
 GPIO27 (pin 13)   Orange        OPTICAL_HEATER_EN  OONO F-1085 CH1 (+)            Active HIGH, normally-OFF outlet
 GND (pin 14)      Black         GND                OONO F-1085 CH1 (-)            Logic return
 GPIO6 (pin 31)    Green         OPTICAL_FAN_TACH   Noctua NF-F12 pin 3            RPM input; pull up to 3.3 V
-GPIO13 (pin 33)   Blue          OPTICAL_FAN_PWM    Noctua NF-F12 pin 4            25 kHz PWM via transistor interface
+GPIO13 (pin 33)   Blue          OPTICAL_FAN_PWM    Noctua NF-F12 pin 4            25 kHz PWM, non-inverted at fan
 GND (pin 34)      Black         GND                Noctua NF-F12 pin 1            Shared ground
 +5V backplane     Yellow/White  FAN_5V             Noctua NF-F12 pin 2            Yellow factory wire; white ZPNet rail
 
 Pi PHOTONS controls the 6 x 8 inch optical heater. Use a hardware pull-down
 for boot/reset and independent overtemperature protection. CH2 is unassigned.
-Fan GPIOs are allocated for Pi control; fan control software is pending.
+Pi PHOTONS owns fan PWM and tach. See FAN.md for Pi setup and logic levels.
 
 =============================================================================*/
 
