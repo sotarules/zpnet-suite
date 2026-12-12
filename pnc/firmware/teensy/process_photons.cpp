@@ -603,12 +603,14 @@ static void photons_arm_receive_window(uint32_t launch_dwt,
                                         uint32_t before_mod_high_dwt,
                                         interrupt_photodiode_launch_kind_t launch_kind) {
   const uint32_t upper = photons_receive_upper_cycles(shot_maximum_cycles);
+  // Only scheduled races use the spool minimum. Keep short bench shots visible.
+  const uint32_t lower = launch_kind == interrupt_photodiode_launch_kind_t::CADENCE
+      ? g_photons_receive_window.minimum_cycles : 1U;
   // A configured cadence shorter than the acquisition interval cannot admit a return.
   // Leave this shot's permit closed; ordinary closure will account it as MISSED.
-  if (g_photons_receive_window.minimum_cycles <= upper) {
-    interrupt_photodiode_arm_window(launch_dwt,
-        g_photons_receive_window.minimum_cycles, upper,
-        before_mod_high_dwt, launch_kind);
+  if (lower <= upper) {
+    interrupt_photodiode_arm_window(launch_dwt, lower, upper,
+                                    before_mod_high_dwt, launch_kind);
   }
 }
 

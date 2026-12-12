@@ -58,17 +58,14 @@
 // state, and recovery totals.
 //
 // Independent launch cadence:
-//   • initialization registers a TimePop foreground service (default 10 us);
-//     each due service emits the configured MOD pulse (default 200 ns), regardless
-//     of PD arrivals; software timing/interrupts may extend its HIGH duration;
-//     the next deadline is one configured interval after the actual launch DWT,
-//     using the existing F_CPU_ACTUAL conversion to DWT cycles. START establishes
-//     the first origin; late service emits one pulse and starts a fresh interval;
-//   • measurement starts after recovery establishes statistical ancestry;
-//   • foreground publishes a configurable acquisition window (default 1-200000 ns) at each
-//     launch, clipped before the cadence deadline. Bounds use the nominal DWT
-//     clock, independently of statistics/reset/recovery; science retains GNSS
-//     projection and delay classification after capture;
+//   • TimePop schedules launch opportunities independently of PD arrivals.
+//     Cadence and MOD pulse defaults live in config.h. Late service starts
+//     a fresh interval without a catch-up burst.
+//   • Measurement starts after recovery establishes statistical ancestry.
+//     The configured spool window applies to every cadence launch before
+//     warmup and reference learning. PULSE and WAVE retain a one-cycle minimum.
+//     Acquisition uses F_CPU_ACTUAL. Science retains GNSS projection and
+//     delay classification after capture.
 //   • Priority 0 captures the first edge per launch, including while MOD is HIGH,
 //     then masks the detector GPIO source until the next launch. Foreground
 //     admits that edge only if in-window. An early/late first edge rejects the

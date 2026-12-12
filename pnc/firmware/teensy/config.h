@@ -26,16 +26,16 @@ static constexpr uint64_t NS_PER_MICROSECOND = 1000ULL;
 // --------------------------------------------------------------
 // PHOTONS optical-path commissioning (nanoseconds, not CPU cycles)
 // --------------------------------------------------------------
-// Capture stays enabled throughout the pulse for short and long fiber paths.
-// Receive bounds include detector/electronics/ISR latency; do not set the upper
-// bound to the calculated optical propagation alone. The 200 us horizon admits
-// short patch cables, the ~1 km spool (~5 us), and the ~20 km spool (~100 us),
-// including receiver latency. All conversions use F_CPU_ACTUAL.
+// The installed 1 km spool returns at about 5.15 us. Reject cadence edges
+// before 4 us so a burst near 44 cycles at boot cannot seed the reference.
+// The 200 us ceiling still admits the 20 km spool, including receiver latency.
+// For short-patch races, recommission the minimum (previously 1 ns).
+// Manual PULSE and WAVE retain their one-cycle diagnostic floor.
 // Every allowed cadence leaves the complete receive horizon and HIGH capture
 // residence before the next launch. A late return must never become evidence
 // for a later shot. Keep the default 1000/s cadence for either fiber spool.
 static constexpr uint64_t PHOTONS_RACE_PULSE_NS = 5000ULL;
-static constexpr uint32_t PHOTONS_RECEIVE_MIN_NS = 1U;
+static constexpr uint32_t PHOTONS_RECEIVE_MIN_NS = 4000U;
 static constexpr uint32_t PHOTONS_RECEIVE_MAX_NS = 200000U;
 // Conservative HIGH capture residence, also reserved by CLOCKS quiet admission.
 static constexpr uint32_t PHOTONS_PD_OUT_ISR_BUDGET_NS = 35000U;
