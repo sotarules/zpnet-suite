@@ -136,7 +136,7 @@ def run(campaign, before, after):
               f' {display(row["dac"], 4):>7s}'
               f' {str(span) if span is not None else "---":>9s}')
     print(f'\nREADOUT: Boundary {label} should match stored START LAP. A high LAP1 and low HIGH1')
-    print('near REL 0 indicate an acquisition/servo transient rather than a bookend-copy error.')
+    print('near REL 0 indicate an acquisition or DAC transient rather than a bookend-copy error.')
     print('All data are immutable recorded observations; the script performs no writes.')
 
 

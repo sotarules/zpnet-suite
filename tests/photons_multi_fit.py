@@ -1,12 +1,12 @@
-"""Read-only, multi-campaign persisted voltage-window calibration.
+"""Read-only, multi-campaign HIGH1 calibration.
 
-Usage: zt photons_multi_fit HeatCool3 HeatCool4 [--block-seconds 300]
-Fits linear, quadratic, and cubic raw-LAP response using the exact persisted
-HIGH1 fragment or historical HIGH5/HIGH60 window. Thermal models use voltage
-as an independent diagnostic predictor for this regression.
+    zt photons_multi_fit TempTarget1 300MV-1 [--block-seconds 300]
+Fits linear, quadratic, and cubic raw-LAP response using only the recorded
+one-second HIGH1 measurement. Older fragments without that measurement are
+excluded. Historical LAP corrections are checked against their original inputs.
 
 One campaign: fit the first 70% of usable blocks and compare frozen candidates
-on the final 30%, separated by omitted blocks to clear the voltage window.
+on the final 30%.
 Multiple campaigns: select by leave-one-campaign-out validation. Degree zero
 is the no-correction baseline. Validation selects the degree; it is not an
 independent final test. A new campaign is needed to confirm the chosen formula.
@@ -21,7 +21,7 @@ from collections import defaultdict
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, fragment_high1, voltage_adjustment, voltage_window,
+    HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
 )
 
 REF = 475.725600719
@@ -37,16 +37,11 @@ def get_rows(name, args):
         'stats',jsonb_build_object('reset_count',photons #> '{stats,reset_count}',
                                   'acquisition_id',photons #> '{stats,acquisition_id}'),
         'pd_out',jsonb_strip_nulls(jsonb_build_object(
-            'acquisition',photons #> '{pd_out,acquisition}',
-            'adc_bits',photons #> '{pd_out,adc_bits}',
-            'samples_per_capture',photons #> '{pd_out,samples_per_capture}',
             'published_high_sample',photons #> '{pd_out,published_high_sample}',
             'sample_count',photons #> '{pd_out,sample_count}',
             'high_sum_counts',photons #> '{pd_out,high_sum_counts}',
             'high_sum_squares_counts',photons #> '{pd_out,high_sum_squares_counts}',
-            'high1_mv',photons #> '{pd_out,high1_mv}',
-            'high_window',photons #> '{pd_out,high_window}',
-            'high5_window',photons #> '{pd_out,high5_window}')),
+            'high1_mv',photons #> '{pd_out,high1_mv}')),
         'normalization',photons #> '{voltage_normalization}',
         'flight',photons #> '{race,flight_ns}'),
         'measurement',measurement) AS p
@@ -55,54 +50,34 @@ def get_rows(name, args):
         yield row['id'], json.loads(row['p']) if isinstance(row['p'], str) else row['p']
 
 
-def observation(ident, p, predictor='authority'):
+def observation(ident, p):
     f = p['photons']
     norm = f['normalization']
     if f['snapshot_ok'] is not True:
         return None
     pd = f['pd_out']
     source = norm.get('voltage_source') if norm is not None else None
-    high1 = None
     if norm is not None:
         model = norm['model_id']
         if model not in VOLTAGE_MODELS:
             raise ValueError(f'{ident}: unknown voltage model {model}')
         if int(f['stats']['acquisition_id']) != VOLTAGE_MODELS[model][0]:
             raise ValueError(f'{ident}: voltage model/acquisition identity mismatch')
-        if source == HIGH1_VOLTAGE_SOURCE:
-            high1 = fragment_high1(norm, pd)
-        elif model != 'PD200T_HIGH_LINEAR_V1':
-            voltage_window(norm, pd)
-    # For NOR1/raw rows keep the historical HIGH60 comparison.
-    recorded = {HIGH1_VOLTAGE_SOURCE: 'high1', 'PD_OUT_HIGH5_MV': 'high5'}
-    selected = recorded.get(source, 'high60') if predictor == 'authority' else predictor
-    if selected == 'high1':
-        if source != HIGH1_VOLTAGE_SOURCE:
-            # Some triplet-era rows already published the first-sample mean.
-            # Require that named observation when explicitly comparing it.
-            if pd.get('published_high_sample') != 1:
-                raise ValueError(f'{ident}: first-sample HIGH1 was not recorded')
-            if pd['sample_count'] == 0:
-                return None
-            if pd.get('high1_mv') is None:
-                raise ValueError(f'{ident}: HIGH1 was not recorded')
-            high1 = float(pd['high1_mv'])
-            expected = pd['high_sum_counts'] * (3300 / 4095) / pd['sample_count']
-            if not math.isclose(high1, expected, rel_tol=0, abs_tol=1e-6):
-                raise ValueError(f'{ident}: HIGH1 disagrees with first-sample moments')
+    if source == HIGH1_VOLTAGE_SOURCE:
+        high1 = fragment_high1(norm, pd)
         if high1 is None:
             return None
-        voltage = high1
     else:
-        key, target = ('high5_window', 5000) if selected == 'high5' else ('high_window', 60000)
-        w = pd.get(key)
-        if w is None:
-            raise ValueError(f'{ident}: {selected.upper()} was not recorded; choose a recorded predictor')
-        if int(w['target_ms']) != target:
-            raise ValueError(f'{ident}: predictor window duration mismatch')
-        if int(w['elapsed_ms']) < target or int(w['sample_count']) < 1:
+        # Some archived acquisitions also published the first-sample mean.
+        # A correction input by itself never establishes a HIGH1 measurement.
+        if pd.get('published_high_sample') != 1 or pd.get('high1_mv') is None:
             return None
-        voltage = float(w['high_mean_mv'])
+        if not pd['sample_count']:
+            raise ValueError(f'{ident}: HIGH1 without first-sample observations')
+        high1 = float(pd['high1_mv'])
+        expected = pd['high_sum_counts'] * (3300 / 4095) / pd['sample_count']
+        if not math.isclose(high1, expected, rel_tol=0, abs_tol=1e-6):
+            raise ValueError(f'{ident}: HIGH1 disagrees with first-sample moments')
     pub = f['flight']
     if norm is not None:
         expected = voltage_adjustment(norm, norm['high_mv'])
@@ -129,14 +104,13 @@ def observation(ident, p, predictor='authority'):
     from datetime import datetime
     timestamp = datetime.fromisoformat(p['time'].replace('Z','+00:00')).timestamp()
     return (int(p['sequence']),int(f['stats']['reset_count']),timestamp,
-            voltage,raw_mean,float(pub['mean']),n,int(f['fragment_elapsed_ms'])/1000,
-            selected,int(f['stats']['acquisition_id']))
+            high1,raw_mean,float(pub['mean']),n,int(f['fragment_elapsed_ms'])/1000,
+            int(f['stats']['acquisition_id']))
 
 
 def blocks(name, seconds, args):
     output, group, previous = [], [], None
-    predictors = set()
-    seen, omitted = 0, 0
+    seen, skipped, omitted = 0, 0, 0
     def flush():
         nonlocal group, omitted
         if group:
@@ -147,18 +121,20 @@ def blocks(name, seconds, args):
                                sum(x[4]*x[6] for x in group)/n,
                                sum(x[5]*x[6] for x in group)/n,
                                tuple(sum((x[3]-args.reference_mv)**power*x[6] for x in group)/n
-                                     for power in (1, 2, 3)), group[0][8]))
+                                     for power in (1, 2, 3))))
             else:
                 omitted += len(group)
             group = []
     for ident,p in get_rows(name, args):
         seen += 1
-        r = observation(ident,p,args.predictor)
+        r = observation(ident,p)
         if r is None:
-            flush(); previous = None; continue
-        predictors.add(r[8])
+            skipped += 1
+            flush()
+            previous = None
+            continue
         if previous and (r[0] != previous[0]+1 or r[1] != previous[1]
-                         or r[8:] != previous[8:]
+                         or r[8] != previous[8]
                          or not 0 < r[2]-previous[2] < 3):
             flush()
         group.append(r)
@@ -166,7 +142,7 @@ def blocks(name, seconds, args):
             flush()
         previous = r
     flush()
-    print(f'  {name}: rows={seen} complete_blocks={len(output)} omitted_partial_fragments={omitted}; predictors={sorted(predictors)}')
+    print(f'  {name}: rows={seen} skipped={skipped} complete_blocks={len(output)} omitted_partial_fragments={omitted}')
     return output
 
 
@@ -191,7 +167,7 @@ def linear_solve(matrix, rhs):
 def fit(rows, degree, reference):
     scale = max(max(r[1] for r in rows)-min(r[1] for r in rows),1.0)
     groups = defaultdict(list)
-    for campaign,v,y,_,moments,_source in rows:
+    for campaign,v,y,_,moments in rows:
         # E[x^2] is not E[x]^2: pool per-fragment polynomial features exactly.
         groups[campaign].append(([moments[k-1]/scale**k for k in range(1,degree+1)],y))
     matrix = [[0.0]*degree for _ in range(degree)]
@@ -215,7 +191,7 @@ def correction(v, coeff, ref):
 
 def evaluate(rows, coeff, ref):
     groups = defaultdict(list)
-    for name,v,raw,pub,moments,_source in rows:
+    for name,v,raw,pub,moments in rows:
         adjustment = -sum(c*moments[i] for i,c in enumerate(coeff))
         groups[name].append((v,raw,pub,raw+adjustment))
     results = {}
@@ -250,14 +226,14 @@ def formula(coeff):
             if coeff else '0')
 
 
-def print_results(title, rows, coeff, ref, label):
+def print_results(title, rows, coeff, ref):
     print('\n' + title)
     baseline = evaluate(rows, [], ref)
     for name, result in evaluate(rows, coeff, ref).items():
         rms, raw, pub, corrected, delta, vmin, vmax = result
         raw_rms = baseline[name][0]
         change = (f'{100*(1-rms/raw_rms):+.2f}%' if raw_rms else 'n/a')
-        print(f'{name}: {label}={vmin:.3f}..{vmax:.3f}mV; raw span={raw:.6f}ns; '
+        print(f'{name}: HIGH1={vmin:.3f}..{vmax:.3f}mV; raw span={raw:.6f}ns; '
               f'deployed span={pub:.6f}ns; candidate span={corrected:.6f}ns; '
               f'candidate end-start={delta:+.6f}ns; '
               f'raw centered RMS={raw_rms:.6f}ns; candidate centered RMS={rms:.6f}ns; '
@@ -270,7 +246,6 @@ def main(argv):
     parser.add_argument('--block-seconds',type=int,default=300)
     parser.add_argument('--max-degree',type=int,choices=(1,2,3),default=3)
     parser.add_argument('--reference-mv',type=float,default=REF)
-    parser.add_argument("--predictor", choices=("authority", "high1", "high5", "high60"), default="authority")
     parser.add_argument('--simplicity-pct', type=float, default=5.0,
                         help='prefer the lowest degree within this percent of best validation RMS (default 5)')
     add_read_arguments(parser)
@@ -280,32 +255,24 @@ def main(argv):
         parser.error('invalid campaign names, block duration, or reference')
     if not math.isfinite(a.simplicity_pct) or not 0 <= a.simplicity_pct <= 100:
         parser.error('--simplicity-pct must be finite and in 0..100')
-    print('PHOTONS MULTI-CAMPAIGN VOLTAGE REGRESSION 2026-11-09.1')
-    print(f'READ ONLY; persisted {a.predictor} predictor; block={a.block_seconds}s reference={a.reference_mv:.9f}mV')
+    print('PHOTONS MULTI-CAMPAIGN HIGH1 REGRESSION')
+    print(f'READ ONLY  block={a.block_seconds}s reference={a.reference_mv:.9f}mV')
+    print('Archived fragments without recorded first-sample HIGH1 are excluded.')
     rows = [r for name in a.campaigns for r in blocks(name,a.block_seconds,a)]
-    predictors = {r[5] for r in rows}
-    if len(predictors) > 1:
-        raise ValueError('campaigns contain different voltage populations; select a common recorded --predictor or fit separately')
-    label = next(iter(predictors)).upper() if predictors else a.predictor.upper()
-    print(f'Predictor: {label}; polynomial features evaluated per fragment before pooling.')
+    print('Polynomial features use HIGH1 from each fragment before pooling.')
     counts = {name: sum(r[0] == name for r in rows) for name in a.campaigns}
     if any(n < 2 for n in counts.values()):
-        raise ValueError('each campaign needs at least two complete blocks of window-qualified data; ' + str(counts) + '. Use --block-seconds 60 for shorter campaigns, or collect longer runs.')
+        raise ValueError('each campaign needs at least two complete blocks of recorded HIGH1 and LAP data ' + str(counts) + '. Use --block-seconds 60 for shorter campaigns, or collect longer runs.')
     print('Score: population RMS about each evaluated campaign mean; equal weight per block.')
     print('The score measures within-campaign scatter, not absolute timing agreement between campaigns.')
     single = len(a.campaigns) == 1
     if single:
-        # Blocks are in database/sequence order. Omit enough complete blocks
-        # to exceed the nominal trailing window, including a spare block for
-        # endpoint quantization. Each retained block spans >=90% of its target.
-        window_seconds = {'HIGH1': 0, 'HIGH5': 5, 'HIGH60': 60}[label]
-        gap = math.ceil(window_seconds / (.9 * a.block_seconds)) + 1 if window_seconds else 0
         split = int(.7 * len(rows))
-        training, validation = rows[:split], rows[split + gap:]
+        training, validation = rows[:split], rows[split:]
         if len(training) < max(10, a.max_degree + 2) or len(validation) < 4:
             raise ValueError('not enough blocks for chronological validation; collect longer or use --block-seconds 60')
-        print(f'Chronological split: training={len(training)} early blocks; '
-              f'embargo={gap} blocks; validation={len(validation)} later blocks.')
+        print(f'Chronological split  training={len(training)} early blocks  '
+              f'validation={len(validation)} later blocks.')
         print('Coefficients are frozen from training; validation rows are never used for fitting.')
     else:
         training, validation = rows, rows
@@ -338,12 +305,12 @@ def main(argv):
     coeff,train,_,_ = candidates[best]
     print(f'\nSELECTED degree={best} (selection={"chronological validation" if single else "leave-one-campaign-out"}; '
           f'simplicity={a.simplicity_pct:g}%)')
-    print(f'x = {label}_MV - {a.reference_mv:.9f}')
+    print(f'x = HIGH1_MV - {a.reference_mv:.9f}')
     print('CORRECTION A(V) = '+formula(coeff)+' ns')
     print('A(V) is relative to reference; any constant shift leaves drift unchanged.')
-    print_results('TRAINING / REFIT', training, coeff, a.reference_mv, label)
+    print_results('TRAINING / REFIT', training, coeff, a.reference_mv)
     if single:
-        print_results('LATER VALIDATION (same frozen coefficients)', validation, coeff, a.reference_mv, label)
+        print_results('LATER VALIDATION (same frozen coefficients)', validation, coeff, a.reference_mv)
         # Centering each split is appropriate for scatter but hides a shift of
         # its mean. Expose that separately; a quiet later interval can still
         # sit at a different timing level than the training interval.
@@ -354,8 +321,6 @@ def main(argv):
     print('Cautions: campaign-specific offsets removed; only within-campaign drift assessed.')
     print('Degree zero means no voltage correction. Validation selects the model, not an independent final confirmation.')
     print('RMS describes pooled block means, not individual-race SD. The old first-block-anchored RMS is retired.')
-    if label != 'HIGH1':
-        print('Trailing windows lag ramps and overlap; successive predictors are correlated.')
     print('Only rows with recorded voltage and raw-LAP witnesses used. Test the frozen formula on new campaigns.')
     print('No data, model coefficients, or producer state modified.')
 

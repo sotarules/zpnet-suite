@@ -112,9 +112,9 @@ def snapshot(cache):
     # Both instruments carry the Pi's SYSTEM observation.
     facts = clocks if clocks is not None else photons
     system_time = field(clocks, "clocks", "system_time_utc") or field(facts, "published_at_utc")
-    observed = field(photons, "temperature_stats", "observed")
-    high1 = field(observed, "high1")
-    low1 = field(observed, "low1")
+    pd_out = field(photons, "photons", "pd_out")
+    high1 = field(pd_out, "high1_mv")
+    low1 = field(pd_out, "low1_mv")
     raw = field(photons, "measurement", "raw_flight_ns") or {}
     buckets = field(photons, "photons", "stats", "lap_buckets")
     return {

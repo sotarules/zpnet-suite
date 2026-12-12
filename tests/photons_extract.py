@@ -25,10 +25,10 @@ FIELDS = [
     'recovery_generation', 'anchor_pps_count', 'context_id', 'recovery_receipt_present',
     'raw_mean_ns', 'published_mean_ns', 'adjustment_ns', 'raw_m2_ns2', 'race_n',
     'fragment_elapsed_ms', 'adc_n', 'high_sum_counts', 'high_sum_squares_counts',
+    # Keep archived fields in the V1 export layout. Live rows leave them null.
     'high60_mv', 'high60_n', 'high60_elapsed_ms', 'high60_target_ms',
     'high60_fragments', 'high60_sum_counts', 'high60_sum_squares_counts',
     'sensors',
-    # Additive V1 fields: historical rows have no HIGH5 witness (null, not zero).
     'high5_mv', 'high5_n', 'high5_elapsed_ms', 'high5_target_ms',
     'high5_fragments', 'high5_sum_counts', 'high5_sum_squares_counts',
     # Width at the cut and explicit mixed-fragment evidence; legacy fields null.
@@ -186,10 +186,6 @@ def extract(args, rows, thermal, witness, output):
                 observed.lagged_temperature_c, observed.warm_weight_permille,
             ])
             counts['exported'] += 1
-            if window is not None:
-                counts['high60_complete'] += int(window['elapsed_ms'] >= window['target_ms'])
-            if high5 is not None:
-                counts['high5_complete'] += int(high5['elapsed_ms'] >= high5['target_ms'])
             if len(pending) == 512:
                 flush()
         except Exception as exc:

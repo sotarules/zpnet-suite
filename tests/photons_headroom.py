@@ -1,4 +1,4 @@
-"""Read-only HIGH1 headroom diagnostic; all times are UTC."""
+"""Read-only laser DAC headroom diagnostic; all times are UTC."""
 import argparse
 import math
 import sys
@@ -15,14 +15,11 @@ SQL = """SELECT id, schema #>> '{}' AS report_schema, sequence #>> '{}' AS seq,
  photons #>> '{snapshot_ok}' AS ok,
  photons #>> '{pd_out,high1_mv}' AS high1_mv,
  photons #>> '{pd_out,sample_count}' AS sample_count,
- laser_dac #>> '{servo,minimum_fragment_samples}' AS minimum_samples,
  environment #>> '{pd,temperature_c}' AS pd,
  temperature #>> '{components,rtd,temperature_c}' AS rtd,
  laser_dac #>> '{commanded_code}' AS code, laser_dac #>> '{max_code}' AS cap,
- laser_dac #>> '{commanded_dac_v}' AS v, laser_dac #>> '{servo,mode}' AS mode,
- laser_dac #>> '{servo,status}' AS status,
- laser_dac #>> '{servo,sweep,phase}' AS sweep, laser_dac #>> '{servo,target_mv}' AS target,
- laser_dac #>> '{servo,deadband_mv}' AS band"""
+ laser_dac #>> '{commanded_dac_v}' AS v, laser_dac #>> '{mode}' AS mode,
+ laser_dac #>> '{state}' AS dac_state"""
 
 
 def analyze(rows):
@@ -31,18 +28,12 @@ def analyze(rows):
     segment = 0
     for r in rows:
         why = None
-        if r['ok'] != 'true' or r['mode'] != 'AUTO' or r['sweep'] != 'IDLE':
-            why = 'not normal automatic acquisition'
-        elif r['status'] not in ('IN_BAND', 'SETTLING', 'LIMIT_HIGH', 'LIMIT_LOW'):
-            why = 'other servo status'
-        elif any(r[k] is None for k in ('high1_mv', 'sample_count', 'minimum_samples')):
-            why = 'HIGH1 feedback not recorded'
-        elif int(r['sample_count']) < int(r['minimum_samples']):
-            why = 'incomplete HIGH1'
-        elif any(r[k] is None for k in ('utc','reset','seq','code','cap','target','band','v')):
+        if r['ok'] != 'true' or r['dac_state'] != 'CONFIGURED':
+            why = 'missing acquisition or configured DAC'
+        elif r['high1_mv'] is None or not int(r['sample_count'] or 0):
+            why = 'HIGH1 not recorded'
+        elif any(r[k] is None for k in ('utc','reset','seq','code','cap','mode','v')):
             why = 'missing witness'
-        elif float(r['target']) != 440:
-            why = 'other target'
         if why:
             skipped[why] += 1
             segment += 1
@@ -55,65 +46,65 @@ def analyze(rows):
         if data:
             prev = data[-1]
             if (seq != prev['seq'] + 1 or r['reset'] != prev['reset'] or r['cap'] != prev['cap']
-                    or not 0 < (ts-prev['ts']).total_seconds() <= 2.5):
+                    or r['mode'] != prev['mode'] or not 0 < (ts-prev['ts']).total_seconds() <= 2.5):
                 segment += 1
         high = float(r['high1_mv'])
         at_cap = int(r['code']) == int(r['cap'])
         data.append(dict(ts=ts, seq=seq, reset=r['reset'], cap=r['cap'], segment=segment,
                          high=high, v=float(r['v']), at_cap=at_cap,
-                         limited=at_cap and 440-high > float(r['band']),
-                         tracking=not at_cap and abs(440-high) <= float(r['band']),
+                         mode=r['mode'], code=int(r['code']),
                          pd=None if r['pd'] is None else float(r['pd']),
                          rtd=None if r['rtd'] is None else float(r['rtd'])))
     print('Usable one-second observations:',len(data),' omitted:',dict(skipped))
     if not data:
-        print('No eligible 440 mV AUTO observations; no conclusion.')
+        print('No eligible DAC and HIGH1 observations.')
         return 1
     def med(group,k):
         a = [x[k] for x in group if x[k] is not None]
         return f'{median(a):.4f}' if a else '-'
     def line(g):
-        return (f"{g[0]['ts'].isoformat(timespec='seconds')}  n={len(g)}"
+        return (f"{g[0]['ts'].isoformat(timespec='seconds')}  {g[0]['mode']} n={len(g)}"
                 f"  PD_C={med(g,'pd')} RTD_C={med(g,'rtd')} DAC_V={med(g,'v')}"
-                f" HIGH1_mV={med(g,'high')} cap/short={sum(x['at_cap'] for x in g)}/{sum(x['limited'] for x in g)}")
-    print('Chronological 30-minute bins (medians; cap/short = counts at cap / at cap below deadband):')
-    for _,g in groupby(data,lambda x:int(x['ts'].timestamp())//1800):
+                f" HIGH1_mV={med(g,'high')} at_cap={sum(x['at_cap'] for x in g)}")
+    print('Chronological 30-minute bins by mode (medians and count at DAC cap):')
+    for _,g in groupby(data,lambda x:(x['mode'], int(x['ts'].timestamp())//1800)):
         print(line(list(g)))
     episodes = []
-    for (seg,limited),g in groupby(enumerate(data),lambda pair:(pair[1]['segment'],pair[1]['limited'])):
+    for (seg,at_cap),g in groupby(enumerate(data),lambda pair:(pair[1]['segment'],pair[1]['at_cap'])):
         indexes = [i for i,_ in g]
-        if limited and len(indexes)>=30:
+        if at_cap and len(indexes)>=30:
             episodes.append((indexes[0],indexes[-1]))
-    print('Sustained shortages (>=30 consecutive observations):',len(episodes))
+    print('Sustained runs at DAC cap (>=30 consecutive observations):',len(episodes))
     for a,b in episodes[:10]:
         print(' start',line(data[a:b+1]),' through',data[b]['ts'].isoformat(timespec='seconds'))
     if episodes:
         a,b = episodes[0]
-        print('First sustained shortage: five-minute lead-in and follow-up bins within continuous segment:')
+        print('First sustained run at DAC cap: five-minute lead-in and follow-up bins within continuous segment:')
         for off in range(-3,4):
             subset=[x for x in data[max(0,a+off*300):max(0,a+(off+1)*300)]
                     if x['segment']==data[a]['segment']]
             if subset:
                 print(line(subset))
-        regained=next((x for x in data[b+1:] if x['segment']==data[b]['segment'] and x['tracking']),None)
-        print('First subsequent in-band sample below cap in same segment:',
+        regained=next((x for x in data[b+1:] if x['segment']==data[b]['segment'] and not x['at_cap']),None)
+        print('First subsequent sample below cap in same segment:',
               line([regained]) if regained else 'not observed')
     split = (data[-1]['ts']-data[0]['ts'])/2 + data[0]['ts']
     for sensor in ('pd','rtd'):
         bins=defaultdict(lambda:[[],[]])
         for x in data:
-            if x['tracking'] and x[sensor] is not None:
-                bins[math.floor(x[sensor]*2)][int(x['ts']>=split)].append(x['v'])
-        print(sensor,'matched 0.5 C bins, in-band below cap only. Early/late half median DAC V, counts, delta V:')
+            if x[sensor] is not None:
+                key = (x['mode'], x['code'], math.floor(x[sensor]*2))
+                bins[key][int(x['ts']>=split)].append(x['high'])
+        print(sensor,'matched DAC codes and 0.5 C bins. Early/late half median HIGH1 mV, counts, delta mV:')
         matched=0
-        for k,(early,late) in sorted(bins.items()):
+        for (mode,code,k),(early,late) in sorted(bins.items()):
             if min(len(early),len(late)) >= 60:
                 matched+=1
-                print(f' {k/2:.1f}..{(k+1)/2:.1f}: {median(early):.4f}/{median(late):.4f}'
+                print(f' {mode} code={code} {k/2:.1f}..{(k+1)/2:.1f}: {median(early):.4f}/{median(late):.4f}'
                       f' n={len(early)}/{len(late)} delta={median(late)-median(early):+.4f}')
         if not matched:
             print(' No bins with 60 observations in each half; revisit comparison inconclusive.')
-    print('DAC is Pi command at receipt, not measured laser power.')
+    print('DAC is the Pi command at receipt. A command at cap alone does not establish a power shortage.')
     return 0
 
 
@@ -123,7 +114,7 @@ def main(argv):
     add_read_arguments(p)
     args=p.parse_args(argv[1:])
     validate_read_arguments(p,args)
-    print('PHOTONS HIGH1 HEADROOM:',args.campaign,flush=True)
+    print('PHOTONS LASER DAC HEADROOM:',args.campaign,flush=True)
     return analyze(campaign_rows(args.campaign,SQL,args,include_laser_dac=True))
 
 

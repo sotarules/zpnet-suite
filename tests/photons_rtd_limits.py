@@ -1,4 +1,4 @@
-"""Report observed MAX31865 temperatures at HIGH1 rail and photon-race transitions."""
+"""Report observed MAX31865 temperatures at DAC cap and photon-race transitions."""
 import argparse
 import math
 import sys
@@ -18,13 +18,8 @@ SQL = """SELECT id, schema #>> '{}' AS report_schema, sequence #>> '{}' AS seq,
  photons #>> '{race,active}' AS active,
  photons #>> '{race,attempts_this_fragment}' AS attempts,
  measurement #>> '{raw_flight_ns,n}' AS n,
- photons #>> '{pd_out,high1_mv}' AS high1_mv,
- photons #>> '{pd_out,sample_count}' AS sample_count,
- laser_dac #>> '{servo,minimum_fragment_samples}' AS minimum_samples,
  laser_dac #>> '{commanded_code}' AS code, laser_dac #>> '{max_code}' AS cap,
- laser_dac #>> '{servo,mode}' AS mode, laser_dac #>> '{servo,target_mv}' AS target,
- laser_dac #>> '{servo,status}' AS status, laser_dac #>> '{servo,sweep,phase}' AS sweep,
- laser_dac #>> '{servo,deadband_mv}' AS band"""
+ laser_dac #>> '{mode}' AS mode, laser_dac #>> '{state}' AS dac_state"""
 
 
 class Detector:
@@ -59,8 +54,7 @@ def analyze(rows, length):
     history = deque(maxlen=61)
     for r in rows:
         stats['read'] += 1
-        if not (r['ok']=='true' and r['active']=='true' and r['mode']=='AUTO'
-                and r['sweep']=='IDLE' and r['target'] is not None and float(r['target'])==440
+        if not (r['ok']=='true' and r['active']=='true' and r['mode'] is not None
                 and r['period']=='1000000000' and r['rstatus']=='OK'
                 and r['source']=='TEENSY.SPI1.MAX31865' and r['temp'] is not None
                 and all(r[k] is not None for k in ('utc','seq','reset'))):
@@ -75,7 +69,7 @@ def analyze(rows, length):
         if not math.isfinite(temp):
             raise ValueError('nonfinite RTD')
         seq = int(r['seq'])
-        config = (r['reset'],r['smoothing'],r['cap'],r['band'])
+        config = (r['reset'],r['smoothing'],r['cap'],r['mode'])
         if prev is None or not (prev[1]+1==seq and prev[2]==config and
                                 0 < (t-prev[0]).total_seconds() <= 2.5):
             rail.reset()
@@ -86,17 +80,15 @@ def analyze(rows, length):
         history.append((t,temp))
         slope = ((temp-history[0][1])*60/(t-history[0][0]).total_seconds()
                  if len(history)==61 else None)
-        point = (t,temp,slope,seq)
-        b = bins[math.floor(temp*2)]
+        point = (t,temp,slope,seq,r['mode'])
+        b = bins[r['mode'],math.floor(temp*2)]
         b['rows'] += 1
-        limited = None
-        if (r['status'] in ('LIMIT_HIGH','LIMIT_LOW','IN_BAND','SETTLING')
-                and all(r[k] is not None for k in ('cap', 'code', 'band', 'high1_mv', 'sample_count', 'minimum_samples'))
-                and int(r['sample_count']) >= int(r['minimum_samples'])):
-            limited = int(r['code'])==int(r['cap']) and 440-float(r['high1_mv'])>float(r['band'])
+        at_cap = None
+        if r['dac_state']=='CONFIGURED' and r['cap'] is not None and r['code'] is not None:
+            at_cap = int(r['code'])==int(r['cap'])
             b['rail_n']+=1
-            b['rail']+=limited
-        rail.observe(limited,point,length)
+            b['rail']+=at_cap
+        rail.observe(at_cap,point,length)
         zero = None
         if r['attempts'] is not None and int(r['attempts'])>0 and r['n'] is not None:
             zero=int(r['n'])==0
@@ -104,22 +96,22 @@ def analyze(rows, length):
             b['zero']+=zero
         race.observe(zero,point,length)
     print('Counts:',dict(stats))
-    print('RTD bin C     rows    cap+short/known    zero accepted/known (attempted fragments)')
-    for k,b in sorted(bins.items()):
-        print(f"{k/2:5.1f}..{(k+1)/2:4.1f} {b['rows']:7}    {b['rail']}/{b['rail_n']}                 {b['zero']}/{b['race_n']}")
-    for name,det in [('DAC at upper cap AND HIGH1 below deadband',rail),
+    print('mode    RTD bin C     rows    at cap/known    zero accepted/known (attempted fragments)')
+    for (mode,k),b in sorted(bins.items()):
+        print(f"{mode:7} {k/2:5.1f}..{(k+1)/2:4.1f} {b['rows']:7}    {b['rail']}/{b['rail_n']}                 {b['zero']}/{b['race_n']}")
+    for name,det in [('DAC commanded at cap',rail),
                      ('zero accepted races despite attempts',race)]:
         print(f'\n{name}: {len(det.events)} confirmed transitions; persistence={length} fragments')
         groups=defaultdict(list)
         for bad,before,after in det.events:
-            t,c,s,seq=after
+            t,c,s,seq,mode=after
             direction='unknown' if s is None else 'warming' if s>.02 else 'cooling' if s<-.02 else 'flat'
-            label='onset' if bad else 'recovery'
-            groups[(label,direction)].append(c)
-            print(f' {label:8} {t.isoformat(timespec="seconds")} seq={seq} {direction}:'
+            label=('at cap' if bad else 'below cap') if det is rail else ('onset' if bad else 'recovery')
+            groups[(mode,label,direction)].append(c)
+            print(f' {mode:7} {label:9} {t.isoformat(timespec="seconds")} seq={seq} {direction}:'
                   f' last previous state {before[1]:.2f} C -> first sustained new state {c:.2f} C')
-        for (label,direction),v in sorted(groups.items()):
-            print(f' observed {direction} {label}: median {median(v):.2f} C, range {min(v):.2f}..{max(v):.2f} C, events={len(v)}')
+        for (mode,label,direction),v in sorted(groups.items()):
+            print(f' {mode} observed {direction} {label}: median {median(v):.2f} C, range {min(v):.2f}..{max(v):.2f} C, events={len(v)}')
         if not det.events:
             print(' No witnessed change between sustained states; no crossing temperature estimated.')
     print('Initial states after gaps are not crossings. Counts are observations, not independent trials.')
@@ -135,7 +127,7 @@ def main(argv):
     validate_read_arguments(p,a)
     if a.consecutive<1:
         p.error('--consecutive must be positive')
-    print('MAX31865 operating limits |',a.campaign,'| UTC | AUTO 440 mV; no writes',flush=True)
+    print('MAX31865 operating limits |',a.campaign,'| UTC | read-only',flush=True)
     return analyze(campaign_rows(a.campaign,SQL,a,include_laser_dac=True),a.consecutive)
 
 

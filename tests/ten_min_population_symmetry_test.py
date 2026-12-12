@@ -145,7 +145,7 @@ def test_stats():
     photons = {
         "photons": {"stats": {"lap_buckets": {"60_sec": {"mean_lap_ns": 5110.0},
                                              "10_min": {"mean_lap_ns": 5147.5}}},
-                    "pd_out": {"sample_count": 800, "high1_mv": 440.0}},
+                    "pd_out": {"sample_count": 800, "high1_mv": 440.0, "low1_mv": 288.75}},
         "measurement": {"raw_flight_ns": {"n": 800, "mean": 5149.125}},
         "laser_dac": {"commanded_dac_v": 1.649},
         "gnss": {"altitude_m": 2513.5},
@@ -157,11 +157,15 @@ def test_stats():
     assert drive["system_time"] == "20:00:00" and drive["altitude"] == "2,531 (8,304)"
     assert (drive["max31865"], drive["bme_pd"], drive["bme_out"]) == ("33.25", "32.50", "19.75")
     assert drive["drv200_v"] == "1.649"
+    voltage_keys = ("high1_mv", "low1_mv", "delta_mv")
+    assert [drive[k] for k in voltage_keys] == ["440.000", "288.750", "151.250"]
     assert drive["optical_heater"] == "UNAVAILABLE"
     photons["rtd"] = {"heater": {"status": "HEATING", "relay_on": True, "target_c": 29.5}}
     assert ns["snapshot"](cache)["optical_heater"] == "HEATING / CMD ON / SET 29.500 C"
     cache.ages["PHOTONS"] = 10
-    assert ns["snapshot"](cache)["optical_heater"] == "UNAVAILABLE"
+    stale = ns["snapshot"](cache)
+    assert stale["optical_heater"] == "UNAVAILABLE"
+    assert all(stale[k] is None for k in voltage_keys)
     cache.ages["PHOTONS"] = 0
     assert drive["lap"] == "5,147.500000" and drive["lantern"]["delta"] == "+0.400000"
     assert drive["lap_raw_1s"] == "5,149.125000" and drive["lap_60s"] == "5,110.000000"
@@ -241,6 +245,7 @@ def test_metrics_html():
     html = source("zpnet/stats/index.html")
     assert "PHOTON LAP · 1-SEC RAW" in html
     for name in ("system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
+                 "high1_mv", "low1_mv", "delta_mv",
                  "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt",
                  "bme_pi", "photons-band", "clocks-band", "optical_heater", "lantern_delta_temp", "tempest_delta_temp"):
         assert f'id="{name}"' in html
@@ -259,8 +264,8 @@ def test_photons_detail_lap_source():
     live = {"photons": {"voltage_normalization": {"model_id": "NOR11"}},
             "lap_scatter": {"windows": {"1_sec": {"n": 1, "sd_ps": None, "se_ps": None},
                                         "60_sec": {"n": 60, "sd_ps": 100.0, "se_ps": 12.909944}}}}
-    cadence = {"second": 20, "high1_mv": 450.0, "low1_mv": 300.0, "target_mv": None,
-               "dac_v": None, "altitude_m": None}
+    cadence = {"second": 20, "high1_mv": 450.0, "low1_mv": 300.0,
+               "dac_v": 1.649, "altitude_m": None}
     latest = dict(cadence, raw_mean=5100.0)
     rows = [dict(cadence, second=19, normalized_mean=5111.0), latest]
     display = isolate(ast.parse(source("zpnet/shared/display_format.py")), ["optical_heater_text"], {})
@@ -291,8 +296,8 @@ def test_photons_detail_lap_source():
         assert lines[header + 3].split()[:4] == ["LAP", "N", "1", "60"]
         assert lines[header + 4].split()[:4] == ["SD", "PS", "---", "100.000"]
         assert lines[header + 5].split()[:4] == ["SE", "PS", "---", "12.910"]
-        assert lines[-3].split() == ["SEC", "LAP", "HIGH1", "LOW1", "DELTA", "TARGET", "mV", "DAC", "V", "ALT"]
-        assert lines[-1].split()[:5] == ["20", expected, "450.000", "300.000", "150.000"]
+        assert lines[-3].split() == ["SEC", "LAP", "HIGH1", "LOW1", "DELTA", "DAC", "V", "ALT"]
+        assert lines[-1].split() == ["20", expected, "450.000", "300.000", "150.000", "1.649000", "---"]
         assert all("1-SEC RAW LAP" not in line for line in lines)
 
     assert lines[1].startswith("MAX31865 (C): NO_DATA")
@@ -340,19 +345,15 @@ def test_photons_temperature_windows():
         ["8.0000", "42.0000", "2.0000", "---", "22.0000", "32.0000"],
         ["34.0000", "43.0000", "3.0000", "13.0000", "23.0000", "33.0000"],
     ]
-    # Optical voltage rows share the six existing period headings.
-    def voltage_row(label):
-        return next(line.split()[1:] for line in render(snapshot) if line.startswith(label))
-    assert voltage_row("LOW1") == ["---"] * 6
+    # Only the current fragment supplies voltage, even with older history present.
     snapshot["temperature_stats"]["observed"] = {"low1": 300.0, "high1": 450.0}
-    for span, i in (("60", 1), ("600", 2), ("3600", 3), ("28800", 4), ("86400", 5)):
-        windows[span]["low1"] = {"mean_mv": 300.0 + i, "n": 60}
-        windows[span]["high1"] = {"mean_mv": 450.0 + 2*i, "n": 60}
-    assert voltage_row("LOW1") == [f"{300+i:.3f}" for i in range(6)]
-    assert voltage_row("HIGH1") == [f"{450+2*i:.3f}" for i in range(6)]
-    assert voltage_row("DELTA") == [f"{150+i:.3f}" for i in range(6)]
-    del windows["600"]["low1"]
-    assert voltage_row("DELTA")[2] == "---"
+    windows["60"]["high1"] = {"mean_mv": 450.0, "n": 60}
+    assert render(snapshot)[6].split() == ["mV", "HIGH1", "LOW1", "DELTA"]
+    assert render(snapshot)[7].split() == ["1-SEC", "---", "---", "---"]
+    snapshot["photons"] = {"pd_out": {"high1_mv": 340.25}}
+    assert render(snapshot)[7].split() == ["1-SEC", "340.250", "---", "---"]
+    snapshot["photons"]["pd_out"]["low1_mv"] = 204.0
+    assert render(snapshot)[7].split() == ["1-SEC", "340.250", "204.000", "136.250"]
     del windows["60"]
     assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "0.0000", "10.0000", "20.0000", "30.0000"]
     del snapshot["temperature_stats"]

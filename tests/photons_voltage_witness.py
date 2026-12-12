@@ -13,7 +13,7 @@ NOR8 uses the recorded synthetic temperature. NOR9 and NOR9.1 also use the RTD
 mean. NOR9 caps the RTD term. NOR9.1 extends the same slope above the knee
 without an upper limit. Earlier NOR9 records may carry a HIGH5 diagnostic.
 NOR10 records its lagged synthetic input and the fraction of warming correction applied.
-NOR11 publishes the measured LAP and records HIGH1 for the laser servo.
+NOR11 publishes the measured LAP and records HIGH1 as telemetry.
 Recompute its measured LAP from the retained cycle mean and fragment DWT rate.
 NOR1 historical fragment-HIGH witnesses remain readable as a distinct epoch.
 
@@ -373,7 +373,7 @@ def print_report(args, rows, older, failures):
     print(f'PHOTONS VOLTAGE NORMALIZATION WITNESS {VERSION}')
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
-    print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 servo')
+    print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
     print('Fit ranges are model-specific block-mean ranges; NOR4/NOR5 use development data only (approximate); NOR6, NONE, and the thermal models have no fitted voltage range.')
     print(f'Rows: checked={len(rows)}; older/unmodeled={older}; closure_errors={len(failures)}')

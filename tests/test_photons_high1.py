@@ -1,10 +1,14 @@
-"""Host checks for one-fragment voltage custody, archival reads and servo feedback."""
+"""Host checks for one-fragment voltage custody, archival reads and manual DAC control."""
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
 from tests.photons_dac_resume_test import fixture
+from tests import photons_thermal, photons_multi_fit
 from tests.photons_voltage_witness import parse_row, split_epochs
-from zpnet.processes.photons.laser_servo import LaserServo, MIN_FRAGMENT_SAMPLES, TARGET_MV
+from tests.photons_high1_restore_test import current_row
+from zpnet.processes.photons import core
+from zpnet.processes.photons.laser_dac import WRITE_DAC_AND_INPUT, requested_code
 from zpnet.shared import photons_voltage as voltage
 
 
@@ -66,7 +70,7 @@ class High1Test(TestCase):
         empty["photons"]["pd_out"]["high1_mv"] = 0
         with self.assertRaises(ValueError):
             parse_row(1, None, empty)
-        # Even a measured zero or a population below the servo minimum has a mean.
+        # One sample has a mean, even for a measured zero.
         for code in (0, 4095):
             row = parse_row(1, None, campaign_row(code, 1, 1))
             self.assertEqual(row.adc_n, 1)
@@ -84,28 +88,54 @@ class High1Test(TestCase):
         with self.assertRaises(ValueError):
             parse_row(2, "trip", current)
 
-    def test_servo_uses_current_high1_once(self):
-        code = 30000
-        dac, writes = fixture([code])
-        servo = LaserServo(dac)
-        with patch("time.monotonic", return_value=0.0) as clock:
-            servo.startup()
-            dac._read = lambda: writes[-1][1]
+    def test_calibration_uses_only_fragment_voltage(self):
+        self.assertEqual(photons_thermal.arguments(["zt", "Field"]).bin_seconds, 60)
+        self.assertEqual(photons_thermal.arguments(["zt", "Field", "--sensor", "high"]).bin_seconds, 1)
+        samples = [SimpleNamespace(run=0, time=i, temperature=v, lap_ns=5150+i, fragment_elapsed_ms=1000)
+                   for i, v in enumerate((310.0, 390.0))]
+        points, omitted = photons_thermal.blocks(samples, 1, high=True)
+        self.assertEqual(omitted, 0)
+        self.assertEqual([p.temperature for p in points], [310.0, 390.0])
+        with self.assertRaises(ValueError):
+            photons_thermal.blocks(samples, 2, high=True)
 
-            def step(sequence, count, mv):
-                clock.return_value = 10.0 + sequence
-                feedback = {"received_monotonic": clock.return_value, "reset_count": 2,
-                            "sequence": sequence, "high1_mv": mv, "high1_n": count}
-                servo.tick(feedback, None, sweep_feedback=lambda: None)
+        row = current_row(1, 800)
+        ph = row["photons"]
+        ph.update(snapshot_ok=True, normalization=ph["voltage_normalization"],
+                  flight=ph["race"]["flight_ns"])
+        row["time"] = row["published_at_utc"]
+        self.assertEqual(photons_multi_fit.observation(1, row)[3], ph["pd_out"]["high1_mv"])
+        old = campaign_row(500, 100, 10, old_window=True)["photons"]
+        old["pd_out"].pop("high1_mv")
+        old.update(snapshot_ok=True, normalization=old["voltage_normalization"])
+        self.assertIsNone(photons_multi_fit.observation(2, {"photons": old}))
 
-            step(1, 0, None)
-            step(2, MIN_FRAGMENT_SAMPLES - 1, TARGET_MV - 2)
-            self.assertEqual(servo.snapshot()["status"], "WAITING_HIGH1")
-            step(3, MIN_FRAGMENT_SAMPLES, TARGET_MV)
-            self.assertEqual(servo.snapshot()["status"], "IN_BAND")
-            self.assertEqual(writes, [])
-            step(4, MIN_FRAGMENT_SAMPLES, TARGET_MV - 2)
-            self.assertEqual(len(writes), 1)
-            self.assertGreater(writes[0][1], code)
-            step(4, MIN_FRAGMENT_SAMPLES, TARGET_MV - 2)
-            self.assertEqual(len(writes), 1)
+    def test_high1_is_observation_only(self):
+        commands = core.COMMANDS
+        self.assertTrue({"SET_DAC", "DAC_INFO", "TEMPERATURE_TARGET", "HEATER_START",
+                         "HEATER_STOP", "HEATER_INFO"} <= commands.keys())
+        self.assertFalse(any(k.startswith(("SERVO_", "SWEEP_")) for k in commands))
+
+        args = {"volts": "1.60"}
+        code = requested_code(args)
+        dac = fixture(30000, code, code)
+        dac.startup()
+        acc = core.TemperatureAccumulator()
+        normalizer = core.Normalizer()
+        with patch.object(core, "_laser_dac", dac):
+            for seq, adc in enumerate((0, 4095, 410, 425, 500), 1):
+                row = current_row(seq, 800, adc_code=adc)
+                measurement = normalizer.measure(row)
+                self.assertEqual(measurement["raw_flight_ns"], measurement["normalized_flight_ns"])
+                self.assertIsNotNone(acc.ingest(row)["observed"]["high1"])
+                self.assertEqual(dac.snapshot()["commanded_code"], 30000)
+            dac._write.assert_not_called()
+            result = commands["SET_DAC"](args)
+            self.assertTrue(result["success"])
+            info = commands["DAC_INFO"](None)
+            self.assertEqual(info["payload"], result["payload"])
+            self.assertEqual(info["payload"]["mode"], "MANUAL")
+            self.assertEqual(info["payload"]["commanded_code"], code)
+            self.assertFalse({"servo", "target_mv", "feedback", "processed_feedback"}
+                             & info["payload"].keys())
+            dac._write.assert_called_once_with(WRITE_DAC_AND_INPUT, code)

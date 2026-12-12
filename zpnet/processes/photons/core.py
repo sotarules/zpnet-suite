@@ -3,7 +3,8 @@
 The Teensy owns physical races, science admission, GNSS projection, HIGH1
 statistics, campaign boundaries and recovery. NOR11 publishes the measured
 GNSS-projected flight-time population unchanged.
-The Pi laser servo uses the HIGH1 fragment mean as its amplitude feedback.
+The Pi records one-second HIGH1 and LOW1 diagnostics. Only the operator
+changes the DRV200 setting after DAC startup.
 
 The Pi preserves the instrument subtree, validates the recorded correction,
 adds thermal witnesses and actual-ADJ populations, and persists canonical
@@ -36,7 +37,6 @@ from zpnet.processes.processes import (
     server_setup,
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
-from zpnet.processes.photons.laser_servo import LaserServo
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.optical_heater import OpticalHeater
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
@@ -47,7 +47,7 @@ from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL, VOLTAGE_MODELS,
+    HIGH1_VOLTAGE_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL,
     fragment_high1, voltage_coefficient_fields, voltage_coefficients,
 )
 
@@ -59,9 +59,6 @@ from zpnet.shared.photons_voltage import (
 # A different correction changes the meaning of accumulated LAP values.
 # Startup uses this firmware ID to begin a new epoch and preserve old campaigns.
 _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
-_laser_servo = LaserServo(_laser_dac)
-_laser_feedback_lock = threading.Lock()
-_latest_laser_feedback = None
 
 ACQUISITION_ID = NOR11_ACQUISITION_ID
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
@@ -566,18 +563,16 @@ class StabilityAccumulator:
                 "checkpoint": copy.deepcopy(s)}
 
 # ======================================================================
-# PHOTONS: Temperature / HIGH1 / applied-ADJ populations and JSON continuation
+# PHOTONS: Temperature / applied-ADJ populations and JSON continuation
 # ======================================================================
 
 TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
-TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "high1", "adjustment", "low1")
-HIGH1_SOURCE = "TEENSY.PHOTONS.PD_OUT.HIGH1"
-LOW1_SOURCE = "TEENSY.PHOTONS.PD_OUT.LOW1.PRELAUNCH_MEDIAN3_V1"
+# HIGH1 and LOW1 describe the current fragment only. Keep them in observed
+# for existing readers, outside every rolling and cumulative population.
+TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "adjustment")
 ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR11_MODEL
-# Each producer second contributes its sampled HIGH1. Accepted NOR11 races
-# contribute a recorded zero to the adjustment lane.
-SENSOR_UNITS = {name: {"high1": "mV", "low1": "mV", "adjustment": "ns"}.get(name, "C")
-                for name in TEMPERATURE_SENSORS}
+SENSOR_UNITS = {**dict.fromkeys(THERMAL_SENSOR_PATHS, "C"),
+                "adjustment": "ns", "high1": "mV", "low1": "mV"}
 TEMPERATURE_WINDOWS = (60, 600, 3600, 28800, 86400)
 SHORT_LIMIT = 600
 MINUTE_LIMIT = 1440
@@ -587,11 +582,10 @@ MISSING = -(1 << 31)
 
 def _sensor_sources():
     return {**{name: source for name, (_path, source) in THERMAL_SENSOR_PATHS.items()},
-            "high1": HIGH1_SOURCE, "adjustment": ADJUSTMENT_SOURCE, "low1": LOW1_SOURCE}
+            "adjustment": ADJUSTMENT_SOURCE}
 
 
-def _current_names(values, saved_sources=None, *, new_high1=None, new_adjustment=None,
-                   new_low1=None):
+def _current_names(values, saved_sources=None, *, new_adjustment=None):
     """Project durable hardware identity onto today's readout names.
 
     Old images precede the explicit source map. Their four physical lanes are
@@ -605,25 +599,23 @@ def _current_names(values, saved_sources=None, *, new_high1=None, new_adjustment
                          "rtd": "TEENSY.SPI1.MAX31865"}
     current = _sensor_sources().values()
     by_source = {source: values[name] for name, source in saved_sources.items() if source in current}
-    # Archived windows never counted fragment HIGH1. Its lane begins empty
-    # while physical temperatures and same-model adjustments carry forward.
-    by_source.setdefault(HIGH1_SOURCE, new_high1)
+    # Project away retired voltage populations in older checkpoints. Only
+    # matching normalization models can contribute an existing ADJ population.
     by_source.setdefault(ADJUSTMENT_SOURCE, new_adjustment)
-    by_source.setdefault(LOW1_SOURCE, new_low1)
     return {name: copy.deepcopy(by_source[source])
             for name, source in _sensor_sources().items()}
 
 
 def _sum_key(name):
-    return {"high1": "sum_nanovolt", "low1": "sum_nanovolt", "adjustment": "sum_femtosecond"}.get(name, "sum_microdegree_c")
+    return "sum_femtosecond" if name == "adjustment" else "sum_microdegree_c"
 
 
 def _mean_key(name):
-    return {"high1": "mean_mv", "low1": "mean_mv", "adjustment": "mean_ns"}.get(name, "mean_c")
+    return "mean_ns" if name == "adjustment" else "mean_c"
 
 
 def _sd_key(name):
-    return {"high1": "sd_mv", "low1": "sd_mv", "adjustment": "sd_ns"}.get(name, "sd_c")
+    return "sd_ns" if name == "adjustment" else "sd_c"
 
 
 def _minute_json(minute, sensors=TEMPERATURE_SENSORS):
@@ -640,9 +632,7 @@ def _minute_from_json(minute, sources):
     if minute is None:
         return None
     values = _current_names(minute["sensors"], sources,
-                            new_high1={"n": 0, "sum_nanovolt": 0},
-                            new_adjustment={"n": 0, "sum_femtosecond": 0},
-                            new_low1={"n": 0, "sum_nanovolt": 0})
+                            new_adjustment={"n": 0, "sum_femtosecond": 0})
     return {"index": minute["index"], "slots": minute["slots"],
             "gaps": minute["gaps"],
             "counts": [values[name]["n"] for name in TEMPERATURE_SENSORS],
@@ -689,7 +679,7 @@ def _read_legacy_rolling(image):
                                if name in THERMAL_SENSOR_PATHS},
             "seconds": seconds, "minutes": minutes[:nm],
             "open_minute": minutes[nm] if no else None,
-            "short_population": _current_names(image["short_population"], new_high1=_empty(), new_adjustment=_empty(), new_low1=_empty()),
+            "short_population": _current_names(image["short_population"], new_adjustment=_empty()),
             "short_gaps": image["short_gaps"]}
 
 
@@ -701,8 +691,7 @@ def _quantized(values):
             out.append(MISSING)
             continue
         q = round(float(value) * TEMPERATURE_SCALE)
-        # HIGH1/LOW1 use nanovolts; applied ADJ uses signed femtoseconds.
-        bits = 64 if name in ("high1", "low1", "adjustment") else 32
+        bits = 64 if name == "adjustment" else 32
         if q == MISSING or not -(1 << (bits - 1)) < q <= (1 << (bits - 1)) - 1:
             raise ValueError(f"PHOTONS {name} reading exceeds the bounded rolling representation")
         out.append(q)
@@ -945,8 +934,6 @@ class TemperatureAccumulator:
                              "gap": bool(gap),
                              "temperature_c": {name: value for name, value in _temperatures(q).items()
                                                if name in THERMAL_SENSOR_PATHS},
-                             "high1_mv": _temperatures(q)["high1"],
-                             "low1_mv": _temperatures(q)["low1"],
                              "adjustment_ns": _temperatures(q)["adjustment"]}
                             for sequence, update_count, gap, q in self.second_tail],
                 "minutes": [_minute_json(minute) for minute in self.minutes],
@@ -964,10 +951,6 @@ class TemperatureAccumulator:
         self.short = _Window(SHORT_LIMIT)
         for entry in image["seconds"]:
             readings = dict(entry["temperature_c"])
-            if HIGH1_SOURCE in sources.values():
-                readings["high1"] = entry["high1_mv"]
-            if LOW1_SOURCE in sources.values():
-                readings["low1"] = entry["low1_mv"]
             if ADJUSTMENT_SOURCE in sources.values():
                 readings["adjustment"] = entry["adjustment_ns"]
             values = _current_names(readings, sources)
@@ -975,8 +958,7 @@ class TemperatureAccumulator:
             self.second_tail.append((sequence, update_count, int(gap), _quantized(values)))
             self.short.entries.append((sequence, values, bool(gap)))
         self.short.populations = _current_names(image["short_population"], sources,
-                                                new_high1=_empty(), new_adjustment=_empty(),
-                                                new_low1=_empty())
+                                                new_adjustment=_empty())
         self.short.gaps = image["short_gaps"]
         self.minutes = deque((_minute_from_json(m, sources) for m in image["minutes"]),
                              maxlen=MINUTE_LIMIT)
@@ -1016,22 +998,23 @@ class TemperatureAccumulator:
             if stats["acquisition_id"] == ACQUISITION_ID:
                 if canonical["photons"]["voltage_normalization"]["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
                     raise ValueError("NOR11 requires a HIGH1 checkpoint")
-                for lane, source in (("high1", HIGH1_SOURCE), ("adjustment", ADJUSTMENT_SOURCE)):
-                    if (sources is None or sources.get(lane) != source or rolling_checkpoint is None
-                            or rolling_checkpoint["sensor_sources"].get(lane) != source):
-                        raise ValueError(f"NOR11 checkpoint lost its {lane} population custody")
+                if (sources is None or sources.get("adjustment") != ADJUSTMENT_SOURCE
+                        or rolling_checkpoint is None
+                        or rolling_checkpoint["sensor_sources"].get("adjustment") != ADJUSTMENT_SOURCE):
+                    raise ValueError("NOR11 checkpoint lost its adjustment population custody")
             current_sources = _sensor_sources()
             old_names = list(state["total"])
             old_sources = sources or {name: ("PI.I2C2.BME280.0x77" if name == "otdr"
-                                            else current_sources[name]) for name in old_names}
+                                            else current_sources[name]) for name in old_names
+                                      if name == "otdr" or name in current_sources}
             labels = state.get("sensor_label_history", {})
             for name, source in (*old_sources.items(), *current_sources.items()):
                 names = labels.setdefault(source, [])
                 if name not in names:
                     names.append(name)
             state["sensor_label_history"] = {source: labels[source] for source in current_sources.values()}
-            state["total"] = _current_names(state["total"], sources, new_high1=_empty(), new_adjustment=_empty(), new_low1=_empty())
-            state["camp"] = _current_names(state["camp"], sources, new_high1=_empty(), new_adjustment=_empty(), new_low1=_empty())
+            state["total"] = _current_names(state["total"], sources, new_adjustment=_empty())
+            state["camp"] = _current_names(state["camp"], sources, new_adjustment=_empty())
             state["sensor_sources"] = _sensor_sources()
             self.state = state
         else:
@@ -1083,7 +1066,7 @@ class TemperatureAccumulator:
         s = self.state
         if s["sequence"] is not None and s["reset_count"] == reset_count and sequence <= s["sequence"]:
             raise ValueError("PHOTONS temperature sequence did not advance")
-        # Preserve microdegree / nanovolt rolling arithmetic. Source readings
+        # Preserve microdegree / femtosecond rolling arithmetic. Source readings
         # and cumulative Welfords retain their original full precision.
         _quantized(values)
         return sequence, reset_count, update_count, campaign, campaign_id, public_count, values
@@ -1123,7 +1106,8 @@ class TemperatureAccumulator:
         s["total_seconds"] += 1
         if campaign_id is not None:
             s["camp_seconds"] += 1
-        for name, value in values.items():
+        for name in TEMPERATURE_SENSORS:
+            value = values[name]
             if value is not None:
                 _add(s["total"][name], value)
                 if campaign_id is not None:
@@ -1903,7 +1887,6 @@ _latest_fragment: Optional[Payload] = None
 _latest_fragment_received_monotonic: Optional[float] = None
 _latest_fragment_received_utc: Optional[str] = None
 _latest_photons: Optional[Payload] = None
-_latest_photons_ingress_monotonic: Optional[float] = None
 
 # One active Pi lifecycle plus any STOP-requested lifecycle whose firmware-authored
 # final fragment has not yet crossed the state worker.  Teensy owns the actual
@@ -9509,7 +9492,7 @@ def on_photons_fragment(fragment: Payload) -> None:
     ingress_monotonic = time.monotonic()
     ingress_utc = _utc_now_z()
     copied["_pi_ingress"] = {"monotonic": ingress_monotonic, "utc": ingress_utc}
-    copied["_pi_laser_dac"] = _laser_control_snapshot()
+    copied["_pi_laser_dac"] = _laser_dac.snapshot()
     with _state_lock:
         _fragments_received += 1
         _latest_fragment = copied
@@ -9526,7 +9509,6 @@ def on_photons_fragment(fragment: Payload) -> None:
 
 def _state_loop() -> None:
     """Attach SYSTEM context, validate, publish, then hand each row to persistence."""
-    global _latest_photons_ingress_monotonic
     global _latest_photons
     global _fragments_processed
     global _fragments_rejected
@@ -9763,7 +9745,6 @@ def _state_loop() -> None:
                 with _state_lock:
                     _cadence_mark(timing, "latest_state_lock")
                     _latest_photons = copy.deepcopy(photons)
-                    _latest_photons_ingress_monotonic = fragment["_pi_ingress"]["monotonic"]
 
                 publish_started_ns = _cadence_mark(timing, "latest_state_copy")
                 publish(PHOTONS_TOPIC, photons)
@@ -10308,8 +10289,23 @@ def _runtime_teensy_generation_monitor_loop() -> None:
         "🚀 [photons] Teensy producer-lifetime monitor started generation=%d",
         int(_runtime_recovery_generation),
     )
+    # Queue health is independent of optical amplitude and campaign state.
+    next_warning = 0.0
+    backlog_reported = False
     while True:
         _runtime_teensy_generation_monitor_step()
+        now = time.monotonic()
+        ingress, persistence = _fragment_queue.qsize(), _persist_queue.qsize()
+        delayed = ingress >= 10 or persistence >= 60
+        if delayed and now >= next_warning:
+            logging.warning("[photons/backlog] ingress=%d persistence=%d; historical rows retained",
+                            ingress, persistence)
+            next_warning = now + 60.0
+            backlog_reported = True
+        elif not delayed and backlog_reported:
+            logging.info("[photons/backlog] queues recovered ingress=%d persistence=%d",
+                         ingress, persistence)
+            backlog_reported = False
         time.sleep(PHOTONS_RUNTIME_RECOVERY_POLL_S)
 
 
@@ -12326,7 +12322,7 @@ def cmd_report_recovery(_: Optional[dict]) -> Dict[str, Any]:
     )
     payload = response.get("payload") if isinstance(response, dict) else None
     if isinstance(payload, dict):
-        payload["laser_dac"] = _laser_control_snapshot()
+        payload["laser_dac"] = _laser_dac.snapshot()
         payload["recovery"] = _recovery_report_surface()
     return response
 
@@ -12382,7 +12378,7 @@ def cmd_photons_info(_: Optional[dict]) -> Dict[str, Any]:
             "last_campaign_transition": copy.deepcopy(_last_campaign_transition),
             "last_structural_rejection": copy.deepcopy(_last_structural_rejection),
         }
-    payload["laser_dac"] = _laser_control_snapshot()
+    payload["laser_dac"] = _laser_dac.snapshot()
     payload["recovery"] = _recovery_report_surface()
     with _campaign_lock:
         payload["lantern"] = {
@@ -12451,7 +12447,7 @@ def cmd_report(_: Optional[dict]) -> dict:
         }
 
     payload["cadence_timing"] = _cadence_report()
-    payload["laser_dac"] = _laser_control_snapshot()
+    payload["laser_dac"] = _laser_dac.snapshot()
     payload["recovery"] = _recovery_report_surface()
     with _campaign_lock:
         payload["lantern"] = {
@@ -12760,154 +12756,12 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
     }
 
 
-def _laser_control_snapshot():
-    payload = _laser_dac.snapshot()
-    servo = _laser_servo.snapshot()
-    payload["mode"] = servo["mode"]
-    payload["servo"] = servo
-    return payload
-
-
-def _laser_servo_hold_reason():
-    if _hard_failure_active():
-        return "HARD_FAILURE"
-    if _repair_active() or _runtime_recovery_hold.is_set():
-        return "RECOVERY"
-    if _stats_reset_in_progress.is_set() or _maintenance_queue_hold.is_set():
-        return "MAINTENANCE"
-    if not _subsystem_enabled.is_set():
-        return "DISABLED"
-    if _operational_state_snapshot()["state"] != OPERATIONAL_STATE_RUNNING:
-        return "NOT_RUNNING"
-    return None
-
-
-def _laser_servo_loop():
-    # The actuator owns a latest-only view of immutable ingress testimony.
-    # Historical rows still pass through the canonical worker and persistence
-    # in order; catching up must never replay historical actuator decisions.
-    global _latest_laser_feedback
-    previous_fragment = None
-    next_warning = 0.0
-    backlog_reported = False
-    while True:
-        fragment = None
-        try:
-            hold = _laser_servo_hold_reason()
-            with _state_lock:
-                fragment = _latest_fragment
-            if hold:
-                previous_fragment = None
-                with _laser_feedback_lock:
-                    _latest_laser_feedback = None
-            elif fragment is not previous_fragment and fragment is not None:
-                # Reuse the producer structural court, not SYSTEM.REPORT or
-                # the stateful science/recovery accumulators. Validate once per
-                # new arrival, outside ingress and outside the state lock.
-                sequence, _, _, instrument = _validate_photons_fragment(fragment)
-                witness = instrument["voltage_normalization"]
-                if VOLTAGE_MODELS[witness["model_id"]][0] != ACQUISITION_ID:
-                    raise ValueError("servo feedback acquisition identity mismatch")
-                high1 = fragment_high1(witness, instrument["pd_out"])
-                feedback = {
-                    "source": "VALIDATED_LIVE_FRAGMENT",
-                    "sequence": sequence,
-                    "reset_count": instrument["stats"]["reset_count"],
-                    "received_monotonic": fragment["_pi_ingress"]["monotonic"],
-                    "fragment_received_at_utc": fragment["_pi_ingress"]["utc"],
-                    "snapshot_ok": _require_bool(instrument["snapshot_ok"], "servo.snapshot_ok"),
-                    "high1_mv": high1, "high1_n": instrument["pd_out"]["sample_count"],
-                }
-                with _laser_feedback_lock:
-                    _latest_laser_feedback = feedback
-                previous_fragment = fragment
-            feedback = _laser_feedback_snapshot()
-            # Recheck lifecycle after validation. Maintenance/recovery still
-            # outrank control, even when the latest optical window is fresh.
-            hold = _laser_servo_hold_reason()
-            if not hold and feedback is not None and not feedback["snapshot_ok"]:
-                hold = "INCOMPLETE_SNAPSHOT"
-            _laser_servo.tick(
-                feedback, hold,
-                sweep_feedback=_laser_canonical_feedback_snapshot,
-            )
-
-            now = time.monotonic()
-            ingress_depth = _fragment_queue.qsize()
-            persistence_depth = _persist_queue.qsize()
-            delayed = ingress_depth >= 10 or persistence_depth >= 60
-            if delayed and now >= next_warning:
-                logging.warning(
-                    "[photons/backlog] ingress=%d persistence=%d; "
-                    "servo=%s live_feedback_age_s=%s; historical rows retained",
-                    ingress_depth, persistence_depth, _laser_servo.snapshot()["status"],
-                    round(feedback["age_seconds"], 3) if feedback else None,
-                )
-                next_warning = now + 60.0
-                backlog_reported = True
-            elif not delayed and backlog_reported:
-                logging.info("[photons/backlog] queues recovered ingress=%d persistence=%d",
-                             ingress_depth, persistence_depth)
-                backlog_reported = False
-        except Exception:
-            # A malformed live fragment must not leave the preceding window
-            # available for further automatic writes. Require explicit restart
-            # of the servo after the integrity failure has been investigated.
-            with _laser_feedback_lock:
-                _latest_laser_feedback = None
-            _laser_servo.stop()
-            logging.exception("[photons/servo] worker stopped automatic control")
-            previous_fragment = fragment
-        time.sleep(0.25)
-
-
-def _laser_feedback_snapshot():
-    """Actuator input; its receipt age never resets when the worker reads it."""
-    with _laser_feedback_lock:
-        feedback = copy.deepcopy(_latest_laser_feedback)
-    if feedback is not None:
-        feedback["age_seconds"] = time.monotonic() - feedback["received_monotonic"]
-    return feedback
-
-
-def _laser_canonical_feedback_snapshot():
-    """Latest accepted fragment and its measured amplitude for sweep scoring."""
-    with _state_lock:
-        if _latest_photons is None:
-            return None
-        row = _latest_photons
-        pd = row["photons"]["pd_out"]
-        return {
-            "sequence": row["sequence"],
-            "reset_count": row["photons"]["stats"]["reset_count"],
-            "received_monotonic": _latest_photons_ingress_monotonic,
-            "source": "CANONICAL_PROCESSED_FRAGMENT",
-            "age_seconds": (time.monotonic() - _latest_photons_ingress_monotonic
-                            if _latest_photons_ingress_monotonic is not None else None),
-            "fragment_received_at_utc": row["context_timing"]["fragment_received_at_utc"],
-            "high1_mv": pd.get("high1_mv"), "high1_n": pd["sample_count"],
-            "fragment_elapsed_ms": row["photons"]["fragment_elapsed_ms"],
-            # Sweep diagnostics consume already-accepted canonical evidence;
-            # they never reconstruct RAW from a candidate normalization model.
-            "raw_flight_ns": copy.deepcopy(row["measurement"]["raw_flight_ns"]),
-            "published_flight_ns": copy.deepcopy(row["measurement"]["normalized_flight_ns"]),
-            "snapshot_ok": row["photons"]["snapshot_ok"],
-            "acquisition_signature": copy.deepcopy(row["measurement"]["acquisition_signature"]),
-            "fragment_period_ns": row["photons"]["fragment_period_ns"],
-            "temperatures_c": _observations(row.get("environment", {}), row.get("rtd", {})),
-            "dac_witness": copy.deepcopy(row.get("laser_dac")),
-        }
-
-
 def cmd_dac_info(_: Optional[dict]) -> Dict[str, Any]:
     try:
-        _laser_dac.readback()
-        payload = _laser_control_snapshot()
+        payload = _laser_dac.readback()
     except Exception as exc:
         return {"success": False, "message": str(exc),
-                "payload": _laser_control_snapshot()}
-    payload["feedback"] = _laser_feedback_snapshot()
-    payload["processed_feedback"] = _laser_canonical_feedback_snapshot()
+                "payload": _laser_dac.snapshot()}
     return {"success": True, "message": "OK", "payload": payload}
 
 
@@ -12917,59 +12771,13 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
     except (ValueError, TypeError, OverflowError) as exc:
         return {"success": False, "message": str(exc)}
     try:
-        _laser_servo.manual(code)
-        payload = _laser_control_snapshot()
+        payload = _laser_dac.set_code(code)
     except Exception as exc:
         logging.exception("[photons/dac] explicit laser DAC command failed")
         return {"success": False, "message": str(exc),
-                "payload": _laser_control_snapshot()}
+                "payload": _laser_dac.snapshot()}
     logging.info("[photons/dac] manual code=%d DAC volts=%.6f", code,
                  payload["commanded_dac_v"])
-    return {"success": True, "message": "OK", "payload": payload}
-
-
-def cmd_servo_info(_: Optional[dict]) -> Dict[str, Any]:
-    payload = _laser_control_snapshot()
-    payload["feedback"] = _laser_feedback_snapshot()
-    payload["processed_feedback"] = _laser_canonical_feedback_snapshot()
-    payload["hold_reason"] = _laser_servo_hold_reason()
-    return {"success": True, "message": "OK", "payload": payload}
-
-
-def cmd_servo_start(args: Optional[dict]) -> Dict[str, Any]:
-    try:
-        _laser_servo.start(args)
-    except (ValueError, TypeError, OverflowError) as exc:
-        return {"success": False, "message": str(exc)}
-    return cmd_servo_info(None)
-
-
-def cmd_servo_stop(_: Optional[dict]) -> Dict[str, Any]:
-    _laser_servo.stop()
-    return cmd_servo_info(None)
-
-
-def cmd_sweep_start(args: Optional[dict]) -> Dict[str, Any]:
-    # Campaign membership does not authorize an unready instrument to scan.
-    hold = _laser_servo_hold_reason()
-    if hold:
-        return {"success": False, "message": f"SWEEP_START refused: {hold}"}
-    try:
-        _laser_servo.sweep_start(args)
-    except (ValueError, TypeError, OverflowError) as exc:
-        return {"success": False, "message": str(exc)}
-    return cmd_sweep_report(None)
-
-
-def cmd_sweep_stop(_: Optional[dict]) -> Dict[str, Any]:
-    _laser_servo.sweep_stop()
-    return cmd_sweep_report(None)
-
-
-def cmd_sweep_report(_: Optional[dict]) -> Dict[str, Any]:
-    # Bounded in-memory aggregates: no Postgres query and no hardware reads.
-    payload = _laser_servo.sweep_report()
-    payload["laser_control"] = _laser_control_snapshot()
     return {"success": True, "message": "OK", "payload": payload}
 
 
@@ -13017,12 +12825,6 @@ COMMANDS = {
     "HEATER_START": cmd_heater_start,
     "HEATER_STOP": cmd_heater_stop,
     "HEATER_INFO": cmd_heater_info,
-    "SWEEP_START": cmd_sweep_start,
-    "SWEEP_STOP": cmd_sweep_stop,
-    "SWEEP_REPORT": cmd_sweep_report,
-    "SERVO_START": cmd_servo_start,
-    "SERVO_STOP": cmd_servo_stop,
-    "SERVO_INFO": cmd_servo_info,
     "SET_DAC": cmd_set_dac,
     "DAC_INFO": cmd_dac_info,
     "ENABLE": cmd_enable,
@@ -13047,8 +12849,6 @@ COMMANDS = {
 
 _HARD_FAILURE_READ_ONLY_COMMANDS = {
     "HEATER_INFO",
-    "SWEEP_REPORT",
-    "SERVO_INFO",
     "DAC_INFO",
     "REPORT_HISTOGRAM",
     "REPORT",
@@ -13060,7 +12860,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
 }
 
 
-_STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {"STATS_RESET", "REPAIR", "SERVO_STOP", "SWEEP_STOP", "HEATER_STOP"}
+_STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {"STATS_RESET", "REPAIR", "HEATER_STOP"}
 
 
 def _stats_reset_guard_command(
@@ -13093,7 +12893,7 @@ def _hard_failure_guard_command(
         if (
             _hard_failure_active()
             and command not in _HARD_FAILURE_READ_ONLY_COMMANDS
-            and command not in {"REPAIR", "DISABLE", "SERVO_STOP", "SWEEP_STOP", "HEATER_STOP"}
+            and command not in {"REPAIR", "DISABLE", "HEATER_STOP"}
         ):
             return {
                 "success": False,
@@ -13567,11 +13367,9 @@ def _run() -> None:
 
     _temperature_target.load()
 
-    # Establish optical amplitude before recovery may need returning photons.
+    # Adopt an existing DAC setting before recovery may need returning photons.
     # A DAC fault remains observable and needs an explicit SET_DAC to recover.
-    _laser_servo.startup()
-    threading.Thread(target=_laser_servo_loop, name="photons-laser-servo",
-                     daemon=True).start()
+    _laser_dac.startup()
 
     # ENABLE/DISABLE is a system-level authority boundary. A normal Teensy boot
     # initializes PHOTONS enabled; a Pi-only restart may find an explicit DISABLE.

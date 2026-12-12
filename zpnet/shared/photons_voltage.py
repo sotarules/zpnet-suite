@@ -11,7 +11,7 @@ NOR8 uses the recorded synthetic temperature with a frozen linear correction.
 NOR9 retains NOR8 and adds a bounded residual correction on the recorded RTD mean.
 NOR9.1 continues the same RTD slope above 33.26 C. NOR10 blends its provisional
 NOR9.1 cooling branch with a warming fit on lagged synthetic temperature.
-NOR11 publishes the raw flight population and records HIGH1 for the laser servo.
+NOR11 publishes the raw flight population and records HIGH1 as a diagnostic.
 """
 import math
 

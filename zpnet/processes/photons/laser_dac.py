@@ -1,12 +1,12 @@
-"""Pi-owned laser amplitude actuator; laser_servo owns scheduling and policy.
+"""Manual DRV200 amplitude via the Pi-owned AD5693R.
 
-The DAC register is digital testimony, not a measurement of SMA voltage.
-Construction performs no I/O. PHOTONS adopts a nonzero powered DAC input on
-Pi-only restarts without writing. A cold zero-scale DAC is commissioned at
-1.4 V by the servo; its first write establishes reference/gain and code.
+Construction performs no I/O. Startup keeps a nonzero powered input or
+commissions a zero-scale DAC once. Only SET_DAC changes the code thereafter.
+The input register describes a digital setting, independent of analog VOUT.
 """
 
 import copy
+import logging
 import math
 import threading
 from datetime import datetime, timezone
@@ -18,6 +18,7 @@ DAC_BUS = I2C_BUS_EXPANDED
 DAC_ADDRESS = 0x4C
 REFERENCE_V = 2.5
 CODE_SCALE = 65536
+STARTUP_DAC_V = 1.78
 # Bench ceiling: 1.85 V before the 47 ohm resistor is about 0.954 V
 # into 50 ohms. This is a nominal circuit estimate, not an overshoot limit.
 MAX_OUTPUT_V = 1.85
@@ -30,7 +31,7 @@ INTERNAL_REFERENCE_GAIN_ONE = 0x0000
 class LaserDac:
     def __init__(self):
         self._lock = threading.RLock()
-        self._io_lock = threading.Lock()
+        self._io_lock = threading.RLock()
         self._state = {
             "schema": "PI_PHOTONS_LASER_DAC_V1",
             "owner": "PI.PHOTONS",
@@ -70,6 +71,23 @@ class LaserDac:
     def _read():
         return read_input(DAC_BUS, DAC_ADDRESS)
 
+    def startup(self):
+        """Serialize adoption and commissioning against an early SET_DAC."""
+        with self._io_lock:
+            if self._state["state"] != "UNCONFIGURED":
+                return self.snapshot()
+            try:
+                state = self.adopt_live_input()
+                if state is None:
+                    state = self.set_code(requested_code({"volts": STARTUP_DAC_V}))
+            except Exception as exc:
+                self._update(state="FAULT", last_error=str(exc))
+                logging.exception("[photons/dac] startup failed, explicit SET_DAC required")
+                return self.snapshot()
+            logging.info("[photons/dac] startup DAC=%.6f source=%s",
+                         state["commanded_dac_v"], state["startup_policy"])
+            return state
+
     def adopt_live_input(self):
         """Keep the actual input code on a Pi-only restart without a DAC write.
 
@@ -82,11 +100,11 @@ class LaserDac:
                 raise RuntimeError("laser DAC adoption requires an unconfigured process")
             try:
                 code = self._read()
+                if type(code) is not int or not 0 <= code <= MAX_CODE:
+                    raise RuntimeError(f"retained laser DAC code {code} exceeds safe range 0..{MAX_CODE}")
                 if code == 0:
                     self._update(readback_input_code=0)
                     return None
-                if not 0 < code <= MAX_CODE:
-                    raise RuntimeError(f"retained laser DAC code {code} exceeds safe range 1..{MAX_CODE}")
                 volts = code * REFERENCE_V / CODE_SCALE
                 self._update(
                     state="CONFIGURED", startup_policy="RETAINED_LIVE_DAC_INPUT",

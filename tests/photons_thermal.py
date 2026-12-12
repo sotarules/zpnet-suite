@@ -25,9 +25,8 @@ validation within the first 70%; the last 30% tests the frozen choice once.
 The default uses current temperature only. Optional lag uses past temperatures
 on complete, uninterrupted blocks. Positive lag means temperature BEFORE lap.
 
---sensor high pools exact ADC sums/counts and accepted-race-weighted raw LAP
-over the SAME nonoverlapping consecutive fragments. --bin-seconds is the nominal
-block width in one-second fragments; actual firmware durations are reported.
+--sensor high pairs each HIGH1 reading with the raw LAP from its own fragment.
+Temperature modes retain their selectable averaging intervals.
 Each run retains its recorded ADC acquisition settings. HIGH units
 are nominal mV (3300/4095), not calibrated voltage. Both physical ADC samples and
 accepted races retain their own counts; they are not assumed to be paired events.
@@ -562,6 +561,8 @@ class Point:
 
 
 def blocks(samples: Sequence[Sample], width: int, high: bool = False) -> Tuple[List[Point], int]:
+    if high and width != 1:
+        raise ValueError("HIGH1 requires one fragment per point")
     out = []
     bucket: List[Sample] = []
     index = 0
@@ -574,17 +575,10 @@ def blocks(samples: Sequence[Sample], width: int, high: bool = False) -> Tuple[L
             index = 0
         bucket.append(s)
         if len(bucket) == width:
-            if high:
-                # Exact raw-code pooling, not a mean of rounded means or HIGH60.
-                # Lap and HIGH cover the same fragments but different populations.
-                predictor = sum(v.adc_sum for v in bucket) / sum(v.adc_count for v in bucket) * HIGH_MV_PER_COUNT
-                lap = math.fsum(v.lap_ns * v.races for v in bucket) / sum(v.races for v in bucket)
-                elapsed_ms = sum(v.fragment_elapsed_ms for v in bucket)
-            else:
-                predictor = st.fmean(v.temperature for v in bucket)
-                lap = st.fmean(v.lap_ns for v in bucket)
-                elapsed_ms = None
-            out.append(Point(s.run, index, st.fmean(v.time for v in bucket), predictor, lap, elapsed_ms))
+            out.append(Point(s.run, index, st.fmean(v.time for v in bucket),
+                             st.fmean(v.temperature for v in bucket),
+                             st.fmean(v.lap_ns for v in bucket),
+                             s.fragment_elapsed_ms if high else None))
             index += 1
             used += width
             bucket = []
@@ -853,7 +847,7 @@ def analyze(samples, reason, args):
         print(f'  Physical ADC samples: {sum(s.adc_count for s in samples):,}; accepted races: {sum(s.races for s in samples):,}.')
         if points:
             print(f'  Actual block duration: {min(p.elapsed_ms for p in points)/1000:.3f} .. {max(p.elapsed_ms for p in points)/1000:.3f} s.')
-        print('  HIGH is sample-weighted; LAP is accepted-race-weighted over the same fragments. Blocks have equal fit weight.')
+        print('  Each point pairs one HIGH1 measurement with its raw LAP.')
     if deployed:
         deployed_comparison(samples,points,canonical_points,args.sensor)
     if len(points)<60:
@@ -988,7 +982,7 @@ def analyze(samples, reason, args):
             spread('deployed one-second',deployed_seconds)
         print('  Polynomial evaluated per second here; nonlinear averaging can differ from block evaluation.')
     elif high:
-        print('  HIGH correction is evaluated on matched blocks only; no live one-second correction is inferred.')
+        print('  This offline fit uses matched HIGH1 and LAP observations.')
     else:
         print('  Lagged correction is evaluated at block resolution only; no interpolated one-second results.')
     print('\n  FINAL TEST IN SIX CHRONOLOGICAL WINDOWS')
@@ -1035,7 +1029,7 @@ def arguments(argv):
     parser.add_argument('--sensor',choices=(*SENSORS, 'high', 'compare', 'compare-legacy'),default='synthetic',
                         help='temperature or high (raw ADC moments); compare remains temperature-only (default synthetic)')
     parser.add_argument('--input',type=Path,help='PHOTONS JSON/JSONL instead of PostgreSQL')
-    parser.add_argument('--bin-seconds',type=int,default=60,help='complete nonoverlapping blocks (default 60)')
+    parser.add_argument('--bin-seconds',type=int,help='temperature block size (default 60), fixed at 1 for HIGH1')
     parser.add_argument('--max-degree',type=int,choices=(1,2,3),default=3,help='maximum polynomial degree (default 3)')
     parser.add_argument('--max-lag-seconds',type=int,default=0,help='optional past-temperature search (default 0; multiple of block width)')
     parser.add_argument('--simplicity-pct',type=float,default=5,help='prefer simpler models within this percent of best validation RMSE (default 5)')
@@ -1049,6 +1043,10 @@ def arguments(argv):
     add_read_arguments(parser)
     args = parser.parse_args(argv[1:])
     validate_read_arguments(parser, args)
+    if args.bin_seconds is None:
+        args.bin_seconds = 1 if args.sensor == 'high' else 60
+    if args.sensor == 'high' and args.bin_seconds != 1:
+        parser.error('--sensor high uses one-second HIGH1 readings only')
     if min(args.bin_seconds,args.batch_size)<1 or min(args.max_lag_seconds,args.skip_seconds)<0:
         parser.error('block/batch size must be positive; lag/skip must be nonnegative')
     if args.sensor == 'high' and args.max_lag_seconds:
@@ -1084,8 +1082,7 @@ def main(argv):
     if args.sensor == 'high':
         print('HIGH: exact per-fragment ADC sums/counts from photons.pd_out; nominal 3300 mV / 4095 counts.')
         print('Voltage fits use first-sample fragment moments whenever recorded. Archived window corrections use their recorded source.')
-        print('Pool ADC samples and accepted races separately over matching nonoverlapping fragments.')
-        print('--bin-seconds counts nominal one-second fragments; actual durations are reported. No lag search.')
+        print('Each HIGH1 observation covers its own fragment. No lag search.')
     else:
         print('Equal weight per usable second; no cumulative means; no rejection based on lap magnitude.')
     print('Loading campaign observations...',flush=True)

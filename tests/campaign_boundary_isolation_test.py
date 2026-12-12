@@ -171,13 +171,13 @@ def test_photons():
         invoked = calls(node)
         assert not (invoked & {'set_code', 'manual', 'start', 'stop',
                                'cmd_stats_reset', 'cmd_set_dac',
-                               'cmd_servo_start', 'cmd_servo_stop',
                                'cmd_heater_start', 'cmd_heater_stop',
                                'cmd_temperature_target'}), name
         assert not (literal_strings(node) & {'HEATER_START', 'HEATER_STOP', 'HEATER_TARGET'}), name
-    servo = fn(core, '_laser_servo_hold_reason')
-    assert '_active_campaign' not in ast.get_source_segment(
-        source('zpnet/processes/photons/core.py'), servo)
+    # The only post-startup DAC write path is the explicit field command.
+    writers = {node.name for node in core.body if isinstance(node, ast.FunctionDef)
+               and 'set_code' in calls(node)}
+    assert writers == {'cmd_set_dac'}, writers
     firmware = source('pnc/firmware/teensy/process_photons.cpp')
     for signature in ('static FLASHMEM Payload cmd_start(',
                       'static FLASHMEM Payload cmd_stop(',

@@ -1,4 +1,6 @@
-"""Exercise HIGH1 checkpoint recovery and the NOR10-to-NOR11 acquisition cutover."""
+"""Exercise per-fragment readings, temperature recovery and the NOR11 cutover."""
+import json
+import math
 import sys
 from unittest import TestCase
 from unittest.mock import patch
@@ -103,85 +105,71 @@ def test_raw_campaign_mean_across_restart():
     assert abs(minute["raw"]["completed_mean_ns"] - 5145.0) < 1e-9
 
 
-def test_continue_high1():
+def sample_with_low(sequence, count=800, low_code=350):
+    row = current_row(sequence, count)
+    row["photons"]["pd_out"].update(
+        low_acquisition="PRELAUNCH_MEDIAN3_V1", low_sample_count=800,
+        low_sum_counts=800 * low_code, low_sum_squares_counts=800 * low_code**2,
+        low1_mv=round(low_code * 3300 / 4095, 6))
+    row["rtd"] = {"status": "OK", "temperature_c": 29.5 + sequence / 1000}
+    return row
+
+
+def test_fragment_only_voltages():
     acc = core.TemperatureAccumulator()
-    for sequence in range(1, 62):
-        row = current_row(sequence, 800)
-        row["temperature_stats"] = acc.ingest(row)
-    empty = current_row(62, 0)
-    empty["temperature_stats"] = acc.ingest(empty)
-    restored = core.TemperatureAccumulator()
-    restored.restore(empty, acc.rolling_checkpoint())
-    assert restored.rolling_checkpoint() == acc.rolling_checkpoint()
-    row = current_row(63, 800)
-    result = restored.ingest(row)
-    assert acc.ingest(row) == result
-    assert result["camp"]["high1"]["n"] == result["camp"]["adjustment"]["n"] == 62
-    assert result["camp"]["high1"]["mean_mv"] == row["photons"]["pd_out"]["high1_mv"]
-    assert result["gap_count"] == 0 and restored.state["public_count"] == 63
-
-
-def test_low1_checkpoint_and_windows():
-    import copy
-    import json
-    import math
-
-    # Start with older observations (no LOW testimony). Strip the newly empty
-    # lane to reproduce the previous checkpoint shape exactly.
-    acc = core.TemperatureAccumulator()
-    for seq in range(1, 61):
-        row = current_row(seq, 800)
-        row["temperature_stats"] = acc.ingest(row)
-    canonical = copy.deepcopy(row)
-    checkpoint = acc.rolling_checkpoint()
-    state = canonical["temperature_stats"]["checkpoint"]
-    for image in (state, checkpoint):
-        image["sensor_sources"].pop("low1")
-    state["sensor_label_history"].pop(core.LOW1_SOURCE)
-    for key in ("total", "camp"):
-        state[key].pop("low1")
-    checkpoint["short_population"].pop("low1")
-    for second in checkpoint["seconds"]:
-        second.pop("low1_mv")
-    for minute in checkpoint["minutes"] + ([checkpoint["open_minute"]] if checkpoint["open_minute"] else []):
-        minute["sensors"].pop("low1")
-    restored = core.TemperatureAccumulator()
-    restored.restore(canonical, json.loads(json.dumps(checkpoint)))
-
-    def sample(seq, code, high_count=800):
-        row = current_row(seq, high_count)
-        pd = row["photons"]["pd_out"]
-        pd.update(low_acquisition="PRELAUNCH_MEDIAN3_V1", low_sample_count=800,
-                  low_sum_counts=800 * code, low_sum_squares_counts=800 * code**2,
-                  low1_mv=round(code * 3300 / 4095, 6))
-        return row
-
-    row = sample(61, 350, 0)  # LOW remains a physical witness without HIGH/returns.
-    row["temperature_stats"] = restored.ingest(row)
-    surface = row["temperature_stats"]
-    assert surface["observed"]["high1"] is None
-    assert surface["windows"]["60"]["low1"]["n"] == 1
-    assert surface["windows"]["60"]["high1"]["n"] == 59
-    assert surface["total"]["low1"]["n"] == 1
+    for seq in range(1, 62):
+        row = sample_with_low(seq)
+        surface = acc.ingest(row)
+    assert surface["observed"]["high1"] == row["photons"]["pd_out"]["high1_mv"]
     assert math.isclose(surface["observed"]["low1"], 350 * 3300 / 4095)
     assert core._pd_out_statistics(row["photons"])["low"]["sd"] == 0.0
-    assert surface["windows"]["3600"]["low1"]["n"] == 0
-    for seq in range(62, 121):
-        row = sample(seq, 350)
-        row["temperature_stats"] = restored.ingest(row)
-    surface = row["temperature_stats"]
-    for span in ("60", "600", "3600", "28800", "86400"):
-        window = surface["windows"][span]["low1"]
-        assert window["n"] == 60
-        assert math.isclose(window["mean_mv"], 350 * 3300 / 4095, abs_tol=1e-6)
-    resumed = core.TemperatureAccumulator()
-    resumed.restore(row, json.loads(json.dumps(restored.rolling_checkpoint())))
-    successor = sample(121, 351)
-    assert resumed.ingest(successor) == restored.ingest(successor)
-    broken = sample(122, 350)["photons"]["pd_out"]
-    broken["low1_mv"] += 1
+    assert set(surface["windows"]) == {"60", "600", "3600", "28800", "86400"}
+    for lanes in (*surface["windows"].values(), surface["camp"], surface["total"]):
+        assert set(lanes) == {"pi", "pd", "out", "rtd", "adjustment"}
+    for image in (surface["checkpoint"], acc.rolling_checkpoint()):
+        data = json.dumps(image).lower()
+        assert "high1" not in data and "low1" not in data
+
+    # The prelaunch LOW1 observation survives even without a returned pulse.
+    last = sample_with_low(62, count=0, low_code=351)
+    observed = acc.ingest(last)["observed"]
+    assert observed["high1"] is None
+    assert math.isclose(observed["low1"], 351 * 3300 / 4095)
+    bad = sample_with_low(63)
+    bad["photons"]["pd_out"]["low1_mv"] += 1
     with TestCase().assertRaisesRegex(ValueError, "LOW1 witness"):
-        core._pd_low_statistics(broken)
+        acc.ingest(bad)
+    assert acc.state["sequence"] == 62
+
+
+def test_retire_checkpoint_voltage_populations():
+    acc = core.TemperatureAccumulator()
+    for seq in range(1, 66):
+        row = sample_with_low(seq)
+        row["temperature_stats"] = acc.ingest(row)
+    rolling = acc.rolling_checkpoint()
+    state = row["temperature_stats"]["checkpoint"]
+    # Recreate a pre-upgrade checkpoint with a full and a partial minute.
+    for name, source in (("high1", "TEENSY.PHOTONS.PD_OUT.HIGH1"),
+                         ("low1", "TEENSY.PHOTONS.PD_OUT.LOW1.PRELAUNCH_MEDIAN3_V1")):
+        state["sensor_sources"][name] = rolling["sensor_sources"][name] = source
+        state["sensor_label_history"][source] = [name]
+        mv = row["temperature_stats"]["observed"][name]
+        for population in (state["total"], state["camp"], rolling["short_population"]):
+            population[name] = {"n": seq, "mean": mv, "m2": 0.0}
+        for second in rolling["seconds"]:
+            second[name + "_mv"] = mv
+        for minute in (*rolling["minutes"], rolling["open_minute"]):
+            n = minute["slots"]
+            minute["sensors"][name] = {"n": n, "sum_nanovolt": n * round(mv * 1e6)}
+
+    resumed = core.TemperatureAccumulator()
+    resumed.restore(*json.loads(json.dumps([row, rolling])))
+    assert resumed.rolling_checkpoint() == acc.rolling_checkpoint()
+    assert resumed.state == acc.state
+    next_row = sample_with_low(66)
+    assert resumed.ingest(next_row) == acc.ingest(next_row)
+    assert resumed.state["camp"]["rtd"]["n"] == 66
 
 
 def test_rolling_temperature_minute():
@@ -253,11 +241,11 @@ def main(_argv):
     test_raw_flight()
     test_independent_cycle_witness()
     test_raw_campaign_mean_across_restart()
-    test_continue_high1()
-    test_low1_checkpoint_and_windows()
+    test_fragment_only_voltages()
+    test_retire_checkpoint_voltage_populations()
     test_rolling_temperature_minute()
     test_cutover_old_campaign()
-    print("PHOTONS HIGH1 checkpoint recovery and NOR11 acquisition cutover PASS")
+    print("PHOTONS one-second voltages, temperature recovery and NOR11 acquisition cutover PASS")
     return 0
 
 
