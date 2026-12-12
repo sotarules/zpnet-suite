@@ -16,8 +16,11 @@ The relay state is a command. There is no physical contact feedback.
 2. Check the deployed Pi overlays and header against zpnet/shared/pi_pins.py.
    Leave the existing serial, PPS and I²C wiring alone. Use GPIO27 on header
    pin 13 for orange to OONO F-1085 CH1 (+) and GND on pin 14 for black to
-   CH1 (−). Use an external pull-down on the control input. Leave GPIO13
-   on pin 33 free for a future fan PWM signal. CH2 is unused.
+   CH1 (−). Use an external pull-down on the control input. Reserve GPIO13
+   (pin 33, blue) for fan PWM and GPIO6 (pin 31, green) for fan TACH.
+   The fan uses +5 V from the backplane (yellow factory wire, white ZPNet
+   rail) and GND on pin 34 (black). Use a transistor interface for PWM and
+   a 3.3 V pull-up for TACH. Fan control software is pending. CH2 is unused.
 3. In the PHOTONS Python environment install the libgpiod 2.x bindings
    with `python -m pip install 'gpiod>=2.2,<3'` if needed. The service account
    needs access to the GPIO character devices. The driver requires a unique

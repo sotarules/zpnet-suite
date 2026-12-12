@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 from zpnet.processes.photons import optical_heater as control
 from zpnet.shared.display_format import optical_heater_text
-from zpnet.shared.pi_pins import OPTICAL_FAN_PWM, OPTICAL_HEATER_EN
+from zpnet.shared.pi_pins import OPTICAL_FAN_PWM, OPTICAL_FAN_TACH, OPTICAL_HEATER_EN
 
 
 def reading(seq, temp=22.0, **changes):
@@ -177,7 +177,7 @@ class RelayTest(TestCase):
         chip = gpio.Chip.return_value.__enter__.return_value
         chip.get_info.return_value.num_lines = 54
         chip.get_line_info.return_value.name = "GPIO27"
-        self.assertEqual((OPTICAL_HEATER_EN, OPTICAL_FAN_PWM), (27, 13))
+        self.assertEqual((OPTICAL_HEATER_EN, OPTICAL_FAN_PWM, OPTICAL_FAN_TACH), (27, 13, 6))
         with (patch.dict("sys.modules", {"gpiod": gpio, "gpiod.line": line}),
               patch.object(Path, "glob", return_value=[Path("/dev/gpiochip4")])):
             relay = control.HeaterRelay()
