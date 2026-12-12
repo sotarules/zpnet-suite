@@ -64,6 +64,39 @@ monitoring reference and disarms the pad. The reporting tolerance and campaign
 START/STOP never steer the relay. Heating cuts off at target and may resume
 0.05 °C below it after 30 seconds off. That hysteresis does not guarantee
 0.05 °C stability. A reading of 42 °C or higher trips the controller.
-RTD faults, stale samples over three seconds old, lost exchanges and GPIO
-failures disarm it. Resolve the cause before rearming. For a GPIO claim
+Stale samples over three seconds old pause heating while preserving the
+operator's armed target. A fresh conversion automatically returns the
+thermostat to normal control, including the 30-second minimum off time.
+HEATER_STOP cancels that pending recovery. A disarmed heater still requires
+an explicit HEATER_START with a fresh sample. RTD faults, lost exchanges,
+overtemperature and GPIO failures disarm it. Resolve the cause before
+rearming. For a GPIO claim
 failure, correct the dependency or wiring conflict and restart PHOTONS.
+
+## Investigating missed readings
+
+SYSTEM uses the age reported by the Teensy to aim its next poll about 100 ms
+after the next expected conversion. It can advance one poll per distinct sample
+to as little as 250 ms between request starts. PHOTONS counts the time spent
+on each local exchange toward its 500 ms period. Neither schedule changes
+the conversion rate, sample timestamps or three-second limit. The watchdog
+runs separately from both polling loops.
+
+Use `pc photons heater_info` to check the relay command and `rtd_watchdog`.
+The sample age includes communication time. The exchange age measures time
+since PHOTONS last processed an exchange result, including a repeated sample.
+A low exchange age with an old conversion can indicate repeated cached data.
+A high exchange age suggests a delay getting updates to the thermostat.
+The latest stale trip while armed stays in `last_stale_trip` until PHOTONS
+restarts, even if new conversions subsequently arrive. This information is
+local to HEATER_INFO. An armed heater reports RTD_STALE with relay_on false
+until fresh data returns. Fresh samples alone never arm a stopped or
+fault-disarmed heater.
+
+For a recorded campaign, run `zt photons_heater_history NOR-H2 18951` with
+the campaign name and approximate campaign second. The report compares the
+raw MAX31865 and BME PD readings up to 180 seconds on either side and shows
+the first recorded stale heater state in that interval. A missing campaign
+row leaves both readings unknown. A sequence jump between snapshots need
+not mean a failed conversion. Brief timeouts can fall between snapshots.
+BME PD measures a different location and has no authority to enable heat.

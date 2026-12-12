@@ -14,6 +14,8 @@ from zpnet.shared.temperature import TEMPERATURE_POLICY
 
 _POLICY = TEMPERATURE_POLICY["sources"]["rtd"]
 POLL_SECONDS = _POLICY["sample_period_ms"] / 1000
+AFTER_CONVERSION_S = 0.10
+MIN_POLL_INTERVAL_S = 0.25
 
 
 def _accept_reading(reading: dict, request_started: float) -> None:
@@ -57,8 +59,10 @@ def rtd_feature_status() -> str:
 def rtd_monitor() -> None:
     from zpnet.processes.processes import send_command
 
+    adjusted_key = None
     while True:
         started = time.monotonic()
+        interval = POLL_SECONDS
         try:
             response = send_command(
                 machine="TEENSY", subsystem="SYSTEM", command="RTD_REPORT",
@@ -66,7 +70,18 @@ def rtd_monitor() -> None:
             )
             if not isinstance(response, dict) or not response.get("success"):
                 raise RuntimeError("Teensy SYSTEM.RTD_REPORT unavailable")
-            _accept_reading(response.get("payload"), started)
+            reading = response.get("payload")
+            _accept_reading(reading, started)
+            # Two independent 1 Hz loops can stay just out of phase. Aim for
+            # shortly after the next conversion. Advance at most one poll per
+            # conversion, even if the Teensy keeps returning the same sample.
+            # Only adjust scheduling. Preserve age and the request start above.
+            if reading["status"] == "OK":
+                key = reading["sample_sequence"], reading["sampled_at_ms32"]
+                age = reading["age_ms"] / 1000
+                if key != adjusted_key and AFTER_CONVERSION_S < age < _POLICY["maximum_age_ms"] / 1000:
+                    interval = max(MIN_POLL_INTERVAL_S, POLL_SECONDS - age + AFTER_CONVERSION_S)
+                    adjusted_key = key
         except Exception as exc:
             _unavailable(str(exc))
-        time.sleep(max(0.05, POLL_SECONDS - (time.monotonic() - started)))
+        time.sleep(max(0.05, interval - (time.monotonic() - started)))

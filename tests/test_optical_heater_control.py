@@ -29,7 +29,7 @@ class HeaterTest(TestCase):
     def advance(self, temp, seconds=1):
         for _ in range(seconds):
             self.now += 1
-            self.h.observe(reading(self.now, temp), self.now)
+            self.h.observe(reading(int(self.now), temp), self.now)
 
     def arm(self, target=29.5):
         return self.h.target(target, arm=True)
@@ -87,12 +87,56 @@ class HeaterTest(TestCase):
         self.h.observe(reading(31, 21), self.now)
         self.now += 1.01
         self.h.observe(reading(32), self.now)
-        self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+        self.assertEqual(self.h.snapshot()["status"], "HOLD")
+        self.assertTrue(self.h.snapshot()["armed"])
         self.assertFalse(self.h.snapshot()["relay_on"])
-        self.assertTrue(self.arm()["armed"])
         self.h.observe(reading(33, age_ms=2850), self.now - 0.2)
         self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+        self.assertTrue(self.h.snapshot()["armed"])
+        self.assertFalse(self.h.snapshot()["relay_on"])
+        # Repeated or expired evidence does not resume heat.
+        self.h.observe(reading(33, age_ms=2850), self.now)
+        self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+        self.advance(21, 29)
+        self.assertEqual(self.h.snapshot()["status"], "HOLD")
+        self.advance(21, 2)
+        self.assertEqual(self.h.snapshot()["status"], "HEATING")
+
+    def test_stale_pause_retains_target_and_stop_cancels_recovery(self):
+        self.heating()
+        self.now += 3.01
+        self.h.observe({"status": "STALE"}, self.now)
+        before = self.h.snapshot(diagnostics=True)
+        self.assertEqual(before["status"], "RTD_STALE")
+        self.assertEqual(before["target_c"], 29.5)
+        self.assertTrue(before["armed"])
+        self.assertFalse(before["relay_on"])
+        trip = before["rtd_watchdog"]["last_stale_trip"]
+        self.now += 4
+        self.h.observe({"status": "STALE"}, self.now)
+        self.assertEqual(self.h.snapshot(diagnostics=True)["rtd_watchdog"]["last_stale_trip"], trip)
+        edited = self.h.target(32)
+        self.assertTrue(edited["armed"])
+        self.assertEqual(edited["target_c"], 32)
+        self.assertFalse(edited["relay_on"])
+        self.h.stop()
         self.assertFalse(self.arm()["armed"])
+        self.advance(21, 31)
+        self.assertFalse(self.h.snapshot()["armed"])
+        self.assertFalse(self.h.snapshot()["relay_on"])
+        self.assertTrue(self.arm()["relay_on"])
+
+    def test_real_fault_during_stale_pause_cancels_recovery(self):
+        self.heating()
+        self.now += 4
+        self.h.observe({"status": "STALE"}, self.now)
+        self.assertTrue(self.h.snapshot()["armed"])
+        self.h.observe(reading(50, temp=42), self.now)
+        self.assertEqual(self.h.snapshot()["status"], "OVERTEMP")
+        self.assertFalse(self.h.snapshot()["armed"])
+        self.advance(21, 35)
+        self.assertFalse(self.h.snapshot()["relay_on"])
+        self.assertFalse(self.h.snapshot()["armed"])
 
     def test_clock_wrap_restart_and_missed_fault(self):
         self.now = 32
@@ -151,6 +195,7 @@ class HeaterTest(TestCase):
             self.now += 3.01
             self.assertTrue(low.wait(1))
             self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+            self.assertTrue(self.h.snapshot()["armed"])
         finally:
             self.h.close()
             release.set()

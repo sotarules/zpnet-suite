@@ -35,7 +35,10 @@ class HeaterCommandsTest(TestCase):
         self.target.configure.return_value = self.target.settings.return_value
         with patch.object(photons, "send_command") as rpc:
             self.assertTrue(photons.cmd_temperature_target({"target_c": 29.5})["success"])
-            self.assertFalse(photons.cmd_heater_info({})["payload"]["armed"])
+            info = photons.cmd_heater_info({})["payload"]
+            self.assertFalse(info["armed"])
+            self.assertEqual(info["rtd_watchdog"]["sample_sequence"], 1)
+            self.assertIsNone(info["rtd_watchdog"]["last_stale_trip"])
             self.assertFalse(photons.cmd_heater_start({"target_c": 32})["success"])
             self.enabled.clear()
             self.assertFalse(photons.cmd_heater_start({})["success"])

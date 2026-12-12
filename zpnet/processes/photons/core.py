@@ -12872,7 +12872,7 @@ def cmd_heater_stop(_: Optional[dict]) -> Dict[str, Any]:
 
 
 def cmd_heater_info(_: Optional[dict]) -> Dict[str, Any]:
-    return {"success": True, "message": "OK", "payload": _heater.snapshot()}
+    return {"success": True, "message": "OK", "payload": _heater.snapshot(diagnostics=True)}
 
 
 def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:

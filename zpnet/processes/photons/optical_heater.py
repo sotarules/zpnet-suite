@@ -11,6 +11,7 @@ from zpnet.shared.temperature import TEMPERATURE_POLICY
 
 _RTD = TEMPERATURE_POLICY["sources"]["rtd"]
 MAX_AGE_S = _RTD["maximum_age_ms"] / 1000
+EXCHANGE_PERIOD_S = 0.5
 MIN_OFF_S = 30
 REHEAT_BELOW_C = 0.05
 TRIP_C = 42.0
@@ -53,10 +54,12 @@ class OpticalHeater:
         self._deadline = 0
         self._raw = None
         self._sample_fault = "RTD_FAULT"
+        self._last_exchange = None
+        self._last_stale = None
 
     def startup(self, send_command):
         self.open()
-        # A blocked SYSTEM socket must never prevent a stale-sample trip.
+        # A blocked SYSTEM socket must never prevent a stale-sample pause.
         threading.Thread(target=self._watchdog, name="heater-watchdog", daemon=True).start()
         threading.Thread(target=self._poll, args=(send_command,),
                          name="heater-rtd", daemon=True).start()
@@ -77,7 +80,11 @@ class OpticalHeater:
             self._changed = self._clock()
 
     def _set(self, status):
-        if status not in ("HEATING", "HOLD"):
+        stale_trip = (status == "RTD_STALE" and self._target is not None
+                      and self._status != "RTD_STALE")
+        # A transport freshness interruption suspends heating without
+        # canceling the operator's START. Only a fresh conversion can resume.
+        if status not in ("HEATING", "HOLD", "RTD_STALE"):
             self._target = None
         if self._relay is None:
             return
@@ -97,6 +104,11 @@ class OpticalHeater:
             self._changed = self._clock()
         self._status = status
         self._gpio_error = None
+        if stale_trip:
+            # Record only after commanding LOW. Keep across subsequent good
+            # samples, stop and explicit start, until PHOTONS exits.
+            self._last_stale = self._rtd_timing()
+            self._last_stale["tripped_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def _retry_low(self):
         try:
@@ -120,9 +132,25 @@ class OpticalHeater:
             result["error"] = self._gpio_error
         return result
 
-    def snapshot(self):
+    def _rtd_timing(self):
+        now = self._clock()
+        return {
+            "sample_sequence": self._key[0] if self._key else None,
+            "sample_age_ms": round((now - self._deadline + MAX_AGE_S) * 1000) if self._key else None,
+            "since_exchange_ms": (round((now - self._last_exchange) * 1000)
+                                  if self._last_exchange is not None else None),
+        }
+
+    def snapshot(self, *, diagnostics=False):
         with self._lock:
-            return self._snapshot()
+            result = self._snapshot()
+            if diagnostics:
+                result["rtd_watchdog"] = {
+                    **self._rtd_timing(),
+                    "maximum_age_ms": _RTD["maximum_age_ms"],
+                    "last_stale_trip": self._last_stale.copy() if self._last_stale else None,
+                }
+            return result
 
     def stop(self):
         with self._lock:
@@ -158,10 +186,11 @@ class OpticalHeater:
             if arm or self._target is not None:
                 if not 15 <= target_c <= 40:
                     self._set("TARGET_RANGE")
-                elif self._sample_fault:
+                elif self._sample_fault or self._clock() > self._deadline:
+                    self._sample_fault = self._sample_fault or "RTD_STALE"
+                    if self._sample_fault == "RTD_STALE" and self._target is not None:
+                        self._target = target_c
                     self._set(self._sample_fault)
-                elif self._clock() > self._deadline:
-                    self._set("RTD_STALE")
                 else:
                     self._target = target_c
                     self._steer()
@@ -181,7 +210,8 @@ class OpticalHeater:
         with self._lock:
             if self._closed.is_set():
                 return
-            self._expire()  # A new reading cannot conceal a missed deadline.
+            self._expire()  # Account for a missed deadline before recovery.
+            self._last_exchange = self._clock()
             if rtd.get("status") == "STALE":
                 return self._fault("RTD_STALE")
             raw, age = rtd.get("raw_temperature_c"), rtd.get("age_ms")
@@ -239,5 +269,7 @@ class OpticalHeater:
 
     def _poll(self, send_command):
         while not self._closed.is_set():
+            started = self._clock()
             self.poll_once(send_command)
-            self._closed.wait(0.5)
+            # Include the local exchange in the half-second poll period.
+            self._closed.wait(max(0.05, EXCHANGE_PERIOD_S - (self._clock() - started)))
