@@ -701,6 +701,9 @@ struct photons_fragment_snapshot_t {
   uint32_t race_reference_cycles = 0;
   uint32_t race_reference_gate_cycles = 0;
   uint32_t race_seed_count = 0;
+  Double high1_mv = 0_D;
+  Double adjustment_ns = 0_D;
+  photons_fragment_welford_snapshot_t raw_flight_this_fragment{};
   photons_fragment_welford_snapshot_t race_flight_this_fragment{};
   photons_pd_out_batch_t pd_out{};
   photons_envelope_snapshot_t envelope{};

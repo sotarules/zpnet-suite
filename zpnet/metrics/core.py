@@ -75,11 +75,15 @@ def _photons_visible_lines(lines: list[str], body_height: int) -> list[str]:
     """Keep the fixed headings and newest tail rows on shorter terminals."""
     for index, line in enumerate(lines):
         columns = line.split()
-        if columns[:3] == ["SEC", "LAP", "HIGH1"]:
+        if columns[:3] == ["SEC", "RAW", "ADJ"]:
             header_end = index + 1
             row_count = body_height - header_end
             if row_count > 0:
-                return lines[:header_end] + lines[header_end:][-row_count:]
+                tail = lines[header_end:]
+                # Drop the campaign footer if it would hide every live row.
+                if "" in tail and len(tail) - tail.index("") >= row_count:
+                    tail = tail[:tail.index("")]
+                return lines[:header_end] + tail[-row_count:]
             break
     return lines[:body_height]
 

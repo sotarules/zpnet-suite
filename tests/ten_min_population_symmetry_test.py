@@ -15,6 +15,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+from zpnet.shared import display_format as display, photons_voltage as voltage
 
 
 def source(name):
@@ -122,13 +126,11 @@ def test_stats():
                  "start_ppb": {"ocxo1": 0.0, "ocxo2": 0.75}, "end_ppb": {"ocxo1": 1.0, "ocxo2": 0.25}}
     last_lantern = {"campaign": "Previous", "start_lap_ns": 5100.0, "end_lap_ns": 5110.0,
                     "lap_bookend_window": "60_sec", "start_altitude_m": 9, "end_altitude_m": -1}
-    display = {}
-    exec(compile(source("zpnet/shared/display_format.py"), "<display-format>", "exec"), display)
     ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference", "ocxo_window_snapshot",
                         "campaign_alt_delta", "tempest_snapshot", "lantern_snapshot", "snapshot"], {
-        "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display["altitude_text"],
-        "optical_heater_text": display["optical_heater_text"],
-        "last_lantern": Last(last_lantern), "last_tempest": Last(peninsula), "window_label": display["window_label"],
+        "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display.altitude_text,
+        "optical_heater_text": display.optical_heater_text, "photons_model_label": display.photons_model_label,
+        "last_lantern": Last(last_lantern), "last_tempest": Last(peninsula), "window_label": display.window_label,
     })
     clocks = {
         "clocks": {"system_time_utc": "2026-11-29T20:00:00Z",
@@ -145,8 +147,11 @@ def test_stats():
     photons = {
         "photons": {"stats": {"lap_buckets": {"60_sec": {"mean_lap_ns": 5110.0},
                                              "10_min": {"mean_lap_ns": 5147.5}}},
-                    "pd_out": {"sample_count": 800, "high1_mv": 440.0, "low1_mv": 288.75}},
-        "measurement": {"raw_flight_ns": {"n": 800, "mean": 5149.125}},
+                    "pd_out": {"sample_count": 800, "high1_mv": 440.0, "low1_mv": 288.75},
+                    "race": {"flight_ns": {"n": 800, "mean": 5160.9534}},
+                    "voltage_normalization": {"model_id": voltage.NOR_H_MODEL, "adjustment_ns": 11.8284,
+                                              "raw_flight_ns": {"n": 800, "mean": 5149.125}}},
+        "measurement": {"correction_ns": -11.8284},
         "laser_dac": {"commanded_dac_v": 1.649},
         "gnss": {"altitude_m": 2513.5},
         "campaign": {"campaign": "Ascent", "start_lap_ns": 5147.1, "lap_bookend_window": "10_min",
@@ -166,9 +171,16 @@ def test_stats():
     stale = ns["snapshot"](cache)
     assert stale["optical_heater"] == "UNAVAILABLE"
     assert all(stale[k] is None for k in voltage_keys)
+    assert all(stale[k] is None for k in ("lap_model", "lap_1s", "lap_raw_1s", "lap_adj_1s"))
     cache.ages["PHOTONS"] = 0
     assert drive["lap"] == "5,147.500000" and drive["lantern"]["delta"] == "+0.400000"
     assert drive["lap_raw_1s"] == "5,149.125000" and drive["lap_60s"] == "5,110.000000"
+    assert (drive["lap_model"], drive["lap_adj_1s"], drive["lap_1s"]) == ("NOR-H", "+11.828400", "5,160.953400")
+    photons["photons"]["race"]["flight_ns"] = {"n": 0}
+    photons["photons"]["voltage_normalization"].update(raw_flight_ns={"n": 0}, adjustment_ns=0)
+    empty = ns["snapshot"](cache)
+    assert all(empty[k] is None for k in ("lap_1s", "lap_raw_1s", "lap_adj_1s"))
+    assert empty["high1_mv"] == "440.000" and empty["lap_60s"] == drive["lap_60s"]
     assert drive["lantern"]["active"] and drive["lantern"]["name"] == "Ascent"
     assert not drive["tempest"]["active"] and drive["tempest"]["name"] == "Peninsula"
     assert drive["tempest"]["n"] == "9,000" and drive["tempest"]["ppb_window"] == "10-MIN"
@@ -243,9 +255,9 @@ def test_metrics_html():
     assert ns["_clock_campaign_cells"](campaign, "ocxo1", 20.0, 2531) == (
         "+10.000000", "2530", "+20.000000", "2531", "+1.251157", "+10.000000", "+1")
     html = source("zpnet/stats/index.html")
-    assert "PHOTON LAP · 1-SEC RAW" in html
+    assert 'PHOTON LAP · 1-SEC</dt><dd id="lap_1s"' in html
     for name in ("system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
-                 "high1_mv", "low1_mv", "delta_mv",
+                 "high1_mv", "low1_mv", "delta_mv", "lap_model", "lap_adj_1s",
                  "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt",
                  "bme_pi", "photons-band", "clocks-band", "optical_heater", "lantern_delta_temp", "tempest_delta_temp"):
         assert f'id="{name}"' in html
@@ -261,43 +273,70 @@ def test_metrics_html():
 def test_photons_detail_lap_source():
     tree = ast.parse(source("zpnet/metrics/readout_blocks.py"))
     buckets = dict.fromkeys(("60_sec", "10_min", "60_min", "8_hour", "24_hour"), 5148.5)
-    live = {"photons": {"voltage_normalization": {"model_id": "NOR11"}},
-            "lap_scatter": {"windows": {"1_sec": {"n": 1, "sd_ps": None, "se_ps": None},
-                                        "60_sec": {"n": 60, "sd_ps": 100.0, "se_ps": 12.909944}}}}
-    cadence = {"second": 20, "high1_mv": 450.0, "low1_mv": 300.0,
-               "dac_v": 1.649, "altitude_m": None}
-    latest = dict(cadence, raw_mean=5100.0)
-    rows = [dict(cadence, second=19, normalized_mean=5111.0), latest]
-    display = isolate(ast.parse(source("zpnet/shared/display_format.py")), ["optical_heater_text"], {})
+
+    def cadence(second, high, adjustment, n=1, model=voltage.NOR_H_MODEL):
+        # 220 ADC readings let us construct each integer mV mean exactly.
+        total = 273 * high
+        code, extra = divmod(total, 220)
+        pd_out = {"sample_count": 220, "high_sum_counts": total,
+                  "high_sum_squares_counts": (220 - extra) * code**2 + extra * (code + 1)**2,
+                  "high1_mv": high, "low1_mv": 300}
+        raw = {"n": n, "mean": 5100.0 if n else 0.0, "m2": 0, "stddev": 0, "stderr": 0}
+        flight = dict(raw, mean=raw["mean"] + adjustment)
+        witness = {"schema": "PHOTONS_VOLTAGE_NORMALIZATION_V1", "model_id": model,
+                   "voltage_source": voltage.HIGH1_VOLTAGE_SOURCE, "application": voltage.voltage_application(model),
+                   "high_mv": high, "adc_sample_count": 220, **voltage.FROZEN_QUADRATICS[model],
+                   "raw_flight_ns": raw, "published_flight_ns": flight, "adjustment_ns": adjustment}
+        return {"photons": {"stats": {"update_count": second}, "pd_out": pd_out, "voltage_normalization": witness,
+                            "race": {"accounting": "TIMEPOP_CADENCE_V1", "flight_ns": flight, "missed_this_fragment": 0},
+                            "projected_laps_this_fragment": n, "science": {"accepted": {"count_this_fragment": n},
+                                                                           "excluded": {"count_this_fragment": 0}}},
+                "laser_dac": {"commanded_dac_v": 1.649}}
+
+    tail = [cadence(18, 390, 0, model=voltage.NOR11_MODEL)]
     ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
                         "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt",
+                        "_photons_rolling_rows", "_photons_fragment_stats", "_json_object", "_to_int", "_path_get",
                         "_temperature_status_line"], {
-        "NOR11_MODEL": "NOR11", "NOR10_MODEL": "NOR10", "NOR9_1_MODEL": "NOR9.1",
+        "NOR11_MODEL": voltage.NOR11_MODEL, "NOR10_MODEL": voltage.NOR10_MODEL,
+        "math": math, "HIGH1_VOLTAGE_SOURCE": voltage.HIGH1_VOLTAGE_SOURCE, "PHOTONS_ROLLING_ROWS": 20,
+        "fragment_high1": voltage.fragment_high1, "voltage_adjustment": voltage.voltage_adjustment,
         "PPB_BUCKET_KEYS": tuple(buckets), "PHOTONS_MEAN_WIDTH": 14,
         "_get_system_snapshot": dict, "_gnss_status_line": lambda _: "",
-        "_get_photons_rolling_payloads": lambda: [live], "_photons_rolling_rows": lambda _: rows,
+        "_get_photons_rolling_payloads": lambda: tail,
         "_photons_summary": lambda _: {"seconds": 20, "buckets": buckets},
         "_PHOTONS_READ_MODEL": SimpleNamespace(get=lambda: (None, None, "NOMINAL")),
         "last_lantern": SimpleNamespace(get=lambda: None),
         "_PHOTONS_LIVE_TAP": SimpleNamespace(stale=lambda: False),
         "TemperatureStatusWarning": str,
-        "optical_heater_text": display["optical_heater_text"],
+        "optical_heater_text": display.optical_heater_text, "photons_model_label": display.photons_model_label,
         "_seconds_to_hms": str, "_altitude_text": lambda _: "---", "photons_temperature_block": lambda _: [],
     })
-    for model, published, expected in (("NOR11", 5100.0, "5,100.000000"),
-                                       ("NOR9.1", 5098.125, "5,098.125000"),
-                                       ("NOR11", None, "---")):
-        live["photons"]["voltage_normalization"]["model_id"] = model
-        latest["normalized_mean"] = published
+    visible = isolate(ast.parse(source("zpnet/metrics/core.py")), ["_photons_visible_lines"], {})["_photons_visible_lines"]
+    assert display.photons_model_label(voltage.NOR9_1_MODEL) == "NOR9.1"
+    archive = ns["photons_detail_readout"]()
+    assert "NOR11 (RAW)" in archive[0]
+    assert archive[-1].split()[:4] == ["18", "5,100.000000", "+0.000000", "5,100.000000"]
+    tail.append(cadence(19, 370, -1.9714))
+    for n, adjustment, expected in ((1, 1.9714, "5,101.971400"), (0, 0.0, "---")):
+        live = cadence(20, 390, adjustment, n)
+        live["lap_scatter"] = {"windows": {"1_sec": {"n": n, "sd_ps": None, "se_ps": None},
+                                           "60_sec": {"n": 60, "sd_ps": 100.0, "se_ps": 12.909944}}}
+        tail[2:] = [live]
         lines = ns["photons_detail_readout"]()
+        assert "NORMALIZATION: NOR-H" in lines[0]
         header = lines.index(ns["_photons_summary_header"]())
         assert lines[header + 1].split()[:3] == ["20", expected, "5,148.500000"]
         assert lines[header + 2] == ""
-        assert lines[header + 3].split()[:4] == ["LAP", "N", "1", "60"]
+        assert lines[header + 3].split()[:4] == ["LAP", "N", str(n), "60"]
         assert lines[header + 4].split()[:4] == ["SD", "PS", "---", "100.000"]
         assert lines[header + 5].split()[:4] == ["SE", "PS", "---", "12.910"]
-        assert lines[-3].split() == ["SEC", "LAP", "HIGH1", "LOW1", "DELTA", "DAC", "V", "ALT"]
-        assert lines[-1].split() == ["20", expected, "450.000", "300.000", "150.000", "1.649000", "---"]
+        assert lines[-3].split() == ["SEC", "RAW", "ADJ", "(ns)", "LAP", "HIGH1", "LOW1", "DELTA", "DAC", "V", "ALT"]
+        assert lines[-2].split()[:4] == ["19", "5,100.000000", "-1.971400", "5,098.028600"]
+        assert lines[-1].split() == ["20", "5,100.000000" if n else "---", "+1.971400" if n else "---",
+                                     expected, "390.000", "300.000", "90.000", "1.649000", "---"]
+        assert visible(lines, len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
+        assert visible(lines + ["", "CAMP", "Trial"], len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert all("1-SEC RAW LAP" not in line for line in lines)
 
     assert lines[1].startswith("MAX31865 (C): NO_DATA")

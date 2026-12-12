@@ -110,7 +110,7 @@ class High1Test(TestCase):
         old.update(snapshot_ok=True, normalization=old["voltage_normalization"])
         self.assertIsNone(photons_multi_fit.observation(2, {"photons": old}))
 
-    def test_high1_is_observation_only(self):
+    def test_high1_corrects_time_without_driving_dac(self):
         commands = core.COMMANDS
         self.assertTrue({"SET_DAC", "DAC_INFO", "TEMPERATURE_TARGET", "HEATER_START",
                          "HEATER_STOP", "HEATER_INFO"} <= commands.keys())
@@ -126,7 +126,9 @@ class High1Test(TestCase):
             for seq, adc in enumerate((0, 4095, 410, 425, 500), 1):
                 row = current_row(seq, 800, adc_code=adc)
                 measurement = normalizer.measure(row)
-                self.assertEqual(measurement["raw_flight_ns"], measurement["normalized_flight_ns"])
+                self.assertAlmostEqual(
+                    measurement["normalized_flight_ns"]["mean"] - measurement["raw_flight_ns"]["mean"],
+                    0.19714 * (adc * 3300 / 4095 - 380), places=9)
                 self.assertIsNotNone(acc.ingest(row)["observed"]["high1"])
                 self.assertEqual(dac.snapshot()["commanded_code"], 30000)
             dac._write.assert_not_called()

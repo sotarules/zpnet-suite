@@ -33,15 +33,18 @@
 //
 // Once per second a foreground TimePop callback drains completed physical race
 // records and converts accepted DWT intervals to ns using the fragment's DWT
-// cycles per GNSS second. NOR11 uses these measured intervals directly in the
-// fragment, cumulative, bucket and campaign statistics.
+// cycles per GNSS second. NOR-H shifts the accepted population once, before
+// fragment, cumulative, bucket and campaign statistics diverge.
 // ============================================================================
 
 static constexpr uint64_t PHOTONS_FRAGMENT_PERIOD_NS = 1000000000ULL;
 static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 
-// NOR11 starts a separate epoch for measured flight times.
-static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E4F3131UL; // 'NO11'
+// NOR-H. PhoChumash2 showed a raw slope of -0.19714 ns/mV. Freeze the
+// opposite slope in this acquisition epoch. The reference never drives the DAC.
+static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E4F5248UL; // 'NORH'
+static constexpr Double PHOTONS_NOR_H_REFERENCE_MV = 380_D;
+static constexpr Double PHOTONS_NOR_H_SLOPE_NS_PER_MV = 0.19714_D;
 
 
 // i.MX RT1062 RAM2 is write-back cached in 32-byte lines.  PHOTONS places only
@@ -2099,14 +2102,40 @@ struct photons_fragment_drain_result_t {
   uint64_t total_cycles = 0ULL;
   uint32_t min_cycles = 0U;
   uint32_t max_cycles = 0U;
-  photons_welford_state_t projected_flight_welford{};
+  Double high1_mv = 0_D;
+  Double adjustment_ns = 0_D;
+  photons_fragment_welford_snapshot_t raw_flight{};
+  photons_fragment_welford_snapshot_t published_flight{};
 };
+
+// One translation per accepted fragment. SD, SE and M2 within that fragment
+// are invariant. Merging the shifted means accounts for between-fragment drift.
+static FLASHMEM void photons_publish_flight_batch(
+    photons_fragment_drain_result_t& result,
+    const photons_welford_state_t& raw) {
+  result.raw_flight = photons_welford_snapshot(raw);
+  result.adjustment_ns = PHOTONS_NOR_H_SLOPE_NS_PER_MV *
+                         (result.high1_mv - PHOTONS_NOR_H_REFERENCE_MV);
+  auto& flight = result.published_flight;
+  flight = result.raw_flight;
+  flight.mean += result.adjustment_ns;
+  flight.min += result.adjustment_ns;
+  flight.max += result.adjustment_ns;
+  if (flight.min <= 0_D) __builtin_trap();
+  photons_welford_merge_batch(g_lap_time_welford, flight.n, flight.mean,
+                               flight.m2, flight.min, flight.max);
+
+  // Round once for both integer counters, after weighting by accepted races.
+  const uint64_t accepted_ns = (uint64_t)(Double(flight.n) * flight.mean + 0.5_D);
+  g_total_lap_gnss_ns += accepted_ns;
+  g_photons_custody_lap_count += flight.n;
+  g_photons_custody_total_lap_gnss_ns += accepted_ns;
+}
 
 static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
     const photons_pd_out_batch_t& pd_out_batch) {
   photons_foreground_owner_assert(photons_foreground_owner_t::FRAGMENT);
   photons_fragment_drain_result_t result{};
-  photons_welford_reset(result.projected_flight_welford);
 
   g_photons_lap_science_state.candidates_this_fragment = 0U;
   g_photons_lap_science_state.accepted.count_this_fragment = 0U;
@@ -2126,6 +2155,12 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
   // bucket, or campaign sees this batch. No averaging across seconds occurs.
   photons_core_finish(race_batch, race_cps, g_fragment_sequence + 1U);
   photons_envelope_finish(race_batch, race_cps, g_fragment_sequence + 1U);
+
+  // Take the exact ADC mean from this same cut, even if no races survived.
+  if (pd_out_batch.sample_count != 0ULL) {
+    result.high1_mv = Double(pd_out_batch.high_sum) / Double(pd_out_batch.sample_count)
+                      * 3300_D / 4095_D;
+  }
 
   if (race_batch.accepted_count != 0ULL) {
     if (pd_out_batch.sample_count == 0ULL) __builtin_trap();
@@ -2151,26 +2186,8 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
         m2_cycles,
         (Double)race_batch.accepted_min_cycles,
         (Double)race_batch.accepted_max_cycles);
-    photons_welford_merge_batch(
-        g_lap_time_welford,
-        race_batch.accepted_count,
-        mean_ns,
-        m2_ns,
-        min_ns,
-        max_ns);
-    photons_welford_merge_batch(
-        result.projected_flight_welford,
-        race_batch.accepted_count,
-        mean_ns,
-        m2_ns,
-        min_ns,
-        max_ns);
-
-    const uint64_t accepted_ns = (uint64_t)(
-        n * mean_ns + 0.5_D);
-    g_total_lap_gnss_ns += accepted_ns;
-    g_photons_custody_lap_count += race_batch.accepted_count;
-    g_photons_custody_total_lap_gnss_ns += accepted_ns;
+    photons_publish_flight_batch(result, {
+        race_batch.accepted_count, mean_ns, m2_ns, min_ns, max_ns});
     g_photons_lap_science_state.accepted.count += race_batch.accepted_count;
     g_photons_lap_science_state.accepted.count_this_fragment +=
         (uint32_t)race_batch.accepted_count;
@@ -4321,13 +4338,11 @@ static Payload& photons_fragment_payload(
   pd_out.add("adc_cfg", f.pd_out.adc_cfg);
   pd_out.add("adc_gc", f.pd_out.adc_gc);
   pd_out.add("adc_irq_enabled", f.pd_out.adc_irq_enabled);
-  Double high1_mv = 0_D;
   if (f.pd_out.sample_count != 0ULL) {
     const Double count = Double(f.pd_out.sample_count);
     const Double high_mean_counts = Double(f.pd_out.high_sum) / count;
-    high1_mv = high_mean_counts * 3300_D / 4095_D;
     pd_out.add("high_mean_counts", toFixedDecimal(high_mean_counts, 6));
-    pd_out.add("high1_mv", toFixedDecimal(high1_mv, 6));
+    pd_out.add("high1_mv", toFixedDecimal(f.high1_mv, 6));
     pd_out.add("high_start_after_entry_mean_cycles",
                toFixedDecimal(Double(f.pd_out.high_delay_cycles_sum) / count, 3));
   }
@@ -4430,18 +4445,18 @@ static Payload& photons_fragment_payload(
   instrument.add_object("race", race);
   race.clear();
   voltage_normalization.add("schema", "PHOTONS_VOLTAGE_NORMALIZATION_V1");
-  voltage_normalization.add("model_id", "RAW_FLIGHT_V1");
-  voltage_normalization.add("application", "RAW_PASSTHROUGH");
+  voltage_normalization.add("model_id", "PD200T_HIGH1_LINEAR_V1");
+  voltage_normalization.add("application", "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN");
   voltage_normalization.add("voltage_source", "PD_OUT_HIGH1_MV");
   voltage_normalization.add("adc_sample_count", f.pd_out.sample_count);
-  voltage_normalization.add("high_mv", toScientificDecimal(high1_mv));
-  voltage_normalization.add("reference_mv", 440U);
-  voltage_normalization.add("slope_ns_per_mv", 0U);
+  voltage_normalization.add("high_mv", toScientificDecimal(f.high1_mv));
+  voltage_normalization.add("reference_mv", toScientificDecimal(PHOTONS_NOR_H_REFERENCE_MV));
+  voltage_normalization.add("slope_ns_per_mv", toScientificDecimal(PHOTONS_NOR_H_SLOPE_NS_PER_MV));
   voltage_normalization.add("offset_ns", 0U);
   voltage_normalization.add("quadratic_ns_per_mv2", 0U);
-  voltage_normalization.add("adjustment_ns", 0U);
+  voltage_normalization.add("adjustment_ns", toScientificDecimal(f.adjustment_ns));
   photons_payload_add_welford(voltage_normalization, "raw_flight_ns",
-                              f.race_flight_this_fragment);
+                              f.raw_flight_this_fragment);
   photons_payload_add_welford(voltage_normalization, "published_flight_ns",
                               f.race_flight_this_fragment);
   instrument.add_object("voltage_normalization", voltage_normalization);
@@ -4998,8 +5013,10 @@ static FLASHMEM void photons_fragment_tick(
   fragment.race_holdoff_last_cycles = race.holdoff_last_cycles;
   fragment.race_holdoff_min_cycles = race.holdoff_min_cycles;
   fragment.race_holdoff_max_cycles = race.holdoff_max_cycles;
-  fragment.race_flight_this_fragment =
-      photons_welford_snapshot(drain.projected_flight_welford);
+  fragment.high1_mv = drain.high1_mv;
+  fragment.adjustment_ns = drain.adjustment_ns;
+  fragment.raw_flight_this_fragment = drain.raw_flight;
+  fragment.race_flight_this_fragment = drain.published_flight;
 
   fragment.pd_out = pd_out_batch;
   fragment.envelope = g_photons_envelope.latest;
@@ -5948,7 +5965,7 @@ static FLASHMEM Payload cmd_recovery_commit(const Payload& args) {
   if (!args.tryGetUInt("acquisition_id", acquisition_id) ||
       acquisition_id != PHOTONS_ACQUISITION_ID) {
     return photons_recovery_reject("acquisition_mismatch",
-        "raw PHOTONS acquisition identity required before releasing measurement");
+        "NOR-H PHOTONS acquisition identity required before releasing measurement");
   }
 
   photons_recovery_protocol_t& protocol = g_photons_recovery_protocol;
@@ -6238,7 +6255,7 @@ static FLASHMEM Payload cmd_recovery_cold_start(const Payload& args) {
   if (!args.tryGetUInt("acquisition_id", acquisition_id) ||
       acquisition_id != PHOTONS_ACQUISITION_ID) {
     return photons_recovery_reject("acquisition_mismatch",
-        "raw PHOTONS acquisition identity required before releasing measurement");
+        "NOR-H PHOTONS acquisition identity required before releasing measurement");
   }
 
   if (g_photons_recovery.publication_started ||

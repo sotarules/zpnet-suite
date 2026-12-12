@@ -102,7 +102,9 @@
   <section aria-labelledby="lantern-title">
     <p class="campaign-name" id="lantern-title">LANTERN</p>
     <dl class="lap">
-      <div><dt>PHOTON LAP · 1-SEC RAW</dt><dd id="lap_raw_1s">---</dd></div>
+      <div><dt>PHOTON LAP · 1-SEC</dt><dd id="lap_1s">---</dd></div>
+      <div class="rolling"><dt>RAW · 1-SEC</dt><dd><span id="lap_raw_1s">---</span> <span class="unit">ns</span></dd></div>
+      <div class="rolling"><dt><span id="lap_model">---</span> ADJ</dt><dd><span id="lap_adj_1s">---</span> <span class="unit">ns</span></dd></div>
       <div class="rolling"><dt>60-SEC</dt><dd id="lap_60s">---</dd></div>
       <div class="rolling"><dt>10-MIN</dt><dd id="lap">---</dd></div>
       <div class="rolling"><dt>DRV200</dt><dd><span id="drv200_v">---</span> <span class="unit">V</span></dd></div>
@@ -152,7 +154,8 @@
 </main>
 <script>
   const fields = ["system_time", "altitude", "bme_pd", "bme_out", "optical_heater", "drv200_v",
-                  "high1_mv", "low1_mv", "delta_mv", "lap_raw_1s", "lap_60s", "lap", "lap_sd_60s_ps"];
+                  "high1_mv", "low1_mv", "delta_mv", "lap_1s", "lap_raw_1s", "lap_model", "lap_adj_1s",
+                  "lap_60s", "lap", "lap_sd_60s_ps"];
   function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
 
   function campaignTitle(label, run) {

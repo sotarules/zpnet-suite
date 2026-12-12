@@ -17,6 +17,7 @@ import sys
 from datetime import timezone
 
 from zpnet.shared.db import open_db
+from zpnet.shared.photons_voltage import NOR_H_MODEL
 
 
 # Each field comes from the canonical PHOTONS_V1 campaign_detail.payload.
@@ -27,7 +28,8 @@ DETAIL_SQL = """
            payload #>> '{{photons,stats,lap_buckets,{window},sample_count}}' AS window_n,
            payload #>> '{{photons,race,flight_ns,mean}}' AS lap1,
            payload #>> '{{measurement,raw_flight_ns,mean}}' AS raw1,
-           payload #>> '{{measurement,normalized_flight_ns,mean}}' AS published1,
+           payload #>> '{{photons,voltage_normalization,model_id}}' AS model_id,
+           payload #>> '{{photons,voltage_normalization,adjustment_ns}}' AS adj1,
            payload #>> '{{photons,pd_out,high1_mv}}' AS high1,
            payload #>> '{{laser_dac,commanded_dac_v}}' AS dac,
            payload #>> '{{photons,stats,rolling_ppb_current_sequence}}' AS rolling_sequence,
@@ -116,15 +118,15 @@ def run(campaign, before, after):
               '| rolling sequence:', predecessor['rolling_sequence'],
               '| anchor sequence:', predecessor['anchor_sequence'])
     print()
-    print(f'REL    UTC       CAMPAIGN          {label} LAP(ns)  LAP1(ns)  RAW1(ns)  HIGH1(mV)  DAC(V)  span(s)')
+    print(f'REL    UTC       CAMPAIGN          {label} LAP(ns)  LAP1(ns)  RAW1(ns)  ADJ1(ns)  HIGH1(mV)  DAC(V)  span(s)')
     for row in rows:
         rel = int(row['sequence']) - boundary_sequence
         lap1 = number(row['lap1'])
         high1 = number(row['high1'])
-        # High-signal rows and a regular 10-second grid keep PuTTY output concise.
+        # The historical 435 mV trigger would flag the entire NOR-H fit interval.
         show = (rel % 10 == 0 or -5 <= rel <= 5
                 or (lap1 is not None and lap1 > 5155.0)
-                or (high1 is not None and high1 < 435.0))
+                or (row['model_id'] != NOR_H_MODEL and high1 is not None and high1 < 435.0))
         if not show:
             continue
         span = (int(row['rolling_sequence']) - int(row['anchor_sequence'])
@@ -132,11 +134,14 @@ def run(campaign, before, after):
                 else None)
         print(f'{rel:+5d}  {stamp(row["ts"])}  {str(row["campaign"] or "-")[:19]:19s}'
               f' {display(row["window_lap"]):>10s} {display(lap1):>9s}'
-              f' {display(row["raw1"]):>9s} {display(high1):>10s}'
+              f' {display(row["raw1"]):>9s} {display(row["adj1"]):>9s} {display(high1):>10s}'
               f' {display(row["dac"], 4):>7s}'
               f' {str(span) if span is not None else "---":>9s}')
-    print(f'\nREADOUT: Boundary {label} should match stored START LAP. A high LAP1 and low HIGH1')
-    print('near REL 0 indicate an acquisition or DAC transient rather than a bookend-copy error.')
+    print(f'\nREADOUT: Boundary {label} should match stored START LAP.')
+    if any(row['model_id'] == NOR_H_MODEL for row in rows):
+        print('NOR-H publishes LAP1 = RAW1 + ADJ1. Compare RAW1 and HIGH1 near REL 0 for acquisition transients.')
+    else:
+        print('A high LAP1 and low HIGH1 near REL 0 indicate an acquisition or DAC transient rather than a bookend-copy error.')
     print('All data are immutable recorded observations; the script performs no writes.')
 
 

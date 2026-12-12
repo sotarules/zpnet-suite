@@ -1,8 +1,8 @@
 """ZPNet PHOTONS: Teensy acquisition/normalization and durable Pi witnesses.
 
 The Teensy owns physical races, science admission, GNSS projection, HIGH1
-statistics, campaign boundaries and recovery. NOR11 publishes the measured
-GNSS-projected flight-time population unchanged.
+statistics, campaign boundaries and recovery. NOR-H preserves the measured
+GNSS-projected flight times and publishes a HIGH1-corrected LAP population.
 The Pi records one-second HIGH1 and LOW1 diagnostics. Only the operator
 changes the DRV200 setting after DAC startup.
 
@@ -47,20 +47,20 @@ from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL,
-    fragment_high1, voltage_coefficient_fields, voltage_coefficients,
+    HIGH1_VOLTAGE_SOURCE, NOR_H_ACQUISITION_ID, NOR_H_MODEL,
+    fragment_high1, voltage_adjustment, voltage_coefficient_fields,
 )
 
 
 # ======================================================================
-# PHOTONS: Raw flight acquisition and physical sensor identities
+# PHOTONS: NOR-H acquisition and physical sensor identities
 # ======================================================================
 
 # A different correction changes the meaning of accumulated LAP values.
 # Startup uses this firmware ID to begin a new epoch and preserve old campaigns.
 _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
 
-ACQUISITION_ID = NOR11_ACQUISITION_ID
+ACQUISITION_ID = NOR_H_ACQUISITION_ID
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {
     "pi": (("environment", "pi"), "PI.I2C1.BME280.0x76"),
@@ -228,6 +228,43 @@ class ThermalHistory:
                 "status": "RECORDED"}
 
 
+def _nor_h_witness(state):
+    """Check the producer's one-second translation before ingest or recovery."""
+    photons = state["photons"]
+    if photons["stats"]["acquisition_id"] != ACQUISITION_ID:
+        raise ValueError("PHOTONS requires NOR-H acquisition")
+    firmware = photons["voltage_normalization"]
+    if firmware["model_id"] != NOR_H_MODEL:
+        raise ValueError("NOR-H requires the fragment HIGH1 linear model")
+    pd = photons["pd_out"]
+    fragment_high1(firmware, pd)
+    # Compute from ADC moments, independent of the rounded HIGH1 display.
+    high = pd["high_sum_counts"] / pd["sample_count"] * 3300 / 4095 if pd["sample_count"] else 0.0
+    expected = voltage_adjustment(firmware, high)
+    adjustment = firmware["adjustment_ns"]
+    if not math.isclose(adjustment, expected, rel_tol=0.0, abs_tol=1e-10):
+        raise ValueError("NOR-H adjustment differs from the fragment HIGH1 model")
+
+    raw, published = firmware["raw_flight_ns"], firmware["published_flight_ns"]
+    core = photons["core"]
+    if core["sequence"] != state["sequence"] or core["retained_count"] != raw["n"]:
+        raise ValueError("NOR-H flight population differs from retained races")
+    if published != photons["race"]["flight_ns"]:
+        raise ValueError("NOR-H published flight differs from canonical LAP")
+    if raw["n"]:
+        # The producer serializes retained_mean_cycles to nine decimal places.
+        measured = core["retained_mean_cycles"] * 1_000_000_000 / core["dwt_cycles_per_second"]
+        if not math.isclose(raw["mean"], measured, rel_tol=0.0, abs_tol=2e-9):
+            raise ValueError("NOR-H raw LAP differs from retained cycles")
+        if (any(published[k] != raw[k] for k in ("n", "m2", "stddev", "stderr"))
+                or any(not math.isclose(published[k], raw[k] + adjustment, rel_tol=0.0, abs_tol=1e-9)
+                       for k in ("min", "mean", "max"))):
+            raise ValueError("NOR-H requires a uniform translation of the raw flight population")
+    elif adjustment != 0 or published != raw:
+        raise ValueError("NOR-H empty fragment carries a correction")
+    return firmware
+
+
 class Normalizer:
     def __init__(self):
         self.history = ThermalHistory()
@@ -244,27 +281,18 @@ class Normalizer:
         # EMA. Do not guess that missing internal state from rounded outputs.
 
     def measure(self, state):
-        photons = state["photons"]
-        if photons["stats"]["acquisition_id"] != ACQUISITION_ID:
-            raise ValueError("PHOTONS requires raw acquisition")
-        firmware = photons["voltage_normalization"]
-        if firmware["model_id"] != NOR11_MODEL:
-            raise ValueError("NOR11 acquisition requires the raw flight model")
-        voltage_coefficients(firmware)
-        fragment_high1(firmware, photons["pd_out"])
+        firmware = _nor_h_witness(state)
         raw = firmware["raw_flight_ns"]
-        if (firmware["adjustment_ns"] != 0 or firmware["published_flight_ns"] != raw
-                or photons["race"]["flight_ns"] != raw):
-            raise ValueError("NOR11 requires zero adjustment and identical raw and published flight populations")
         return {
             "schema": PHOTONS_MEASUREMENT_SCHEMA, "authority": "TEENSY.PHOTONS",
             "acquisition_id": ACQUISITION_ID, "acquisition_signature": acquisition_signature(state),
             "thermal": self.history.observe(state),
-            "normalization_id": NOR11_MODEL,
+            "normalization_id": NOR_H_MODEL,
             "raw_flight_ns": copy.deepcopy(raw),
-            "normalized_flight_ns": copy.deepcopy(raw) if raw["n"] else None,
-            "correction_ns": 0.0 if raw["n"] else None,
-            "status": "FIRMWARE_RAW" if raw["n"] else "NO_ACCEPTED_RACES",
+            "normalized_flight_ns": copy.deepcopy(firmware["published_flight_ns"]) if raw["n"] else None,
+            # Historical Pi convention: raw = published + correction_ns.
+            "correction_ns": -firmware["adjustment_ns"] if raw["n"] else None,
+            "status": "FIRMWARE_CORRECTED" if raw["n"] else "NO_ACCEPTED_RACES",
         }
 
 # ======================================================================
@@ -570,7 +598,7 @@ TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
 # HIGH1 and LOW1 describe the current fragment only. Keep them in observed
 # for existing readers, outside every rolling and cumulative population.
 TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "adjustment")
-ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR11_MODEL
+ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR_H_MODEL
 SENSOR_UNITS = {**dict.fromkeys(THERMAL_SENSOR_PATHS, "C"),
                 "adjustment": "ns", "high1": "mV", "low1": "mV"}
 TEMPERATURE_WINDOWS = (60, 600, 3600, 28800, 86400)
@@ -997,11 +1025,11 @@ class TemperatureAccumulator:
             sources = state.get("sensor_sources")
             if stats["acquisition_id"] == ACQUISITION_ID:
                 if canonical["photons"]["voltage_normalization"]["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
-                    raise ValueError("NOR11 requires a HIGH1 checkpoint")
+                    raise ValueError("NOR-H requires a HIGH1 checkpoint")
                 if (sources is None or sources.get("adjustment") != ADJUSTMENT_SOURCE
                         or rolling_checkpoint is None
                         or rolling_checkpoint["sensor_sources"].get("adjustment") != ADJUSTMENT_SOURCE):
-                    raise ValueError("NOR11 checkpoint lost its adjustment population custody")
+                    raise ValueError("NOR-H checkpoint lost its adjustment population custody")
             current_sources = _sensor_sources()
             old_names = list(state["total"])
             old_sources = sources or {name: ("PI.I2C2.BME280.0x77" if name == "otdr"
@@ -1435,6 +1463,7 @@ def prepare_source(row, active_master, *, restore_schema_version=1):
     pending shots and detector seeds must be reacquired, exactly as in CLOCKS.
     Empty populations are state too, including a campaign waiting for race 1.
     """
+    _nor_h_witness(row["payload"])
     state = copy.deepcopy(row["payload"])
     instrument = state["photons"]
     stats = instrument["stats"]
@@ -2466,7 +2495,7 @@ def _acquisition_epoch_migration() -> Optional[Dict[str, Any]]:
         "previous_detail_id": int(row["id"]),
         "to_source": "PD200T_REAL_RACE",
         "historical_detail_rows_preserved": _count_current_lantern_details(),
-        "producer_action": "COLD_START_NEW_RAW_ACQUISITION_EPOCH",
+        "producer_action": "COLD_START_NEW_ACQUISITION_EPOCH",
     }
 
 
@@ -2488,7 +2517,7 @@ def _close_lantern_for_acquisition(active_master, migration) -> None:
         closure = {
             "stopped_at": last["ts"].isoformat() if last else active_master["started_at"],
             "interrupted_at": _utc_now_z(),
-            "stop_reason": "RAW_ACQUISITION_EPOCH_CUTOVER",
+            "stop_reason": "ACQUISITION_EPOCH_CUTOVER",
             "stop_boundary_pending": False,
             "stop_boundary_contract": "LAST_DURABLE_ROW_AFTER_PRODUCER_REBOOT",
             "acquisition_cutover": dict(
@@ -2502,7 +2531,7 @@ def _close_lantern_for_acquisition(active_master, migration) -> None:
         """, (json.dumps(closure), int(active_master["campaign_id"]),
               CAMPAIGN_TYPE_LANTERN, campaign))
         if cur.rowcount != 1:
-            raise RuntimeError("raw acquisition cutover did not close exactly one active LANTERN master")
+            raise RuntimeError("acquisition cutover did not close exactly one active LANTERN master")
     logging.warning(
         "[photons/acquisition] closed interrupted campaign '%s' at durable detail=%s; history preserved",
         campaign, int(last["id"]) if last else None,
@@ -2862,7 +2891,7 @@ def _validate_photons_fragment(fragment: Payload) -> Tuple[int, int, Optional[in
     if stats.get("schema") != PHOTONS_STATS_SCHEMA:
         raise ValueError(f"unsupported PHOTONS stats schema {stats.get('schema')!r}")
     if stats.get("acquisition_id") != ACQUISITION_ID:
-        raise ValueError("PHOTONS raw acquisition identity does not match this Pi build")
+        raise ValueError("PHOTONS NOR-H acquisition identity does not match this Pi build")
     if stats.get("lap_semantics") != PHOTONS_LAP_SEMANTICS:
         raise ValueError(
             f"unsupported PHOTONS lap semantics {stats.get('lap_semantics')!r}"
@@ -3479,7 +3508,7 @@ def _validate_firmware_ppb_checkpoint_delta(stats: Dict[str, Any]) -> Dict[str, 
         )
 
     if stats.get("acquisition_id") != ACQUISITION_ID:
-        raise ValueError("PHOTONS raw acquisition identity does not match this Pi build")
+        raise ValueError("PHOTONS NOR-H acquisition identity does not match this Pi build")
     if stats.get("lap_semantics") != PHOTONS_LAP_SEMANTICS:
         raise ValueError(
             f"unsupported PHOTONS Better-Buckets semantics {stats.get('lap_semantics')!r}"
@@ -5278,6 +5307,18 @@ def _make_photons(
 
     _cadence_mark(timing, "canonical_context_copy")
 
+    # Reject a mismatched witness before advancing the Pi's rolling checkpoint.
+    firmware = instrument["voltage_normalization"]
+    state["normalization"] = {
+        "schema": firmware["schema"],
+        "normalization_id": firmware["model_id"],
+        "application": firmware["application"],
+        "voltage_source": firmware["voltage_source"],
+        **{key: firmware[key] for key in voltage_coefficient_fields(firmware["model_id"])},
+    }
+    state["measurement"] = _normalizer.measure(state)
+    _cadence_mark(timing, "normalization")
+
     # Fold the producer-authored Better-Buckets delta before publication. The
     # complete literal recovery image is private continuation state committed to
     # config.PHOTONS_RECOVERY; canonical PHOTONS never transports the bounded ring.
@@ -5307,16 +5348,6 @@ def _make_photons(
                 "rejecting canonical PHOTONS row"
             )
             raise
-    firmware = instrument["voltage_normalization"]
-    state["normalization"] = {
-        "schema": firmware["schema"],
-        "normalization_id": firmware["model_id"],
-        "application": firmware["application"],
-        "voltage_source": firmware["voltage_source"],
-        **{key: firmware[key] for key in voltage_coefficient_fields(firmware["model_id"])},
-    }
-    state["measurement"] = _normalizer.measure(state)
-    _cadence_mark(timing, "normalization")
     return state, checkpoint
 
 
@@ -6356,7 +6387,7 @@ def _fetch_teensy_recovery_report() -> Dict[str, Any]:
     if not isinstance(response, dict) or not response.get("success") or not isinstance(payload, dict):
         raise RuntimeError(f"Teensy PHOTONS.REPORT_RECOVERY unavailable: {response!r}")
     if payload.get("acquisition_id") != ACQUISITION_ID:
-        raise _AcquisitionRestartRequired("PHOTONS requires the matching raw-acquisition Teensy firmware")
+        raise _AcquisitionRestartRequired("PHOTONS requires the matching NOR-H Teensy firmware")
     if payload.get("schema") != "PHOTONS_RECOVERY_REPORT_V1":
         raise RuntimeError(
             f"unsupported Teensy PHOTONS recovery schema {payload.get('schema')!r}"
@@ -13169,6 +13200,16 @@ def _wait_for_acquisition_restart() -> None:
         time.sleep(1.0)
 
 
+def _startup_lifecycle_report():
+    """Allow a Pi-first deployment to reach the existing firmware cutover wait."""
+    while True:
+        try:
+            return _fetch_teensy_recovery_report()
+        except _AcquisitionRestartRequired:
+            _wait_for_acquisition_restart()
+            _wait_for_startup_infrastructure()
+
+
 def _startup_phase5_recovery_with_generation_retry(
     *, operator_enable_args: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], int]:
@@ -13375,7 +13416,7 @@ def _run() -> None:
     # initializes PHOTONS enabled; a Pi-only restart may find an explicit DISABLE.
     # Mirror that state rather than treating intentional silence as a failure.
     try:
-        lifecycle_report = _fetch_teensy_recovery_report()
+        lifecycle_report = _startup_lifecycle_report()
     except Exception as exc:
         _enter_hard_failure(
             "startup_lifecycle_preflight_failed",

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
-from zpnet.shared.display_format import altitude_text, optical_heater_text, window_label
+from zpnet.shared.display_format import altitude_text, optical_heater_text, photons_model_label, window_label
 
 
 FONT = Path("/usr/share/fonts/truetype/3270/3270-Regular.ttf")
@@ -115,7 +115,9 @@ def snapshot(cache):
     pd_out = field(photons, "photons", "pd_out")
     high1 = field(pd_out, "high1_mv")
     low1 = field(pd_out, "low1_mv")
-    raw = field(photons, "measurement", "raw_flight_ns") or {}
+    flight = field(photons, "photons", "race", "flight_ns") or {}
+    normalization = field(photons, "photons", "voltage_normalization") or {}
+    raw = normalization.get("raw_flight_ns") or field(photons, "measurement", "raw_flight_ns") or {}
     buckets = field(photons, "photons", "stats", "lap_buckets")
     return {
         "system_time": system_time[11:19] if system_time else None,
@@ -132,7 +134,10 @@ def snapshot(cache):
         "low1_mv": number(low1, ".3f"),
         "delta_mv": number(difference(low1, high1), ".3f"),
         "lap_sd_60s_ps": number(field(photons, "lap_scatter", "windows", "60_sec", "sd_ps"), ",.3f"),
+        "lap_model": photons_model_label(normalization.get("model_id")),
+        "lap_1s": number(flight.get("mean"), ",.6f") if flight.get("n", 0) > 0 else None,
         "lap_raw_1s": number(raw.get("mean"), ",.6f") if raw.get("n", 0) > 0 else None,
+        "lap_adj_1s": number(normalization.get("adjustment_ns"), "+.6f") if flight.get("n", 0) > 0 else None,
         "lap_60s": number(field(buckets, "60_sec", "mean_lap_ns"), ",.6f"),
         "lap": number(field(buckets, "10_min", "mean_lap_ns"), ",.6f"),
         "lantern": lantern_snapshot(photons),

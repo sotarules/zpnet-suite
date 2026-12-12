@@ -2,6 +2,18 @@
 
 from fractions import Fraction
 
+from zpnet.shared.photons_voltage import NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_MODEL, VOLTAGE_MODELS
+
+
+def photons_model_label(model_id):
+    """Most older acquisition IDs spell their display label in four ASCII bytes."""
+    if model_id is None:
+        return None
+    names = {NOR_H_MODEL: "NOR-H", NOR11_MODEL: "NOR11", NOR10_MODEL: "NOR10", NOR9_1_MODEL: "NOR9.1"}
+    if model_id in names:
+        return names[model_id]
+    return VOLTAGE_MODELS[model_id][0].to_bytes(4, "big").decode("ascii")
+
 
 def fixed_fraction_cell(value: Fraction | None, decimals: int, width: int, *, signed=False) -> str:
     """Round once, ties-to-even, using integer arithmetic through rendering."""

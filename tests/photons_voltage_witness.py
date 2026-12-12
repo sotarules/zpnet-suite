@@ -14,7 +14,8 @@ mean. NOR9 caps the RTD term. NOR9.1 extends the same slope above the knee
 without an upper limit. Earlier NOR9 records may carry a HIGH5 diagnostic.
 NOR10 records its lagged synthetic input and the fraction of warming correction applied.
 NOR11 publishes the measured LAP and records HIGH1 as telemetry.
-Recompute its measured LAP from the retained cycle mean and fragment DWT rate.
+NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
+Both verify raw LAP from the retained cycle mean and fragment DWT rate.
 NOR1 historical fragment-HIGH witnesses remain readable as a distinct epoch.
 
 Reconstructs the linear-model correction from the persisted firmware identity,
@@ -37,12 +38,12 @@ from datetime import datetime, timezone
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-11-10.1'
+VERSION = '2026-12-11.1'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
     NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
-    RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
+    NOR_H_MODEL, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
     fragment_high1, voltage_adjustment, voltage_application, voltage_local_slope, voltage_coefficient_fields, voltage_window,
 )
 
@@ -69,6 +70,8 @@ MODEL_FIT_RANGES_MV = {
     NOR9_1_MODEL: None,
     NOR10_MODEL: None,
     NOR11_MODEL: None,
+    # PhoChumash2 #104, 239 nonoverlapping 60-second HIGH1 means.
+    NOR_H_MODEL: (358.171, 400.444),
 }
 # The Teensy carries sixteen significant decimal digits; these tolerances
 # cover representation rounding, not unmodeled physical measurement noise.
@@ -267,19 +270,23 @@ def parse_row(row_id, campaign, payload):
     if raw_mode and (adjustment != 0.0 or raw != published):
         raise ValueError('raw acquisition must preserve the measured flight distribution exactly')
     n = int(raw['n'])
-    if fw['model_id'] == NOR11_MODEL:
+    if fw['model_id'] in (NOR11_MODEL, NOR_H_MODEL):
         core = photons['core']
         if core['sequence'] != payload['sequence'] or core['retained_count'] != n:
-            raise ValueError('NOR11 core sequence or retained count differs from the flight population')
+            raise ValueError('core sequence or retained count differs from the flight population')
         if n:
             # Use the retained cycle evidence independently of both serialized LAP populations.
             projected_ns = float(core['retained_mean_cycles']) * 1_000_000_000 / core['dwt_cycles_per_second']
-            expect_close(published['mean'], projected_ns, 'NOR11 LAP from retained cycles')
+            expect_close(raw['mean'], projected_ns, 'raw LAP from retained cycles')
     if n == 0:
         if int(published['n']) != 0 or int(race['n']) != 0:
             raise ValueError('empty accepted flight population mismatch')
         if measurement['status'] != 'NO_ACCEPTED_RACES':
             raise ValueError('zero-race row should not claim corrected science')
+        if fw['model_id'] == NOR_H_MODEL and (
+                adjustment != 0.0 or measurement['correction_ns'] is not None
+                or measurement['normalized_flight_ns'] is not None):
+            raise ValueError('empty NOR-H fragment carries a correction or normalized measurement')
         return None
     if adc_n == 0:
         raise ValueError('accepted race population has no ADC voltage evidence')
@@ -375,6 +382,9 @@ def print_report(args, rows, older, failures):
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
+    print(f'NOR-H adds {NOR_H_COEFFICIENTS["slope_ns_per_mv"]:g} * (HIGH1_mV - '
+          f'{NOR_H_COEFFICIENTS["reference_mv"]:g}) ns to the raw LAP of the same fragment.')
+    print('The NOR-H fit range describes 60-second HIGH1 means from PhoChumash2. The firmware applies no clamp.')
     print('Fit ranges are model-specific block-mean ranges; NOR4/NOR5 use development data only (approximate); NOR6, NONE, and the thermal models have no fitted voltage range.')
     print(f'Rows: checked={len(rows)}; older/unmodeled={older}; closure_errors={len(failures)}')
     for ident, why in failures[:20]:
@@ -446,10 +456,10 @@ def print_report(args, rows, older, failures):
               f'{"FULL" if r.window_complete else "WARM"}  '
               f'{fit_label}')
     print('\nCLOSURE: raw + adjustment = published; N/M2/SD/SE preserved; Pi/Teensy/model identities agree.')
-    if any(r.model == NOR11_MODEL for r in rows):
-        print('  NOR11 published LAP matched the retained DWT cycle mean projected at each fragment rate.')
+    if any(r.model in (NOR11_MODEL, NOR_H_MODEL) for r in rows):
+        print('  NOR11/NOR-H raw LAP matched the retained DWT cycle mean projected at each fragment rate.')
     print('* Predictor-sample SE assumes independent ADC samples; overlapping voltage windows are correlated.')
-    print('  Between-fragment SD is descriptive; voltage windows overlap and can lag a thermal ramp.')
+    print('  Between-fragment SD is descriptive. Only historical HIGH5 and HIGH60 use overlapping voltage windows.')
     print('  Correction SE uses the local derivative (first-order propagation for NOR4/NOR5).')
     print('  One correction per fragment cannot reduce within-fragment SD. Coefficients are still provisional.')
     print('  No database records, producer state, or normalization coefficients were modified.')

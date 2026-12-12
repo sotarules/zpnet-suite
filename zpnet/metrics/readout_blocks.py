@@ -10,7 +10,7 @@ Data source:
   updating even if an instrument stream stops.
 
 Stats policy:
-  Lead with raw one-second LAP and producer-authored 60-second OCXO PPB.
+  Lead with published one-second LAP and producer-authored 60-second OCXO PPB.
   Campaigns delimit observations; start/end readings and altitudes are saved
   bookends in their recorded window. Never substitute campaign means for PPB.
   The rolling PHOTONS tail retains the actual one-second PUBSUB publications.
@@ -58,11 +58,11 @@ from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, se
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
     altitude_text as _altitude_text, fixed_fraction_cell as _fixed_fraction_cell,
-    ocxo_tau, optical_heater_text, window_label as _window_label,
+    ocxo_tau, optical_heater_text, photons_model_label, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL, VOLTAGE_MODELS, fragment_high1, voltage_adjustment,
+    HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -2220,6 +2220,8 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         # Use the DAC command captured at fragment receipt, never a later setting.
         rows.append({
             "second": seconds,
+            "raw_mean": raw_mean if n > 0 else None,
+            "adjustment_ns": adjustment if n > 0 else None,
             "normalized_mean": stats["mean"] if n > 0 else None,
             "altitude_m": (current.get("gnss") or {}).get("altitude_m"),
             "high1_mv": high1_mv,
@@ -2377,20 +2379,12 @@ def photons_detail_readout() -> list[str]:
                 normalization = "NOR10 (WARM)"
             else:
                 normalization = f"NOR10 (WARM {weight / 10:.1f}%)"
-    elif model_id == NOR9_1_MODEL:
-        normalization = "NOR9.1"
     else:
-        normalization = VOLTAGE_MODELS[model_id][0].to_bytes(4, "big").decode("ascii")
+        normalization = photons_model_label(model_id)
     rolling_rows = _photons_rolling_rows(payloads)
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")
     line += f"  RECOVERABLE: {str(recoverable).upper()}"
-    measurement = live.get("measurement")
-    # Report a second, corrected mean only when a real calibration produced one.
-    if isinstance(measurement, dict) and measurement.get("status") == "CORRECTED":
-        normalized = measurement.get("normalized_flight_ns")
-        if isinstance(normalized, dict):
-            line += f"  NORM: {_fmt(normalized.get('mean'), ',.6f', 0)} NS"
     feed_stale = _PHOTONS_LIVE_TAP.stale()
     heater = None if feed_stale else (live.get("rtd") or {}).get("heater")
     lines = [line, _temperature_status_line("MAX31865", live.get("temperature_monitor"), stale=feed_stale),
@@ -2399,16 +2393,18 @@ def photons_detail_readout() -> list[str]:
              "",
              *_photons_lap_scatter_lines(live)]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
-                  f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'HIGH1':>9} {'LOW1':>9} "
-                  f"{'DELTA':>9} {'DAC V':>10}  ALT"])
+                  f"{'SEC':<8} {'RAW':>12} {'ADJ (ns)':>11} {'LAP':>12} "
+                  f"{'HIGH1':>8} {'LOW1':>8} {'DELTA':>8} {'DAC V':>8}  ALT"])
     for row in rolling_rows:
         lines.append(
             _fmt(row["second"], 'd', 0).ljust(8)
-            + " " + _fmt(row["normalized_mean"], f'>{PHOTONS_MEAN_WIDTH},.6f', PHOTONS_MEAN_WIDTH)
-            + " " + _fmt(row["high1_mv"], ">9.3f", 9)
-            + " " + _fmt(row["low1_mv"], ">9.3f", 9)
-            + " " + _fmt(_photons_delta_mv(row["high1_mv"], row["low1_mv"]), ">9.3f", 9)
-            + " " + _fmt(row["dac_v"], '>10.6f', 10)
+            + " " + _fmt(row["raw_mean"], ">12,.6f", 12)
+            + " " + _fmt(row["adjustment_ns"], ">+11.6f", 11)
+            + " " + _fmt(row["normalized_mean"], ">12,.6f", 12)
+            + " " + _fmt(row["high1_mv"], ">8.3f", 8)
+            + " " + _fmt(row["low1_mv"], ">8.3f", 8)
+            + " " + _fmt(_photons_delta_mv(row["high1_mv"], row["low1_mv"]), ">8.3f", 8)
+            + " " + _fmt(row["dac_v"], ">8.6f", 8)
             + "  " + _altitude_text(row["altitude_m"]))
     footer = campaign or last_lantern.get()
     if footer:
