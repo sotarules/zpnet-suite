@@ -7,6 +7,7 @@ import json
 # Acquisition identity is separate from the deployed normalization model.
 OPTICAL_TEMPERATURE_SENSOR = "receiver"
 OPTICAL_TEMPERATURE_SOURCE = "PI.I2C1.BME280.0x77"
+OPTICAL_TEMPERATURE_DEFAULT_C = 33.0
 BME280_DEVICES = {
     "environment": {"key": "pi", "bus": 1, "address": 0x76, "label": "BME280 PI"},
     "receiver": {"key": "pd", "bus": 1, "address": 0x77, "label": "BME280 PD"},

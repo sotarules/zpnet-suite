@@ -1,8 +1,8 @@
 """ZPNet PHOTONS: Teensy acquisition/normalization and durable Pi witnesses.
 
 The Teensy owns physical races, science admission, GNSS projection, HIGH1
-statistics, campaign boundaries and recovery. NOR-H preserves the measured
-GNSS-projected flight times and publishes a HIGH1-corrected LAP population.
+statistics, campaign boundaries and recovery. NOR11 publishes GNSS-projected
+flight times unchanged. NOR-H optionally translates each fragment by HIGH1.
 The Pi records one-second HIGH1 and LOW1 diagnostics. Only the operator
 changes the DRV200 setting after DAC startup.
 
@@ -40,9 +40,9 @@ from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
 from zpnet.processes.photons.optical_heater import OpticalHeater
-from zpnet.processes.photons.optical_thermal import OpticalThermalServo
+from zpnet.processes.photons.optical_thermal import OpticalThermalServo, ThermalAutoIntent
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
-from zpnet.shared.constants import Payload
+from zpnet.shared.constants import CACHE_PATH, Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
@@ -50,20 +50,23 @@ from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR_H_ACQUISITION_ID, NOR_H_MODEL,
+    HIGH1_VOLTAGE_SOURCE, NOR11_MODEL, NOR_H_MODEL, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment, voltage_coefficient_fields,
 )
 
 
 # ======================================================================
-# PHOTONS: NOR-H acquisition and physical sensor identities
+# PHOTONS: LAP acquisition and physical sensor identities
 # ======================================================================
 
 # A different correction changes the meaning of accumulated LAP values.
 # Startup uses this firmware ID to begin a new epoch and preserve old campaigns.
 _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
 
-ACQUISITION_ID = NOR_H_ACQUISITION_ID
+# Set this and PHOTONS_USE_NOR_H in process_photons.cpp together.
+PHOTONS_USE_NOR_H = False
+ACTIVE_LAP_MODEL = NOR_H_MODEL if PHOTONS_USE_NOR_H else NOR11_MODEL
+ACQUISITION_ID = VOLTAGE_MODELS[ACTIVE_LAP_MODEL][0]
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {
     "pi": (("environment", "pi"), "PI.I2C1.BME280.0x76"),
@@ -231,14 +234,14 @@ class ThermalHistory:
                 "status": "RECORDED"}
 
 
-def _nor_h_witness(state):
-    """Check the producer's one-second translation before ingest or recovery."""
+def _flight_witness(state):
+    """Check the producer's one-second LAP population before ingest or recovery."""
     photons = state["photons"]
     if photons["stats"]["acquisition_id"] != ACQUISITION_ID:
-        raise ValueError("PHOTONS requires NOR-H acquisition")
+        raise ValueError("PHOTONS acquisition identity does not match this Pi build")
     firmware = photons["voltage_normalization"]
-    if firmware["model_id"] != NOR_H_MODEL:
-        raise ValueError("NOR-H requires the fragment HIGH1 linear model")
+    if firmware["model_id"] != ACTIVE_LAP_MODEL:
+        raise ValueError(f"PHOTONS requires the {ACTIVE_LAP_MODEL} flight model")
     pd = photons["pd_out"]
     fragment_high1(firmware, pd)
     # Compute from ADC moments, independent of the rounded HIGH1 display.
@@ -246,25 +249,27 @@ def _nor_h_witness(state):
     expected = voltage_adjustment(firmware, high)
     adjustment = firmware["adjustment_ns"]
     if not math.isclose(adjustment, expected, rel_tol=0.0, abs_tol=1e-10):
-        raise ValueError("NOR-H adjustment differs from the fragment HIGH1 model")
+        raise ValueError("PHOTONS adjustment differs from the active flight model")
 
     raw, published = firmware["raw_flight_ns"], firmware["published_flight_ns"]
+    if ACTIVE_LAP_MODEL == NOR11_MODEL and (adjustment != 0 or published != raw):
+        raise ValueError("RAW acquisition must preserve the measured flight population exactly")
     core = photons["core"]
     if core["sequence"] != state["sequence"] or core["retained_count"] != raw["n"]:
-        raise ValueError("NOR-H flight population differs from retained races")
+        raise ValueError("PHOTONS flight population differs from retained races")
     if published != photons["race"]["flight_ns"]:
-        raise ValueError("NOR-H published flight differs from canonical LAP")
+        raise ValueError("PHOTONS published flight differs from canonical LAP")
     if raw["n"]:
         # The producer serializes retained_mean_cycles to nine decimal places.
         measured = core["retained_mean_cycles"] * 1_000_000_000 / core["dwt_cycles_per_second"]
         if not math.isclose(raw["mean"], measured, rel_tol=0.0, abs_tol=2e-9):
-            raise ValueError("NOR-H raw LAP differs from retained cycles")
+            raise ValueError("PHOTONS raw LAP differs from retained cycles")
         if (any(published[k] != raw[k] for k in ("n", "m2", "stddev", "stderr"))
                 or any(not math.isclose(published[k], raw[k] + adjustment, rel_tol=0.0, abs_tol=1e-9)
                        for k in ("min", "mean", "max"))):
-            raise ValueError("NOR-H requires a uniform translation of the raw flight population")
+            raise ValueError("PHOTONS requires a uniform translation of the raw flight population")
     elif adjustment != 0 or published != raw:
-        raise ValueError("NOR-H empty fragment carries a correction")
+        raise ValueError("PHOTONS empty fragment carries a correction")
     return firmware
 
 
@@ -284,18 +289,19 @@ class Normalizer:
         # EMA. Do not guess that missing internal state from rounded outputs.
 
     def measure(self, state):
-        firmware = _nor_h_witness(state)
+        firmware = _flight_witness(state)
         raw = firmware["raw_flight_ns"]
         return {
             "schema": PHOTONS_MEASUREMENT_SCHEMA, "authority": "TEENSY.PHOTONS",
             "acquisition_id": ACQUISITION_ID, "acquisition_signature": acquisition_signature(state),
             "thermal": self.history.observe(state),
-            "normalization_id": NOR_H_MODEL,
+            "normalization_id": ACTIVE_LAP_MODEL,
             "raw_flight_ns": copy.deepcopy(raw),
             "normalized_flight_ns": copy.deepcopy(firmware["published_flight_ns"]) if raw["n"] else None,
             # Historical Pi convention: raw = published + correction_ns.
             "correction_ns": -firmware["adjustment_ns"] if raw["n"] else None,
-            "status": "FIRMWARE_CORRECTED" if raw["n"] else "NO_ACCEPTED_RACES",
+            "status": ("NO_ACCEPTED_RACES" if not raw["n"] else
+                       "FIRMWARE_RAW" if ACTIVE_LAP_MODEL == NOR11_MODEL else "FIRMWARE_CORRECTED"),
         }
 
 # ======================================================================
@@ -598,12 +604,22 @@ class StabilityAccumulator:
 # ======================================================================
 
 TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
-# HIGH1 and LOW1 describe the current fragment only. Keep them in observed
-# for existing readers, outside every rolling and cumulative population.
+# HIGH1 and BME pressure use the same one-second and minute rings as TEMP.
+# They are readouts, not inputs to the thermal model or campaign Welfords.
 TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "adjustment")
-ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + NOR_H_MODEL
+ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + ACTIVE_LAP_MODEL
+PRESSURE_LANES = {f"pressure_{key}": key for key in ("pi", "pd", "out")}
+READOUT_SOURCES = {
+    "high1": "TEENSY.PHOTONS.PD_OUT.HIGH1",
+    **{lane: THERMAL_SENSOR_PATHS[key][1] + ".pressure_hpa"
+       for lane, key in PRESSURE_LANES.items()},
+}
+ROLLING_SENSORS = (*TEMPERATURE_SENSORS, *READOUT_SOURCES)
 SENSOR_UNITS = {**dict.fromkeys(THERMAL_SENSOR_PATHS, "C"),
-                "adjustment": "ns", "high1": "mV", "low1": "mV"}
+                "adjustment": "ns", "high1": "mV", "low1": "mV",
+                **dict.fromkeys(PRESSURE_LANES, "hPa")}
+SUM_KEYS = {"ns": "sum_femtosecond", "mV": "sum_nanovolt",
+            "hPa": "sum_micro_hpa", "C": "sum_microdegree_c"}
 TEMPERATURE_WINDOWS = (60, 600, 3600, 28800, 86400)
 SHORT_LIMIT = 600
 MINUTE_LIMIT = 1440
@@ -611,12 +627,12 @@ TEMPERATURE_SCALE = 1_000_000
 MISSING = -(1 << 31)
 
 
-def _sensor_sources():
+def _sensor_sources(*, rolling=False):
     return {**{name: source for name, (_path, source) in THERMAL_SENSOR_PATHS.items()},
-            "adjustment": ADJUSTMENT_SOURCE}
+            "adjustment": ADJUSTMENT_SOURCE, **(READOUT_SOURCES if rolling else {})}
 
 
-def _current_names(values, saved_sources=None, *, new_adjustment=None):
+def _current_names(values, saved_sources=None, *, rolling=False, missing=None):
     """Project durable hardware identity onto today's readout names.
 
     Old images precede the explicit source map. Their four physical lanes are
@@ -628,28 +644,31 @@ def _current_names(values, saved_sources=None, *, new_adjustment=None):
                          "pd": "PI.I2C1.BME280.0x77",
                          "out" if "out" in values else "otdr": "PI.I2C2.BME280.0x77",
                          "rtd": "TEENSY.SPI1.MAX31865"}
-    current = _sensor_sources().values()
-    by_source = {source: values[name] for name, source in saved_sources.items() if source in current}
-    # Project away retired voltage populations in older checkpoints. Only
-    # matching normalization models can contribute an existing ADJ population.
-    by_source.setdefault(ADJUSTMENT_SOURCE, new_adjustment)
-    return {name: copy.deepcopy(by_source[source])
-            for name, source in _sensor_sources().items()}
+    current = _sensor_sources(rolling=rolling)
+    by_source = {source: values[name] for name, source in saved_sources.items()
+                 if source in current.values()}
+    # Older rings have no pressure and may have no HIGH1. Never backfill
+    # a missing lane with zero or a sample from another instrument.
+    by_source.setdefault(ADJUSTMENT_SOURCE, missing)
+    if rolling:
+        for source in READOUT_SOURCES.values():
+            by_source.setdefault(source, missing)
+    return {name: copy.deepcopy(by_source[source]) for name, source in current.items()}
 
 
 def _sum_key(name):
-    return "sum_femtosecond" if name == "adjustment" else "sum_microdegree_c"
+    return SUM_KEYS[SENSOR_UNITS[name]]
 
 
 def _mean_key(name):
-    return "mean_ns" if name == "adjustment" else "mean_c"
+    return "mean_" + SENSOR_UNITS[name].lower()
 
 
 def _sd_key(name):
-    return "sd_ns" if name == "adjustment" else "sd_c"
+    return "sd_" + SENSOR_UNITS[name].lower()
 
 
-def _minute_json(minute, sensors=TEMPERATURE_SENSORS):
+def _minute_json(minute, sensors=ROLLING_SENSORS):
     if minute is None:
         return None
     return {"index": minute["index"], "slots": minute["slots"],
@@ -662,12 +681,11 @@ def _minute_json(minute, sensors=TEMPERATURE_SENSORS):
 def _minute_from_json(minute, sources):
     if minute is None:
         return None
-    values = _current_names(minute["sensors"], sources,
-                            new_adjustment={"n": 0, "sum_femtosecond": 0})
+    values = _current_names(minute["sensors"], sources, rolling=True)
     return {"index": minute["index"], "slots": minute["slots"],
             "gaps": minute["gaps"],
-            "counts": [values[name]["n"] for name in TEMPERATURE_SENSORS],
-            "sums": [values[name][_sum_key(name)] for name in TEMPERATURE_SENSORS]}
+            "counts": [values[k]["n"] if values[k] is not None else 0 for k in ROLLING_SENSORS],
+            "sums": [values[k][_sum_key(k)] if values[k] is not None else 0 for k in ROLLING_SENSORS]}
 
 
 def _read_legacy_rolling(image):
@@ -692,7 +710,7 @@ def _read_legacy_rolling(image):
         sequence, update_count, gap, *values = second.unpack_from(raw, offset)
         offset += second.size
         seconds.append({"sequence": sequence, "update_count": update_count,
-                        "gap": bool(gap), "temperature_c": _temperatures(values)})
+                        "gap": bool(gap), "temperature_c": _rolling_values(values)})
     minutes = []
     for _ in range(nm + no):
         index, slots, gaps, *values = minute.unpack_from(raw, offset)
@@ -710,34 +728,34 @@ def _read_legacy_rolling(image):
                                if name in THERMAL_SENSOR_PATHS},
             "seconds": seconds, "minutes": minutes[:nm],
             "open_minute": minutes[nm] if no else None,
-            "short_population": _current_names(image["short_population"], new_adjustment=_empty()),
+            "short_population": _current_names(image["short_population"], missing=_empty()),
             "short_gaps": image["short_gaps"]}
 
 
 def _quantized(values):
     out = []
-    for name in TEMPERATURE_SENSORS:
+    for name in ROLLING_SENSORS:
         value = values[name]
         if value is None:
             out.append(MISSING)
             continue
         q = round(float(value) * TEMPERATURE_SCALE)
-        bits = 64 if name == "adjustment" else 32
+        bits = 64 if name in ("adjustment", "high1") else 32
         if q == MISSING or not -(1 << (bits - 1)) < q <= (1 << (bits - 1)) - 1:
             raise ValueError(f"PHOTONS {name} reading exceeds the bounded rolling representation")
         out.append(q)
     return tuple(out)
 
 
-def _temperatures(q):
+def _rolling_values(q):
     return {name: None if value == MISSING else value / TEMPERATURE_SCALE
-            for name, value in zip(TEMPERATURE_SENSORS, q)}
+            for name, value in zip(ROLLING_SENSORS, q)}
 
 
 def _new_minute(index):
     return {"index": index, "slots": 0, "gaps": 0,
-            "counts": [0] * len(TEMPERATURE_SENSORS),
-            "sums": [0] * len(TEMPERATURE_SENSORS)}
+            "counts": [0] * len(ROLLING_SENSORS),
+            "sums": [0] * len(ROLLING_SENSORS)}
 
 
 def _minute_append(minute, q, gap):
@@ -843,7 +861,7 @@ class _Window:
 
     def __post_init__(self):
         self.entries = deque()
-        self.populations = _populations()
+        self.populations = {name: _empty() for name in ROLLING_SENSORS}
         self.gaps = 0
 
     def append(self, sequence, values, gap):
@@ -912,7 +930,7 @@ class TemperatureAccumulator:
         q = _quantized(values)
         entry = (sequence, update_count, int(gap), q)
         self.second_tail.append(entry)
-        self.short.append(sequence, _temperatures(q), gap)
+        self.short.append(sequence, _rolling_values(q), gap)
 
         minute_index = (update_count - 1) // 60
         if self.open_minute is None:
@@ -944,7 +962,7 @@ class TemperatureAccumulator:
             samples.append(entry)
         window = _Window(60)
         for sequence, _, gap, q in reversed(samples):
-            window.append(sequence, _temperatures(q), gap)
+            window.append(sequence, _rolling_values(q), gap)
         return window.summarize()
 
     def _minute_surface(self, span):
@@ -968,7 +986,7 @@ class TemperatureAccumulator:
                          and all(m["index"] == start_index+i and m["slots"] == 60
                                  and m["gaps"] == 0 for i,m in enumerate(selected)))
         out = {}
-        for i, name in enumerate(TEMPERATURE_SENSORS):
+        for i, name in enumerate(ROLLING_SENSORS):
             n = sum(m["counts"][i] for m in selected)
             total_q = sum(m["sums"][i] for m in selected)
             out[name] = {"n": n,
@@ -979,16 +997,20 @@ class TemperatureAccumulator:
 
     def _rolling_image(self):
         """Take an independent, readable continuation image at this exact cursor."""
+        seconds = []
+        for sequence, update_count, gap, q in self.second_tail:
+            values = _rolling_values(q)
+            seconds.append({
+                "sequence": sequence, "update_count": update_count, "gap": bool(gap),
+                "temperature_c": {key: values[key] for key in THERMAL_SENSOR_PATHS},
+                "adjustment_ns": values["adjustment"], "high1_mv": values["high1"],
+                "pressure_hpa": {key: values[lane] for lane, key in PRESSURE_LANES.items()},
+            })
         return {"sequence": self.last_rolling_sequence,
                 "update_count": self.last_rolling_update_count,
                 "reset_count": self.last_rolling_reset_count,
-                "sensor_sources": _sensor_sources(),
-                "seconds": [{"sequence": sequence, "update_count": update_count,
-                             "gap": bool(gap),
-                             "temperature_c": {name: value for name, value in _temperatures(q).items()
-                                               if name in THERMAL_SENSOR_PATHS},
-                             "adjustment_ns": _temperatures(q)["adjustment"]}
-                            for sequence, update_count, gap, q in self.second_tail],
+                "sensor_sources": _sensor_sources(rolling=True),
+                "seconds": seconds,
                 "minutes": [_minute_json(minute) for minute in self.minutes],
                 "open_minute": _minute_json(self.open_minute),
                 "short_population": copy.deepcopy(self.short.populations),
@@ -1006,12 +1028,17 @@ class TemperatureAccumulator:
             readings = dict(entry["temperature_c"])
             if ADJUSTMENT_SOURCE in sources.values():
                 readings["adjustment"] = entry["adjustment_ns"]
-            values = _current_names(readings, sources)
+            if "high1" in sources:
+                readings["high1"] = entry["high1_mv"]
+            for lane, key in PRESSURE_LANES.items():
+                if lane in sources:
+                    readings[lane] = entry["pressure_hpa"][key]
+            values = _current_names(readings, sources, rolling=True)
             sequence, update_count, gap = entry["sequence"], entry["update_count"], entry["gap"]
             self.second_tail.append((sequence, update_count, int(gap), _quantized(values)))
             self.short.entries.append((sequence, values, bool(gap)))
         self.short.populations = _current_names(image["short_population"], sources,
-                                                new_adjustment=_empty())
+                                                rolling=True, missing=_empty())
         self.short.gaps = image["short_gaps"]
         self.minutes = deque((_minute_from_json(m, sources) for m in image["minutes"]),
                              maxlen=MINUTE_LIMIT)
@@ -1050,11 +1077,11 @@ class TemperatureAccumulator:
             sources = state.get("sensor_sources")
             if stats["acquisition_id"] == ACQUISITION_ID:
                 if canonical["photons"]["voltage_normalization"]["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
-                    raise ValueError("NOR-H requires a HIGH1 checkpoint")
+                    raise ValueError("PHOTONS requires a HIGH1 checkpoint")
                 if (sources is None or sources.get("adjustment") != ADJUSTMENT_SOURCE
                         or rolling_checkpoint is None
                         or rolling_checkpoint["sensor_sources"].get("adjustment") != ADJUSTMENT_SOURCE):
-                    raise ValueError("NOR-H checkpoint lost its adjustment population custody")
+                    raise ValueError("PHOTONS checkpoint lost its adjustment population custody")
             current_sources = _sensor_sources()
             old_names = list(state["total"])
             old_sources = sources or {name: ("PI.I2C2.BME280.0x77" if name == "otdr"
@@ -1066,8 +1093,8 @@ class TemperatureAccumulator:
                 if name not in names:
                     names.append(name)
             state["sensor_label_history"] = {source: labels[source] for source in current_sources.values()}
-            state["total"] = _current_names(state["total"], sources, new_adjustment=_empty())
-            state["camp"] = _current_names(state["camp"], sources, new_adjustment=_empty())
+            state["total"] = _current_names(state["total"], sources, missing=_empty())
+            state["camp"] = _current_names(state["camp"], sources, missing=_empty())
             state["sensor_sources"] = _sensor_sources()
             self.state = state
         else:
@@ -1103,7 +1130,11 @@ class TemperatureAccumulator:
         campaign = canonical.get("campaign") or {}
         campaign_id = campaign.get("campaign_id")
         public_count = campaign.get("public_count")
-        values = _observations(canonical.get("environment") or {}, canonical.get("rtd") or {})
+        environment = canonical.get("environment") or {}
+        values = _observations(environment, canonical.get("rtd") or {})
+        for lane, key in PRESSURE_LANES.items():
+            reading = environment.get(key) or {}
+            values[lane] = reading.get("pressure_hpa") if reading.get("status") == "OK" else None
         normalization = canonical["photons"]["voltage_normalization"]
         pd = canonical["photons"]["pd_out"]
         values["high1"] = fragment_high1(normalization, pd)
@@ -1488,7 +1519,7 @@ def prepare_source(row, active_master, *, restore_schema_version=1):
     pending shots and detector seeds must be reacquired, exactly as in CLOCKS.
     Empty populations are state too, including a campaign waiting for race 1.
     """
-    _nor_h_witness(row["payload"])
+    _flight_witness(row["payload"])
     state = copy.deepcopy(row["payload"])
     instrument = state["photons"]
     stats = instrument["stats"]
@@ -1805,7 +1836,8 @@ _temperature_target = TemperatureTarget("PHOTONS")
 _heater_command_lock = threading.Lock()
 _heater = OpticalHeater()
 _fan = OpticalFan()
-_thermal_servo = OpticalThermalServo(_heater, _fan)
+_thermal_servo = OpticalThermalServo(
+    _heater, _fan, intent=ThermalAutoIntent(CACHE_PATH / "photons-thermal-auto"))
 _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
@@ -2918,7 +2950,7 @@ def _validate_photons_fragment(fragment: Payload) -> Tuple[int, int, Optional[in
     if stats.get("schema") != PHOTONS_STATS_SCHEMA:
         raise ValueError(f"unsupported PHOTONS stats schema {stats.get('schema')!r}")
     if stats.get("acquisition_id") != ACQUISITION_ID:
-        raise ValueError("PHOTONS NOR-H acquisition identity does not match this Pi build")
+        raise ValueError("PHOTONS acquisition identity does not match this Pi build")
     if stats.get("lap_semantics") != PHOTONS_LAP_SEMANTICS:
         raise ValueError(
             f"unsupported PHOTONS lap semantics {stats.get('lap_semantics')!r}"
@@ -3535,7 +3567,7 @@ def _validate_firmware_ppb_checkpoint_delta(stats: Dict[str, Any]) -> Dict[str, 
         )
 
     if stats.get("acquisition_id") != ACQUISITION_ID:
-        raise ValueError("PHOTONS NOR-H acquisition identity does not match this Pi build")
+        raise ValueError("PHOTONS acquisition identity does not match this Pi build")
     if stats.get("lap_semantics") != PHOTONS_LAP_SEMANTICS:
         raise ValueError(
             f"unsupported PHOTONS Better-Buckets semantics {stats.get('lap_semantics')!r}"
@@ -6419,7 +6451,7 @@ def _fetch_teensy_recovery_report() -> Dict[str, Any]:
     if not isinstance(response, dict) or not response.get("success") or not isinstance(payload, dict):
         raise RuntimeError(f"Teensy PHOTONS.REPORT_RECOVERY unavailable: {response!r}")
     if payload.get("acquisition_id") != ACQUISITION_ID:
-        raise _AcquisitionRestartRequired("PHOTONS requires the matching NOR-H Teensy firmware")
+        raise _AcquisitionRestartRequired("PHOTONS requires the matching Teensy PHOTONS firmware")
     if payload.get("schema") != "PHOTONS_RECOVERY_REPORT_V1":
         raise RuntimeError(
             f"unsupported Teensy PHOTONS recovery schema {payload.get('schema')!r}"
@@ -12860,7 +12892,7 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
 
 def _fan_with_servo(fan):
     servo = _thermal_servo.snapshot()
-    if servo["enabled"] or servo["status"] == "FAULT":
+    if servo["auto_requested"] or servo["status"] == "FAULT":
         fan["servo"] = servo
     return fan
 
@@ -13530,7 +13562,10 @@ def _run() -> None:
     # Claim LOW even if the DB or the Teensy is down during startup.
     _heater.startup(send_command)
     _fan.startup()
-    _thermal_servo.startup()
+    # The worker waits for both the loaded target and lifecycle admission.
+    # Commands can cancel pending restoration even before recovery finishes.
+    _thermal_servo.startup(lambda: _temperature_target.settings()["target_c"]
+                           if _subsystem_enabled.is_set() else None)
     server_setup(
         subsystem=SUBSYSTEM,
         commands=COMMANDS,
@@ -13570,7 +13605,10 @@ def _run() -> None:
 
     _subsystem_lifecycle_known.set()
     if not bool(lifecycle_report.get("enabled")):
-        _subsystem_enabled.clear()
+        with _heater_command_lock:
+            _subsystem_enabled.clear()
+            _thermal_servo.cancel()
+            _heater.stop()
         _campaign_control_ready.clear()
         _runtime_recovery_hold.set()
         _recovery_status_set("DISABLED", reason="firmware_disabled")

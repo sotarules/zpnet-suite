@@ -33,18 +33,25 @@
 //
 // Once per second a foreground TimePop callback drains completed physical race
 // records and converts accepted DWT intervals to ns using the fragment's DWT
-// cycles per GNSS second. NOR-H shifts the accepted population once, before
+// cycles per GNSS second. Select RAW or apply NOR-H exactly once, before
 // fragment, cumulative, bucket and campaign statistics diverge.
 // ============================================================================
 
 static constexpr uint64_t PHOTONS_FRAGMENT_PERIOD_NS = 1000000000ULL;
 static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 
-// NOR-H. PhoChumash2 showed a raw slope of -0.19714 ns/mV. Freeze the
-// opposite slope in this acquisition epoch. The reference never drives the DAC.
-static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E4F5248UL; // 'NORH'
-static constexpr Double PHOTONS_NOR_H_REFERENCE_MV = 380_D;
-static constexpr Double PHOTONS_NOR_H_SLOPE_NS_PER_MV = 0.19714_D;
+// Temperature shakeout: NOR11 publishes measured flight, with HIGH1 as telemetry.
+// Match PHOTONS_USE_NOR_H in Pi PHOTONS. A switch requires a new acquisition epoch.
+static constexpr bool PHOTONS_USE_NOR_H = false;
+static constexpr uint32_t PHOTONS_ACQUISITION_ID =
+    PHOTONS_USE_NOR_H ? 0x4E4F5248UL : 0x4E4F3131UL; // NORH / NO11
+static constexpr const char* PHOTONS_LAP_MODEL =
+    PHOTONS_USE_NOR_H ? "PD200T_HIGH1_LINEAR_V1" : "RAW_FLIGHT_V1";
+static constexpr const char* PHOTONS_LAP_APPLICATION =
+    PHOTONS_USE_NOR_H ? "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN" : "RAW_PASSTHROUGH";
+// Frozen PhoChumash2 correction. NOR11's 440 mV reference is metadata only.
+static constexpr Double PHOTONS_REFERENCE_MV = PHOTONS_USE_NOR_H ? 380_D : 440_D;
+static constexpr Double PHOTONS_SLOPE_NS_PER_MV = PHOTONS_USE_NOR_H ? 0.19714_D : 0_D;
 
 
 // i.MX RT1062 RAM2 is write-back cached in 32-byte lines.  PHOTONS places only
@@ -2116,13 +2123,15 @@ static FLASHMEM void photons_publish_flight_batch(
     photons_fragment_drain_result_t& result,
     const photons_welford_state_t& raw) {
   result.raw_flight = photons_welford_snapshot(raw);
-  result.adjustment_ns = PHOTONS_NOR_H_SLOPE_NS_PER_MV *
-                         (result.high1_mv - PHOTONS_NOR_H_REFERENCE_MV);
   auto& flight = result.published_flight;
   flight = result.raw_flight;
-  flight.mean += result.adjustment_ns;
-  flight.min += result.adjustment_ns;
-  flight.max += result.adjustment_ns;
+  result.adjustment_ns = 0_D;
+  if (PHOTONS_USE_NOR_H) {
+    result.adjustment_ns = PHOTONS_SLOPE_NS_PER_MV * (result.high1_mv - PHOTONS_REFERENCE_MV);
+    flight.mean += result.adjustment_ns;
+    flight.min += result.adjustment_ns;
+    flight.max += result.adjustment_ns;
+  }
   if (flight.min <= 0_D) __builtin_trap();
   photons_welford_merge_batch(g_lap_time_welford, flight.n, flight.mean,
                                flight.m2, flight.min, flight.max);
@@ -4447,13 +4456,13 @@ static Payload& photons_fragment_payload(
   instrument.add_object("race", race);
   race.clear();
   voltage_normalization.add("schema", "PHOTONS_VOLTAGE_NORMALIZATION_V1");
-  voltage_normalization.add("model_id", "PD200T_HIGH1_LINEAR_V1");
-  voltage_normalization.add("application", "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN");
+  voltage_normalization.add("model_id", PHOTONS_LAP_MODEL);
+  voltage_normalization.add("application", PHOTONS_LAP_APPLICATION);
   voltage_normalization.add("voltage_source", "PD_OUT_HIGH1_MV");
   voltage_normalization.add("adc_sample_count", f.pd_out.sample_count);
   voltage_normalization.add("high_mv", toScientificDecimal(f.high1_mv));
-  voltage_normalization.add("reference_mv", toScientificDecimal(PHOTONS_NOR_H_REFERENCE_MV));
-  voltage_normalization.add("slope_ns_per_mv", toScientificDecimal(PHOTONS_NOR_H_SLOPE_NS_PER_MV));
+  voltage_normalization.add("reference_mv", toScientificDecimal(PHOTONS_REFERENCE_MV));
+  voltage_normalization.add("slope_ns_per_mv", toScientificDecimal(PHOTONS_SLOPE_NS_PER_MV));
   voltage_normalization.add("offset_ns", 0U);
   voltage_normalization.add("quadratic_ns_per_mv2", 0U);
   voltage_normalization.add("adjustment_ns", toScientificDecimal(f.adjustment_ns));
@@ -5967,7 +5976,7 @@ static FLASHMEM Payload cmd_recovery_commit(const Payload& args) {
   if (!args.tryGetUInt("acquisition_id", acquisition_id) ||
       acquisition_id != PHOTONS_ACQUISITION_ID) {
     return photons_recovery_reject("acquisition_mismatch",
-        "NOR-H PHOTONS acquisition identity required before releasing measurement");
+        "Matching PHOTONS acquisition identity required before releasing measurement");
   }
 
   photons_recovery_protocol_t& protocol = g_photons_recovery_protocol;
@@ -6257,7 +6266,7 @@ static FLASHMEM Payload cmd_recovery_cold_start(const Payload& args) {
   if (!args.tryGetUInt("acquisition_id", acquisition_id) ||
       acquisition_id != PHOTONS_ACQUISITION_ID) {
     return photons_recovery_reject("acquisition_mismatch",
-        "NOR-H PHOTONS acquisition identity required before releasing measurement");
+        "Matching PHOTONS acquisition identity required before releasing measurement");
   }
 
   if (g_photons_recovery.publication_started ||

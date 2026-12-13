@@ -397,7 +397,7 @@ def test_photons_detail_lap_source():
         lines = ns["photons_detail_readout"]()
         assert "NORMALIZATION: NOR-H" in lines[0]
         header = lines.index(ns["_photons_summary_header"]())
-        assert header == 1
+        assert header == 2 and lines[1] == ""
         assert lines[header + 1].split()[:3] == ["20", expected, "5,148.500000"]
         assert lines[header + 2] == ""
         assert lines[header + 3].split()[:4] == ["LAP", "N", str(n), "60"]
@@ -425,7 +425,7 @@ def test_photons_detail_lap_source():
         ns["_PHOTONS_LIVE_TAP"].stale = lambda: stale
         lines = ns["photons_detail_readout"]()
         assert lines[0].startswith("CAMPAIGN: Trial ")
-        assert lines[1] == ns["_photons_summary_header"]()
+        assert lines[1:3] == ["", ns["_photons_summary_header"]()]
         assert f"{label} LAP" in lines[-4] and lines[-2].startswith("CAMP TEMP (C):")
 
     del live["lap_scatter"]
@@ -462,18 +462,37 @@ def test_photons_temperature_windows():
         ["8.0000", "42.0000", "2.0000", "---", "22.0000", "32.0000"],
         ["34.0000", "43.0000", "3.0000", "13.0000", "23.0000", "33.0000"],
     ]
-    # Only the current fragment supplies voltage, even with older history present.
-    snapshot["temperature_stats"]["observed"] = {"low1": 300.0, "high1": 450.0}
-    windows["60"]["high1"] = {"mean_mv": 450.0, "n": 60}
-    assert render(snapshot)[6].split() == ["mV", "HIGH1", "LOW1", "DELTA"]
-    assert render(snapshot)[7].split() == ["1-SEC", "---", "---", "---"]
-    snapshot["photons"] = {"pd_out": {"high1_mv": 340.25}}
-    assert render(snapshot)[7].split() == ["1-SEC", "340.250", "---", "---"]
-    snapshot["photons"]["pd_out"]["low1_mv"] = 204.0
-    assert render(snapshot)[7].split() == ["1-SEC", "340.250", "204.000", "136.250"]
+    # Current cells come only from the current fragment, never stale means.
+    for index, span in enumerate(("60", "600", "3600", "28800", "86400")):
+        windows[span]["high1"] = {"mean_mv": 450 + index}
+        for offset, key in enumerate(("pi", "pd", "out")):
+            windows[span]["pressure_" + key] = {"mean_hpa": 1000 + offset + index / 10}
+    assert render(snapshot)[7].split()[:3] == ["mV", "---", "450.000"]
+    snapshot["photons"] = {"pd_out": {"high1_mv": 340.25, "low1_mv": 204.0}}
+    snapshot["environment"]["pi"]["pressure_hpa"] = 1001.25
+    snapshot["environment"]["pd"] = {"status": "STALE", "pressure_hpa": 999}
+    snapshot["environment"]["out"]["pressure_hpa"] = 1003
+    rows = render(snapshot)
+    assert rows[6] == "HIGH1   " + lap_header[8:]
+    assert rows[9] == "BARO hPa" + lap_header[8:]
+    assert rows[7].split() == ["mV", "340.250", "450.000", "451.000", "452.000", "453.000", "454.000"]
+    for offset, (label, live) in enumerate((("BME PI", "1001.25"), ("BME PD", "---"), ("BME OUT", "1003.00"))):
+        line = rows[10 + offset]
+        assert line[:8].rstrip() == label
+        assert line[8:].split() == [live, *(f"{1000+offset+i/10:.2f}" for i in range(5))]
+        assert len(line) == len(rows[7]) == len(lap_header)
+    assert not any(term in " ".join(rows) for term in ("SENSOR", "RH(%)", "BARO_ALT", "LOW1", "DELTA"))
+    clocks = render(snapshot, clocks=True)
+    assert clocks[6].split() == ["mV", "HIGH1", "LOW1", "DELTA"]
+    assert clocks[7].split() == ["1-SEC", "340.250", "204.000", "136.250"]
+    assert clocks[9].split() == ["SENSOR", "RH(%)", "BARO(HPA)", "BARO_ALT"]
+    snapshot["rtd"] = {"status": "RETIRED"}
+    assert render(snapshot)[5].startswith("HIGH1")
     del windows["60"]
     assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "0.0000", "10.0000", "20.0000", "30.0000"]
     del snapshot["temperature_stats"]
+    assert render(snapshot)[6].split() == ["mV", "340.250", *(["---"] * 5)]
+    assert render(snapshot)[9].split() == ["BME", "PI", "1001.25", *(["---"] * 5)]
     assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "---", "---", "---", "---"]
 
 

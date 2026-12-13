@@ -1209,15 +1209,16 @@ def _photons_delta_mv(high, low):
     return high - low if high is not None and low is not None else None
 
 
-def photons_temperature_block(snapshot: dict) -> list[str]:
-    """Show probe temperatures, their rolling means and the latest optical levels."""
+def photons_temperature_block(snapshot: dict, *, clocks=False) -> list[str]:
+    """Share TEMP, but keep the CLOCKS panel's instantaneous sensor summary."""
     environment = snapshot.get("environment") or {}
     rtd = snapshot.get("rtd") or {}
     windows = _path_get(snapshot, "temperature_stats.windows", {})
     spans = (("60", "60-SEC"), ("600", "10-MIN"), ("3600", "1-HOUR"),
              ("28800", "8-HOUR"), ("86400", "24-HOUR"))
     headings = ["1-SEC", *(label for _, label in spans)]
-    lines = [f"{'TEMP':<8} " + " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)]
+    columns = " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)
+    lines = [f"{'TEMP':<8} {columns}"]
 
     def observed(value, digits=4, width=PHOTONS_MEAN_WIDTH):
         number = _to_float(value)
@@ -1225,21 +1226,32 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
             return f"{'---':>{width}}"
         return f"{number:>{width}.{digits}f}"
 
-    for key, label in (("pi", "BME PI"), ("pd", "BME PD"),
-                       ("out", "BME OUT"), ("rtd", "MAX31865")):
+    def period_row(label, now, lane, field, digits):
+        means = (_path_get(windows, f"{span}.{lane}.{field}") for span, _ in spans)
+        return f"{label:<8} " + " ".join(observed(v, digits) for v in (now, *means))
+
+    probes = (("pi", "BME PI"), ("pd", "BME PD"), ("out", "BME OUT"))
+    for key, label in (*probes, ("rtd", "MAX31865")):
         if key == "rtd" and rtd.get("status") == "RETIRED":
             continue
         reading = rtd if key == "rtd" else environment.get(key) or {}
         temp = _to_float(reading.get("temperature_c")) if reading.get("status") == "OK" else None
-        cells = [observed(temp)]
-        for span, _ in spans:
-            cells.append(observed(_path_get(windows, f"{span}.{key}.mean_c")))
-        row = f"{label:<8} " + " ".join(cells)
+        row = period_row(label, temp, key, "mean_c", 4)
         if key == "rtd" and temp is not None and math.isfinite(temp) and (temp < 25.0 or temp >= 34.0):
             row = RtdTemperatureWarning(row)
         lines.append(row)
 
     pd_out = _path_get(snapshot, "photons.pd_out", {})
+    if not clocks:
+        lines.extend(["", f"{'HIGH1':<8} {columns}",
+                      period_row("mV", pd_out.get("high1_mv"), "high1", "mean_mv", 3),
+                      "", f"{'BARO hPa':<8} {columns}"])
+        for key, label in probes:
+            reading = environment.get(key) or {}
+            pressure = reading.get("pressure_hpa") if reading.get("status") == "OK" else None
+            lines.append(period_row(label, pressure, f"pressure_{key}", "mean_hpa", 2))
+        return lines
+
     high, low = pd_out.get("high1_mv"), pd_out.get("low1_mv")
     lines.extend([
         "",
@@ -1691,7 +1703,7 @@ def clocks_combined_readout() -> list[str]:
     lines.extend(photons_temperature_block({
         **snapshot, "temperature_stats": photons.get("temperature_stats"),
         "photons": photons.get("photons"),
-    }))
+    }, clocks=True))
 
     # ── DAC detail ──
     lines.append("")
@@ -2398,7 +2410,7 @@ def photons_detail_readout() -> list[str]:
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")
     line += f"  RECOVERABLE: {str(recoverable).upper()}"
-    lines = [line, _photons_summary_header(),
+    lines = [line, "", _photons_summary_header(),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"]),
              "",
              *_photons_lap_scatter_lines(live)]

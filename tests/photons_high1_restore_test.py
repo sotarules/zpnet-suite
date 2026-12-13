@@ -1,6 +1,7 @@
-"""Exercise per-fragment readings, temperature recovery and the NOR-H cutover."""
+"""Exercise per-fragment readings, temperature recovery and RAW/NOR-H cutovers."""
 import json
 import math
+from pathlib import Path
 import sys
 from unittest import TestCase
 from unittest.mock import patch
@@ -8,11 +9,16 @@ from unittest.mock import patch
 from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core
 from zpnet.shared.photons_voltage import (
-    NOR11_ACQUISITION_ID, NOR11_MODEL, NOR_H_MODEL, voltage_adjustment,
+    FROZEN_QUADRATICS, NOR11_ACQUISITION_ID, NOR11_MODEL, NOR_H_ACQUISITION_ID,
+    NOR_H_MODEL, VOLTAGE_MODELS, voltage_adjustment, voltage_application,
 )
 
 
+PREVIOUS_ID = NOR11_ACQUISITION_ID if core.PHOTONS_USE_NOR_H else NOR_H_ACQUISITION_ID
+
+
 def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000):
+    model = core.ACTIVE_LAP_MODEL
     mean_mv = adc_code * 3300 / 4095 if count else 0.
     pd = {"sample_count": count, "high_sum_counts": adc_code * count,
           "high_sum_squares_counts": adc_code**2 * count}
@@ -26,16 +32,16 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
     flight = {"n": count, "mean": lap_ns, "min": lap_ns, "max": lap_ns,
               "m2": 0.0, "stddev": 0.0, "stderr": 0.0} if count else {"n": 0}
     stamp = f"2026-11-30T00:{sequence // 60:02d}:{sequence % 60:02d}Z"
-    adjustment = 0.19714 * (mean_mv - 380.0) if count else 0.0
+    adjustment = 0.19714 * (mean_mv - 380.0) if count and model == NOR_H_MODEL else 0.0
     published = flight.copy()
     if count:
         for field in ("min", "mean", "max"):
             published[field] += adjustment
     witness = {
-        "schema": "PHOTONS_VOLTAGE_NORMALIZATION_V1", "model_id": NOR_H_MODEL,
-        "application": "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN", "voltage_source": "PD_OUT_HIGH1_MV",
-        "adc_sample_count": count, "high_mv": mean_mv, "reference_mv": 380.0,
-        "offset_ns": 0, "slope_ns_per_mv": 0.19714, "quadratic_ns_per_mv2": 0, "adjustment_ns": adjustment,
+        "schema": "PHOTONS_VOLTAGE_NORMALIZATION_V1", "model_id": model,
+        "application": voltage_application(model), "voltage_source": "PD_OUT_HIGH1_MV",
+        "adc_sample_count": count, "high_mv": mean_mv,
+        **FROZEN_QUADRATICS[model], "adjustment_ns": adjustment,
         "raw_flight_ns": flight.copy(), "published_flight_ns": published.copy(),
     }
     return {
@@ -43,13 +49,53 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
         "published_at_utc": stamp, "context_timing": {
             "context_at_utc": stamp, "fragment_received_at_utc": stamp,
             "context_after_ingress_ms": 0, "round_trip_ms": 0},
-        "normalization": {**witness, "normalization_id": NOR_H_MODEL},
-        "photons": {"stats": {"acquisition_id": core.ACQUISITION_ID, "reset_count": 7, "update_count": sequence},
+        "normalization": {**witness, "normalization_id": model},
+        "photons": {"stats": {"acquisition_id": VOLTAGE_MODELS[model][0], "reset_count": 7, "update_count": sequence},
                     "fragment_elapsed_ms": 1000, "core": retained, "race": {"flight_ns": published.copy()},
                     "pd_out": pd, "voltage_normalization": witness},
     }
 
 
+def test_matching_builds():
+    fw = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy/process_photons.cpp"
+    flag = str(core.PHOTONS_USE_NOR_H).lower()
+    assert f"static constexpr bool PHOTONS_USE_NOR_H = {flag};" in fw.read_text()
+    assert core.ACTIVE_LAP_MODEL == (NOR_H_MODEL if core.PHOTONS_USE_NOR_H else NOR11_MODEL)
+    assert core.ACQUISITION_ID == VOLTAGE_MODELS[core.ACTIVE_LAP_MODEL][0]
+    assert core.ADJUSTMENT_SOURCE.endswith("." + core.ACTIVE_LAP_MODEL)
+
+
+@patch.object(core, "ACQUISITION_ID", NOR11_ACQUISITION_ID)
+@patch.object(core, "ACTIVE_LAP_MODEL", NOR11_MODEL)
+def test_raw_flight():
+    for seq, (code, count) in enumerate(((0, 800), (490, 800), (4095, 1), (0, 0)), 1):
+        row = current_row(seq, count, code)
+        row["measurement"] = m = core.Normalizer().measure(row)
+        replay = parse_row(seq, "Field", row)
+        if not count:
+            assert replay is None and m["status"] == "NO_ACCEPTED_RACES"
+            assert m["normalized_flight_ns"] is None and m["correction_ns"] is None
+            continue
+        assert m["status"] == "FIRMWARE_RAW" and m["normalization_id"] == NOR11_MODEL
+        assert m["raw_flight_ns"] == m["normalized_flight_ns"] == row["photons"]["race"]["flight_ns"]
+        assert replay.raw_ns == replay.published_ns and replay.adjustment_ns == m["correction_ns"] == 0
+
+    for key, value in (("adjustment_ns", 1e-12), ("slope_ns_per_mv", 0.19714),
+                       ("model_id", NOR_H_MODEL), ("application", "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN")):
+        row = current_row(1, 800)
+        row["photons"]["voltage_normalization"][key] = value
+        with TestCase().assertRaises(ValueError):
+            core.Normalizer().measure(row)
+    row = current_row(1, 800)
+    ph = row["photons"]
+    for image in (ph["voltage_normalization"]["published_flight_ns"], ph["race"]["flight_ns"]):
+        image["mean"] += 1e-10
+    with TestCase().assertRaisesRegex(ValueError, "RAW acquisition"):
+        core.Normalizer().measure(row)
+
+
+@patch.object(core, "ACQUISITION_ID", NOR_H_ACQUISITION_ID)
+@patch.object(core, "ACTIVE_LAP_MODEL", NOR_H_MODEL)
 def test_nor_h_flight():
     normalizer = core.Normalizer()
     witness = current_row(1, 800)["photons"]["voltage_normalization"]
@@ -132,7 +178,7 @@ def test_campaign_means_across_restart():
             stats.restore(row)
     minute = row["stability"]["windows"]["60"]
     # The first half has twice as many accepted races per second.
-    expected_adj = ((2 * 450 + 490) / 3 * 3300 / 4095 - 380) * 0.19714
+    expected_adj = ((2 * 450 + 490) / 3 * 3300 / 4095 - 380) * 0.19714 if core.PHOTONS_USE_NOR_H else 0
     assert abs(minute["raw"]["completed_mean_ns"] - (5150 - 10/3)) < 1e-9
     assert abs(minute["normalized"]["completed_mean_ns"] - (5150 - 10/3 + expected_adj)) < 1e-9
 
@@ -147,7 +193,7 @@ def sample_with_low(sequence, count=800, low_code=350):
     return row
 
 
-def test_fragment_only_voltages():
+def test_rolling_high_and_fragment_low():
     acc = core.TemperatureAccumulator()
     for seq in range(1, 62):
         row = sample_with_low(seq)
@@ -156,11 +202,13 @@ def test_fragment_only_voltages():
     assert math.isclose(surface["observed"]["low1"], 350 * 3300 / 4095)
     assert core._pd_out_statistics(row["photons"])["low"]["sd"] == 0.0
     assert set(surface["windows"]) == {"60", "600", "3600", "28800", "86400"}
-    for lanes in (*surface["windows"].values(), surface["camp"], surface["total"]):
+    for lanes in (surface["camp"], surface["total"]):
         assert set(lanes) == {"pi", "pd", "out", "rtd", "adjustment"}
-    for image in (surface["checkpoint"], acc.rolling_checkpoint()):
-        data = json.dumps(image).replace(NOR_H_MODEL, "").lower()
-        assert "high1" not in data and "low1" not in data
+    for span, lanes in surface["windows"].items():
+        assert lanes["high1"]["mean_mv"] == surface["observed"]["high1"]
+        assert lanes["high1"]["n"] == (61 if span == "600" else 60)
+        assert "low1" not in lanes
+    assert "low1" not in json.dumps(acc.rolling_checkpoint()).lower()
 
     # The prelaunch LOW1 observation survives even without a returned pulse.
     last = sample_with_low(62, count=0, low_code=351)
@@ -202,6 +250,58 @@ def test_retire_checkpoint_voltage_populations():
     next_row = sample_with_low(66)
     assert resumed.ingest(next_row) == acc.ingest(next_row)
     assert resumed.state["camp"]["rtd"]["n"] == 66
+
+
+def test_readout_history():
+    def sample(seq):
+        # Different ADC counts: average the observed seconds, not all pulses.
+        row = current_row(seq, 0 if seq == 10 else (800 if seq % 2 else 1),
+                          adc_code=4095 if seq % 2 else 0)
+        row["environment"] = {
+            key: {"status": "STALE" if key == "pd" and seq == 11 else "OK",
+                  "temperature_c": 33, "pressure_hpa": 1000 + offset + seq / 100}
+            for offset, key in enumerate(("pi", "pd", "out"))
+        }
+        return row
+
+    acc = core.TemperatureAccumulator()
+    for seq in range(1, 66):
+        row = sample(seq)
+        row["temperature_stats"] = acc.ingest(row)
+    windows = row["temperature_stats"]["windows"]
+    for span, start, end in (("60", 6, 65), ("600", 1, 65), ("3600", 1, 60),
+                             ("28800", 1, 60), ("86400", 1, 60)):
+        seconds = range(start, end + 1)
+        high = windows[span]["high1"]
+        assert not high["complete"] and high["n"] == len(seconds) - 1
+        assert math.isclose(high["mean_mv"], 3300 * sum(i % 2 for i in seconds) / high["n"])
+        for offset, key in enumerate(("pi", "pd", "out")):
+            lane = windows[span]["pressure_" + key]
+            values = [1000 + offset + i / 100 for i in seconds if key != "pd" or i != 11]
+            assert lane["n"] == len(values)
+            assert math.isclose(lane["mean_hpa"], sum(values) / len(values))
+    assert windows["60"]["pressure_pi"]["complete"]
+    assert not windows["60"]["pressure_pd"]["complete"]
+
+    image = acc.rolling_checkpoint()
+    restored = core.TemperatureAccumulator()
+    restored.restore(*json.loads(json.dumps([row, image])))
+    assert restored.rolling_checkpoint() == image
+    for seq in range(66, 122):
+        assert restored.ingest(sample(seq)) == acc.ingest(sample(seq))
+
+    # Before these readouts existed, no old second or minute can supply them.
+    for lane in core.READOUT_SOURCES:
+        del image["sensor_sources"][lane], image["short_population"][lane]
+        for minute in (*image["minutes"], image["open_minute"]):
+            del minute["sensors"][lane]
+    for second in image["seconds"]:
+        del second["high1_mv"], second["pressure_hpa"]
+    restored.restore(row, image)
+    after = restored.ingest(sample(66))["windows"]
+    assert after["60"]["high1"]["n"] == 1 and after["60"]["high1"]["mean_mv"] == 0
+    assert after["3600"]["high1"]["n"] == 0 and after["3600"]["pressure_pi"]["mean_hpa"] is None
+    assert after["600"]["pressure_out"]["n"] == 1 and after["600"]["out"]["n"] == 66
 
 
 def test_rolling_temperature_minute():
@@ -251,24 +351,24 @@ def test_pi_first_cutover():
         wait.assert_called_once_with()
         ready.assert_called_once_with()
 
-    # Even an empty heartbeat must never relabel a NOR11 aggregate as NOR-H.
+    # Even an empty heartbeat must never relabel an aggregate from the previous model.
     row = current_row(1, 0)
-    row["photons"]["stats"]["acquisition_id"] = NOR11_ACQUISITION_ID
-    with TestCase().assertRaisesRegex(ValueError, "NOR-H acquisition"):
+    row["photons"]["stats"]["acquisition_id"] = PREVIOUS_ID
+    with TestCase().assertRaisesRegex(ValueError, "acquisition identity"):
         core.prepare_source({"payload": row}, None)
 
 
 def test_cutover_old_campaign():
-    old = {"canonical": {"photons": {"stats": {"acquisition_id": NOR11_ACQUISITION_ID}}}}
+    old = {"canonical": {"photons": {"stats": {"acquisition_id": PREVIOUS_ID}}}}
     master = {"campaign": "Overnight1"}
-    migration = {"from_acquisition_id": NOR11_ACQUISITION_ID,
+    migration = {"from_acquisition_id": PREVIOUS_ID,
                  "acquisition_id": core.ACQUISITION_ID, "historical_detail_rows_preserved": 12}
     held = {"publication_started": False, "staging_active": False}
     with (patch.object(core, "_read_photons_recovery_config", return_value=old),
           patch.object(core, "_load_active_lantern_master", return_value=master),
           patch.object(core, "_acquisition_epoch_migration", return_value=migration),
           patch.object(core, "_fetch_teensy_recovery_report", side_effect=[
-              dict(held, acquisition_id=NOR11_ACQUISITION_ID), dict(held, acquisition_id=core.ACQUISITION_ID)]),
+              dict(held, acquisition_id=PREVIOUS_ID), dict(held, acquisition_id=core.ACQUISITION_ID)]),
           patch.object(core, "_fetch_teensy_bringup_report", return_value={}),
           patch.object(core, "_startup_activate_detector_for_heartbeat"),
           patch.object(core, "_close_lantern_for_acquisition") as close,
@@ -287,15 +387,18 @@ def test_cutover_old_campaign():
 
 
 def main(_argv):
+    test_matching_builds()
+    test_raw_flight()
     test_nor_h_flight()
     test_independent_cycle_witness()
     test_campaign_means_across_restart()
-    test_fragment_only_voltages()
+    test_rolling_high_and_fragment_low()
     test_retire_checkpoint_voltage_populations()
+    test_readout_history()
     test_rolling_temperature_minute()
     test_pi_first_cutover()
     test_cutover_old_campaign()
-    print("PHOTONS one-second voltages, temperature recovery and NOR-H acquisition cutover PASS")
+    print("PHOTONS rolling sensors, recovery and RAW/NOR-H acquisition cutover PASS")
     return 0
 
 

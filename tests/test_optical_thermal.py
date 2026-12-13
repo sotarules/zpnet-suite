@@ -2,13 +2,15 @@
 
 from threading import Event
 from statistics import fmean
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from tests.test_optical_heater_control import reading
 from zpnet.processes.photons import core, optical_heater
 from zpnet.processes.photons.optical_thermal import (
-    OpticalThermalServo, ThermalTrend, requested_rate, MIN_FAN_PERCENT,
+    OpticalThermalServo, ThermalAutoIntent, ThermalTrend, requested_rate, MIN_FAN_PERCENT,
 )
 
 
@@ -231,3 +233,158 @@ class ThermalTest(TestCase):
         self.advance(34, 31)
         self.assertGreaterEqual(self.fan.duty, 20)
         self.assertTrue(self.servo.snapshot()["enabled"])
+
+    def use_saved_intent(self):
+        directory = self.enterContext(TemporaryDirectory())
+        boot_id = Path(directory) / "boot_id"
+        boot_id.write_text("boot-one\n")
+        intent = ThermalAutoIntent(Path(directory) / "auto", boot_id)
+        self.servo = OpticalThermalServo(self.heater, self.fan, lambda: self.now, intent=intent)
+        return intent
+
+    def restart_servo(self, intent, target):
+        # A complete PHOTONS lifetime: relinquish hardware and recreate all
+        # process-local control state. Only the file and Pi boot ID survive.
+        self.servo.close()
+        self.heater.close()
+        self.heater = optical_heater.OpticalHeater(lambda: self.now)
+        with patch.object(optical_heater, "HeaterRelay", return_value=self.relay):
+            self.heater.open()
+        self.addCleanup(self.heater.close)
+        self.servo = OpticalThermalServo(self.heater, self.fan, lambda: self.now, intent=intent)
+        self.servo.prepare_restore(target)
+
+    def test_auto_survives_service_restart_and_waits_for_fresh_pd(self):
+        intent = self.use_saved_intent()
+        self.assertTrue(self.servo.start(33)["enabled"])
+        self.assertTrue(self.relay.on)
+        self.assertTrue(intent.enabled())
+        admission = Mock(return_value=None)
+        self.restart_servo(intent, admission)
+        self.assertTrue(intent.enabled())
+        self.assertEqual(self.servo.tick()["status"], "RESTORE_PENDING")
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.fan.duty, 0)
+        admission.return_value = 33
+        self.assertEqual(self.servo.tick()["status"], "RESTORE_PENDING")
+        self.advance(28, 29)
+        self.assertFalse(self.relay.on)  # Full relay rest enforced after restart.
+        self.advance(28, 12)
+        self.assertTrue(self.relay.on)
+        self.assertEqual(self.servo.snapshot()["target_c"], 33)
+        self.assertTrue(self.servo.snapshot()["auto_requested"])
+
+    def test_stop_while_restore_pending_persists_off(self):
+        intent = self.use_saved_intent()
+        self.servo.start(33)
+        self.restart_servo(intent, lambda: 33)
+        self.assertTrue(self.servo.snapshot()["auto_requested"])
+        self.assertFalse(self.servo.snapshot()["enabled"])
+        self.assertEqual(self.servo.stop()["status"], "OFF")
+        self.assertFalse(intent.enabled())
+        self.restart_servo(intent, lambda: 33)
+        self.advance(28, 60)
+        self.assertFalse(self.relay.on)
+        self.assertFalse(self.servo.snapshot()["auto_requested"])
+
+    def test_abrupt_restart_does_not_replay_retained_pwm(self):
+        intent = self.use_saved_intent()
+        self.advance(34)
+        self.servo.start(33)
+        self.assertGreater(self.fan.duty, 0)
+        # Kernel PWM can survive even an ungraceful PHOTONS exit. Reclaim
+        # LOW and PWM as a new process without running the old servo's close.
+        self.heater.close()
+        self.heater = optical_heater.OpticalHeater(lambda: self.now)
+        with patch.object(optical_heater, "HeaterRelay", return_value=self.relay):
+            self.heater.open()
+        self.addCleanup(self.heater.close)
+        self.servo = OpticalThermalServo(self.heater, self.fan, lambda: self.now, intent=intent)
+        self.servo.prepare_restore(lambda: 33)
+        self.assertEqual(self.fan.duty, 0)
+        self.assertEqual(self.servo.tick()["status"], "RESTORE_PENDING")
+        self.advance(33, 40)
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.fan.duty, 0)
+        self.assertTrue(self.servo.snapshot()["enabled"])
+
+    def test_overtemp_while_waiting_for_lifecycle_admission_revokes_auto(self):
+        intent = self.use_saved_intent()
+        self.servo.start(33)
+        self.restart_servo(intent, lambda: None)
+        self.assertEqual(self.servo.snapshot()["status"], "RESTORE_PENDING")
+        self.advance(42)
+        self.assertEqual(self.servo.snapshot()["status"], "FAULT")
+        self.assertFalse(intent.enabled())
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.fan.duty, 100)
+
+    def test_manual_fan_override_revokes_pending_auto(self):
+        intent = self.use_saved_intent()
+        self.servo.start(33)
+        self.restart_servo(intent, lambda: 33)
+        with (patch.object(core, "_heater", self.heater),
+              patch.object(core, "_fan", self.fan),
+              patch.object(core, "_thermal_servo", self.servo)):
+            self.assertTrue(core.cmd_fan_speed({"percent": 20})["success"])
+        self.assertFalse(intent.enabled())
+        self.advance(28, 60)
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.fan.duty, 20)
+
+    def test_pd_pause_does_not_revoke_auto_but_overtemp_does(self):
+        intent = self.use_saved_intent()
+        self.servo.start(33)
+        self.now += 4
+        self.assertEqual(self.servo.tick()["status"], "PD_STALE")
+        self.assertTrue(intent.enabled())
+        self.restart_servo(intent, lambda: 33)
+        self.advance(28, 45)
+        self.assertTrue(self.relay.on)
+        self.advance(42)
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.fan.duty, 100)
+        self.assertFalse(intent.enabled())
+        self.restart_servo(intent, lambda: 33)
+        self.advance(28, 60)
+        self.assertFalse(self.relay.on)
+        self.assertFalse(self.servo.snapshot()["enabled"])
+
+    def test_hard_trip_before_shutdown_tick_revokes_auto(self):
+        intent = self.use_saved_intent()
+        self.servo.start(33)
+        self.now += 1
+        self.heater.observe(reading(self.now, temp=42), self.now)
+        # Independent heater watchdog has already stopped heat; the servo
+        # has not seen this trip yet when SIGTERM arrives.
+        self.restart_servo(intent, lambda: 33)
+        self.assertFalse(intent.enabled())
+        self.assertFalse(self.servo.snapshot()["auto_requested"])
+
+    def test_pwm_fault_revokes_auto_and_cold_boot_does_not_restore(self):
+        intent = self.use_saved_intent()
+        self.servo.start(33)
+        self.fan.error = "PWM lost"
+        self.assertEqual(self.servo.tick()["status"], "FAULT")
+        self.assertFalse(intent.enabled())
+        self.fan.error = None
+        self.servo.start(33)
+        self.assertTrue(intent.enabled())
+        intent.boot_id_path.write_text("boot-two\n")
+        self.restart_servo(intent, lambda: 33)
+        self.advance(28, 60)
+        self.assertFalse(self.relay.on)
+        self.assertFalse(self.servo.snapshot()["auto_requested"])
+
+    def test_intent_write_error_cannot_arm_and_stop_error_is_visible(self):
+        intent = self.use_saved_intent()
+        with patch.object(intent, "enable", side_effect=OSError("write failed")):
+            self.assertEqual(self.servo.start(33)["status"], "FAULT")
+        self.assertFalse(self.relay.on)
+        self.servo.start(33)
+        with patch.object(intent, "disable", side_effect=OSError("read-only")):
+            result = self.servo.stop()
+        self.assertEqual(result["status"], "FAULT")
+        self.assertIn("AUTO intent could not be cleared", result["intent_error"])
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.fan.duty, 0)

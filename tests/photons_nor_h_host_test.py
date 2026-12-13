@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the firmware NOR-H publisher on the host with C++17 and no hardware.
+"""Run the firmware RAW and NOR-H publishers on the host with C++17 and no hardware.
 
 Run: python3 tests/photons_nor_h_host_test.py
 """
@@ -12,7 +12,7 @@ import unittest
 FW = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy"
 
 
-def firmware():
+def firmware(use_nor_h):
     """Extract the file-local publisher and Welford code without the Teensy I/O."""
     source = (FW / "process_photons.cpp").read_text()
 
@@ -20,11 +20,13 @@ def firmware():
         i = source.index(start)
         return source[i:source.index(end, i) + len(end)]
 
+    policy = source[source.index("static constexpr uint32_t PHOTONS_ACQUISITION_ID"):
+                    source.index(";", source.index("static constexpr Double PHOTONS_SLOPE_NS_PER_MV")) + 1]
     return "\n".join([
         '#include "process_photons.h"',
         '#define FLASHMEM',
-        definition("static constexpr Double PHOTONS_NOR_H_REFERENCE_MV", ";"),
-        definition("static constexpr Double PHOTONS_NOR_H_SLOPE_NS_PER_MV", ";"),
+        f"static constexpr bool PHOTONS_USE_NOR_H = {str(use_nor_h).lower()};",
+        policy,
         definition("struct photons_welford_state_t", "\n};"),
         definition("static photons_welford_state_t g_lap_time_welford", ";"),
         definition("static uint64_t g_total_lap_gnss_ns", ";"),
@@ -43,6 +45,7 @@ def firmware():
 
 HARNESS = r'''
 #include <cassert>
+#include <cstring>
 #include <initializer_list>
 
 static void publish(Double high_mv, std::initializer_list<Double> times,
@@ -76,6 +79,23 @@ int main() {
   g_photons_custody_lap_count = 100;
   g_photons_custody_total_lap_gnss_ns = 10000;
 
+  if (!PHOTONS_USE_NOR_H) {
+    assert(PHOTONS_ACQUISITION_ID == 0x4E4F3131UL);
+    assert(!strcmp(PHOTONS_LAP_MODEL, "RAW_FLIGHT_V1"));
+    assert(!strcmp(PHOTONS_LAP_APPLICATION, "RAW_PASSTHROUGH"));
+    assert(PHOTONS_REFERENCE_MV == 440_D && PHOTONS_SLOPE_NS_PER_MV == 0_D);
+    publish(381_D,   {99, 100, 101},       0_D, 300);
+    publish(380_D,   {100},                0_D, 400);
+    publish(379.5_D, {98, 100, 102, 100}, 0_D, 800);
+    const auto& w = g_lap_time_welford;
+    assert(w.n == 8 && w.mean == 100_D && w.m2 == 10_D);
+    assert(w.min_val == 98_D && w.max_val == 102_D);
+    return 0;
+  }
+  assert(PHOTONS_ACQUISITION_ID == 0x4E4F5248UL);
+  assert(!strcmp(PHOTONS_LAP_MODEL, "PD200T_HIGH1_LINEAR_V1"));
+  assert(!strcmp(PHOTONS_LAP_APPLICATION, "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN"));
+
   // The three fragment totals are 300.59142, 100 and 399.60572 ns.
   // Fragment rounding gives 801 ns. Both per-lap and grand-total rounding give 800.
   publish(381_D,   {99, 100, 101},       0.19714_D, 301);
@@ -93,9 +113,14 @@ int main() {
 
 class NorHHostTest(unittest.TestCase):
     def test_publish_flight_batch(self):
+        for use_nor_h in (False, True):
+            with self.subTest(use_nor_h=use_nor_h):
+                self.build_and_run(use_nor_h)
+
+    def build_and_run(self, use_nor_h):
         with tempfile.TemporaryDirectory(prefix="photons-nor-h-") as temp:
             src = Path(temp) / "test.cpp"
-            src.write_text(firmware() + "\n" + HARNESS)
+            src.write_text(firmware(use_nor_h) + "\n" + HARNESS)
             binary = Path(temp) / "test"
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2",
                             "-Wall", "-Wextra", "-iquote", str(FW), str(src),

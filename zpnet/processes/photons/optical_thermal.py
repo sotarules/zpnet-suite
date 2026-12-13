@@ -3,6 +3,9 @@
 from collections import deque
 from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
 import logging
+import os
+from pathlib import Path
+import tempfile
 import threading
 import time
 
@@ -78,6 +81,43 @@ class ThermalTrend:
         return temperature, slope * 60
 
 
+class ThermalAutoIntent:
+    """Local, boot-scoped AUTO permission; never persist actuator output.
+
+    A service restart retains this token. A Pi reboot cannot reuse it.
+    Updates are atomic and independent of campaign/PostgreSQL availability.
+    """
+
+    def __init__(self, path, boot_id_path=Path("/proc/sys/kernel/random/boot_id")):
+        self.path = path
+        self.boot_id_path = boot_id_path
+
+    def _boot_id(self):
+        return self.boot_id_path.read_text().strip()
+
+    def enabled(self):
+        try:
+            token = self.path.read_text()
+        except FileNotFoundError:
+            return False
+        return token == self._boot_id() + "\n"
+
+    def enable(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # The temporary file is private and rename is atomic. No output
+        # setting is recoverable until the complete boot token is installed.
+        fd, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".thermal-auto-")
+        try:
+            with os.fdopen(fd, "w") as stream:
+                stream.write(self._boot_id() + "\n")
+            os.replace(temporary, self.path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+    def disable(self):
+        self.path.unlink(missing_ok=True)
+
+
 class OpticalThermalServo:
     """One actuator owner in AUTO; manual commands explicitly cancel AUTO.
 
@@ -86,8 +126,11 @@ class OpticalThermalServo:
     Snapshot readers copy a published, scalar-only state without waiting for I/O.
     """
 
-    def __init__(self, heater, fan, clock=time.monotonic):
+    def __init__(self, heater, fan, clock=time.monotonic, *, intent=None):
         self.heater, self.fan, self.clock = heater, fan, clock
+        self._intent = intent
+        self._restore_pending = False
+        self._restore_target = None
         self._lock = threading.Lock()
         self._closed = threading.Event()
         self._worker = None
@@ -97,23 +140,60 @@ class OpticalThermalServo:
         self._bias = 0.0
         self._last_tick = None
         self._fan_off_at = None
-        self._state = {"schema": "PHOTONS_THERMAL_SERVO_V1", "enabled": False, "status": "OFF"}
+        self._state = {"schema": "PHOTONS_THERMAL_SERVO_V1", "enabled": False,
+                       "auto_requested": False, "status": "OFF"}
 
     def snapshot(self):
         return self._state.copy()
 
     def _publish(self, status, **fields):
         self._state = {"schema": "PHOTONS_THERMAL_SERVO_V1", "enabled": self._target is not None,
+                       "auto_requested": self._restore_pending or self._target is not None,
                        "status": status, "target_c": self._target,
                        "temperature_source": OPTICAL_TEMPERATURE_SOURCE, **fields}
 
-    def startup(self):
+    def prepare_restore(self, restore_target):
+        """Called after claiming the hardware, before opening the command socket."""
+        with self._lock:
+            self._restore_target = restore_target
+            try:
+                if self._intent is None or not self._intent.enabled():
+                    return
+                if restore_target is None:
+                    raise RuntimeError("AUTO restore has no target provider")
+                self._restore_pending = True
+                # Never replay a previous PWM output. A fresh sample and the
+                # normal relay-rest/coast rules will determine the new output.
+                if self.heater.snapshot()["relay_on"] is not False:
+                    raise RuntimeError("heater LOW unconfirmed at startup")
+                self._write_fan(0)
+                self._fan_off_at = self.clock()
+                self._publish("RESTORE_PENDING")
+                logging.info("[photons/thermal] saved AUTO; waiting for enabled PHOTONS and fresh BME PD")
+            except Exception as exc:
+                self._fault(str(exc))
+
+    def startup(self, restore_target=None):
+        self.prepare_restore(restore_target)
         self._worker = threading.Thread(target=self._run, name="optical-thermal-servo", daemon=True)
         self._worker.start()
 
     def close(self):
         self._closed.set()
-        self.cancel()
+        # Ordinary service shutdown stops physical output, not operator intent.
+        # Do not preserve AUTO if the independent heater has already tripped.
+        with self._lock:
+            if self._target is not None or self._restore_pending:
+                sample = self.heater.control_sample()
+                if (sample["sample_fault"] not in (None, "PD_STALE", "PD_FAULT")
+                        or sample["relay_on"] is None
+                        or (self._target is not None and not sample["armed"])):
+                    self._fault(sample["sample_fault"] if sample["sample_fault"] not in
+                                (None, "PD_STALE", "PD_FAULT") else sample["status"])
+                else:
+                    state = self._stop_locked()
+                    if state["status"] == "FAULT":
+                        self._fault(state["error"])
         if self._worker:
             self._worker.join(timeout=2)
 
@@ -132,12 +212,20 @@ class OpticalThermalServo:
         # Stop heat before doing potentially blocking PWM I/O. Retain a
         # hardware fault status already latched by the heater.
         heater = self.heater.snapshot()
+        overtemp = reason == "OVERTEMP" or heater["status"] == "OVERTEMP"
         if heater["armed"]:
             heater = self.heater.stop()
         self._target = None
+        self._restore_pending = False
         self._publish("FAULT", error=reason)
         try:
-            self._write_fan(100 if reason == "OVERTEMP" or heater["status"] == "OVERTEMP" else 0)
+            self._forget_auto()
+        except Exception as exc:
+            reason = f"{reason}; AUTO intent could not be cleared: {exc}"
+            logging.critical("[photons/thermal] %s", reason)
+            self._publish("FAULT", error=reason)
+        try:
+            self._write_fan(100 if overtemp else 0)
         except Exception as exc:
             self._publish("FAULT", error=f"{reason}; fan: {exc}")
         logging.warning("[photons/thermal] %s", self._state["error"])
@@ -145,57 +233,99 @@ class OpticalThermalServo:
 
     def start(self, target):
         with self._lock:
-            if self._closed.is_set():
-                return self.snapshot()
-            if not 15 <= target <= 40:
-                return self._fault("TARGET_RANGE")
-            sample = self.heater.control_sample()
-            if sample["sample_fault"] or sample["relay_on"] is None:
-                return self._fault(sample["sample_fault"] or sample["status"])
+            self._restore_pending = False
+            return self._start_locked(target)
+
+    def _start_locked(self, target, *, restoring=False):
+        if self._closed.is_set():
+            return self.snapshot()
+        if not 15 <= target <= 40:
+            return self._fault("TARGET_RANGE")
+        sample = self.heater.control_sample()
+        if sample["relay_on"] is None:
+            return self._fault(sample["status"])
+        if restoring and sample["sample_fault"] in ("PD_STALE", "PD_FAULT"):
+            return self.snapshot()
+        if sample["sample_fault"]:
+            return self._fault(sample["sample_fault"])
+        try:
+            # Commit operator intent before enabling any actuator. Restoring
+            # consumes the existing token and does not need to rewrite it.
+            if self._intent is not None and not restoring:
+                self._intent.enable()
             # Establish the relay interlock before touching the active PWM.
             heater = self.heater.target(target, arm=True, heat_allowed=False)
+            if restoring and heater["status"] in ("PD_STALE", "PD_FAULT") and not heater["armed"]:
+                return self.snapshot()  # Freshness expired while attempting to arm.
             if not heater["armed"] or heater["relay_on"] is not False:
                 return self._fault(heater["status"])
             self._target = target
+            self._restore_pending = False
             self._trend.clear()
             self._last_tick = None
-            try:
-                fan = self.fan.control()
-                if fan["pwm_error"]:
-                    raise RuntimeError(fan["pwm_error"])
-                if fan["duty_percent"] is None:
-                    fan = self._write_fan(0)
-                self._effort = self._bias = fan["duty_percent"]
-                self._fan_off_at = self.clock() - COAST_S if self._effort == 0 else None
-                return self._step()
-            except Exception as exc:
-                return self._fault(str(exc))
+            fan = self.fan.control()
+            if fan["pwm_error"]:
+                raise RuntimeError(fan["pwm_error"])
+            if fan["duty_percent"] is None:
+                fan = self._write_fan(0)
+            self._effort = self._bias = fan["duty_percent"]
+            if self._effort:
+                self._fan_off_at = None
+            elif not restoring:
+                self._fan_off_at = self.clock() - COAST_S
+            state = self._step()
+            if restoring and state["enabled"]:
+                logging.info("[photons/thermal] restored AUTO at %.3f C", target)
+            return state
+        except Exception as exc:
+            return self._fault(str(exc))
 
-    def _stop_locked(self):
+    def _forget_auto(self):
+        if self._intent is not None:
+            self._intent.disable()
+
+    def _stop_locked(self, *, forget=False):
         self._target = None
+        self._restore_pending = False
         heater = self.heater.stop()
+        intent_error = None
+        if forget:
+            try:
+                self._forget_auto()
+            except Exception as exc:
+                intent_error = f"AUTO intent could not be cleared: {exc}"
+                logging.critical("[photons/thermal] %s", intent_error)
         try:
             self._write_fan(0)
             if heater["relay_on"] is not False:
                 raise RuntimeError("heater LOW unconfirmed")
-            self._publish("OFF")
+            if intent_error is None:
+                self._publish("OFF")
+            else:
+                self._publish("FAULT", error=intent_error, intent_error=intent_error)
         except Exception as exc:
-            self._publish("FAULT", error=str(exc))
+            self._publish("FAULT", error=str(exc) if intent_error is None else f"{intent_error}; {exc}",
+                          **({"intent_error": intent_error} if intent_error else {}))
         return self.snapshot()
 
     def stop(self):
         # Drop heat even if the PWM worker is delayed. A normal tick cannot arm.
         self.heater.stop()
         with self._lock:
-            return self._stop_locked()
+            return self._stop_locked(forget=True)
 
     def cancel(self):
         """Do not disturb manual operation when AUTO is inactive."""
-        if self.snapshot()["enabled"]:
+        if self.snapshot()["auto_requested"]:
             self.heater.stop()
         with self._lock:
-            if self._target is not None:
-                return self._stop_locked()
+            if self._target is not None or self._restore_pending:
+                state = self._stop_locked(forget=True)
+                if state.get("intent_error"):
+                    raise RuntimeError(state["intent_error"])
+                return state
+            # Even an override during startup must revoke saved permission.
+            self._forget_auto()
             return self.snapshot()
 
     def retarget(self, target):
@@ -214,6 +344,15 @@ class OpticalThermalServo:
 
     def tick(self):
         with self._lock:
+            if self._restore_pending and not self._closed.is_set():
+                sample = self.heater.control_sample()
+                if sample["relay_on"] is None:
+                    return self._fault(sample["status"])
+                if sample["sample_fault"] not in (None, "PD_STALE", "PD_FAULT"):
+                    return self._fault(sample["sample_fault"])
+                target = self._restore_target()
+                if target is not None:
+                    return self._start_locked(target, restoring=True)
             if self._target is not None and not self._closed.is_set():
                 try:
                     return self._step()

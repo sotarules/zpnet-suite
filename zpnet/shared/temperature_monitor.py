@@ -4,10 +4,11 @@ import math
 import threading
 
 from zpnet.shared.db import open_db
+from zpnet.shared.temperature import OPTICAL_TEMPERATURE_DEFAULT_C
 
 
 DEFAULTS = {
-    "PHOTONS": {"target_c": 33.0, "tolerance_c": 0.5},    # BME280 PD
+    "PHOTONS": {"target_c": OPTICAL_TEMPERATURE_DEFAULT_C, "tolerance_c": 0.5},    # BME280 PD
     "CLOCKS": {"target_c": 30.00, "tolerance_c": 0.10},   # BME280 PI
 }
 
