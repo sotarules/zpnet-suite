@@ -49,6 +49,7 @@ class OpticalHeater:
         self._status = "INITIALIZING"
         self._gpio_error = None
         self._target = None
+        self._heat_allowed = True
         self._key = None
         self._errors = None
         self._deadline = 0
@@ -168,7 +169,7 @@ class OpticalHeater:
                 self._relay = None
 
     def _steer(self):
-        if self._raw >= self._target:
+        if not self._heat_allowed or self._raw >= self._target:
             self._set("HOLD")
         elif self._on:
             return  # Keep heating through the narrow deadband.
@@ -178,12 +179,14 @@ class OpticalHeater:
         else:
             self._set("HOLD")
 
-    def target(self, target_c, *, arm=False):
+    def target(self, target_c, *, arm=False, heat_allowed=None):
         """Only an explicit START may arm. Edits re-evaluate the latest raw sample."""
         with self._lock:
             if self._closed.is_set() or self._on is None:
                 return self._snapshot()
             if arm or self._target is not None:
+                if arm or heat_allowed is not None:
+                    self._heat_allowed = True if heat_allowed is None else heat_allowed
                 if not 15 <= target_c <= 40:
                     self._set("TARGET_RANGE")
                 elif self._sample_fault or self._clock() > self._deadline:
@@ -195,6 +198,13 @@ class OpticalHeater:
                     self._target = target_c
                     self._steer()
             return self._snapshot()
+
+    def control_sample(self):
+        """The coordinated servo uses the same fresh raw sample as the thermostat."""
+        with self._lock:
+            self._expire()
+            return {**self._snapshot(), "sample_fault": self._sample_fault,
+                    "sample_key": self._key, "raw_temperature_c": self._raw}
 
     def _fault(self, reason):
         self._sample_fault = reason

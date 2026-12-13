@@ -100,3 +100,12 @@ the first recorded stale heater state in that interval. A missing campaign
 row leaves both readings unknown. A sequence jump between snapshots need
 not mean a failed conversion. Brief timeouts can fall between snapshots.
 BME PD measures a different location and has no authority to enable heat.
+
+## Coordinated heating and cooling
+
+Use the PHOTONS THERMAL_START command with the same temperature target to
+enlist the optical fan. The coordinated controller can inhibit heating
+before applying cooling or when the measured temperature trend predicts
+an overshoot. The existing thermostat retains the raw temperature cutoff,
+minimum off time and independent watchdog. See [FAN.md](FAN.md) for commands
+and the initial control parameters.
