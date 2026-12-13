@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from uuid import UUID
 
 
 # Initial commissioning values. Rates use degrees C/minute.
@@ -82,40 +83,72 @@ class ThermalTrend:
 
 
 class ThermalAutoIntent:
-    """Local, boot-scoped AUTO permission; never persist actuator output.
+    """Durable local AUTO permission; never persist actuator output.
 
-    A service restart retains this token. A Pi reboot cannot reuse it.
-    Updates are atomic and independent of campaign/PostgreSQL availability.
+    AUTO survives service restarts and Pi power cycles until explicitly
+    revoked. Changes are atomic, synchronized to disk, and independent of
+    campaign/PostgreSQL availability.
     """
 
-    def __init__(self, path, boot_id_path=Path("/proc/sys/kernel/random/boot_id")):
-        self.path = path
-        self.boot_id_path = boot_id_path
+    TOKEN = "AUTO\n"
 
-    def _boot_id(self):
-        return self.boot_id_path.read_text().strip()
+    def __init__(self, path):
+        self.path = path
+
+    @staticmethod
+    def _sync_directory(path):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def _ensure_directory(cls, path):
+        if not path.is_dir():
+            cls._ensure_directory(path.parent)
+            path.mkdir(exist_ok=True)
+            cls._sync_directory(path.parent)
 
     def enabled(self):
         try:
             token = self.path.read_text()
         except FileNotFoundError:
             return False
-        return token == self._boot_id() + "\n"
+        if token == self.TOKEN:
+            return True
+        # 5712bbeb stored the Linux boot UUID when the operator selected
+        # AUTO. Migrate that affirmative intent, even across a reboot.
+        try:
+            legacy = str(UUID(token.strip())) + "\n"
+        except ValueError:
+            return False
+        if token != legacy:
+            return False
+        self.enable()
+        return True
 
     def enable(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # The temporary file is private and rename is atomic. No output
-        # setting is recoverable until the complete boot token is installed.
+        self._ensure_directory(self.path.parent)
+        # Sync the private temporary file before the atomic rename, then
+        # sync the directory entry before acknowledging AUTO.
         fd, temporary = tempfile.mkstemp(dir=self.path.parent, prefix=".thermal-auto-")
         try:
             with os.fdopen(fd, "w") as stream:
-                stream.write(self._boot_id() + "\n")
+                stream.write(self.TOKEN)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(temporary, self.path)
+            self._sync_directory(self.path.parent)
         finally:
             Path(temporary).unlink(missing_ok=True)
 
     def disable(self):
         self.path.unlink(missing_ok=True)
+        # Acknowledged STOP and fault shutdown must not resurrect the
+        # previous directory entry after a subsequent power interruption.
+        if self.path.parent.is_dir():
+            self._sync_directory(self.path.parent)
 
 
 class OpticalThermalServo:

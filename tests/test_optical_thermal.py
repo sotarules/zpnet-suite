@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from tests.test_optical_heater_control import reading
-from zpnet.processes.photons import core, optical_heater
+from zpnet.processes.photons import core, optical_heater, optical_thermal
 from zpnet.processes.photons.optical_thermal import (
     OpticalThermalServo, ThermalAutoIntent, ThermalTrend, requested_rate, MIN_FAN_PERCENT,
 )
@@ -236,22 +236,28 @@ class ThermalTest(TestCase):
 
     def use_saved_intent(self):
         directory = self.enterContext(TemporaryDirectory())
-        boot_id = Path(directory) / "boot_id"
-        boot_id.write_text("boot-one\n")
-        intent = ThermalAutoIntent(Path(directory) / "auto", boot_id)
+        intent = ThermalAutoIntent(Path(directory) / "auto")
         self.servo = OpticalThermalServo(self.heater, self.fan, lambda: self.now, intent=intent)
         return intent
 
-    def restart_servo(self, intent, target):
-        # A complete PHOTONS lifetime: relinquish hardware and recreate all
-        # process-local control state. Only the file and Pi boot ID survive.
-        self.servo.close()
+    def restart_servo(self, intent, target, *, power_cycle=False):
+        # A new PHOTONS instance starts with no process-local control state.
+        # A power cut also resets the Pi monotonic clock and hardware, and
+        # cannot rely on the old servo's graceful shutdown.
+        if not power_cycle:
+            self.servo.close()
         self.heater.close()
+        if power_cycle:
+            self.now = 0
+            self.relay = Relay()
+            self.fan = Fan(self.relay)
+            self.relay.fan = self.fan
         self.heater = optical_heater.OpticalHeater(lambda: self.now)
         with patch.object(optical_heater, "HeaterRelay", return_value=self.relay):
             self.heater.open()
         self.addCleanup(self.heater.close)
-        self.servo = OpticalThermalServo(self.heater, self.fan, lambda: self.now, intent=intent)
+        self.servo = OpticalThermalServo(self.heater, self.fan, lambda: self.now,
+                                         intent=ThermalAutoIntent(intent.path))
         self.servo.prepare_restore(target)
 
     def test_auto_survives_service_restart_and_waits_for_fresh_pd(self):
@@ -282,7 +288,7 @@ class ThermalTest(TestCase):
         self.assertFalse(self.servo.snapshot()["enabled"])
         self.assertEqual(self.servo.stop()["status"], "OFF")
         self.assertFalse(intent.enabled())
-        self.restart_servo(intent, lambda: 33)
+        self.restart_servo(intent, lambda: 33, power_cycle=True)
         self.advance(28, 60)
         self.assertFalse(self.relay.on)
         self.assertFalse(self.servo.snapshot()["auto_requested"])
@@ -331,6 +337,10 @@ class ThermalTest(TestCase):
         self.advance(28, 60)
         self.assertFalse(self.relay.on)
         self.assertEqual(self.fan.duty, 20)
+        self.restart_servo(intent, lambda: 33, power_cycle=True)
+        self.advance(28, 60)
+        self.assertFalse(self.relay.on)
+        self.assertFalse(self.servo.snapshot()["auto_requested"])
 
     def test_pd_pause_does_not_revoke_auto_but_overtemp_does(self):
         intent = self.use_saved_intent()
@@ -345,7 +355,7 @@ class ThermalTest(TestCase):
         self.assertFalse(self.relay.on)
         self.assertEqual(self.fan.duty, 100)
         self.assertFalse(intent.enabled())
-        self.restart_servo(intent, lambda: 33)
+        self.restart_servo(intent, lambda: 33, power_cycle=True)
         self.advance(28, 60)
         self.assertFalse(self.relay.on)
         self.assertFalse(self.servo.snapshot()["enabled"])
@@ -361,20 +371,75 @@ class ThermalTest(TestCase):
         self.assertFalse(intent.enabled())
         self.assertFalse(self.servo.snapshot()["auto_requested"])
 
-    def test_pwm_fault_revokes_auto_and_cold_boot_does_not_restore(self):
+    def test_pwm_fault_revokes_auto_even_across_power_cycle(self):
         intent = self.use_saved_intent()
         self.servo.start(33)
         self.fan.error = "PWM lost"
         self.assertEqual(self.servo.tick()["status"], "FAULT")
         self.assertFalse(intent.enabled())
         self.fan.error = None
-        self.servo.start(33)
-        self.assertTrue(intent.enabled())
-        intent.boot_id_path.write_text("boot-two\n")
-        self.restart_servo(intent, lambda: 33)
+        self.restart_servo(intent, lambda: 33, power_cycle=True)
         self.advance(28, 60)
         self.assertFalse(self.relay.on)
         self.assertFalse(self.servo.snapshot()["auto_requested"])
+
+    def test_auto_restores_after_abrupt_power_cycle(self):
+        intent = self.use_saved_intent()
+        self.assertTrue(self.servo.start(33)["enabled"])
+        self.assertTrue(self.relay.on)
+        self.assertEqual(intent.path.read_text(), "AUTO\n")
+        self.restart_servo(intent, lambda: 33, power_cycle=True)
+        self.assertTrue(self.servo.snapshot()["auto_requested"])
+        self.assertEqual(self.servo.tick()["status"], "RESTORE_PENDING")
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.fan.duty, 0)
+        self.advance(28, 29)
+        self.assertFalse(self.relay.on)
+        self.advance(28, 12)
+        self.assertTrue(self.relay.on)
+        self.assertEqual(self.servo.snapshot()["target_c"], 33)
+
+    def test_legacy_boot_token_migrates_across_power_cycle(self):
+        intent = self.use_saved_intent()
+        intent.path.write_text("1df9bd1b-e5f8-4f96-abbb-d3dc743e226b\n")
+        self.restart_servo(intent, lambda: 33, power_cycle=True)
+        self.assertEqual(intent.path.read_text(), "AUTO\n")
+        self.assertEqual(self.servo.tick()["status"], "RESTORE_PENDING")
+        self.advance(28, 41)
+        self.assertTrue(self.relay.on)
+
+    def test_missing_or_corrupt_intent_does_not_arm_on_boot(self):
+        intent = self.use_saved_intent()
+        for token in (None, "", "AUTO", "OFF\n", "not-a-boot-uuid\n"):
+            with self.subTest(token=token):
+                if token is None:
+                    intent.path.unlink(missing_ok=True)
+                else:
+                    intent.path.write_text(token)
+                self.restart_servo(intent, lambda: 33, power_cycle=True)
+                self.advance(28, 60)
+                self.assertFalse(self.relay.on)
+                self.assertFalse(self.servo.snapshot()["auto_requested"])
+
+    def test_auto_and_stop_synchronize_storage(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        intent = ThermalAutoIntent(directory / "new" / "nested" / "auto")
+        with patch.object(optical_thermal.os, "fsync", wraps=optical_thermal.os.fsync) as sync:
+            intent.enable()
+            # Two new directory entries, the file contents and final rename.
+            self.assertGreaterEqual(sync.call_count, 4)
+            self.assertEqual(intent.path.read_text(), "AUTO\n")
+            count = sync.call_count
+            intent.disable()
+            self.assertGreater(sync.call_count, count)
+            self.assertFalse(intent.enabled())
+
+    def test_file_sync_failure_does_not_arm(self):
+        intent = self.use_saved_intent()
+        with patch.object(optical_thermal.os, "fsync", side_effect=OSError("sync failed")):
+            self.assertEqual(self.servo.start(33)["status"], "FAULT")
+        self.assertFalse(intent.enabled())
+        self.assertFalse(self.relay.on)
 
     def test_intent_write_error_cannot_arm_and_stop_error_is_visible(self):
         intent = self.use_saved_intent()
