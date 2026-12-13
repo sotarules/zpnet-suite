@@ -29,7 +29,7 @@ class HeaterCommandsTest(TestCase):
         self.enterContext(patch.object(photons, "_heater", self.heater))
         self.enterContext(patch.object(photons, "_temperature_target", self.target))
 
-    def test_setpoint_uses_raw_rtd_and_edits_never_arm(self):
+    def test_setpoint_uses_raw_pd_and_edits_never_arm(self):
         self.assertFalse(photons.cmd_heater_start({})["success"])
         self.heater.observe(reading(1, temp=27), self.now)
         self.target.configure.return_value = self.target.settings.return_value
@@ -37,8 +37,8 @@ class HeaterCommandsTest(TestCase):
             self.assertTrue(photons.cmd_temperature_target({"target_c": 29.5})["success"])
             info = photons.cmd_heater_info({})["payload"]
             self.assertFalse(info["armed"])
-            self.assertEqual(info["rtd_watchdog"]["sample_sequence"], 1)
-            self.assertIsNone(info["rtd_watchdog"]["last_stale_trip"])
+            self.assertEqual(info["temperature_watchdog"]["sample_sequence"], 1)
+            self.assertIsNone(info["temperature_watchdog"]["last_stale_trip"])
             self.assertFalse(photons.cmd_heater_start({"target_c": 32})["success"])
             self.enabled.clear()
             self.assertFalse(photons.cmd_heater_start({})["success"])
@@ -69,23 +69,24 @@ class HeaterCommandsTest(TestCase):
 
     def test_poll_uses_local_system_cache_even_without_a_campaign(self):
         def exchange(**kwargs):
-            self.assertEqual((kwargs["machine"], kwargs["subsystem"]), ("PI", "SYSTEM_RTD"))
-            return system.RTD_COMMANDS[kwargs["command"]](kwargs["args"])
+            self.assertEqual((kwargs["machine"], kwargs["subsystem"]), ("PI", "SYSTEM_THERMAL"))
+            return system.THERMAL_COMMANDS[kwargs["command"]](kwargs["args"])
 
         send = create_autospec(processes.send_command, side_effect=exchange)
         with (patch.object(temperature.time, "monotonic", return_value=self.now),
-              patch.dict(temperature._READINGS, rtd=reading(1)),
-              patch.dict(temperature._OBSERVED_AT, rtd=self.now),
+              patch.dict(temperature._READINGS, receiver=reading(1)),
+              patch.dict(temperature._OBSERVED_AT, receiver=self.now),
               patch.object(temperature, "_PI_HEATER", None)):
             self.heater.poll_once(send)
             self.assertTrue(photons.cmd_heater_start({})["success"])
             self.heater.poll_once(send)
-            state = temperature.build_temperature_context()["rtd"]["heater"]
+            state = temperature.build_temperature_context()["environment"]["pd"]["heater"]
             self.assertEqual((state["owner"], state["status"]), ("PI.PHOTONS", "HEATING"))
             send.side_effect = TimeoutError("SYSTEM busy")
             with self.assertLogs(level="WARNING"):
                 self.heater.poll_once(send)
-            self.assertFalse(self.heater.snapshot()["armed"])
+            self.assertTrue(self.heater.snapshot()["armed"])
+            self.assertEqual(self.heater.snapshot()["status"], "PD_FAULT")
             self.gpio.write.assert_called_with(False)
 
     def test_disable_drops_heat_before_waiting_for_firmware(self):

@@ -48,15 +48,15 @@ SELECT d.sequence, p.campaign AS run, p.published_at_utc AS utc,
  (p.measurement #>> '{raw_flight_ns,mean}')::float8 AS raw,
  (p.measurement #>> '{normalized_flight_ns,mean}')::float8 AS lap,
  (p.rtd ->> 'raw_temperature_c')::float8 AS rtd,
- p.rtd #>> '{heater,status}' AS heater,
- p.rtd #>> '{heater,relay_on}' AS relay,
+ COALESCE(p.environment #>> '{pd,heater,status}', p.rtd #>> '{heater,status}') AS heater,
+ COALESCE(p.environment #>> '{pd,heater,relay_on}', p.rtd #>> '{heater,relay_on}') AS relay,
  (p.optical_fan ->> 'duty_percent')::float8 AS duty,
  (p.optical_fan ->> 'rpm')::float8 AS rpm,
  (p.laser_dac ->> 'commanded_dac_v')::float8 AS dac
 FROM campaign_detail d
 CROSS JOIN LATERAL jsonb_to_record(d.payload) AS p(
  schema text, campaign jsonb, published_at_utc text, photons jsonb,
- measurement jsonb, pd_out_statistics jsonb, rtd jsonb, optical_fan jsonb, laser_dac jsonb)
+ measurement jsonb, pd_out_statistics jsonb, rtd jsonb, environment jsonb, optical_fan jsonb, laser_dac jsonb)
 WHERE d.campaign_type = 'LANTERN' AND d.campaign = %s AND d.id <= %s
  AND d.sequence BETWEEN %s AND %s AND p.schema = 'PHOTONS_V1'
 ORDER BY d.sequence

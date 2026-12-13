@@ -2,7 +2,7 @@
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from tests.test_optical_heater_control import reading
+from tests.test_optical_heater_control import reading, rtd_reading
 from zpnet.processes.photons import optical_heater
 from zpnet.processes.system import rtd, temperature
 
@@ -26,7 +26,7 @@ class RtdPollTest(TestCase):
             now += duration
             if seq is None:
                 raise TimeoutError("simulated missing reply")
-            return {"success": True, "payload": reading(
+            return {"success": True, "payload": rtd_reading(
                 seq, age_ms=age, resistance_ohms=1100, temperature_c=28.125)}
 
         def wait(delay):
@@ -56,11 +56,11 @@ class RtdPollTest(TestCase):
         self.assertEqual(delays, [.25, 1, 1, 1, .8, .05])
         self.assertEqual(calls[4].args[1]["status"], "UNAVAILABLE")
 
-    def test_response_transport_delay_still_expires_reading(self):
+    def test_response_transport_delay_still_expires_rtd_reading(self):
         with (patch.object(temperature.time, "monotonic", return_value=103.1),
               patch.dict(temperature._READINGS), patch.dict(temperature._OBSERVED_AT),
               patch.dict(temperature._LAST_KEY), patch.dict(temperature._SAMPLES, rtd=Mock())):
-            rtd._accept_reading(reading(1, resistance_ohms=1100), 100)
+            rtd._accept_reading(rtd_reading(1, resistance_ohms=1100), 100)
             self.assertEqual(rtd.build_rtd_status()["status"], "STALE")
 
 
@@ -93,12 +93,12 @@ class WatchdogTest(TestCase):
         self.now = 34.125
         self.control.observe(reading(4, age_ms=125), self.now)
         self.output.write.assert_called_with(False)
-        self.assertNotIn("rtd_watchdog", self.control.snapshot())
+        self.assertNotIn("temperature_watchdog", self.control.snapshot())
         state = self.control.snapshot(diagnostics=True)
         self.assertEqual(state["status"], "HOLD")
         self.assertTrue(state["armed"])
         self.assertFalse(state["relay_on"])
-        timing = state["rtd_watchdog"]
+        timing = state["temperature_watchdog"]
         self.assertEqual(timing["maximum_age_ms"], 3000)
         self.assertEqual((timing["sample_sequence"], timing["sample_age_ms"]), (4, 125))
         trip = timing["last_stale_trip"]
@@ -113,18 +113,22 @@ class WatchdogTest(TestCase):
         self.control.observe(reading(34), self.now)
         self.assertTrue(self.control.snapshot()["armed"])
         self.assertTrue(self.control.snapshot()["relay_on"])
-        self.assertEqual(self.control.snapshot(diagnostics=True)["rtd_watchdog"]["last_stale_trip"], trip)
+        self.assertEqual(self.control.snapshot(diagnostics=True)["temperature_watchdog"]["last_stale_trip"], trip)
 
-    def test_sensor_fault_or_overtemperature_stays_off_even_with_pd_data(self):
-        for fault, expected in (({"status": "UNAVAILABLE"}, "RTD_FAULT"),
-                                (reading(64, temp=42), "OVERTEMP")):
-            with self.subTest(fault=fault):
-                self.now += 1
-                self.control.observe(dict(fault, environment={"pd": {"status": "OK", "raw_temperature_c": 21}}), self.now)
-                self.assertEqual(self.control.snapshot()["status"], expected)
-                self.assertFalse(self.control.snapshot()["armed"])
-                self.assertFalse(self.control.snapshot()["relay_on"])
-                self.now += 31
-                self.control.observe(reading(int(self.now)), self.now)
-                self.assertFalse(self.control.snapshot()["armed"])
-                self.assertTrue(self.control.target(32, arm=True)["relay_on"])
+    def test_sensor_fault_waits_for_new_conversion_and_overtemperature_disarms(self):
+        self.now += 1
+        self.control.observe({"status": "UNAVAILABLE"}, self.now)
+        self.assertEqual(self.control.snapshot()["status"], "PD_FAULT")
+        self.assertTrue(self.control.snapshot()["armed"])
+        self.assertFalse(self.control.snapshot()["relay_on"])
+        # Cached conversion cannot clear an intervening failure.
+        self.control.observe(reading(1), self.now)
+        self.assertEqual(self.control.snapshot()["status"], "PD_FAULT")
+        self.now += 31
+        self.control.observe(reading(2), self.now)
+        self.assertTrue(self.control.snapshot()["relay_on"])
+        self.now += 1
+        self.control.observe(reading(3, temp=42), self.now)
+        self.assertEqual(self.control.snapshot()["status"], "OVERTEMP")
+        self.assertFalse(self.control.snapshot()["armed"])
+        self.assertFalse(self.control.snapshot()["relay_on"])

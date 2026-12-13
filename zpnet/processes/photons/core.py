@@ -45,6 +45,7 @@ from zpnet.processes.photons.persistence_queue import PersistenceQueue
 from zpnet.shared.constants import Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
+from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
 from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
@@ -796,6 +797,28 @@ def _instantaneous_rtd(state):
     if rtd["age_ms"] + timing["round_trip_ms"] > THERMAL_FEATURE_POLICY["maximum_sample_age_ms"]:
         return None
     return rtd["raw_temperature_c"]
+
+
+def _instantaneous_pd(state):
+    """Use the raw BME PD conversion aligned to the producer second."""
+    pd = (state.get("environment") or {}).get("pd") or {}
+    timing = state.get("context_timing")
+    if (pd.get("status") != "OK" or pd.get("source") != OPTICAL_TEMPERATURE_SOURCE
+            or not timing or not _aligned_temperature_context(timing)):
+        return None
+    if pd["age_ms"] + timing["round_trip_ms"] > THERMAL_FEATURE_POLICY["maximum_sample_age_ms"]:
+        return None
+    return pd["raw_temperature_c"]
+
+
+def _pd_settings():
+    return {**_temperature_target.settings(), "source": OPTICAL_TEMPERATURE_SOURCE}
+
+
+def _campaign_temperature_observation(monitor, live):
+    # A campaign's temperature population has the source it started with.
+    # Older campaigns had implicit RTD authority; never mix their statistics.
+    return live["current_c"] if monitor.get("source") == live.get("source") else None
 
 
 def _observations(environment, rtd):
@@ -5292,7 +5315,7 @@ def _make_photons(
     # groups all three environmental devices under their physical locations.
     state["receiver"] = copy.deepcopy(system_context["environment"]["pd"])
     state["temperature_monitor"] = live_temperature(
-        _instantaneous_rtd(state), _temperature_target.settings()
+        _instantaneous_pd(state), _pd_settings()
     )
 
     # Keep raw acquisition and recovery testimony intact. Pi interpretation
@@ -9060,7 +9083,10 @@ def _campaign_decoration_from_firmware(
                 window["start_lap_ns"] = _lap_bookend(predecessor, bookend_window)
                 window["start_altitude_m"] = predecessor["gnss"].get("altitude_m")
                 if "temperature_monitor" in window:
-                    window["temperature_monitor"]["start_c"] = _instantaneous_rtd(predecessor)
+                    monitor = window["temperature_monitor"]
+                    monitor["start_c"] = (_instantaneous_pd(predecessor)
+                                          if monitor.get("source") == OPTICAL_TEMPERATURE_SOURCE
+                                          else _instantaneous_rtd(predecessor))
             else:
                 # A delayed first public row may still have both exact anchors.
                 boundary_update = checkpoint["update_count"] - public_count
@@ -9071,7 +9097,8 @@ def _campaign_decoration_from_firmware(
 
         if "temperature_monitor" in window:
             window["temperature_monitor"] = next_campaign_temperature(
-                window["temperature_monitor"], photons["temperature_monitor"]["current_c"]
+                window["temperature_monitor"], _campaign_temperature_observation(
+                    window["temperature_monitor"], photons["temperature_monitor"])
             )
 
         if final:
@@ -10712,7 +10739,7 @@ def cmd_start(args: Optional[dict]) -> dict:
 
         started_at = _utc_now_z()
         start_location = copy.deepcopy(latest_photons.get("location") or {})
-        temperature_monitor = new_campaign_temperature(None, _temperature_target.settings())
+        temperature_monitor = new_campaign_temperature(None, _pd_settings())
 
         try:
             with open_db(row_dict=True) as conn:

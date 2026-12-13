@@ -5,7 +5,7 @@
 
 // Foreground-owned PT1000 acquisition. No ISR, allocation, delay(), or native FP.
 enum class rtd_status_t : uint8_t {
-  INITIALIZING, OK, SPI_ERROR, RTD_FAULT, OUT_OF_RANGE
+  INITIALIZING, OK, SPI_ERROR, RTD_FAULT, OUT_OF_RANGE, RETIRED
 };
 
 struct rtd_spi_state_t {
@@ -42,7 +42,7 @@ struct rtd_failure_t {
 };
 
 struct rtd_snapshot_t {
-  rtd_status_t status = rtd_status_t::INITIALIZING;
+  rtd_status_t status = rtd_status_t::RETIRED;
   uint32_t sample_sequence = 0;
   uint32_t attempts = 0;
   uint32_t errors = 0;

@@ -1,6 +1,7 @@
 """Coordinated optical thermostat. The heater retains its independent watchdog."""
 
 from collections import deque
+from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
 import logging
 import threading
 import time
@@ -36,7 +37,7 @@ def requested_rate(error):
 
 
 class ThermalTrend:
-    """Use distinct firmware conversions and their elapsed sample time."""
+    """Use distinct Pi conversions and their elapsed sample time."""
 
     def __init__(self):
         self.points = deque()
@@ -52,8 +53,8 @@ class ThermalTrend:
         if self.key is None:
             stamp = 0.0
         else:
-            elapsed = ((key[1] - self.key[1]) & 0xffffffff) / 1000
-            if elapsed > TREND_WINDOW_S or key[0] <= self.key[0]:
+            elapsed = (key[1] - self.key[1]) / 1000
+            if not 0 < elapsed <= TREND_WINDOW_S or key[0] <= self.key[0]:
                 self.clear()
                 stamp = 0.0
             else:
@@ -103,7 +104,8 @@ class OpticalThermalServo:
 
     def _publish(self, status, **fields):
         self._state = {"schema": "PHOTONS_THERMAL_SERVO_V1", "enabled": self._target is not None,
-                       "status": status, "target_c": self._target, **fields}
+                       "status": status, "target_c": self._target,
+                       "temperature_source": OPTICAL_TEMPERATURE_SOURCE, **fields}
 
     def startup(self):
         self._worker = threading.Thread(target=self._run, name="optical-thermal-servo", daemon=True)
@@ -225,13 +227,13 @@ class OpticalThermalServo:
         sample = self.heater.control_sample()
         if not sample["armed"]:
             return self._fault(sample["status"])
-        if sample["sample_fault"] == "RTD_STALE":
+        if sample["sample_fault"] in ("PD_STALE", "PD_FAULT"):
             self.heater.target(target, heat_allowed=False)
             self._write_fan(0)
             self._trend.clear()
             self._effort = self._bias = 0
             self._last_tick = None
-            self._publish("RTD_STALE", requested_fan_percent=0, heat_requested=False)
+            self._publish(sample["sample_fault"], requested_fan_percent=0, heat_requested=False)
             return self.snapshot()
         if sample["sample_fault"]:
             return self._fault(sample["sample_fault"])
@@ -292,7 +294,7 @@ class OpticalThermalServo:
             if not heater["armed"]:
                 return self._fault(heater["status"])
         self._last_tick = now
-        status = ("RTD_STALE" if heater["status"] == "RTD_STALE" else
+        status = (heater["status"] if heater["status"] in ("PD_STALE", "PD_FAULT") else
                   "COOLING" if duty else "HEATING" if heater["relay_on"] else
                   "HEAT_WAIT" if heat else "HOLD")
         self._publish(status, temperature_c=round(temperature, 4),

@@ -122,14 +122,17 @@ def snapshot(cache):
     normalization = field(photons, "photons", "voltage_normalization") or {}
     raw = normalization.get("raw_flight_ns") or field(photons, "measurement", "raw_flight_ns") or {}
     buckets = field(photons, "photons", "stats", "lap_buckets")
+    optical = optical_summary(photons, field(clocks, "rtd"),
+                              fallback_pd=field(clocks, "environment", "pd"))
+    pd_heater = field(photons, "environment", "pd", "heater")
     return {
         "system_time": system_time[11:19] if system_time else None,
         "altitude": altitude_text(field(facts, "gnss", "altitude_m")),
         "max31865": temperature(field(facts, "rtd")),
-        "optical": optical_summary(photons, field(clocks, "rtd")),
+        "optical": optical,
         "bme_pi": temperature(field(facts, "environment", "pi")),
         "photons_temperature": field(photons, "temperature_monitor"),
-        "optical_heater": optical_heater_text(field(photons, "rtd", "heater")),
+        "optical_heater": optical_heater_text(pd_heater or field(photons, "rtd", "heater")),
         "optical_fan": optical_fan_text(field(photons, "optical_fan")),
         "clocks_temperature": field(clocks, "temperature_monitor"),
         "bme_pd": temperature(field(facts, "environment", "pd")),

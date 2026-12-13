@@ -7,7 +7,7 @@ from zpnet.shared.db import open_db
 
 
 DEFAULTS = {
-    "PHOTONS": {"target_c": 29.50, "tolerance_c": 0.01},  # MAX31865
+    "PHOTONS": {"target_c": 33.0, "tolerance_c": 0.5},    # BME280 PD
     "CLOCKS": {"target_c": 30.00, "tolerance_c": 0.10},   # BME280 PI
 }
 
@@ -33,7 +33,8 @@ class TemperatureTarget:
     """The Pi process owns its config row. Acquisition reads immutable snapshots."""
 
     def __init__(self, instrument):
-        self.key = instrument + "_TEMPERATURE_TARGET"
+        self.key = ("PHOTONS_PD_TEMPERATURE_TARGET" if instrument == "PHOTONS"
+                    else instrument + "_TEMPERATURE_TARGET")
         self._defaults = DEFAULTS[instrument]
         self._settings = self._defaults.copy()
         self._writer = threading.Lock()
@@ -92,7 +93,8 @@ def live_temperature(value_c, settings):
         else:
             status = "IN_BAND"
     return {"current_c": value_c, "target_c": target, "tolerance_c": band,
-            "error_c": error, "status": status}
+            "error_c": error, "status": status,
+            **({"source": settings["source"]} if "source" in settings else {})}
 
 
 def new_campaign_temperature(start_c, settings):

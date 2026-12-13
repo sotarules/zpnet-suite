@@ -6,11 +6,11 @@ import threading
 import time
 
 from zpnet.shared.pi_pins import OPTICAL_HEATER_EN, request_header_line
-from zpnet.shared.temperature import TEMPERATURE_POLICY
+from zpnet.shared.temperature import TEMPERATURE_POLICY, OPTICAL_TEMPERATURE_SENSOR
 
 
-_RTD = TEMPERATURE_POLICY["sources"]["rtd"]
-MAX_AGE_S = _RTD["maximum_age_ms"] / 1000
+_PD = TEMPERATURE_POLICY["sources"][OPTICAL_TEMPERATURE_SENSOR]
+MAX_AGE_S = _PD["maximum_age_ms"] / 1000
 EXCHANGE_PERIOD_S = 0.5
 MIN_OFF_S = 30
 REHEAT_BELOW_C = 0.05
@@ -54,7 +54,7 @@ class OpticalHeater:
         self._errors = None
         self._deadline = 0
         self._raw = None
-        self._sample_fault = "RTD_FAULT"
+        self._sample_fault = "PD_FAULT"
         self._last_exchange = None
         self._last_stale = None
 
@@ -63,7 +63,7 @@ class OpticalHeater:
         # A blocked SYSTEM socket must never prevent a stale-sample pause.
         threading.Thread(target=self._watchdog, name="heater-watchdog", daemon=True).start()
         threading.Thread(target=self._poll, args=(send_command,),
-                         name="heater-rtd", daemon=True).start()
+                         name="heater-pd", daemon=True).start()
 
     def open(self):
         with self._lock:
@@ -81,11 +81,11 @@ class OpticalHeater:
             self._changed = self._clock()
 
     def _set(self, status):
-        stale_trip = (status == "RTD_STALE" and self._target is not None
-                      and self._status != "RTD_STALE")
+        stale_trip = (status == "PD_STALE" and self._target is not None
+                      and self._status != "PD_STALE")
         # A transport freshness interruption suspends heating without
         # canceling the operator's START. Only a fresh conversion can resume.
-        if status not in ("HEATING", "HOLD", "RTD_STALE"):
+        if status not in ("HEATING", "HOLD", "PD_STALE", "PD_FAULT"):
             self._target = None
         if self._relay is None:
             return
@@ -108,7 +108,7 @@ class OpticalHeater:
         if stale_trip:
             # Record only after commanding LOW. Keep across subsequent good
             # samples, stop and explicit start, until PHOTONS exits.
-            self._last_stale = self._rtd_timing()
+            self._last_stale = self._sample_timing()
             self._last_stale["tripped_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def _retry_low(self):
@@ -123,6 +123,7 @@ class OpticalHeater:
     def _snapshot(self):
         result = {
             "schema": "PHOTONS_OPTICAL_HEATER_V1", "owner": "PI.PHOTONS",
+            "temperature_source": _PD["source"],
             "gpio_bcm": OPTICAL_HEATER_EN, "status": self._status,
             "armed": self._target is not None, "relay_on": self._on,
             "relay_state_ms": None if self._changed is None else int((self._clock() - self._changed) * 1000),
@@ -133,7 +134,7 @@ class OpticalHeater:
             result["error"] = self._gpio_error
         return result
 
-    def _rtd_timing(self):
+    def _sample_timing(self):
         now = self._clock()
         return {
             "sample_sequence": self._key[0] if self._key else None,
@@ -146,9 +147,9 @@ class OpticalHeater:
         with self._lock:
             result = self._snapshot()
             if diagnostics:
-                result["rtd_watchdog"] = {
-                    **self._rtd_timing(),
-                    "maximum_age_ms": _RTD["maximum_age_ms"],
+                result["temperature_watchdog"] = {
+                    **self._sample_timing(),
+                    "maximum_age_ms": _PD["maximum_age_ms"],
                     "last_stale_trip": self._last_stale.copy() if self._last_stale else None,
                 }
             return result
@@ -190,8 +191,8 @@ class OpticalHeater:
                 if not 15 <= target_c <= 40:
                     self._set("TARGET_RANGE")
                 elif self._sample_fault or self._clock() > self._deadline:
-                    self._sample_fault = self._sample_fault or "RTD_STALE"
-                    if self._sample_fault == "RTD_STALE" and self._target is not None:
+                    self._sample_fault = self._sample_fault or "PD_STALE"
+                    if self._sample_fault in ("PD_STALE", "PD_FAULT") and self._target is not None:
                         self._target = target_c
                     self._set(self._sample_fault)
                 else:
@@ -213,25 +214,25 @@ class OpticalHeater:
 
     def _expire(self):
         if self._clock() > self._deadline and not self._sample_fault:
-            self._fault("RTD_STALE")
+            self._fault("PD_STALE")
 
-    def observe(self, rtd, started):
+    def observe(self, pd, started):
         """Account for both SYSTEM's conversion age and our own RPC latency."""
         with self._lock:
             if self._closed.is_set():
                 return
             self._expire()  # Account for a missed deadline before recovery.
             self._last_exchange = self._clock()
-            if rtd.get("status") == "STALE":
-                return self._fault("RTD_STALE")
-            raw, age = rtd.get("raw_temperature_c"), rtd.get("age_ms")
-            key = (rtd.get("sample_sequence"), rtd.get("sampled_at_ms32"))
-            errors = rtd.get("errors")
-            if (rtd.get("status") != "OK" or "heater" in rtd
-                    or rtd.get("schema") != _RTD["schema"] or rtd.get("source") != _RTD["source"]
+            if pd.get("status") == "STALE":
+                return self._fault("PD_STALE")
+            raw, age = pd.get("raw_temperature_c"), pd.get("age_ms")
+            key = (pd.get("sample_sequence"), pd.get("sampled_at_monotonic_ms"))
+            errors = pd.get("read_fail_count")
+            if (pd.get("status") != "OK" or "heater" in pd
+                    or pd.get("schema") != _PD["schema"] or pd.get("source") != _PD["source"]
                     or any(type(v) is not int or v < 0 for v in (*key, errors, age))
                     or type(raw) not in (int, float) or not math.isfinite(raw)):
-                return self._fault("RTD_FAULT")
+                return self._fault("PD_FAULT")
             deadline = started + MAX_AGE_S - age / 1000
             if key == self._key:
                 # A cached conversion never buys additional time.
@@ -239,16 +240,18 @@ class OpticalHeater:
                 if raw >= TRIP_C:
                     return self._fault("OVERTEMP")
                 if errors != self._errors or raw != self._raw:
-                    return self._fault("RTD_FAULT")
+                    return self._fault("PD_FAULT")
                 self._expire()
                 return
-            if self._key and (key[0] <= self._key[0] or errors != self._errors):
-                self._fault("RTD_FAULT")  # Sensor restart or missed fault.
+            if self._key and key[1] <= self._key[1]:
+                return self._fault("PD_FAULT")  # A delayed conversion cannot renew freshness.
+            # SYSTEM can restart and reset its sequence or I2C failure count.
+            # The Pi conversion timestamp is monotonic across process restarts.
             self._key, self._errors = key, errors
             self._raw = raw
             self._deadline = deadline
             if self._clock() > self._deadline:
-                return self._fault("RTD_STALE")
+                return self._fault("PD_STALE")
             if raw >= TRIP_C:
                 return self._fault("OVERTEMP")
             self._sample_fault = None
@@ -266,7 +269,7 @@ class OpticalHeater:
         started = self._clock()
         try:
             reply = send_command(
-                machine="PI", subsystem="SYSTEM_RTD", command="HEATER_EXCHANGE",
+                machine="PI", subsystem="SYSTEM_THERMAL", command="HEATER_EXCHANGE",
                 args={"heater": self.snapshot(), "observed_at": started},
                 retries=1, timeout_s=1.0,
             )

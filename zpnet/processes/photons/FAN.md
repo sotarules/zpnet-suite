@@ -120,16 +120,16 @@ pulse rate is indistinguishable from a faster fan using timestamps alone.
 The existing FAN_SPEED and HEATER_START remain manual controls. To let a
 single controller coordinate both actuators at the stored PHOTONS target:
 
-    pc photons temperature_target target_c=31
+    pc photons temperature_target target_c=33
     pc photons thermal_start
     pc photons thermal_info
 
-THERMAL_START requires a fresh MAX31865 conversion, a working heater GPIO
+THERMAL_START requires a fresh BME280 PD conversion, a working heater GPIO
 and a confirmed PWM configuration. It is explicit and is not persisted
 across a PHOTONS restart. Campaign START/STOP do not arm or disarm it.
 
-The servo uses each distinct raw RTD conversion, an approximately five-second
-current mean and a least-squares slope over up to 30 seconds of firmware
+The servo uses each distinct raw BME PD conversion, an approximately five-second
+current mean and a least-squares slope over up to 30 seconds of Pi monotonic
 sample time. Every ten seconds it requests a temperature slope proportional
 to the temperature error (limited to 0.65 C/min), tapered within 0.5 C and
 zero within 0.05 C. Rate feedback and a slowly adjusted fan bias regulate
@@ -143,9 +143,9 @@ early and to cut heat before reaching the setpoint. It never allows automatic
 heater HIGH and nonzero PWM together. It waits for the opposite actuator
 to coast, and the heater retains the existing 30-second off dwell, raw
 temperature cutoff, 42 C trip and independent three-second freshness guard.
-A stale reading pauses heat and fan but retains the armed target. A fresh
-conversion resumes control. An RTD fault or failed PWM/relay command cancels
-AUTO; an overtemperature trip stops heating and requests full fan speed.
+Stale or unavailable BME PD readings pause heat and fan but retain the
+armed target. A new healthy conversion resumes control. Failed PWM/relay
+commands still cancel AUTO; an overtemperature trip stops heating and requests full fan speed.
 
 THERMAL_INFO returns the filtered and raw temperatures, requested and measured
 temperature slopes (C/min), forecast, fan bias, desired duty, and the existing

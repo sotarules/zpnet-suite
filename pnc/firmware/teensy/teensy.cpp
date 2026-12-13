@@ -271,7 +271,7 @@ void setup() {
 
   process_system_register();
 
-  max31865_init();
+  // MAX31865 retired. PI.SYSTEM owns optical temperature via BME280 PD.
 
   process_performance_register();
 }

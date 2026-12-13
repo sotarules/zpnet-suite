@@ -19,7 +19,7 @@ WHERE campaign_type = 'LANTERN' AND campaign = %s ORDER BY id DESC LIMIT 1
 """
 PAGE = """
 SELECT d.id, d.sequence, p.campaign AS run, p.published_at_utc AS utc, p.rtd, p.context_timing AS timing,
-       COALESCE(p.environment -> 'pd', p.receiver) AS pd, p.rtd -> 'heater' AS heat
+       COALESCE(p.environment -> 'pd', p.receiver) AS pd, COALESCE(p.environment #> '{pd,heater}', p.receiver -> 'heater', p.rtd -> 'heater') AS heat
 FROM campaign_detail d CROSS JOIN LATERAL jsonb_to_record(d.payload) AS p(
  schema text, campaign jsonb, published_at_utc text, rtd jsonb, environment jsonb, receiver jsonb,
  context_timing jsonb)
@@ -32,6 +32,7 @@ WHERE d.campaign_type = 'LANTERN' AND d.campaign = %s AND d.id <= %s
 STREAM_PAGE = """
 SELECT d.id, d.campaign_type, d.sequence, d.ts, p.published_at_utc AS utc,
        p.rtd, p.environment #>> '{{pd,sample_sequence}}' AS pd,
+       p.environment #> '{{pd,heater}}' AS pd_heater,
        p.gnss #>> '{{announcement,received_count}}' AS gnss,
        p.gnss #>> '{{announcement,source_received_at_utc}}' AS gnss_source,
        p.gnss #>> '{{announcement,received_at_utc}}' AS gnss_received,
@@ -126,9 +127,10 @@ def report(campaign, sec, run_id, rows):
     if pairs:
         print(f'Paired campaign seconds {len(pairs)}  PD minus RTD C mean {fmean(pairs):+.3f}  '
               f'range {min(pairs):+.3f}..{max(pairs):+.3f}')
-    stale = next((k for k, r in rows.items() if r and (r['heat'] or {}).get('status') == 'RTD_STALE'), None)
+    stale = next((k for k, r in rows.items() if r and (r['heat'] or {}).get('status') in ('RTD_STALE', 'PD_STALE', 'PD_FAULT')), None)
     pivot = stale or sec
-    print(f'First observed RTD_STALE in window: {stale or "none"}. Snapshot times may lag a trip.')
+    reason = (rows[stale]['heat']['status'] if stale else 'RTD_STALE')
+    print(f'First observed {reason} in window: {stale or "none"}. Snapshot times may lag a trip.')
     print('SEC UTC  RTD status/seq/age_ms/raw_C/errors  heater/relay_on  BME_PD status/seq/age_ms/raw_C')
     for k in range(max(min(rows), pivot - 6), min(max(rows), pivot + 4) + 1):
         row = rows[k]
@@ -298,7 +300,7 @@ def stream_report(campaign, sec, run_id, history_rows):
         if src == 'C':
             clocks.append((stamp, row))
         rtd = row['rtd'] or {}
-        heater = rtd.get('heater') or {}
+        heater = row.get('pd_heater') or rtd.get('heater') or {}
         count = (rtd.get('smoothing') or {}).get('sample_count')
         mark = '*' if row['id'] == anchor['id'] else ' '
         heat = f"{heater.get('status', '?')}/{heater.get('relay_state_ms', '?')}"

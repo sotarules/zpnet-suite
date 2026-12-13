@@ -22,12 +22,15 @@ from zpnet.stats import core as stats
 class HeaterExchangeTest(TestCase):
     def setUp(self):
         self.reading = {"status": "OK", "sample_sequence": 42, "age_ms": 500,
-                        "raw_temperature_c": 29.0, "temperature_c": 28.5}
+                        "schema": "BME280_V1", "source": "PI.I2C1.BME280.0x77",
+                        "sampled_at_monotonic_ms": 9500, "read_fail_count": 0,
+                        "raw_temperature_c": 33.0, "temperature_c": 32.5}
         self.heater = {"schema": "PHOTONS_OPTICAL_HEATER_V1", "owner": "PI.PHOTONS",
                        "armed": True, "status": "HEATING", "relay_on": True,
-                       "relay_state_ms": 5000, "target_c": 29.5}
-        for p in (patch.dict(system_temperature._READINGS, rtd=self.reading),
-                  patch.dict(system_temperature._OBSERVED_AT, rtd=10.0),
+                       "relay_state_ms": 5000, "target_c": 33.5}
+        for p in (patch.dict(system_temperature._READINGS, receiver=self.reading,
+                             rtd={"status": "RETIRED"}),
+                  patch.dict(system_temperature._OBSERVED_AT, receiver=10.0),
                   patch.object(system_temperature, "_PI_HEATER", None),
                   patch.object(system, "_PI_FEATURES", {"PI": {}}),
                   patch.object(system, "_EXTERNAL_FEATURE_META", {}),
@@ -36,37 +39,40 @@ class HeaterExchangeTest(TestCase):
             self.enterContext(p)
 
     def exchange(self, observed_at):
-        return system.RTD_COMMANDS["HEATER_EXCHANGE"](
+        return system.THERMAL_COMMANDS["HEATER_EXCHANGE"](
             {"heater": self.heater, "observed_at": observed_at})
 
     def test_exchange_preserves_sample_age_and_expires_independently(self):
         with patch.object(system_temperature.time, "monotonic", return_value=11.0) as now:
             result = self.exchange(10.75)
-            self.assertEqual(result, {"success": True, "message": "OK",
-                                      "payload": dict(self.reading, age_ms=1500)})
+            self.assertTrue(result["success"])
+            self.assertEqual(result["payload"]["age_ms"], 1500)
+            self.assertEqual(result["payload"]["source"], "PI.I2C1.BME280.0x77")
             self.assertNotIn("heater", self.exchange(11.0)["payload"])
             self.assertNotIn("heater", self.reading)
             self.assertFalse(self.exchange(10.5)["success"])
             self.assertFalse(self.exchange(12.0)["success"])
             now.return_value = 13.5
             for command in ("REPORT", "REPORT_METRICS"):
-                rtd = system.COMMANDS[command](None)["payload"]["rtd"]
-                self.assertEqual(rtd["status"], "STALE")
-                self.assertEqual(rtd["heater"], self.heater)
-            system_temperature._OBSERVED_AT["rtd"] = 14.0
+                context = system.COMMANDS[command](None)["payload"]
+                pd = context["environment"]["pd"]
+                self.assertEqual(pd["status"], "STALE")
+                self.assertEqual(pd["heater"], self.heater)
+                self.assertEqual(context["rtd"]["status"], "RETIRED")
+            system_temperature._OBSERVED_AT["receiver"] = 14.0
             now.return_value = 14.1
             self.assertFalse(self.exchange(11.0)["success"])
-            fresh = system_temperature.build_sensor_status("rtd")
+            fresh = system_temperature.build_sensor_status("receiver")
             self.assertEqual(fresh["status"], "OK")
             self.assertNotIn("heater", fresh)
 
-    def test_missing_rtd_still_reports_pi_fault(self):
-        system_temperature._READINGS["rtd"] = {"status": "UNAVAILABLE"}
+    def test_missing_pd_still_reports_pi_fault(self):
+        system_temperature._READINGS["receiver"] = {"status": "UNAVAILABLE"}
         self.heater.pop("target_c")
-        self.heater.update(status="RTD_FAULT", armed=False, relay_on=False)
+        self.heater.update(status="PD_FAULT", armed=True, relay_on=False, target_c=33)
         with patch.object(system_temperature.time, "monotonic", return_value=15.0):
-            self.assertEqual(self.exchange(15.0)["payload"], {"status": "UNAVAILABLE"})
-            self.assertEqual(system_temperature.build_sensor_status("rtd")["heater"], self.heater)
+            self.assertEqual(self.exchange(15.0)["payload"]["status"], "UNAVAILABLE")
+            self.assertEqual(system_temperature.build_sensor_status("receiver")["heater"], self.heater)
 
     def test_unknown_gpio_state_survives_rejected_owner(self):
         self.heater.pop("target_c")
@@ -76,31 +82,49 @@ class HeaterExchangeTest(TestCase):
             self.assertTrue(self.exchange(10.5)["success"])
             self.heater.update(owner="TEENSY", relay_on=True)
             self.assertFalse(self.exchange(11.0)["success"])
-            self.assertEqual(system_temperature.build_sensor_status("rtd")["heater"], original)
+            self.assertEqual(system_temperature.build_sensor_status("receiver")["heater"], original)
 
-    def test_legacy_teensy_blocks_exchange_and_preserves_its_own_telemetry(self):
-        legacy = {"status": "HOLD", "relay_on": False}
-        with patch.object(system_temperature.time, "monotonic", return_value=11.0) as now:
+    def test_retired_rtd_cannot_block_pi_temperature_authority(self):
+        from zpnet.shared.temperature import PI_TEMPERATURE_MODEL_ID, TEMPERATURE_MODEL_ID
+        self.assertNotEqual(PI_TEMPERATURE_MODEL_ID, TEMPERATURE_MODEL_ID)
+        with patch.object(system_temperature.time, "monotonic", return_value=11.0):
             self.assertTrue(self.exchange(10.75)["success"])
-            self.reading["heater"] = legacy
-            self.assertFalse(self.exchange(11.0)["success"])
-            self.assertEqual(system_temperature.build_sensor_status("rtd")["heater"], legacy)
-            now.return_value = 14.0
-            self.assertFalse(self.exchange(14.0)["success"])
-            self.assertNotIn("heater", system_temperature.build_sensor_status("rtd"))
+            context = system_temperature.build_temperature_context()
+            self.assertEqual(context["temperature"]["model_id"], PI_TEMPERATURE_MODEL_ID)
+            self.assertEqual(context["temperature"]["temperature_c"], 32.5)
+            self.assertEqual(context["temperature"]["status"], "OK")
+            self.assertEqual(context["rtd"]["status"], "RETIRED")
+            self.assertNotIn("heater", context["rtd"])
 
 
 class TemperatureIntegrationTest(TestCase):
-    def test_heater_command_expires_even_when_the_last_rtd_report_was_a_fault(self):
-        for status, relay_on in (("OK", True), ("RTD_FAULT", False)):
-            heater = {"status": "HEATING" if relay_on else "RTD_FAULT", "relay_on": relay_on}
-            reading = {"status": status, "age_ms": 500, "heater": heater}
-            with (patch.dict(system_temperature._READINGS, rtd=reading),
-                  patch.dict(system_temperature._OBSERVED_AT, rtd=10.0)):
-                # The command was observed when the Pi queried the RTD, even if
-                # the temperature conversion itself was already 0.5 s old.
-                self.assertEqual(system_temperature._source_snapshot("rtd", 12.9)["heater"], heater)
-                self.assertNotIn("heater", system_temperature._source_snapshot("rtd", 13.1))
+    def test_old_target_config_and_campaign_stats_keep_their_identity(self):
+        from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
+        self.assertEqual(thermal.TemperatureTarget("PHOTONS").key, "PHOTONS_PD_TEMPERATURE_TARGET")
+        self.assertEqual(thermal.TemperatureTarget("PHOTONS").settings()["target_c"], 33)
+        old = new_campaign_temperature(31, {"target_c": 31, "tolerance_c": .5})
+        settings = {"target_c": 33, "tolerance_c": .5, "source": OPTICAL_TEMPERATURE_SOURCE}
+        live = live_temperature(33.1, settings)
+        self.assertIsNone(photons._campaign_temperature_observation(old, live))
+        new = new_campaign_temperature(33, settings)
+        self.assertEqual(photons._campaign_temperature_observation(new, live), 33.1)
+        self.assertEqual(thermal.next_campaign_temperature(new, 33.1)["source"], OPTICAL_TEMPERATURE_SOURCE)
+
+    def test_live_pd_and_phone_do_not_use_retired_rtd(self):
+        from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
+        from zpnet.shared.display_format import optical_summary
+        pd = {"status": "OK", "source": OPTICAL_TEMPERATURE_SOURCE, "age_ms": 100,
+              "raw_temperature_c": 33.1, "temperature_c": 35.0,
+              "heater": {"status": "HOLD", "relay_on": False, "target_c": 33}}
+        timing = {"context_after_ingress_ms": 30, "round_trip_ms": 10}
+        state = {"context_timing": timing, "environment": {"pd": pd}, "rtd": {"status": "RETIRED"}}
+        self.assertEqual(photons._instantaneous_pd(state), 33.1)
+        self.assertEqual(optical_summary(state)["sensor_label"], "BME PD")
+        self.assertEqual(optical_summary(state)["current_c"], 33.1)
+        self.assertEqual(optical_summary(None, fallback_pd=pd)["target_c"], 33)
+        pd["status"] = "STALE"
+        self.assertIsNone(photons._instantaneous_pd(state))
+        self.assertIsNone(optical_summary(state)["current_c"])
 
     def test_lantern_freezes_raw_start_and_survives_restart_and_missing_final(self):
         frozen = {"target_c": 30.0, "tolerance_c": 0.125}

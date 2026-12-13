@@ -1,11 +1,12 @@
 # PHOTONS optical heater on the Pi
 
-PI.PHOTONS owns the 6 × 8 inch pad. The Teensy still samples MAX31865 on SPI1.
-SYSTEM exposes the latest **raw** conversion on a separate local SYSTEM_RTD
-socket, so a long location command cannot block the thermostat. The worker
-reads that cache twice a second without additional USB requests. It sends
-the current relay command back to SYSTEM for the existing rtd.heater field
+PI.PHOTONS owns the 6 × 8 inch pad. PI.SYSTEM owns the BME280 PD on I2C1,
+address 0x77. SYSTEM exposes its latest **raw** conversion on the separate
+local SYSTEM_THERMAL socket, so a long location command cannot block the
+thermostat. The worker reads that cache twice a second without USB requests.
+It sends the current relay command back to SYSTEM for environment.pd.heater
 in REPORT, campaigns, STATS and metrics. HEATER_INFO reads PHOTONS directly.
+MAX31865 is retired from live sampling. Its historical records are preserved.
 The relay state is a command. There is no physical contact feedback.
 
 ## Cutover from Teensy pin 30
@@ -25,36 +26,40 @@ The relay state is a command. There is no physical contact feedback.
    with `python -m pip install 'gpiod>=2.2,<3'` if needed. The service account
    needs access to the GPIO character devices. The driver requires a unique
    GPIO27 line at offset 27. A missing, busy or ambiguous line prevents arming.
-4. Flash the matching Teensy firmware and restart Pi PUBSUB, SYSTEM and
-   PHOTONS. Keep the pad disconnected. An old Teensy reporting its own heater
-   blocks Pi control. The Pi requests LOW and starts disarmed.
+4. Disconnect heater power for commissioning. Restart Pi PUBSUB, SYSTEM,
+   PHOTONS and STATS. The Pi requests LOW and starts disarmed. Flash the
+   updated Teensy firmware before physically disconnecting MAX31865 so its
+   foreground SPI sampler is no longer registered. The Pi temperature
+   control itself does not need a firmware flash.
 
 ## First check with the pad unplugged
 
 ```sh
 pc photons heater_info
-pc system report | jq '.payload.rtd | {status,raw_temperature_c,age_ms,heater}'
+pc system report | jq '.payload.environment.pd | {status,raw_temperature_c,age_ms,heater}'
 pc photons temperature_target
 ```
 
-Expect owner PI.PHOTONS, status OFF, relay_on false, and RTD status OK.
-Check the saved absolute target. For a 29.5 °C test use the following
-sequence while observing CH1. Allow the initial 30 seconds of relay rest
-to elapse. With a cold probe at or below 29.45 °C, verify HEATING and CH1
-on. With a warm probe at or above 29.5 °C, expect HOLD and CH1 off.
+Expect owner PI.PHOTONS, status OFF, relay_on false, and BME PD status OK.
+The BME PD target uses a separate config key and defaults to 33.0 °C;
+the old RTD target is preserved. Test while observing CH1. Allow the initial
+30 seconds of relay rest to elapse. With BME PD at or below 32.95 °C, verify
+HEATING and CH1 on. At or above 33.0 °C, expect HOLD and CH1 off.
 
 ```sh
-pc photons temperature_target target_c=29.5
+pc photons temperature_target target_c=33
 pc photons heater_start
 pc photons heater_info
 pc photons heater_stop
 ```
 
 Check CH1 goes off on STOP. With the pad still disconnected, repeat from
-HEATING and stop SYSTEM. Confirm CH1 goes off and stays off after SYSTEM
-returns, until an explicit HEATER_START. Check a PHOTONS restart also
-leaves it off. Use only the CH1 **normally OFF** outlet and independent
-overtemperature protection. A software watchdog cannot cut power during
+HEATING and stop SYSTEM. Confirm CH1 goes off during the outage and
+resumes thermostat control when fresh BME PD conversions return, subject
+to the minimum off dwell. STOP cancels recovery. Check a PHOTONS restart
+leaves it off. BME PD measures local enclosure temperature and is not a
+heater-pad surface limit. Use the CH1 **normally OFF** outlet and independent
+overtemperature protection at the heater. A software watchdog cannot cut power during
 a host lockup or if the relay contacts weld shut.
 
 ## Operating limits
@@ -64,33 +69,29 @@ monitoring reference and disarms the pad. The reporting tolerance and campaign
 START/STOP never steer the relay. Heating cuts off at target and may resume
 0.05 °C below it after 30 seconds off. That hysteresis does not guarantee
 0.05 °C stability. A reading of 42 °C or higher trips the controller.
-Stale samples over three seconds old pause heating while preserving the
-operator's armed target. A fresh conversion automatically returns the
-thermostat to normal control, including the 30-second minimum off time.
-HEATER_STOP cancels that pending recovery. A disarmed heater still requires
-an explicit HEATER_START with a fresh sample. RTD faults, lost exchanges,
-overtemperature and GPIO failures disarm it. Resolve the cause before
-rearming. For a GPIO claim
+Stale samples over three seconds old, BME PD sample faults and lost
+exchanges pause heating while preserving the operator's armed target.
+A new healthy conversion returns to normal control, including the
+30-second minimum off time. Repeated or reordered conversions cannot
+clear a fault. HEATER_STOP cancels pending recovery. A disarmed heater
+requires explicit HEATER_START with a fresh sample. Overtemperature and
+GPIO failures disarm it; resolve the cause before rearming. For a GPIO claim
 failure, correct the dependency or wiring conflict and restart PHOTONS.
 
 ## Investigating missed readings
 
-SYSTEM uses the age reported by the Teensy to aim its next poll about 100 ms
-after the next expected conversion. It can advance one poll per distinct sample
-to as little as 250 ms between request starts. PHOTONS counts the time spent
-on each local exchange toward its 500 ms period. Neither schedule changes
-the conversion rate, sample timestamps or three-second limit. The watchdog
-runs separately from both polling loops.
-
-Use `pc photons heater_info` to check the relay command and `rtd_watchdog`.
+SYSTEM acquires BME PD at 1 Hz and stamps conversions with Pi monotonic
+time. PHOTONS counts exchange time toward its 500 ms polling period.
+The independent watchdog retains the three-second sample age limit.
+Use `pc photons heater_info` to check the command and `temperature_watchdog`.
 The sample age includes communication time. The exchange age measures time
 since PHOTONS last processed an exchange result, including a repeated sample.
 A low exchange age with an old conversion can indicate repeated cached data.
 A high exchange age suggests a delay getting updates to the thermostat.
 The latest stale trip while armed stays in `last_stale_trip` until PHOTONS
 restarts, even if new conversions subsequently arrive. This information is
-local to HEATER_INFO. An armed heater reports RTD_STALE with relay_on false
-until fresh data returns. Fresh samples alone never arm a stopped or
+local to HEATER_INFO. An armed heater reports PD_STALE or PD_FAULT with
+relay_on false until fresh data returns. Fresh samples alone never arm a stopped or
 fault-disarmed heater.
 
 For a recorded campaign, run `zt photons_heater_history NOR-H2 18951` with
@@ -99,7 +100,10 @@ raw MAX31865 and BME PD readings up to 180 seconds on either side and shows
 the first recorded stale heater state in that interval. A missing campaign
 row leaves both readings unknown. A sequence jump between snapshots need
 not mean a failed conversion. Brief timeouts can fall between snapshots.
-BME PD measures a different location and has no authority to enable heat.
+The old RTD-based calibration and campaign temperature populations remain
+unchanged. New campaigns explicitly identify BME PD as their thermal source;
+a continuing old campaign retains its previous error statistics without
+adding BME PD observations to that RTD population.
 
 ## Coordinated heating and cooling
 

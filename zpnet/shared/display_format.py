@@ -1,6 +1,7 @@
 """Formatting shared by the ZPNet operator displays."""
 
 from fractions import Fraction
+from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
 
 from zpnet.shared.photons_voltage import NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_MODEL, VOLTAGE_MODELS
 
@@ -75,15 +76,22 @@ def optical_heater_text(heater):
     return text if target is None else f"{text} / SET {target:.3f} C"
 
 
-def optical_summary(photons, fallback_rtd=None):
-    """Live optical readings for both mastheads, independent of campaign settings."""
+def optical_summary(photons, fallback_rtd=None, *, fallback_pd=None):
+    """Use BME PD for live control, while keeping old snapshots intelligible."""
     photons = photons or {}
     rtd = photons.get("rtd") or fallback_rtd or {}
-    heater = rtd.get("heater") or {}
+    pd = (photons.get("environment") or {}).get("pd") or fallback_pd or {}
     monitor = photons.get("temperature_monitor")
+    # Archived monitors had an implicit RTD source. Never label their values
+    # as BME PD, and never use an old RTD target as a new PD target.
+    legacy = monitor is not None and monitor.get("source") != OPTICAL_TEMPERATURE_SOURCE
     if monitor is None:
-        # SYSTEM also supplies the instantaneous conversion if PHOTONS pauses.
-        current = rtd.get("raw_temperature_c") if rtd.get("status") == "OK" else None
+        legacy = not pd and bool(rtd) and rtd.get("status") != "RETIRED"
+    sensor = rtd if legacy else pd
+    label = "MAX31865" if legacy else "BME PD"
+    heater = sensor.get("heater") or {}
+    if monitor is None:
+        current = sensor.get("raw_temperature_c") if sensor.get("status") == "OK" else None
         target = heater.get("target_c")
     else:
         current, target = monitor["current_c"], monitor["target_c"]
@@ -103,7 +111,7 @@ def optical_summary(photons, fallback_rtd=None):
 
     fan = photons.get("optical_fan")
     pwm, speed = _fan_readings(fan, 1) if fan else ("", "UNAVAILABLE")
-    return {"current_c": current, "target_c": target, "heater": heat,
+    return {"current_c": current, "target_c": target, "sensor_label": label, "heater": heat,
             "heater_detail": detail, "fan": speed, "pwm": pwm}
 
 

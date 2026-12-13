@@ -44,7 +44,6 @@ import requests
 from smbus2 import SMBus
 
 from zpnet.processes.processes import send_command, server_setup
-from zpnet.processes.system.rtd import rtd_monitor
 from zpnet.processes.system.temperature import (
     accept_temperature, build_temperature_context, exchange_heater,
     feature_status as temperature_feature_status,
@@ -403,9 +402,8 @@ def _feature_tree_snapshot(temperature_context=None) -> Dict[str, Dict[str, Dict
         set_pi_feature("SYSTEM", f"BME280_{device['key'].upper()}",
                        environment[device["key"]]["health_state"])
     set_pi_feature("SYSTEM", "ENVIRONMENT", environment["health_state"])
-    for field in ("rtd", "temperature"):
-        set_pi_feature("SYSTEM", field.upper(),
-                       temperature_feature_status(temperature_context[field]["status"]))
+    set_pi_feature("SYSTEM", "TEMPERATURE",
+                   temperature_feature_status(temperature_context["temperature"]["status"]))
     with _FEATURE_LOCK:
         return _copy_feature_tree(_PI_FEATURES)
 
@@ -1049,6 +1047,7 @@ def _build_environment_status_once(name: str) -> dict:
             "age_ms": 0,
             "sample_period_ms": policy["sample_period_ms"],
             "sampled_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "sampled_at_monotonic_ms": time.monotonic_ns() // 1_000_000,
             "measurement_mode": "FORCED",
             "label": device["label"],
             "sensor_bus": device["bus"],
@@ -1713,10 +1712,10 @@ def _location_context(gnss_payload: Dict[str, Any]) -> Dict[str, Any]:
 def cmd_heater_exchange(args: Optional[dict]) -> Dict:
     """One local cache exchange. SYSTEM never calls back into PHOTONS."""
     try:
-        rtd = exchange_heater(args["heater"], args["observed_at"])
+        pd = exchange_heater(args["heater"], args["observed_at"])
     except (KeyError, TypeError, ValueError) as exc:
         return {"success": False, "message": str(exc), "payload": {}}
-    return {"success": True, "message": "OK", "payload": rtd}
+    return {"success": True, "message": "OK", "payload": pd}
 
 
 def cmd_report_metrics(_: Optional[dict]) -> Dict:
@@ -2077,7 +2076,7 @@ def cmd_set_feature(args: Optional[dict]) -> Dict:
         },
     }
 
-RTD_COMMANDS = {"HEATER_EXCHANGE": cmd_heater_exchange}
+THERMAL_COMMANDS = {"HEATER_EXCHANGE": cmd_heater_exchange}
 
 COMMANDS = {
     "REPORT": cmd_report,
@@ -2104,7 +2103,6 @@ def run() -> None:
     # independently starting processes query SYSTEM immediately after its command
     # socket appears without confusing process existence with service readiness.
     set_pi_feature("SYSTEM", "POSTGRES", "INITIALIZING")
-    set_pi_feature("SYSTEM", "RTD", "INITIALIZING")
     set_pi_feature("SYSTEM", "ENVIRONMENT", "INITIALIZING")
     for device in BME280_DEVICES.values():
         set_pi_feature("SYSTEM", f"BME280_{device['key'].upper()}", "INITIALIZING")
@@ -2112,8 +2110,8 @@ def run() -> None:
     set_pi_feature("PUBSUB", "TEENSY_RPC", "INITIALIZING")
 
     # Location operations can occupy the serial SYSTEM command socket for
-    # minutes. Keep the RTD cache available to PHOTONS on its own socket.
-    server_setup(subsystem="SYSTEM_RTD", commands=RTD_COMMANDS, blocking=False)
+    # minutes. Keep the Pi BME280 PD cache available on its own socket.
+    server_setup(subsystem="SYSTEM_THERMAL", commands=THERMAL_COMMANDS, blocking=False)
 
     # Expose SYSTEM before touching PostgreSQL.  Database startup/restart is a
     # normal infrastructure state underneath this long-lived application process.
@@ -2138,12 +2136,6 @@ def run() -> None:
     # Formal PUBSUB topology already exists independently of SYSTEM process
     # lifetime. Start platform observation immediately; DB-dependent observations
     # remain HOLD until PI.SYSTEM.POSTGRES is proved NOMINAL.
-    threading.Thread(
-        target=rtd_monitor,
-        daemon=True,
-        name="system-rtd-monitor",
-    ).start()
-
     for sensor_name in BME280_DEVICES:
         threading.Thread(
             target=environment_monitor,

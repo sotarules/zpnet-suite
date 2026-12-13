@@ -1123,12 +1123,13 @@ def _optical_header(optics, width):
     fan = f"FAN {optics['fan']}"
     if optics["pwm"] == "PWM FAULT":
         fan += " PWM!"
-    temps = f"MAX31865 {now}  TARGET {target}"
+    label = optics["sensor_label"]
+    temps = f"{label} {now}  TARGET {target}"
     if width is None or width >= 64:
         line = f"{temps}  {heat}  {fan}"
         if width is None or len(line) <= width:
             return line
-        compact = f"MAX31865 {now}/{target} {heat} {fan}"
+        compact = f"{label} {now}/{target} {heat} {fan}"
         if len(compact) <= width:
             return compact
     # Below 64 columns the platform row no longer fits alongside the optics.
@@ -1142,7 +1143,8 @@ def status_header(width: int | None = None) -> str:
     try:
         s = _HEADER_PI.get()
         live = None if _PHOTONS_LIVE_TAP.stale() else _PHOTONS_LIVE_TAP.latest()
-        optical = _optical_header(optical_summary(live, s.get("rtd")), width)
+        optical = _optical_header(optical_summary(live, s.get("rtd"),
+                                                  fallback_pd=(s.get("environment") or {}).get("pd")), width)
         if "\n" in optical:
             return optical
         teensy = _HEADER_TEENSY.get()
@@ -1225,6 +1227,8 @@ def photons_temperature_block(snapshot: dict) -> list[str]:
 
     for key, label in (("pi", "BME PI"), ("pd", "BME PD"),
                        ("out", "BME OUT"), ("rtd", "MAX31865")):
+        if key == "rtd" and rtd.get("status") == "RETIRED":
+            continue
         reading = rtd if key == "rtd" else environment.get(key) or {}
         temp = _to_float(reading.get("temperature_c")) if reading.get("status") == "OK" else None
         cells = [observed(temp)]

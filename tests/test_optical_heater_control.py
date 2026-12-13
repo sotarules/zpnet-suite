@@ -10,10 +10,17 @@ from zpnet.shared.display_format import optical_heater_text
 from zpnet.shared.pi_pins import OPTICAL_FAN_PWM, OPTICAL_FAN_TACH, OPTICAL_HEATER_EN
 
 
-def reading(seq, temp=22.0, **changes):
+def rtd_reading(seq, temp=22.0, **changes):
     return {"schema": "PT1000_MAX31865_V1", "source": "TEENSY.SPI1.MAX31865",
             "sample_sequence": seq, "sampled_at_ms32": seq * 1000, "age_ms": 0,
             "status": "OK", "errors": 0, "raw_temperature_c": temp,
+            "temperature_c": 35.0, **changes}
+
+
+def reading(seq, temp=22.0, **changes):
+    return {"schema": "BME280_V1", "source": "PI.I2C1.BME280.0x77",
+            "sample_sequence": seq, "sampled_at_monotonic_ms": seq * 1000, "age_ms": 0,
+            "status": "OK", "read_fail_count": 0, "raw_temperature_c": temp,
             "temperature_c": 35.0, **changes}
 
 
@@ -64,21 +71,21 @@ class HeaterTest(TestCase):
         self.assertEqual(self.relay.write.call_args_list,
                          [call(True), call(False), call(True), call(False)])
 
-    def test_overtemp_and_faults_latch_until_explicit_start(self):
+    def test_overtemp_latches_but_data_faults_suspend_until_new_sample(self):
         self.heating()
         self.advance(42)
         self.assertEqual(self.arm()["status"], "OVERTEMP")
         self.advance(21, 35)
         self.assertEqual(self.h.target(30)["status"], "OVERTEMP")
         self.assertTrue(self.arm()["relay_on"])
-        for change in ({"status": "SPI_ERROR"}, {"raw_temperature_c": float("nan")},
+        for change in ({"status": "UNAVAILABLE"}, {"raw_temperature_c": float("nan")},
                        {"heater": {}}, {"age_ms": -1}, {"source": "wrong"}):
-            self.h.observe(reading(100, **change), self.now)
-            self.assertEqual(self.h.snapshot()["status"], "RTD_FAULT")
-            self.assertFalse(self.arm()["armed"])
-            self.advance(21, 30)
+            self.h.observe(reading(self.now + 1, **change), self.now)
+            self.assertEqual(self.h.snapshot()["status"], "PD_FAULT")
+            self.assertTrue(self.h.snapshot()["armed"])
             self.assertFalse(self.h.snapshot()["relay_on"])
-            self.assertTrue(self.arm()["relay_on"])
+            self.advance(21, 31)
+            self.assertTrue(self.h.snapshot()["relay_on"])
         self.assertFalse(self.h.target(42)["armed"])
 
     def test_duplicate_age_latency_and_late_recovery(self):
@@ -91,12 +98,12 @@ class HeaterTest(TestCase):
         self.assertTrue(self.h.snapshot()["armed"])
         self.assertFalse(self.h.snapshot()["relay_on"])
         self.h.observe(reading(33, age_ms=2850), self.now - 0.2)
-        self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+        self.assertEqual(self.h.snapshot()["status"], "PD_STALE")
         self.assertTrue(self.h.snapshot()["armed"])
         self.assertFalse(self.h.snapshot()["relay_on"])
         # Repeated or expired evidence does not resume heat.
         self.h.observe(reading(33, age_ms=2850), self.now)
-        self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+        self.assertEqual(self.h.snapshot()["status"], "PD_STALE")
         self.advance(21, 29)
         self.assertEqual(self.h.snapshot()["status"], "HOLD")
         self.advance(21, 2)
@@ -107,14 +114,14 @@ class HeaterTest(TestCase):
         self.now += 3.01
         self.h.observe({"status": "STALE"}, self.now)
         before = self.h.snapshot(diagnostics=True)
-        self.assertEqual(before["status"], "RTD_STALE")
+        self.assertEqual(before["status"], "PD_STALE")
         self.assertEqual(before["target_c"], 29.5)
         self.assertTrue(before["armed"])
         self.assertFalse(before["relay_on"])
-        trip = before["rtd_watchdog"]["last_stale_trip"]
+        trip = before["temperature_watchdog"]["last_stale_trip"]
         self.now += 4
         self.h.observe({"status": "STALE"}, self.now)
-        self.assertEqual(self.h.snapshot(diagnostics=True)["rtd_watchdog"]["last_stale_trip"], trip)
+        self.assertEqual(self.h.snapshot(diagnostics=True)["temperature_watchdog"]["last_stale_trip"], trip)
         edited = self.h.target(32)
         self.assertTrue(edited["armed"])
         self.assertEqual(edited["target_c"], 32)
@@ -131,24 +138,34 @@ class HeaterTest(TestCase):
         self.now += 4
         self.h.observe({"status": "STALE"}, self.now)
         self.assertTrue(self.h.snapshot()["armed"])
-        self.h.observe(reading(50, temp=42), self.now)
+        self.h.observe(reading(int(self.now), temp=42), self.now)
         self.assertEqual(self.h.snapshot()["status"], "OVERTEMP")
         self.assertFalse(self.h.snapshot()["armed"])
         self.advance(21, 35)
         self.assertFalse(self.h.snapshot()["relay_on"])
         self.assertFalse(self.h.snapshot()["armed"])
 
-    def test_clock_wrap_restart_and_missed_fault(self):
+    def test_system_restart_and_reordered_conversion(self):
         self.now = 32
-        self.h.observe(reading(50, sampled_at_ms32=0xFFFFFFFE), self.now)
+        self.h.observe(reading(50, sampled_at_monotonic_ms=32000), self.now)
         self.assertTrue(self.arm()["relay_on"])
-        self.h.observe(reading(51, sampled_at_ms32=998), self.now)
+        self.now += 1
+        self.h.observe(reading(1, sampled_at_monotonic_ms=33000), self.now)
         self.assertTrue(self.h.snapshot()["relay_on"])
-        self.h.observe(reading(1), self.now)
-        self.assertFalse(self.h.snapshot()["armed"])
-        self.assertTrue(self.arm()["armed"])
-        self.h.observe(reading(2, errors=1), self.now)
-        self.assertEqual(self.h.snapshot()["status"], "RTD_FAULT")
+        self.h.observe(reading(99, sampled_at_monotonic_ms=31000), self.now)
+        self.assertEqual(self.h.snapshot()["status"], "PD_FAULT")
+        self.assertFalse(self.h.snapshot()["relay_on"])
+        self.assertTrue(self.h.snapshot()["armed"])
+        self.now += 1
+        self.h.observe(reading(2, sampled_at_monotonic_ms=34000, read_fail_count=1), self.now)
+        self.assertEqual(self.h.snapshot()["status"], "HOLD")
+
+    def test_legacy_rtd_can_never_drive_heater(self):
+        self.heating()
+        self.h.observe(rtd_reading(99), self.now)
+        self.assertEqual(self.h.snapshot()["status"], "PD_FAULT")
+        self.assertFalse(self.h.snapshot()["relay_on"])
+        self.assertTrue(self.h.snapshot()["armed"])
 
     def test_changed_value_under_same_identity_cannot_keep_heat_on(self):
         self.heating()
@@ -194,7 +211,7 @@ class HeaterTest(TestCase):
             self.assertTrue(blocked.wait(1))
             self.now += 3.01
             self.assertTrue(low.wait(1))
-            self.assertEqual(self.h.snapshot()["status"], "RTD_STALE")
+            self.assertEqual(self.h.snapshot()["status"], "PD_STALE")
             self.assertTrue(self.h.snapshot()["armed"])
         finally:
             self.h.close()

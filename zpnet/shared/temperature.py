@@ -5,6 +5,8 @@ import json
 
 
 # Acquisition identity is separate from the deployed normalization model.
+OPTICAL_TEMPERATURE_SENSOR = "receiver"
+OPTICAL_TEMPERATURE_SOURCE = "PI.I2C1.BME280.0x77"
 BME280_DEVICES = {
     "environment": {"key": "pi", "bus": 1, "address": 0x76, "label": "BME280 PI"},
     "receiver": {"key": "pd", "bus": 1, "address": 0x77, "label": "BME280 PD"},
@@ -71,4 +73,14 @@ CALIBRATION_TEMPERATURE_POLICY = {
 }
 TEMPERATURE_MODEL_ID = int(hashlib.sha256(
     json.dumps(CALIBRATION_TEMPERATURE_POLICY, sort_keys=True, separators=(",", ":")).encode()
+).hexdigest()[:8], 16)
+
+# Historical RTD-based calibration is frozen above. The live Pi temperature
+# authority now has its own identity and one physical control sensor.
+PI_TEMPERATURE_POLICY = {
+    **TEMPERATURE_POLICY,
+    "sources": {OPTICAL_TEMPERATURE_SENSOR: TEMPERATURE_POLICY["sources"][OPTICAL_TEMPERATURE_SENSOR]},
+}
+PI_TEMPERATURE_MODEL_ID = int(hashlib.sha256(
+    json.dumps(PI_TEMPERATURE_POLICY, sort_keys=True, separators=(",", ":")).encode()
 ).hexdigest()[:8], 16)

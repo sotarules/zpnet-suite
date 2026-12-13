@@ -118,7 +118,7 @@ STATIC_ROUTE_EDGES: Tuple[Tuple[str, str, str], ...] = (
 
 # Retained only so retired private discovery helpers below remain harmless if
 # called during a mixed-version diagnostic session.  They are not command API.
-SUBSYSTEM_SKIP = {"TIMEBASE_WATCH", "SYSTEM_RTD"}
+SUBSYSTEM_SKIP = {"TIMEBASE_WATCH", "SYSTEM_RTD", "SYSTEM_THERMAL"}
 
 # SERVER TCP configuration
 SERVER_TCP_HOST = "127.0.0.1"     # localhost only — SERVER arrives via reverse tunnel

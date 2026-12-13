@@ -69,18 +69,20 @@ class ThermalTest(TestCase):
             self.assertFalse(self.relay.on and self.fan.duty)
         return result
 
-    def test_requested_rate_tapers_and_trend_ignores_duplicate_and_wrap(self):
+    def test_requested_rate_tapers_and_trend_ignores_duplicate_and_restart(self):
         self.assertEqual(requested_rate(0.02), 0)
         self.assertLess(abs(requested_rate(.15)), abs(requested_rate(.5)))
         self.assertLess(abs(requested_rate(.5)), abs(requested_rate(2)))
         self.assertAlmostEqual(requested_rate(-.5), -requested_rate(.5))
         t = ThermalTrend()
         for i in range(31):
-            t.add((i, (0xfffffff0 + 1000*i) & 0xffffffff), 32 - i * .01)
+            t.add((i, 0xfffffff0 + 1000*i), 32 - i * .01)
         t.add(t.key, 10)  # Do not count a repeated sample.
         current, rate = t.estimate()
         self.assertAlmostEqual(current, 31.72, places=6)
         self.assertAlmostEqual(rate, -.6, places=6)
+        t.add((1, t.key[1] + 1000), 32)
+        self.assertEqual(t.estimate(), (32, None))
 
     def test_cooling_tapers_and_never_uses_uncharacterized_low_duty(self):
         self.advance(32)
@@ -115,7 +117,7 @@ class ThermalTest(TestCase):
         self.assertTrue(self.relay.on)
         self.now += 4
         state = self.servo.tick()
-        self.assertEqual(state["status"], "RTD_STALE")
+        self.assertEqual(state["status"], "PD_STALE")
         self.assertTrue(state["enabled"])
         self.assertFalse(self.relay.on)
         self.advance(30, 40)
@@ -185,7 +187,7 @@ class ThermalTest(TestCase):
         self.assertGreaterEqual(self.fan.duty, 20)
         self.now += 4
         state = self.servo.tick()
-        self.assertEqual(state["status"], "RTD_STALE")
+        self.assertEqual(state["status"], "PD_STALE")
         self.assertEqual(self.fan.duty, 0)
         self.assertTrue(state["enabled"])
         self.advance(31.5, 31)
@@ -216,3 +218,16 @@ class ThermalTest(TestCase):
                 self.assertLess(abs(fmean(samples[-600:]) - 31), .2)
                 self.assertLess(max(abs(t - 31) for t in samples[-600:]), .35)
                 self.assertTrue(self.servo.snapshot()["enabled"])
+
+    def test_pd_fault_during_cooling_recovers_without_new_start(self):
+        self.advance(34)
+        self.assertTrue(self.servo.start(33)["enabled"])
+        self.assertGreaterEqual(self.fan.duty, 20)
+        self.heater.observe({"status": "UNAVAILABLE"}, self.now)
+        self.assertEqual(self.servo.tick()["status"], "PD_FAULT")
+        self.assertTrue(self.servo.snapshot()["enabled"])
+        self.assertEqual(self.fan.duty, 0)
+        self.assertFalse(self.relay.on)
+        self.advance(34, 31)
+        self.assertGreaterEqual(self.fan.duty, 20)
+        self.assertTrue(self.servo.snapshot()["enabled"])

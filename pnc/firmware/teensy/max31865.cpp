@@ -257,6 +257,7 @@ void service(void*) {
 } // namespace
 
 void max31865_init() {
+  snapshot.status = rtd_status_t::INITIALIZING;
   // Set the inactive output latch before enabling the CS output driver.
   digitalWrite(MAX31865_CS_PIN, HIGH);
   pinMode(MAX31865_CS_PIN, OUTPUT);
@@ -273,6 +274,7 @@ const rtd_snapshot_t& max31865_snapshot() { return snapshot; }
 const char* max31865_status_name(rtd_status_t status) {
   switch (status) {
     case rtd_status_t::OK: return "OK";
+    case rtd_status_t::RETIRED: return "RETIRED";
     case rtd_status_t::SPI_ERROR: return "SPI_ERROR";
     case rtd_status_t::RTD_FAULT: return "RTD_FAULT";
     case rtd_status_t::OUT_OF_RANGE: return "OUT_OF_RANGE";

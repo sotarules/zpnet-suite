@@ -8,7 +8,8 @@ from collections import deque
 from statistics import fmean
 
 from zpnet.shared.temperature import (
-    BME280_DEVICES, TEMPERATURE_MODEL_ID, TEMPERATURE_POLICY, CALIBRATION_TEMPERATURE_POLICY,
+    BME280_DEVICES, TEMPERATURE_POLICY, OPTICAL_TEMPERATURE_SENSOR,
+    PI_TEMPERATURE_POLICY, PI_TEMPERATURE_MODEL_ID,
 )
 
 
@@ -16,7 +17,7 @@ _LOCK = threading.Lock()
 _SOURCES = TEMPERATURE_POLICY["sources"]
 _READINGS = {
     name: {"source": policy["source"], "schema": policy["schema"],
-           "status": "INITIALIZING"}
+           "status": "RETIRED" if name == "rtd" else "INITIALIZING"}
     for name, policy in _SOURCES.items()
 }
 _OBSERVED_AT = dict.fromkeys(_SOURCES, 0.0)
@@ -87,7 +88,7 @@ def accept_temperature(name: str, reading: dict, sample_key: tuple,
 
 
 def exchange_heater(heater: dict, observed_at: float) -> dict:
-    """Cache PI.PHOTONS testimony and return the aged RTD observation only."""
+    """Cache PI.PHOTONS testimony and return the aged BME280 PD observation only."""
     global _PI_HEATER
     if (not isinstance(heater, dict) or heater["schema"] != "PHOTONS_OPTICAL_HEATER_V1"
             or heater["owner"] != "PI.PHOTONS" or not isinstance(heater["status"], str)
@@ -98,26 +99,19 @@ def exchange_heater(heater: dict, observed_at: float) -> dict:
         raise ValueError("invalid PI.PHOTONS heater snapshot")
     with _LOCK:
         now = time.monotonic()
-        if "heater" in _READINGS["rtd"]:
-            _PI_HEATER = None
-            raise ValueError("Teensy firmware still owns the optical heater")
         if (not 0 <= now - observed_at <= _HEATER_TTL_S
                 or (_PI_HEATER and observed_at < _PI_HEATER[0])):
             raise ValueError("expired or out-of-order PI.PHOTONS heater snapshot")
         _PI_HEATER = (observed_at, copy.deepcopy(heater))
-        return _source_snapshot("rtd", now, include_heater=False)
+        return _source_snapshot(OPTICAL_TEMPERATURE_SENSOR, now, include_heater=False)
 
 
 def _source_snapshot(name: str, now: float, *, include_heater: bool = True) -> dict:
     item = copy.deepcopy(_READINGS[name])
     elapsed_ms = max(0, int((now - _OBSERVED_AT[name]) * 1000))
-    if name == "rtd" and include_heater:
-        # A legacy Teensy command belongs to RTD_REPORT. The Pi's command
-        # ages independently, even while the RTD sampler is unavailable.
-        if "heater" in item:
-            if elapsed_ms > _SOURCES[name]["maximum_age_ms"]:
-                item.pop("heater")
-        elif _PI_HEATER and now - _PI_HEATER[0] <= _HEATER_TTL_S:
+    if name == OPTICAL_TEMPERATURE_SENSOR and include_heater:
+        # Relay testimony ages independently of the environmental conversion.
+        if _PI_HEATER and now - _PI_HEATER[0] <= _HEATER_TTL_S:
             item["heater"] = copy.deepcopy(_PI_HEATER[1])
     if item["status"] == "OK":
         item["age_ms"] += elapsed_ms
@@ -157,9 +151,9 @@ def build_temperature_context() -> dict:
         now = time.monotonic()
         context = {name: _source_snapshot(name, now) for name in _SOURCES}
     components = {}
-    # Only the deployed calibration members contribute to the synthetic scalar.
-    # Other configured sensors remain independently sampled and reported.
-    for name, policy in CALIBRATION_TEMPERATURE_POLICY["sources"].items():
+    # BME280 PD is the live optical reference. Preserve the old model ID
+    # separately for historical normalization witnesses.
+    for name, policy in PI_TEMPERATURE_POLICY["sources"].items():
         item = context[name]
         component = {"source": policy["source"], "weight": policy["weight"],
                      "status": item["status"]}
@@ -171,7 +165,7 @@ def build_temperature_context() -> dict:
     combined = {
         "schema": TEMPERATURE_POLICY["schema"],
         "source": TEMPERATURE_POLICY["source"],
-        "model_id": TEMPERATURE_MODEL_ID,
+        "model_id": PI_TEMPERATURE_MODEL_ID,
         "status": "OK",
         "components": components,
     }

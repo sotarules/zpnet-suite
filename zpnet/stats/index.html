@@ -98,7 +98,7 @@
 </style>
 <main>
   <dl class="optics" aria-label="Optical temperature and cooling">
-    <div><dt>MAX31865 <span>°C</span></dt><dd id="max31865">---</dd></div>
+    <div><dt><span id="optical_sensor_label">BME PD</span> <span>°C</span></dt><dd id="optical_current">---</dd></div>
     <div><dt>TARGET <span>°C</span></dt><dd id="optical_target">---</dd></div>
     <div class="actuator"><dt>HEATER <span id="heater_detail"></span></dt>
       <dd id="optical_heater">---</dd></div>
@@ -231,7 +231,8 @@
     const photonsTemp = stats.photons_temperature;
     const clocksTemp = stats.clocks_temperature;
     const optics = stats.optical;
-    setText("max31865", celsius(optics?.current_c));
+    setText("optical_sensor_label", optics?.sensor_label ?? "BME PD");
+    setText("optical_current", celsius(optics?.current_c));
     setText("optical_target", celsius(optics?.target_c));
     setText("optical_heater", optics?.heater);
     setText("heater_detail", optics?.heater_detail ?? "");

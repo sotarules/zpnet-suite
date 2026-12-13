@@ -174,7 +174,20 @@ def test_stats():
                               "tach_status": "MEASURED", "pwm_error": None, "tach_error": None}
     assert ns["snapshot"](cache)["optical"] == {
         "current_c": 29.481, "target_c": 29.5, "heater": "ON", "heater_detail": "",
-        "fan": "311.8 RPM", "pwm": "20%"}
+        "fan": "311.8 RPM", "pwm": "20%", "sensor_label": "MAX31865"}
+    # Current telemetry adopts the Pi sensor and never inherits an RTD heater.
+    legacy_photons = copy.deepcopy(photons)
+    photons["rtd"] = {"status": "RETIRED"}
+    photons["environment"] = {"pd": {"status": "OK", "raw_temperature_c": 33.05,
+        "heater": {"status": "HOLD", "relay_on": False, "target_c": 33.0}}}
+    photons["temperature_monitor"] = {"current_c": 33.05, "target_c": 33.0,
+                                      "source": "PI.I2C1.BME280.0x77"}
+    current = ns["snapshot"](cache)
+    assert current["optical"]["sensor_label"] == "BME PD"
+    assert current["optical"]["current_c"] == 33.05
+    assert current["optical_heater"] == "HOLD / CMD OFF / SET 33.000 C"
+    photons.clear()
+    photons.update(legacy_photons)
     cache.ages["PHOTONS"] = 10
     stale = ns["snapshot"](cache)
     assert stale["optical_heater"] == "UNAVAILABLE"
@@ -265,11 +278,12 @@ def test_metrics_html():
     assert ns["_clock_campaign_cells"](campaign, "ocxo1", 20.0, 2531) == (
         "+10.000000", "2530", "+20.000000", "2531", "+1.251157", "+10.000000", "+1")
     html = source("zpnet/stats/index.html")
-    for name in ("max31865", "optical_target", "optical_heater", "heater_detail", "optical_fan", "fan_pwm"):
+    for name in ("optical_current", "optical_sensor_label", "optical_target",
+                 "optical_heater", "heater_detail", "optical_fan", "fan_pwm"):
         assert html.count(f'id="{name}"') == 1
         assert html.index(f'id="{name}"') < html.index('id="system_time"')
     assert 'PHOTON LAP · 1-SEC</dt><dd id="lap_1s"' in html
-    for name in ("system_time", "altitude", "max31865", "bme_pd", "bme_out", "drv200_v",
+    for name in ("system_time", "altitude", "optical_current", "bme_pd", "bme_out", "drv200_v",
                  "high1_mv", "low1_mv", "delta_mv", "lap_model", "lap_adj_1s",
                  "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt",
                  "bme_pi", "photons-band", "clocks-band", "optical_heater", "optical_fan",
