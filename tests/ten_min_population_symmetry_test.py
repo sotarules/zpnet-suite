@@ -360,7 +360,7 @@ def test_photons_detail_lap_source():
     ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
                         "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt",
                         "_campaign_cells", "_campaign_mean_lap", "_campaign_table_lines",
-                        "_photons_rolling_rows", "_photons_fragment_stats", "_json_object", "_to_int", "_path_get"], {
+                        "_photons_race_health", "_photons_rolling_rows", "_photons_fragment_stats", "_json_object", "_to_int", "_path_get"], {
         "NOR11_MODEL": voltage.NOR11_MODEL, "NOR10_MODEL": voltage.NOR10_MODEL,
         "math": math, "HIGH1_VOLTAGE_SOURCE": voltage.HIGH1_VOLTAGE_SOURCE, "PHOTONS_ROLLING_ROWS": 20,
         "fragment_high1": voltage.fragment_high1, "voltage_adjustment": voltage.voltage_adjustment,
@@ -395,16 +395,28 @@ def test_photons_detail_lap_source():
         assert lines[header + 3].split()[:4] == ["LAP", "N", str(n), "60"]
         assert lines[header + 4].split()[:4] == ["SD", "PS", "---", "100.000"]
         assert lines[header + 5].split()[:4] == ["SE", "PS", "---", "12.910"]
-        assert lines[-3].split() == ["SEC", "LAP", "ADJ", "(ns)", "HIGH1", "LOW1", "DELTA", "DAC", "V", "ALT"]
+        assert lines[-3].split() == ["SEC", "LAP", "ADJ", "(ns)", "HIGH1", "LOW1", "DELTA", "DAC", "V", "ALT", "HEALTH"]
         lap_end = lines[header].index("1-SEC") + len("1-SEC")
         assert lines[-3][:lap_end].endswith(" LAP")
         assert lines[-1][:lap_end] == lines[header + 1][:lap_end]
         assert lines[-2].split()[:3] == ["19", "5,098.028600", "-1.971400"]
+        assert lines[-2].endswith("NOMINAL")
+        label = "NOMINAL" if n else "NO ACCEPTED LAPS"
+        assert lines[-1][lines[-3].index("HEALTH"):] == label
         assert lines[-1].split() == ["20", expected, "+1.971400" if n else "---",
-                                     "390.000", "300.000", "90.000", "1.649000", "---"]
+                                     "390.000", "300.000", "90.000", "1.649000", "---", *label.split()]
         assert visible(lines, len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert visible(lines + ["", "CAMP", "Trial"], len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert all("1-SEC RAW LAP" not in line for line in lines)
+
+    health = ns["_photons_race_health"]
+    stats = dict(n=95, missed=0, excluded=0, spurious=None)
+    assert health(dict(stats, missed=4), {"missed_count_total": 500}) == "NOMINAL"
+    assert health(dict(stats, missed=5), {}) == "MISSED RETURNS"
+    assert health(dict(stats, excluded=5), {}) == "LAPS EXCLUDED"
+    assert health(dict(stats, spurious=5), {}) == "SPURIOUS EDGES"
+    assert health(stats, {"invalid_endpoint_this_fragment": 1}) == "INVALID ENDPOINT"
+    assert health(stats, {"enqueue_failure_this_fragment": 1}) == "QUEUE LOSS"
 
     # Receiving thermal telemetry must not push the LAP summary down.
     live["rtd"] = {"heater": {"status": "RTD_FAULT", "relay_on": False}}

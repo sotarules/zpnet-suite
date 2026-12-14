@@ -2154,6 +2154,25 @@ def _get_photons_rolling_payloads() -> list[dict]:
     return _PHOTONS_LIVE_TAP.history()
 
 
+def _photons_race_health(stats: dict, race: dict) -> str:
+    """Display only: one reason per second, never lifetime counters."""
+    if race.get("enqueue_failure_this_fragment"):
+        return "QUEUE LOSS"
+    if race.get("invalid_endpoint_this_fragment"):
+        return "INVALID ENDPOINT"
+    if not stats["n"]:
+        return "NO ACCEPTED LAPS"
+    # Warn at 5% of this second's outcomes. Spurious edges are not flights.
+    outcomes = stats["n"] + stats["excluded"] + stats["missed"]
+    if 20 * stats["missed"] >= outcomes:
+        return "MISSED RETURNS"
+    if 20 * stats["excluded"] >= outcomes:
+        return "LAPS EXCLUDED"
+    if 20 * (stats["spurious"] or 0) >= outcomes:
+        return "SPURIOUS EDGES"
+    return "NOMINAL"
+
+
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     """Pair each published LAP with its optical levels and recorded DAC command."""
     # A retained UI tail can straddle a firmware/model restart. Show only the
@@ -2201,6 +2220,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         # Use the DAC command captured at fragment receipt, never a later setting.
         rows.append({
             "second": seconds,
+            "health": _photons_race_health(stats, current["photons"]["race"]),
             "normalized_mean": stats["mean"] if n > 0 else None,
             "adjustment_ns": adjustment if n > 0 else None,
             "altitude_m": (current.get("gnss") or {}).get("altitude_m"),
@@ -2371,7 +2391,7 @@ def photons_detail_readout() -> list[str]:
              *_photons_lap_scatter_lines(live)]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
                   f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'ADJ (ns)':>11} "
-                  f"{'HIGH1':>8} {'LOW1':>8} {'DELTA':>8} {'DAC V':>8}  ALT"])
+                  f"{'HIGH1':>8} {'LOW1':>8} {'DELTA':>8} {'DAC V':>8}  {'ALT':<15}  HEALTH"])
     for row in rolling_rows:
         lines.append(
             _fmt(row["second"], 'd', 0).ljust(8)
@@ -2381,7 +2401,7 @@ def photons_detail_readout() -> list[str]:
             + " " + _fmt(row["low1_mv"], ">8.3f", 8)
             + " " + _fmt(_photons_delta_mv(row["high1_mv"], row["low1_mv"]), ">8.3f", 8)
             + " " + _fmt(row["dac_v"], ">8.6f", 8)
-            + "  " + _altitude_text(row["altitude_m"]))
+            + "  " + _altitude_text(row["altitude_m"]).ljust(15) + "  " + row["health"])
     footer = campaign or last_lantern.get()
     if footer:
         window = footer.get("lap_bookend_window", "60_sec")
