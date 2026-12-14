@@ -1,4 +1,5 @@
 """Deterministic timing tests. No real RTD, GPIO, RPC or heater."""
+from collections import deque
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -55,6 +56,34 @@ class RtdPollTest(TestCase):
                                         (1, 3220, 0), (None, 0, .2), (2, 840, 1.2)])
         self.assertEqual(delays, [.25, 1, 1, 1, .8, .05])
         self.assertEqual(calls[4].args[1]["status"], "UNAVAILABLE")
+
+    def test_probe_fault_and_recovery_do_not_change_pd_authority(self):
+        heater = {"schema": "PHOTONS_OPTICAL_HEATER_V1", "owner": "PI.PHOTONS",
+                  "status": "HOLD", "armed": True, "relay_on": False,
+                  "relay_state_ms": 1000, "target_c": 32.0}
+        with (patch.object(temperature.time, "monotonic", return_value=10.0),
+              patch.dict(temperature._READINGS, receiver=reading(10, 32, temperature_c=32)),
+              patch.dict(temperature._OBSERVED_AT, receiver=10.0),
+              patch.dict(temperature._LAST_KEY, rtd=None),
+              patch.dict(temperature._SAMPLES, rtd=deque(maxlen=30)),
+              patch.object(temperature, "_PI_HEATER", None)):
+            for seq, status, temp in ((1, "OK", 28), (1, "RTD_FAULT", None), (2, "OK", 30)):
+                rtd._accept_reading(rtd_reading(seq, status=status, temperature_c=temp,
+                                                resistance_ohms=1100), 10.0)
+                pd = temperature.exchange_heater(heater, 10.0)
+                context = temperature.build_temperature_context()
+                self.assertEqual(pd["source"], "PI.I2C1.BME280.0x77")
+                self.assertEqual(context["temperature"]["temperature_c"], 32)
+                self.assertEqual(context["environment"]["pd"]["heater"], heater)
+                self.assertNotIn("heater", context["rtd"])
+                self.assertEqual(context["rtd"]["status"], status)
+                self.assertEqual(context["rtd"].get("temperature_c"), temp)
+                self.assertEqual(context["rtd"].get("raw_temperature_c"), temp)
+
+            temperature._READINGS["receiver"] = {"status": "UNAVAILABLE"}
+            self.assertEqual(temperature.exchange_heater(heater, 10.0)["status"], "UNAVAILABLE")
+            self.assertEqual(temperature.build_temperature_context()["temperature"]["status"],
+                             "UNAVAILABLE")
 
     def test_response_transport_delay_still_expires_rtd_reading(self):
         with (patch.object(temperature.time, "monotonic", return_value=103.1),

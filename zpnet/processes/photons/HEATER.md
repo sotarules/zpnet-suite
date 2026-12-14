@@ -6,7 +6,6 @@ local SYSTEM_THERMAL socket, so a long location command cannot block the
 thermostat. The worker reads that cache twice a second without USB requests.
 It sends the current relay command back to SYSTEM for environment.pd.heater
 in REPORT, campaigns, STATS and metrics. HEATER_INFO reads PHOTONS directly.
-MAX31865 is retired from live sampling. Its historical records are preserved.
 The relay state is a command. There is no physical contact feedback.
 
 ## Cutover from Teensy pin 30
@@ -27,10 +26,23 @@ The relay state is a command. There is no physical contact feedback.
    needs access to the GPIO character devices. The driver requires a unique
    GPIO27 line at offset 27. A missing, busy or ambiguous line prevents arming.
 4. Disconnect heater power for commissioning. Restart Pi PUBSUB, SYSTEM,
-   PHOTONS and STATS. The Pi requests LOW and starts disarmed. Flash the
-   updated Teensy firmware before physically disconnecting MAX31865 so its
-   foreground SPI sampler is no longer registered. The Pi temperature
-   control itself does not need a firmware flash.
+   PHOTONS and STATS. Check for a saved automatic regulation request before
+   restoring power: PHOTONS can resume regulation on startup.
+
+## MAX31865 telemetry
+
+Flash the Teensy firmware to enable the 1 Hz PT1000 sampler on SPI1.
+PI.SYSTEM polls RTD_REPORT independently of the BME samplers. PHOTONS and
+CLOCKS carry the result under `rtd`: `raw_temperature_c` is the latest
+conversion and `temperature_c` is the trailing mean (up to 30 samples).
+The TEMP rows and STATS use that mean. Faults and stale samples leave the
+current reading blank (---); earlier observations remain in the period means.
+Neither RTD health nor temperature controls the heater, fan or campaign target.
+
+```sh
+tc system rtd_report
+pc photons report | jq '.payload.latest_photons | {rtd, temperature_monitor}'
+```
 
 ## First check with the pad unplugged
 

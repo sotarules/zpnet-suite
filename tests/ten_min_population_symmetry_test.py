@@ -177,7 +177,7 @@ def test_stats():
         "fan": "311.8 RPM", "pwm": "20%", "sensor_label": "MAX31865"}
     # Current telemetry adopts the Pi sensor and never inherits an RTD heater.
     legacy_photons = copy.deepcopy(photons)
-    photons["rtd"] = {"status": "RETIRED"}
+    photons["rtd"] = dict(clocks["rtd"])
     photons["environment"] = {"pd": {"status": "OK", "raw_temperature_c": 33.05,
         "heater": {"status": "HOLD", "relay_on": False, "target_c": 33.0}}}
     photons["temperature_monitor"] = {"current_c": 33.05, "target_c": 33.0,
@@ -186,6 +186,12 @@ def test_stats():
     assert current["optical"]["sensor_label"] == "BME PD"
     assert current["optical"]["current_c"] == 33.05
     assert current["optical_heater"] == "HOLD / CMD OFF / SET 33.000 C"
+    cache.ages["CLOCKS"] = 10
+    assert ns["snapshot"](cache)["max31865"] == "33.25"
+    photons["rtd"]["status"] = "RTD_FAULT"
+    fault = ns["snapshot"](cache)
+    assert fault["max31865"] is None and fault["optical"] == current["optical"]
+    cache.ages["CLOCKS"] = 0
     photons.clear()
     photons.update(legacy_photons)
     cache.ages["PHOTONS"] = 10
@@ -283,7 +289,7 @@ def test_metrics_html():
         assert html.count(f'id="{name}"') == 1
         assert html.index(f'id="{name}"') < html.index('id="system_time"')
     assert 'PHOTON LAP · 1-SEC</dt><dd id="lap_1s"' in html
-    for name in ("system_time", "altitude", "optical_current", "bme_pd", "bme_out", "drv200_v",
+    for name in ("system_time", "altitude", "optical_current", "bme_pd", "max31865", "bme_out", "drv200_v",
                  "high1_mv", "low1_mv", "delta_mv", "lap_model", "lap_adj_1s",
                  "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt",
                  "bme_pi", "photons-band", "clocks-band", "optical_heater", "optical_fan",
@@ -486,6 +492,10 @@ def test_photons_temperature_windows():
     assert clocks[6].split() == ["mV", "HIGH1", "LOW1", "DELTA"]
     assert clocks[7].split() == ["1-SEC", "340.250", "204.000", "136.250"]
     assert clocks[9].split() == ["SENSOR", "RH(%)", "BARO(HPA)", "BARO_ALT"]
+    assert rows[4] == clocks[4] and rows[4].startswith("MAX31865")
+    snapshot["rtd"] = {"status": "STALE"}
+    for is_clocks in (False, True):
+        assert render(snapshot, clocks=is_clocks)[4].split()[:3] == ["MAX31865", "---", "43.0000"]
     snapshot["rtd"] = {"status": "RETIRED"}
     assert render(snapshot)[5].startswith("HIGH1")
     del windows["60"]

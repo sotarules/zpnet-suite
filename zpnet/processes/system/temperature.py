@@ -17,7 +17,7 @@ _LOCK = threading.Lock()
 _SOURCES = TEMPERATURE_POLICY["sources"]
 _READINGS = {
     name: {"source": policy["source"], "schema": policy["schema"],
-           "status": "RETIRED" if name == "rtd" else "INITIALIZING"}
+           "status": "INITIALIZING"}
     for name, policy in _SOURCES.items()
 }
 _OBSERVED_AT = dict.fromkeys(_SOURCES, 0.0)

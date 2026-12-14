@@ -44,6 +44,7 @@ import requests
 from smbus2 import SMBus
 
 from zpnet.processes.processes import send_command, server_setup
+from zpnet.processes.system.rtd import rtd_monitor
 from zpnet.processes.system.temperature import (
     accept_temperature, build_temperature_context, exchange_heater,
     feature_status as temperature_feature_status,
@@ -393,8 +394,7 @@ def _pi_feature_tree_snapshot() -> Dict[str, Dict[str, Dict[str, str]]]:
 
 def _feature_tree_snapshot(temperature_context=None) -> Dict[str, Dict[str, Dict[str, str]]]:
     """Return the Pi-authored platform feature tree owned by SYSTEM."""
-    # Readiness and the reported composite share one observation. Query-time
-    # aging also expires the authority if any temperature sampler stalls.
+    # Report RTD health independently. Only BME PD supplies TEMPERATURE.
     if temperature_context is None:
         temperature_context = build_temperature_context()
     environment = temperature_context["environment"]
@@ -402,8 +402,9 @@ def _feature_tree_snapshot(temperature_context=None) -> Dict[str, Dict[str, Dict
         set_pi_feature("SYSTEM", f"BME280_{device['key'].upper()}",
                        environment[device["key"]]["health_state"])
     set_pi_feature("SYSTEM", "ENVIRONMENT", environment["health_state"])
-    set_pi_feature("SYSTEM", "TEMPERATURE",
-                   temperature_feature_status(temperature_context["temperature"]["status"]))
+    for field in ("rtd", "temperature"):
+        set_pi_feature("SYSTEM", field.upper(),
+                       temperature_feature_status(temperature_context[field]["status"]))
     with _FEATURE_LOCK:
         return _copy_feature_tree(_PI_FEATURES)
 
@@ -2106,6 +2107,7 @@ def run() -> None:
     set_pi_feature("SYSTEM", "ENVIRONMENT", "INITIALIZING")
     for device in BME280_DEVICES.values():
         set_pi_feature("SYSTEM", f"BME280_{device['key'].upper()}", "INITIALIZING")
+    set_pi_feature("SYSTEM", "RTD", "INITIALIZING")
     set_pi_feature("SYSTEM", "TEMPERATURE", "INITIALIZING")
     set_pi_feature("PUBSUB", "TEENSY_RPC", "INITIALIZING")
 
@@ -2143,6 +2145,12 @@ def run() -> None:
             daemon=True,
             name=f"system-{sensor_name}-monitor",
         ).start()
+
+    threading.Thread(
+        target=rtd_monitor,
+        daemon=True,
+        name="system-rtd-monitor",
+    ).start()
 
     threading.Thread(
         target=system_poller,

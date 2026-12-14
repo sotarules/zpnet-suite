@@ -271,7 +271,8 @@ void setup() {
 
   process_system_register();
 
-  // MAX31865 retired. PI.SYSTEM owns optical temperature via BME280 PD.
+  // PT1000 telemetry only. PI.SYSTEM still uses BME280 PD for control.
+  max31865_init();
 
   process_performance_register();
 }

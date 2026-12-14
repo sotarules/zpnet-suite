@@ -446,8 +446,13 @@ def feature_status_readout() -> Generator[str, None, None]:
 
 
 def environment_status_readout() -> Generator[str, None, None]:
-    env = _dict(get_system_snapshot().get("environment"))
-    yield f"ENVIRONMENT: {env.get('health_state', 'UNKNOWN')}"
+    snapshot = get_system_snapshot()
+    env = _dict(snapshot.get("environment"))
+    rtd = _dict(snapshot.get("rtd"))
+    probe = rtd.get("status", "---")
+    if probe == "OK":
+        probe = _num(rtd["temperature_c"], 4, False, " C")
+    yield f"ENVIRONMENT: {env.get('health_state', 'UNKNOWN')}  MAX31865: {probe}"
     for key, label in (("pi", "BME280 PI"), ("pd", "BME280 PD"), ("out", "BME280 OUT")):
         reading = _dict(env.get(key))
         status = reading.get("status", "INITIALIZING")
