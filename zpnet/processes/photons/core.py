@@ -2,7 +2,7 @@
 
 The Teensy owns physical races, science admission, GNSS projection, HIGH1
 statistics, campaign boundaries and recovery. NOR11 publishes GNSS-projected
-flight times unchanged. NOR-H5 translates each fragment using up to five HIGH1 seconds.
+flight times unchanged. NOR-Hn translates each fragment using trailing HIGH1 seconds.
 The Pi records one-second HIGH1 and LOW1 diagnostics. Only the operator
 changes the DRV200 setting after DAC startup.
 
@@ -50,7 +50,7 @@ from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR11_MODEL, NOR_H_MODEL, NOR_H5_MODEL, VOLTAGE_MODELS,
+    HIGH1_VOLTAGE_SOURCE, NOR11_MODEL, NOR_H_MODELS, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment, voltage_coefficient_fields,
 )
 
@@ -63,11 +63,10 @@ from zpnet.shared.photons_voltage import (
 # Startup uses this firmware ID to begin a new epoch and preserve old campaigns.
 _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
 
-# Match both switches in process_photons.cpp. RAW takes precedence.
-PHOTONS_USE_NOR_H = True
-PHOTONS_USE_NOR_H5 = True
-ACTIVE_LAP_MODEL = (NOR11_MODEL if not PHOTONS_USE_NOR_H else
-                    NOR_H5_MODEL if PHOTONS_USE_NOR_H5 else NOR_H_MODEL)
+# Paired build setting: python3 tests/photons_nor_h_select.py 10
+PHOTONS_NOR_H_SECONDS = 10
+PHOTONS_USE_NOR_H = PHOTONS_NOR_H_SECONDS != 0
+ACTIVE_LAP_MODEL = NOR_H_MODELS[PHOTONS_NOR_H_SECONDS] if PHOTONS_USE_NOR_H else NOR11_MODEL
 ACQUISITION_ID = VOLTAGE_MODELS[ACTIVE_LAP_MODEL][0]
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {

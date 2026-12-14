@@ -10,11 +10,11 @@ from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core
 from zpnet.shared.photons_voltage import (
     FROZEN_QUADRATICS, NOR11_ACQUISITION_ID, NOR11_MODEL, NOR_H_ACQUISITION_ID,
-    NOR_H_MODEL, NOR_H5_MODEL, NOR_H5_ACQUISITION_ID, VOLTAGE_MODELS, voltage_adjustment, voltage_application,
+    NOR_H_MODELS, NOR_H_WINDOWS, ROLLING_H, NOR_H_MODEL, NOR_H5_MODEL, NOR_H5_ACQUISITION_ID, VOLTAGE_MODELS, voltage_adjustment, voltage_application,
 )
 
 
-PREVIOUS_ID = NOR11_ACQUISITION_ID if core.ACTIVE_LAP_MODEL == NOR_H_MODEL else NOR_H_ACQUISITION_ID
+PREVIOUS_ID = NOR_H_ACQUISITION_ID if core.ACTIVE_LAP_MODEL == NOR_H5_MODEL else NOR_H5_ACQUISITION_ID
 
 
 def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000, prior=()):
@@ -33,7 +33,7 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
               "m2": 0.0, "stddev": 0.0, "stderr": 0.0} if count else {"n": 0}
     stamp = f"2026-11-30T00:{sequence // 60:02d}:{sequence % 60:02d}Z"
     predictor = (mean_mv + sum(prior)) / (1 + len(prior))
-    adjustment = 0.19714 * (predictor - 380.0) if count and model in (NOR_H_MODEL, NOR_H5_MODEL) else 0.0
+    adjustment = 0.19714 * (predictor - 380.0) if count and model in NOR_H_WINDOWS else 0.0
     published = flight.copy()
     if count:
         for field in ("min", "mean", "max"):
@@ -45,8 +45,10 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
         **FROZEN_QUADRATICS[model], "adjustment_ns": adjustment,
         "raw_flight_ns": flight.copy(), "published_flight_ns": published.copy(),
     }
-    if model == NOR_H5_MODEL:
-        witness.update(high5_seconds=1 + len(prior) if count else 0, high5_mv=predictor)
+    if model in ROLLING_H:
+        n = ROLLING_H[model]
+        witness[f"high{n}_seconds"] = 1 + len(prior) if count else 0
+        witness[f"high{n}_mv"] = predictor
         for lag, mv in enumerate(prior, 1):
             witness[f"high1_lag{lag}_mv"] = mv
     return {
@@ -62,13 +64,10 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
 
 
 def test_matching_builds():
-    fw = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy/process_photons.cpp"
-    flag = str(core.PHOTONS_USE_NOR_H).lower()
-    assert f"static constexpr bool PHOTONS_USE_NOR_H = {flag};" in fw.read_text()
-    h5 = str(core.PHOTONS_USE_NOR_H5).lower()
-    assert f"static constexpr bool PHOTONS_USE_NOR_H5 = {h5};" in fw.read_text()
-    corrected = NOR_H5_MODEL if core.PHOTONS_USE_NOR_H5 else NOR_H_MODEL
-    assert core.ACTIVE_LAP_MODEL == (corrected if core.PHOTONS_USE_NOR_H else NOR11_MODEL)
+    fw = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy/process_photons.h"
+    seconds = core.PHOTONS_NOR_H_SECONDS
+    assert f"#define PHOTONS_NOR_H_SECONDS {seconds}" in fw.read_text().splitlines()
+    assert core.ACTIVE_LAP_MODEL == (NOR_H_MODELS[seconds] if seconds else NOR11_MODEL)
     assert core.ACQUISITION_ID == VOLTAGE_MODELS[core.ACTIVE_LAP_MODEL][0]
     assert core.ADJUSTMENT_SOURCE.endswith("." + core.ACTIVE_LAP_MODEL)
 
@@ -174,6 +173,24 @@ def test_nor_h5_flight():
             core.Normalizer().measure(row)
     row = current_row(6, 0)
     assert core.Normalizer().measure(row)["status"] == "NO_ACCEPTED_RACES"
+
+
+def test_rolling_windows():
+    from zpnet.shared.display_format import photons_model_label
+    assert len(set(v[0] for v in VOLTAGE_MODELS.values())) == len(VOLTAGE_MODELS)
+    for model, n in ROLLING_H.items():
+        assert photons_model_label(model) == f"NOR-H{n}"
+        with patch.object(core, "ACTIVE_LAP_MODEL", model), patch.object(
+                core, "ACQUISITION_ID", VOLTAGE_MODELS[model][0]):
+            row = current_row(50, 858, prior=tuple(360 + i / 10 for i in range(n - 1)))
+            row["measurement"] = core.Normalizer().measure(row)
+            evidence = parse_row(50, "Field", row)
+            assert evidence.window_complete and evidence.window_n == n
+            w = row["photons"]["voltage_normalization"]
+            for key, value in ((f"high{n}_seconds", n+1), (f"high{n}_mv", 0),
+                               (f"high1_lag{n}_mv", 360), (f"high1_lag{n-1}_mv", 0)):
+                with patch.dict(w, {key: value}), TestCase().assertRaises(ValueError):
+                    core.Normalizer().measure(row)
 
 
 def test_independent_cycle_witness():
@@ -419,6 +436,7 @@ def main(_argv):
     test_raw_flight()
     test_nor_h_flight()
     test_nor_h5_flight()
+    test_rolling_windows()
     test_independent_cycle_witness()
     test_campaign_means_across_restart()
     test_rolling_high_and_fragment_low()

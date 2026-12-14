@@ -596,8 +596,16 @@ struct photons_fragment_recovery_snapshot_t {
 
 // Newest first. Each entry represents one accepted fragment, never a
 // sample-weighted ADC pool. Freeze the inputs along with the flown LAP.
-struct photons_nor_h5_t {
-  Double mv[5]{};
+// Set both producer and Pi with: python3 tests/photons_nor_h_select.py 10
+// Bare decimal seconds: 0 = NOR11 RAW, 1 = original NOR-H, 2..30 = rolling.
+#define PHOTONS_NOR_H_SECONDS 10
+static_assert(PHOTONS_NOR_H_SECONDS >= 0 && PHOTONS_NOR_H_SECONDS <= 30,
+              "Recheck PHOTONS snapshot and payload budgets above 30 seconds");
+static constexpr uint32_t PHOTONS_NOR_H_CAPACITY =
+    PHOTONS_NOR_H_SECONDS > 1 ? PHOTONS_NOR_H_SECONDS : 1;
+
+struct photons_nor_h_t {
+  Double mv[PHOTONS_NOR_H_CAPACITY]{};
   uint32_t seconds = 0U;
 
   Double mean() const {
@@ -712,7 +720,7 @@ struct photons_fragment_snapshot_t {
   uint32_t race_reference_gate_cycles = 0;
   uint32_t race_seed_count = 0;
   Double high1_mv = 0_D;
-  photons_nor_h5_t nor_h5{};
+  photons_nor_h_t nor_h{};
   Double adjustment_ns = 0_D;
   photons_fragment_welford_snapshot_t raw_flight_this_fragment{};
   photons_fragment_welford_snapshot_t race_flight_this_fragment{};

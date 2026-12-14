@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 from tests import photons_nor_h_timescale as t
-from zpnet.shared.photons_voltage import FROZEN_QUADRATICS, voltage_application
+from zpnet.shared.photons_voltage import NOR_H_MODELS, FROZEN_QUADRATICS, voltage_application
 
 
 def row(seq, model=t.NOR11_MODEL, n=8, dac=1.78, reset=0, alt=None):
@@ -59,22 +59,28 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertAlmostEqual(t.replay([a], (1,))[0][1][1], row(1, t.NOR_H_MODEL)["p"]["race"]["mean"])
 
-    def test_h5_replays_from_raw_without_second_adjustment(self):
-        rows = [row(i, t.NOR_H5_MODEL) for i in range(1, 10)]
+    def test_rolling_replays_from_raw_without_second_adjustment(self):
+        for n in (5, 10, 15, 30):
+            with self.subTest(window=n):
+                self.check_rolling(n)
+
+    def check_rolling(self, n):
+        rows = [row(i, NOR_H_MODELS[n]) for i in range(1, n + 5)]
         history = []
         for item in rows:
             p = item["p"]
             w = p["norm"]
-            history = [w["high_mv"], *history[:4]]
-            w.update(high5_seconds=len(history), high5_mv=sum(history)/len(history))
+            history = [w["high_mv"], *history[:n-1]]
+            w[f"high{n}_seconds"] = len(history)
+            w[f"high{n}_mv"] = sum(history)/len(history)
             for lag, mv in enumerate(history[1:], 1):
                 w[f"high1_lag{lag}_mv"] = mv
-            w["adjustment_ns"] = t.K * (w["high5_mv"] - t.REF)
+            w["adjustment_ns"] = t.K * (w[f"high{n}_mv"] - t.REF)
             p["race"]["mean"] += w["adjustment_ns"]
             w["published_flight_ns"] = p["race"].copy()
         runs, counts = t.read(rows)
-        self.assertEqual(counts["NOR-H5"], 9)
-        for point, (_, lap) in t.replay(runs[0], (5,)):
+        self.assertEqual(counts[f"NOR-H{n}"], n + 4)
+        for point, (_, lap) in t.replay(runs[0], (n,)):
             self.assertAlmostEqual(lap, rows[point.seq-1]["p"]["race"]["mean"], places=9)
 
     def test_reject_inconsistent_witness(self):

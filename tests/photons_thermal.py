@@ -58,7 +58,7 @@ SCHEMA = "PHOTONS_V1"
 MIN_FIT = 3
 VERSION = "2026-10-27.1"
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_MODEL, NOR_H5_MODEL, THERMAL_MODELS, VOLTAGE_MODELS,
+    HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, THERMAL_MODELS, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment, voltage_application, voltage_coefficient_fields, voltage_window,
 )
 
@@ -312,7 +312,7 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
                 raise ValueError("firmware raw/normalized evidence does not match the recorded populations")
             if measurement["normalization_id"] != firmware["model_id"]:
                 raise ValueError("firmware normalization model identity mismatch")
-            if firmware["model_id"] in (NOR_H_MODEL, NOR_H5_MODEL) and measurement["status"] != "FIRMWARE_CORRECTED":
+            if firmware["model_id"] in NOR_H_WINDOWS and measurement["status"] != "FIRMWARE_CORRECTED":
                 raise ValueError("NOR-H requires a firmware-corrected measurement")
             if abs(number(measurement["correction_ns"]) + number(firmware["adjustment_ns"])) > 1e-6:
                 raise ValueError("measurement correction disagrees with firmware adjustment")
@@ -771,8 +771,9 @@ def deployed_comparison(samples, points, canonical_points, sensor):
         print(f'  Applied NOR10 fragments: warm={warm:,} stand-in={stand_in:,} blend={len(samples)-warm-stand_in:,}')
     source = samples[0].raw_source
     legacy = source == 'LEGACY_RECONSTRUCTED'
-    if samples[0].normalization_id == NOR_H5_MODEL:
-        print('  NOR-H5 adds an adjustment from up to five trailing HIGH1 seconds to raw LAP.')
+    model = samples[0].normalization_id
+    if model in ROLLING_H:
+        print(f'  {nor_h_label(model)} uses up to {ROLLING_H[model]} trailing HIGH1 seconds to adjust raw LAP.')
     elif samples[0].normalization_id == NOR_H_MODEL:
         print('  NOR-H adds the fragment HIGH1 adjustment to raw LAP. The Pi records correction_ns = -adjustment_ns.')
     elif source == 'DIRECT_RAW_FIRMWARE_NORMALIZED':

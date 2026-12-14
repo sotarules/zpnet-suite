@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run the firmware RAW, NOR-H and NOR-H5 publishers on the host with C++17 and no hardware.
+"""Run the firmware RAW and NOR-H family publishers on the host with C++17 and no hardware.
 
 Run: python3 tests/photons_nor_h_host_test.py
 """
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ import unittest
 FW = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy"
 
 
-def firmware(use_nor_h, h5):
+def firmware(seconds):
     """Extract the file-local publisher and Welford code without the Teensy I/O."""
     source = (FW / "process_photons.cpp").read_text()
 
@@ -20,16 +21,16 @@ def firmware(use_nor_h, h5):
         i = source.index(start)
         return source[i:source.index(end, i) + len(end)]
 
-    policy = source[source.index("static constexpr uint32_t PHOTONS_ACQUISITION_ID"):
+    policy = source[source.index("#define PHOTONS_STR_IMPL"):
                     source.index(";", source.index("static constexpr Double PHOTONS_SLOPE_NS_PER_MV")) + 1]
     return "\n".join([
-        '#include "process_photons.h"',
+        re.sub(r"(?m)^#define PHOTONS_NOR_H_SECONDS [0-9]+$",
+               f"#define PHOTONS_NOR_H_SECONDS {seconds}",
+               (FW / "process_photons.h").read_text()).replace("#pragma once", ""),
         '#define FLASHMEM',
-        f"static constexpr bool PHOTONS_USE_NOR_H = {str(use_nor_h).lower()};",
-        f"static constexpr bool PHOTONS_USE_NOR_H5 = {str(h5).lower()};",
         policy,
-        definition("static photons_nor_h5_t g_nor_h5", ";"),
-        definition("static void photons_nor_h5_reset("),
+        definition("static photons_nor_h_t g_nor_h", ";"),
+        definition("static void photons_nor_h_reset("),
         definition("struct photons_welford_state_t", "\n};"),
         definition("static photons_welford_state_t g_lap_time_welford", ";"),
         definition("static uint64_t g_total_lap_gnss_ns", ";"),
@@ -95,22 +96,25 @@ int main() {
     assert(w.min_val == 98_D && w.max_val == 102_D);
     return 0;
   }
-  if (PHOTONS_USE_NOR_H5) {
-    assert(PHOTONS_ACQUISITION_ID == 0x4E4F4835UL);
-    assert(!strcmp(PHOTONS_LAP_MODEL, "PD200T_HIGH1_MEAN5_LINEAR_V1"));
-    // Unequal flight counts must not weight the voltage predictor.
+  if (PHOTONS_ROLLING_H) {
+    constexpr unsigned width = PHOTONS_NOR_H_SECONDS;
+    assert(PHOTONS_ACQUISITION_ID == EXPECTED_ID);
+    assert(!strcmp(PHOTONS_LAP_MODEL, EXPECTED_MODEL));
+    assert(!strcmp(PHOTONS_H_COUNT_KEY, EXPECTED_COUNT));
+    assert(!strcmp(PHOTONS_H_MEAN_KEY, EXPECTED_MEAN));
+    // First two cuts cancel despite different race counts. Evict the
+    // first only after a full window, then verify a fresh start.
     publish(381_D, {99, 100, 101}, 0.19714_D, 301);
     publish(379_D, {100}, 0_D, 401);
-    publish(380_D, {100}, 0_D, 501);
-    publish(382_D, {100}, 0.09857_D, 601);
-    publish(378_D, {100}, 0_D, 701);
-    assert(g_nor_h5.seconds == 5 && g_nor_h5.mv[4] == 381_D);
-    publish(386_D, {100}, 0.19714_D, 801);
-    assert(g_nor_h5.seconds == 5 && g_nor_h5.mv[4] == 379_D);
-    photons_nor_h5_reset();
-    assert(!g_nor_h5.seconds && g_nor_h5.mean() == 0_D);
-    publish(379_D, {100}, -0.19714_D, 901);
-    assert(g_nor_h5.seconds == 1);
+    for (unsigned i = 2; i < width; ++i)
+      publish(380_D, {100}, 0_D, 401 + 100*(i-1));
+    assert(g_nor_h.seconds == width && g_nor_h.mv[width-1] == 381_D);
+    publish(Double(381U + width), {100}, 0.19714_D, 401 + 100*(width-1));
+    assert(g_nor_h.seconds == width && g_nor_h.mv[width-1] == 379_D);
+    photons_nor_h_reset();
+    assert(!g_nor_h.seconds && g_nor_h.mean() == 0_D);
+    publish(379_D, {100}, -0.19714_D, 401 + 100*width);
+    assert(g_nor_h.seconds == 1);
     return 0;
   }
   assert(PHOTONS_ACQUISITION_ID == 0x4E4F5248UL);
@@ -134,14 +138,21 @@ int main() {
 
 class NorHHostTest(unittest.TestCase):
     def test_publish_flight_batch(self):
-        for use_nor_h, h5 in ((False, True), (True, False), (True, True)):
-            with self.subTest(use_nor_h=use_nor_h, h5=h5):
-                self.build_and_run(use_nor_h, h5)
+        for seconds in (0, 1, 2, 5, 10, 15, 30):
+            with self.subTest(seconds=seconds):
+                self.build_and_run(seconds)
 
-    def build_and_run(self, use_nor_h, h5):
+    def build_and_run(self, seconds):
+        identity = 0x4E4F4835 if seconds == 5 else int.from_bytes(f"NH{seconds:02}".encode(), "big")
+        expected = f"""
+#define EXPECTED_ID {identity}U
+#define EXPECTED_MODEL "PD200T_HIGH1_MEAN{seconds}_LINEAR_V1"
+#define EXPECTED_COUNT "high{seconds}_seconds"
+#define EXPECTED_MEAN "high{seconds}_mv"
+"""
         with tempfile.TemporaryDirectory(prefix="photons-nor-h-") as temp:
             src = Path(temp) / "test.cpp"
-            src.write_text(firmware(use_nor_h, h5) + "\n" + HARNESS)
+            src.write_text(firmware(seconds) + expected + HARNESS)
             binary = Path(temp) / "test"
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2",
                             "-Wall", "-Wextra", "-iquote", str(FW), str(src),

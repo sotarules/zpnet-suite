@@ -19,7 +19,7 @@ from zpnet.shared.photons_voltage import (
     NOR11_MODEL,
     NOR_H_COEFFICIENTS,
     NOR_H_MODEL,
-    NOR_H5_MODEL,
+    NOR_H_WINDOWS, nor_h_label,
     VOLTAGE_MODELS,
     fragment_high1,
     voltage_adjustment,
@@ -106,7 +106,7 @@ def read(rows):
         counts["scanned"] += 1
         p = json.loads(row["p"]) if isinstance(row["p"], str) else row["p"]
         model = (p["norm"] or {}).get("model_id")
-        if p["snapshot_ok"] is not True or model not in (NOR11_MODEL, NOR_H_MODEL, NOR_H5_MODEL):
+        if p["snapshot_ok"] is not True or (model != NOR11_MODEL and model not in NOR_H_WINDOWS):
             counts["bad_snapshot" if p["snapshot_ok"] is not True else "unsupported_model"] += 1
             last = None
             continue
@@ -125,7 +125,7 @@ def read(rows):
             runs.append([])
         runs[-1].append(r)
         last = key, r.seq, stamp
-        counts[{NOR11_MODEL: "RAW", NOR_H_MODEL: "NOR-H", NOR_H5_MODEL: "NOR-H5"}[model]] += 1
+        counts["RAW" if model == NOR11_MODEL else nor_h_label(model)] += 1
     return runs, counts
 
 
@@ -436,7 +436,7 @@ def main(argv):
     validate_read_arguments(parser, args)
     if not 0 < args.summit_margin_m < math.inf or args.summit_minutes < 1:
         parser.error("summit margin and minutes must be positive and finite")
-    print(f"READ ONLY | Hn = raw + {K}*(trailing n-second HIGH1 mean - {REF}) ns; H1 = NOR-H; H5 = NOR-H5")
+    print(f"READ ONLY | Hn = raw + {K}*(trailing n-second HIGH1 mean - {REF}) ns; H1 = NOR-H; Hn = NOR-Hn")
     print("Equal-weight LAP seconds. Windows restart at gaps, resets, model/DAC changes or reversed UTC.")
     print("SD60: within complete 60s blocks; win%: blocks beating RAW. SDmeans: SD of minute means.")
     print("RMS: change between minute means at each lag, within runs. Includes real movement.")
