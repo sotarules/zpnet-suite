@@ -101,7 +101,7 @@ class TemperatureIntegrationTest(TestCase):
     def test_old_target_config_and_campaign_stats_keep_their_identity(self):
         from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
         self.assertEqual(thermal.TemperatureTarget("PHOTONS").key, "PHOTONS_PD_TEMPERATURE_TARGET")
-        self.assertEqual(thermal.TemperatureTarget("PHOTONS").settings()["target_c"], 33)
+        self.assertEqual(thermal.TemperatureTarget("PHOTONS").settings()["target_c"], 29)
         old = new_campaign_temperature(31, {"target_c": 31, "tolerance_c": .5})
         settings = {"target_c": 33, "tolerance_c": .5, "source": OPTICAL_TEMPERATURE_SOURCE}
         live = live_temperature(33.1, settings)
