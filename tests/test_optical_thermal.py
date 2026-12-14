@@ -1,7 +1,7 @@
 """Deterministic closed-loop tests with the real heater controller and fake PWM."""
 
 from threading import Event
-from statistics import fmean
+from zpnet.shared.display_format import optical_summary
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from tests.test_optical_heater_control import reading
 from zpnet.processes.photons import core, optical_heater, optical_thermal
 from zpnet.processes.photons.optical_thermal import (
-    OpticalThermalServo, ThermalAutoIntent, ThermalTrend, requested_rate, MIN_FAN_PERCENT,
+    OpticalThermalServo, ThermalAutoIntent, ThermalTrend,
 )
 
 
@@ -71,11 +71,7 @@ class ThermalTest(TestCase):
             self.assertFalse(self.relay.on and self.fan.duty)
         return result
 
-    def test_requested_rate_tapers_and_trend_ignores_duplicate_and_restart(self):
-        self.assertEqual(requested_rate(0.02), 0)
-        self.assertLess(abs(requested_rate(.15)), abs(requested_rate(.5)))
-        self.assertLess(abs(requested_rate(.5)), abs(requested_rate(2)))
-        self.assertAlmostEqual(requested_rate(-.5), -requested_rate(.5))
+    def test_trend_ignores_duplicate_and_restart(self):
         t = ThermalTrend()
         for i in range(31):
             t.add((i, 0xfffffff0 + 1000*i), 32 - i * .01)
@@ -86,32 +82,60 @@ class ThermalTest(TestCase):
         t.add((1, t.key[1] + 1000), 32)
         self.assertEqual(t.estimate(), (32, None))
 
-    def test_cooling_tapers_and_never_uses_uncharacterized_low_duty(self):
-        self.advance(32)
-        self.assertEqual(self.servo.start(31)["status"], "COOLING")
-        self.assertEqual(self.fan.duty, 100)
-        for i in range(1, 101):
-            self.advance(32 - .009*i)
-        self.assertLess(self.fan.duty, 100)
-        self.advance(31, 20)
-        self.assertEqual(self.fan.duty, 0)
-        self.assertFalse(self.relay.on)
-        self.assertTrue(all(d == 0 or MIN_FAN_PERCENT <= d <= 100 for d in self.fan.writes))
+    def test_pid_power_is_not_a_pad_command(self):
+        self.assertEqual(self.servo.start(32)["status"], "AUBER_ON")
+        for t in (30, 32.1, 33, 34.99, 32, 31):
+            self.assertEqual(self.advance(t, 12)["status"], "AUBER_ON")
+        self.servo.retarget(29)
+        self.assertEqual(self.servo.start(29)["status"], "AUBER_ON")
+        self.assertEqual(self.fan.writes, [])
+        pd = {"heater": self.heater.snapshot()}
+        self.assertEqual(optical_summary({}, fallback_pd=pd)["heater"], "PID ON")
+        self.servo.cancel()
+        self.heater.target(29, arm=True)
+        self.advance(32, 40)
+        self.assertFalse(self.relay.on)  # Manual thermostat still honors target.
 
-    def test_heating_coasts_then_cools_with_interlock(self):
-        self.advance(30.6)
-        self.assertEqual(self.servo.start(31)["status"], "HEATING")
-        # The predictor stops heat before the raw sensor crosses the target.
-        for i in range(1, 31):
-            self.advance(30.6 + .009*i)
+    def test_cutoff_precedes_fan_tick_and_recovery_obeys_coast(self):
+        self.servo.start(32)
+        self.now += 1
+        self.heater.observe(reading(self.now, temp=35), self.now)
         self.assertFalse(self.relay.on)
-        self.assertLess(self.heater.control_sample()["raw_temperature_c"], 31)
-        self.advance(31.5, 40)
-        self.assertGreater(self.fan.duty, 0)
-        self.assertFalse(self.relay.on)
-        self.advance(30.7, 80)
         self.assertEqual(self.fan.duty, 0)
-        self.assertTrue(self.relay.on)
+        self.assertEqual(self.servo.tick()["status"], "COOLING")
+        self.assertEqual(self.fan.duty, 100)
+        self.advance(33.51, 35)
+        self.assertEqual(self.servo.start(32)["status"], "COOLING")
+        self.assertEqual(self.advance(33.5)["status"], "POWER_WAIT")
+        self.assertEqual(self.fan.writes, [100, 0])
+        self.advance(34, 19)
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.advance(34)["status"], "AUBER_ON")
+
+    def test_trip_between_ticks_is_not_lost(self):
+        self.servo.start(32)
+        for temp in (35.2, 34.8):
+            self.now += 1
+            self.heater.observe(reading(self.now, temp=temp), self.now)
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.servo.tick()["status"], "COOLING")
+        self.assertEqual(self.fan.duty, 100)
+
+    def test_repeated_start_during_pause_preserves_auto(self):
+        intent = self.use_saved_intent()
+        self.servo.start(32)
+        self.now += 4
+        self.assertEqual(self.servo.start(32)["status"], "PD_STALE")
+        self.assertTrue(intent.enabled())
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.advance(32, 31)["status"], "AUBER_ON")
+
+    def test_short_trip_respects_relay_rest(self):
+        self.servo.start(32)
+        self.advance(35)
+        self.advance(33, 29)
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.advance(33)["status"], "AUBER_ON")
 
     def test_stale_pause_recovers_but_stop_and_actual_fault_do_not(self):
         self.advance(30)
@@ -184,7 +208,7 @@ class ThermalTest(TestCase):
 
     def test_running_fan_pause_and_resume_on_fresh_sample(self):
         self.fan.duty = 20
-        self.advance(31.3)
+        self.advance(35.1)
         self.assertTrue(self.servo.start(31)["enabled"])
         self.assertGreaterEqual(self.fan.duty, 20)
         self.now += 4
@@ -192,37 +216,29 @@ class ThermalTest(TestCase):
         self.assertEqual(state["status"], "PD_STALE")
         self.assertEqual(self.fan.duty, 0)
         self.assertTrue(state["enabled"])
-        self.advance(31.5, 31)
+        self.advance(34, 31)
         self.assertGreaterEqual(self.fan.duty, 20)
         self.assertFalse(self.relay.on)
 
-    def test_closed_loop_with_lag_quantization_and_changing_thermal_load(self):
-        # Illustrative plants, not a calibration of the instrument.
-        for ambient, initial in ((34, 32.5), (28, 29.5)):
-            with self.subTest(ambient=ambient):
-                self.servo.stop()
-                temperature = rtd = initial
-                rate = 0
-                self.advance(initial, 31)
-                self.servo.start(31)
-                samples = []
-                for _ in range(2400):
-                    drive = (0.045 * (ambient - temperature)
-                             + (0.28 if self.relay.on else 0)
-                             - 0.55 * (self.fan.duty / 100) ** .65)
-                    rate += (drive - rate) / 45
-                    temperature += rate / 60
-                    rtd += (temperature - rtd) / 20
-                    self.advance(round(rtd / .034) * .034)
-                    samples.append(rtd)
-                # Initial tuning must settle near the target in both regimes;
-                # the required physical accuracy will be measured on the Pi.
-                self.assertLess(abs(fmean(samples[-600:]) - 31), .2)
-                self.assertLess(max(abs(t - 31) for t in samples[-600:]), .35)
-                self.assertTrue(self.servo.snapshot()["enabled"])
+    def test_manual_pwm_is_not_an_emergency(self):
+        self.fan.duty = 100
+        self.advance(34)
+        self.assertEqual(self.servo.start(32)["status"], "POWER_WAIT")
+        self.assertEqual(self.fan.duty, 0)
+        self.advance(34, 19)
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.advance(34)["status"], "AUBER_ON")
+
+    def test_hot_auto_restore_cannot_power_pid(self):
+        intent = self.use_saved_intent()
+        self.servo.start(32)
+        self.restart_servo(intent, lambda: 32, power_cycle=True)
+        self.assertEqual(self.advance(35, 40)["status"], "COOLING")
+        self.assertFalse(self.relay.on)
+        self.assertEqual(self.fan.duty, 100)
 
     def test_pd_fault_during_cooling_recovers_without_new_start(self):
-        self.advance(34)
+        self.advance(35)
         self.assertTrue(self.servo.start(33)["enabled"])
         self.assertGreaterEqual(self.fan.duty, 20)
         self.heater.observe({"status": "UNAVAILABLE"}, self.now)
@@ -295,7 +311,7 @@ class ThermalTest(TestCase):
 
     def test_abrupt_restart_does_not_replay_retained_pwm(self):
         intent = self.use_saved_intent()
-        self.advance(34)
+        self.advance(35)
         self.servo.start(33)
         self.assertGreater(self.fan.duty, 0)
         # Kernel PWM can survive even an ungraceful PHOTONS exit. Reclaim
@@ -310,7 +326,7 @@ class ThermalTest(TestCase):
         self.assertEqual(self.fan.duty, 0)
         self.assertEqual(self.servo.tick()["status"], "RESTORE_PENDING")
         self.advance(33, 40)
-        self.assertFalse(self.relay.on)
+        self.assertTrue(self.relay.on)
         self.assertEqual(self.fan.duty, 0)
         self.assertTrue(self.servo.snapshot()["enabled"])
 

@@ -1,6 +1,9 @@
 # PHOTONS optical heater on the Pi
 
-PI.PHOTONS owns the 6 × 8 inch pad. PI.SYSTEM owns the BME280 PD on I2C1,
+PI.PHOTONS owns the power relay feeding the Auber controller.
+AUTO requires an external PID in line; do not connect the pad directly.
+See [AUTO operation](FAN.md#auto-supervise-auber-power-not-pad-duty)
+before upgrading a system with remembered AUTO permission. PI.SYSTEM owns the BME280 PD on I2C1,
 address 0x77. SYSTEM exposes its latest **raw** conversion on the separate
 local SYSTEM_THERMAL socket, so a long location command cannot block the
 thermostat. The worker reads that cache twice a second without USB requests.
@@ -44,7 +47,7 @@ tc system rtd_report
 pc photons report | jq '.payload.latest_photons | {rtd, temperature_monitor}'
 ```
 
-## First check with the pad unplugged
+## Manual thermostat check with the pad unplugged
 
 ```sh
 pc photons heater_info
@@ -53,7 +56,7 @@ pc photons temperature_target
 ```
 
 Expect owner PI.PHOTONS, status OFF, relay_on false, and BME PD status OK.
-The BME PD target uses a separate config key and defaults to 33.0 °C;
+The manual test below uses a BME PD target of 33.0 °C;
 the old RTD target is preserved. Test while observing CH1. Allow the initial
 30 seconds of relay rest to elapse. With BME PD at or below 32.95 °C, verify
 HEATING and CH1 on. At or above 33.0 °C, expect HOLD and CH1 off.
@@ -74,7 +77,7 @@ heater-pad surface limit. Use the CH1 **normally OFF** outlet and independent
 overtemperature protection at the heater. A software watchdog cannot cut power during
 a host lockup or if the relay contacts weld shut.
 
-## Operating limits
+## Manual thermostat limits
 
 Targets of 15–40 °C are eligible. A live edit outside that range saves the
 monitoring reference and disarms the pad. The reporting tolerance and campaign
@@ -117,11 +120,10 @@ unchanged. New campaigns explicitly identify BME PD as their thermal source;
 a continuing old campaign retains its previous error statistics without
 adding BME PD observations to that RTD population.
 
-## Coordinated heating and cooling
+## Automatic supervision
 
-Use the PHOTONS THERMAL_START command with the same temperature target to
-enlist the optical fan. The coordinated controller can inhibit heating
-before applying cooling or when the measured temperature trend predicts
-an overshoot. The existing thermostat retains the raw temperature cutoff,
-minimum off time and independent watchdog. See [FAN.md](FAN.md) for commands
-and the initial control parameters.
+THERMAL_START enables external PID supervision, not HEATER_START.
+The saved target remains a reporting reference in AUTO; changing it
+does not program the PID. The 15–40 °C target eligibility check remains.
+PID ON in the readouts means controller power commanded, not pad activity.
+See [FAN.md](FAN.md) for emergency cooling, recovery and shutdown.

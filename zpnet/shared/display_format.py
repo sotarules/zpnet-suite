@@ -100,9 +100,11 @@ def optical_summary(photons, fallback_rtd=None, *, fallback_pd=None):
     if heater:
         status = heater["status"]
         command = _relay_command(heater)
-        if status in ("HEATING", "HOLD", "OFF"):
+        if status in ("HEATING", "AUBER_ON", "HOLD", "OFF"):
             heat = command + (" (HOLD)" if status == "HOLD" else "")
             # Elapsed command time exposes cycling without inferring a pulse mode.
+            if heater.get("regulation") == "AUBER":
+                heat = "PID " + command
             elapsed = heater.get("relay_state_ms")
             if elapsed is not None and heater["relay_on"] is not None:
                 detail = f"{elapsed // 1000}s"

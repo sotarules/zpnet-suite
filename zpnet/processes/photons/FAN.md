@@ -115,47 +115,34 @@ window had 23 edges in 874.926 ms. Its raw 754.3 RPM became 308.6 RPM
 from nine complete periods. A perfectly regular train at twice the true
 pulse rate is indistinguishable from a faster fan using timestamps alone.
 
-## Coordinated thermal servo
+## AUTO: supervise Auber power, not pad duty
 
-The existing FAN_SPEED and HEATER_START remain manual controls. To let a
-single controller coordinate both actuators at the stored PHOTONS target:
+CH1 must supply the external Auber PID, **not a bare pad**. Configure
+the PID on the instrument. The Pi cannot read its setpoint or output.
+Before migrating, issue `pc photons thermal_stop` on the old installation:
+a saved AUTO request is honored on startup. Verify the downstream PID
+and independent heater protection before enabling AUTO.
 
-    pc photons temperature_target target_c=33
     pc photons thermal_start
     pc photons thermal_info
-
-THERMAL_START requires a fresh BME280 PD conversion, a working heater GPIO
-and a confirmed PWM configuration. It is explicit and is not persisted
-across a PHOTONS restart. Campaign START/STOP do not arm or disarm it.
-
-The servo uses each distinct raw BME PD conversion, an approximately five-second
-current mean and a least-squares slope over up to 30 seconds of Pi monotonic
-sample time. Every ten seconds it requests a temperature slope proportional
-to the temperature error (limited to 0.65 C/min), tapered within 0.5 C and
-zero within 0.05 C. Rate feedback and a slowly adjusted fan bias regulate
-cooling with whole-percent duty commands. The bias accommodates steady
-external heat. Initial gains and lookahead are commissioning values, not
-measured thermal constants.
-
-The requested fan duty is zero or 20–100%, with hysteresis at the minimum
-running speed. The controller forecasts 30 seconds ahead to reduce cooling
-early and to cut heat before reaching the setpoint. It never allows automatic
-heater HIGH and nonzero PWM together. It waits for the opposite actuator
-to coast, and the heater retains the existing 30-second off dwell, raw
-temperature cutoff, 42 C trip and independent three-second freshness guard.
-Stale or unavailable BME PD readings pause heat and fan but retain the
-armed target. A new healthy conversion resumes control. Failed PWM/relay
-commands still cancel AUTO; an overtemperature trip stops heating and requests full fan speed.
-
-THERMAL_INFO returns the filtered and raw temperatures, requested and measured
-temperature slopes (C/min), forecast, fan bias, desired duty, and the existing
-fan and heater snapshots. FAN_INFO and PHOTONS records also expose the servo
-state while active or faulted. METRICS and STATS already display temperature,
-target, actual heater command and measured RPM.
-
     pc photons thermal_stop
 
-This stops both actuators and cancels recovery. Explicit FAN_SPEED, FAN_STOP,
-HEATER_START or HEATER_STOP cancel AUTO before performing the manual command.
-PHOTONS subsystem DISABLE and service shutdown also cancel AUTO. Manual fan
-duty is still retained across a service restart when AUTO was inactive.
+With fresh raw BME PD readings and confirmed PWM, AUTO normally requests
+Auber power and zero fan even above the saved campaign reference. At
+35.0 °C or above the heater worker drops the relay immediately; the fan
+worker requests 100% after the relay command is LOW. Cooling persists
+until 33.5 °C or below. Resuming power requires 20 seconds since stopping
+the fan and 30 seconds since dropping the relay. No slope, HIGH1, LAP,
+MAX31865 or campaign error enters this decision. The thresholds are
+provisional BME PD temperatures, not calibrated detector temperatures.
+
+THERMAL_INFO reports AUBER_ON, POWER_WAIT or COOLING in ordinary AUTO.
+The measured slope is diagnostic only. The legacy heat_requested field
+means permission to power the controller, not actual heat. The relay
+command does not confirm physical power. PD_STALE or PD_FAULT pauses both
+outputs without canceling AUTO. The 42 °C trip revokes AUTO and requests
+full cooling. PWM and GPIO failures also revoke AUTO.
+
+Service shutdown stops AUTO outputs but preserves permission across
+restarts and power cycles. THERMAL_STOP, subsystem DISABLE and manual
+fan or heater commands cancel AUTO. Campaign START/STOP do not.

@@ -1,6 +1,7 @@
-"""Coordinated optical thermostat. The heater retains its independent watchdog."""
+"""Supervise an external Auber PID in AUTO. The heater retains its independent watchdog."""
 
 from collections import deque
+from zpnet.processes.photons.optical_heater import COOLING_TRIP_C, COOLING_RELEASE_C
 from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
 import logging
 import os
@@ -11,33 +12,8 @@ import time
 from uuid import UUID
 
 
-# Initial commissioning values. Rates use degrees C/minute.
-CONTROL_PERIOD_S = 10.0
 TREND_WINDOW_S = 30.0
-LOOKAHEAD_S = 30.0
-APPROACH_S = 120.0
-SOFT_LANDING_C = 0.5
-POSITION_BAND_C = 0.05
-RATE_BAND_C_PER_MIN = 0.015
-MAX_RATE_C_PER_MIN = 0.65
-DUTY_RATE_GAIN = 60.0
-DUTY_POSITION_GAIN = 30.0
-DUTY_BIAS_GAIN = 4.0
-MAX_DUTY_STEP = 10.0
-MIN_FAN_PERCENT = 20
 COAST_S = 20.0
-
-
-def clamp(value, low, high):
-    return max(low, min(high, value))
-
-
-def requested_rate(error):
-    landing = 0.25 + 0.75 * min(1.0, abs(error) / SOFT_LANDING_C)
-    if abs(error) <= POSITION_BAND_C:
-        return 0.0
-    return clamp(-error * 60 / APPROACH_S * landing,
-                 -MAX_RATE_C_PER_MIN, MAX_RATE_C_PER_MIN)
 
 
 class ThermalTrend:
@@ -169,9 +145,6 @@ class OpticalThermalServo:
         self._worker = None
         self._trend = ThermalTrend()
         self._target = None
-        self._effort = 0.0
-        self._bias = 0.0
-        self._last_tick = None
         self._fan_off_at = None
         self._state = {"schema": "PHOTONS_THERMAL_SERVO_V1", "enabled": False,
                        "auto_requested": False, "status": "OFF"}
@@ -183,6 +156,8 @@ class OpticalThermalServo:
         self._state = {"schema": "PHOTONS_THERMAL_SERVO_V1", "enabled": self._target is not None,
                        "auto_requested": self._restore_pending or self._target is not None,
                        "status": status, "target_c": self._target,
+                       "regulation": "AUBER", "cooling_trip_c": COOLING_TRIP_C,
+                       "cooling_release_c": COOLING_RELEASE_C,
                        "temperature_source": OPTICAL_TEMPERATURE_SOURCE, **fields}
 
     def prepare_restore(self, restore_target):
@@ -279,15 +254,19 @@ class OpticalThermalServo:
             return self._fault(sample["status"])
         if restoring and sample["sample_fault"] in ("PD_STALE", "PD_FAULT"):
             return self.snapshot()
-        if sample["sample_fault"]:
-            return self._fault(sample["sample_fault"])
         try:
+            # Idempotent START must not interrupt PID power or reset hysteresis.
+            if self._target is not None:
+                self._target = target
+                return self._step()
+            if sample["sample_fault"]:
+                return self._fault(sample["sample_fault"])
             # Commit operator intent before enabling any actuator. Restoring
             # consumes the existing token and does not need to rewrite it.
             if self._intent is not None and not restoring:
                 self._intent.enable()
             # Establish the relay interlock before touching the active PWM.
-            heater = self.heater.target(target, arm=True, heat_allowed=False)
+            heater = self.heater.target(target, arm=True, heat_allowed=False, external_pid=True)
             if restoring and heater["status"] in ("PD_STALE", "PD_FAULT") and not heater["armed"]:
                 return self.snapshot()  # Freshness expired while attempting to arm.
             if not heater["armed"] or heater["relay_on"] is not False:
@@ -295,16 +274,12 @@ class OpticalThermalServo:
             self._target = target
             self._restore_pending = False
             self._trend.clear()
-            self._last_tick = None
             fan = self.fan.control()
             if fan["pwm_error"]:
                 raise RuntimeError(fan["pwm_error"])
             if fan["duty_percent"] is None:
                 fan = self._write_fan(0)
-            self._effort = self._bias = fan["duty_percent"]
-            if self._effort:
-                self._fan_off_at = None
-            elif not restoring:
+            if not fan["duty_percent"] and self._fan_off_at is None:
                 self._fan_off_at = self.clock() - COAST_S
             state = self._step()
             if restoring and state["enabled"]:
@@ -369,7 +344,6 @@ class OpticalThermalServo:
             if not 15 <= target <= 40:
                 return self._fault("TARGET_RANGE")
             self._target = target
-            self._last_tick = None
             try:
                 return self._step()
             except Exception as exc:
@@ -403,8 +377,6 @@ class OpticalThermalServo:
             self.heater.target(target, heat_allowed=False)
             self._write_fan(0)
             self._trend.clear()
-            self._effort = self._bias = 0
-            self._last_tick = None
             self._publish(sample["sample_fault"], requested_fan_percent=0, heat_requested=False)
             return self.snapshot()
         if sample["sample_fault"]:
@@ -413,67 +385,31 @@ class OpticalThermalServo:
         if fan["pwm_error"] or fan["duty_percent"] is None:
             return self._fault(fan["pwm_error"] or "fan duty unknown")
         self._trend.add(sample["sample_key"], sample["raw_temperature_c"])
-        if self._last_tick is not None and now - self._last_tick < CONTROL_PERIOD_S:
-            return self.snapshot()
         temperature, slope = self._trend.estimate()
-        raw = sample["raw_temperature_c"]
-        error = temperature - target
-        desired = requested_rate(error)
-        forecast = temperature + (slope or 0) * LOOKAHEAD_S / 60
-        if slope is None:
-            # Coarse initial approach before a temperature trend is available.
-            self._effort = max(self._effort, clamp(error * 100, 0, 100))
-        else:
-            # The bias supplies the cooling needed by a steady external heat
-            # load. Rate feedback steers toward a gentler slope near target.
-            self._bias = clamp(self._bias + DUTY_BIAS_GAIN * (forecast - target), 0, 100)
-            delta = slope - desired
-            if abs(delta) < RATE_BAND_C_PER_MIN:
-                delta = 0
-            wanted = clamp(self._bias + DUTY_RATE_GAIN * delta + DUTY_POSITION_GAIN * error,
-                           0, 100)
-            self._effort = clamp(wanted, self._effort - MAX_DUTY_STEP, self._effort + MAX_DUTY_STEP)
-        if raw <= target - POSITION_BAND_C:
-            self._effort = 0
-        elif slope is not None and slope < -RATE_BAND_C_PER_MIN and forecast <= target - 0.03:
-            self._effort = min(self._effort, clamp(self._bias + 100 * (forecast - target), 0, 100))
-
-        # A running fan has a lower exit threshold than its entry threshold.
-        # Avoid commanding uncharacterized low-speed operation.
-        threshold = MIN_FAN_PERCENT / 2 if fan["duty_percent"] else MIN_FAN_PERCENT
-        duty = max(MIN_FAN_PERCENT, round(self._effort)) if self._effort >= threshold else 0
-
-        # Never start cooling while the relay is on. Allow residual heat to
-        # settle before reversing direction unless already well above target.
-        if sample["relay_on"] or (sample["relay_state_ms"] < COAST_S * 1000 and raw < target + 0.25):
-            duty = 0
-            self._effort = self._bias = 0
-        heat = (duty == 0 and raw < target and forecast < target - 0.02
-                and (sample["relay_on"] or (error <= -POSITION_BAND_C
-                     and (slope is None or slope < desired + RATE_BAND_C_PER_MIN))))
-        if self._fan_off_at is None or now - self._fan_off_at < COAST_S:
-            heat = False
-        # Gate the relay LOW before any cooling PWM change. On the heating
-        # path the fan must be proven at zero before enabling the thermostat.
-        if duty or not heat:
+        # The saved target describes the experiment. The external PID owns
+        # the pad. Neither optical measurements nor trend steer this relay.
+        if sample["cooling_required"]:
             heater = self.heater.target(target, heat_allowed=False)
             if not heater["armed"] or heater["relay_on"] is not False:
                 return self._fault(heater["status"])
+            duty = 100
             self._write_fan(duty)
+            power = False
         else:
+            duty = 0
             self._write_fan(0)
-            heater = self.heater.target(target, heat_allowed=True)
+            power = self._fan_off_at is not None and now - self._fan_off_at >= COAST_S
+            heater = self.heater.target(target, heat_allowed=power)
             if not heater["armed"]:
                 return self._fault(heater["status"])
-        self._last_tick = now
-        status = (heater["status"] if heater["status"] in ("PD_STALE", "PD_FAULT") else
-                  "COOLING" if duty else "HEATING" if heater["relay_on"] else
-                  "HEAT_WAIT" if heat else "HOLD")
+        status = heater["status"]
+        if status == "HOLD":
+            status = "COOLING" if duty else "POWER_WAIT"
         self._publish(status, temperature_c=round(temperature, 4),
-                      raw_temperature_c=raw, slope_c_per_min=None if slope is None else round(slope, 4),
-                      requested_slope_c_per_min=round(desired, 4), predicted_temperature_c=round(forecast, 4),
-                      requested_fan_percent=duty, fan_bias_percent=round(self._bias, 3),
-                      heat_requested=heat)
+                      raw_temperature_c=sample["raw_temperature_c"],
+                      slope_c_per_min=None if slope is None else round(slope, 4),
+                      requested_fan_percent=duty, heat_requested=power,
+                      controller_power_on=heater["relay_on"])
         return self.snapshot()
 
     def _run(self):

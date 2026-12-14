@@ -1,4 +1,4 @@
-"""Pi PHOTONS thermostat. Only live SYSTEM samples may drive the optical pad."""
+"""Pi PHOTONS thermostat. Only live SYSTEM samples may authorize relay power."""
 
 import logging
 import math
@@ -15,6 +15,8 @@ EXCHANGE_PERIOD_S = 0.5
 MIN_OFF_S = 30
 REHEAT_BELOW_C = 0.05
 TRIP_C = 42.0
+COOLING_TRIP_C = 35.0
+COOLING_RELEASE_C = 33.5
 
 
 class HeaterRelay:
@@ -50,6 +52,8 @@ class OpticalHeater:
         self._gpio_error = None
         self._target = None
         self._heat_allowed = True
+        self._external_pid = False
+        self._cooling = False
         self._key = None
         self._errors = None
         self._deadline = 0
@@ -85,11 +89,11 @@ class OpticalHeater:
                       and self._status != "PD_STALE")
         # A transport freshness interruption suspends heating without
         # canceling the operator's START. Only a fresh conversion can resume.
-        if status not in ("HEATING", "HOLD", "PD_STALE", "PD_FAULT"):
+        if status not in ("HEATING", "AUBER_ON", "HOLD", "PD_STALE", "PD_FAULT"):
             self._target = None
         if self._relay is None:
             return
-        on = status == "HEATING"
+        on = status in ("HEATING", "AUBER_ON")
         if self._on != on:
             try:
                 self._relay.write(on)
@@ -130,6 +134,8 @@ class OpticalHeater:
         }
         if self._target is not None:
             result["target_c"] = self._target
+            if self._external_pid:
+                result.update(regulation="AUBER", cooling_required=self._cooling)
         if self._gpio_error:
             result["error"] = self._gpio_error
         return result
@@ -170,7 +176,18 @@ class OpticalHeater:
                 self._relay = None
 
     def _steer(self):
-        if not self._heat_allowed or self._raw >= self._target:
+        if self._external_pid:
+            # Run on every fresh observation, not just the fan worker tick.
+            # Only the supervisor can restore permission after fan coast.
+            if self._raw >= COOLING_TRIP_C:
+                self._cooling = True
+                self._heat_allowed = False
+            elif self._raw <= COOLING_RELEASE_C:
+                self._cooling = False
+            power = (not self._cooling and self._heat_allowed
+                     and (self._on or self._clock() - self._changed >= MIN_OFF_S))
+            self._set("AUBER_ON" if power else "HOLD")
+        elif not self._heat_allowed or self._raw >= self._target:
             self._set("HOLD")
         elif self._on:
             return  # Keep heating through the narrow deadband.
@@ -180,12 +197,15 @@ class OpticalHeater:
         else:
             self._set("HOLD")
 
-    def target(self, target_c, *, arm=False, heat_allowed=None):
+    def target(self, target_c, *, arm=False, heat_allowed=None, external_pid=False):
         """Only an explicit START may arm. Edits re-evaluate the latest raw sample."""
         with self._lock:
             if self._closed.is_set() or self._on is None:
                 return self._snapshot()
             if arm or self._target is not None:
+                if arm:
+                    self._external_pid = external_pid
+                    self._cooling = False
                 if arm or heat_allowed is not None:
                     self._heat_allowed = True if heat_allowed is None else heat_allowed
                 if not 15 <= target_c <= 40:
