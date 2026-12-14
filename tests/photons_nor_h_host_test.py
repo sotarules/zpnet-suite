@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the firmware RAW and NOR-H publishers on the host with C++17 and no hardware.
+"""Run the firmware RAW, NOR-H and NOR-H5 publishers on the host with C++17 and no hardware.
 
 Run: python3 tests/photons_nor_h_host_test.py
 """
@@ -12,7 +12,7 @@ import unittest
 FW = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy"
 
 
-def firmware(use_nor_h):
+def firmware(use_nor_h, h5):
     """Extract the file-local publisher and Welford code without the Teensy I/O."""
     source = (FW / "process_photons.cpp").read_text()
 
@@ -26,7 +26,10 @@ def firmware(use_nor_h):
         '#include "process_photons.h"',
         '#define FLASHMEM',
         f"static constexpr bool PHOTONS_USE_NOR_H = {str(use_nor_h).lower()};",
+        f"static constexpr bool PHOTONS_USE_NOR_H5 = {str(h5).lower()};",
         policy,
+        definition("static photons_nor_h5_t g_nor_h5", ";"),
+        definition("static void photons_nor_h5_reset("),
         definition("struct photons_welford_state_t", "\n};"),
         definition("static photons_welford_state_t g_lap_time_welford", ";"),
         definition("static uint64_t g_total_lap_gnss_ns", ";"),
@@ -92,6 +95,24 @@ int main() {
     assert(w.min_val == 98_D && w.max_val == 102_D);
     return 0;
   }
+  if (PHOTONS_USE_NOR_H5) {
+    assert(PHOTONS_ACQUISITION_ID == 0x4E4F4835UL);
+    assert(!strcmp(PHOTONS_LAP_MODEL, "PD200T_HIGH1_MEAN5_LINEAR_V1"));
+    // Unequal flight counts must not weight the voltage predictor.
+    publish(381_D, {99, 100, 101}, 0.19714_D, 301);
+    publish(379_D, {100}, 0_D, 401);
+    publish(380_D, {100}, 0_D, 501);
+    publish(382_D, {100}, 0.09857_D, 601);
+    publish(378_D, {100}, 0_D, 701);
+    assert(g_nor_h5.seconds == 5 && g_nor_h5.mv[4] == 381_D);
+    publish(386_D, {100}, 0.19714_D, 801);
+    assert(g_nor_h5.seconds == 5 && g_nor_h5.mv[4] == 379_D);
+    photons_nor_h5_reset();
+    assert(!g_nor_h5.seconds && g_nor_h5.mean() == 0_D);
+    publish(379_D, {100}, -0.19714_D, 901);
+    assert(g_nor_h5.seconds == 1);
+    return 0;
+  }
   assert(PHOTONS_ACQUISITION_ID == 0x4E4F5248UL);
   assert(!strcmp(PHOTONS_LAP_MODEL, "PD200T_HIGH1_LINEAR_V1"));
   assert(!strcmp(PHOTONS_LAP_APPLICATION, "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN"));
@@ -113,14 +134,14 @@ int main() {
 
 class NorHHostTest(unittest.TestCase):
     def test_publish_flight_batch(self):
-        for use_nor_h in (False, True):
-            with self.subTest(use_nor_h=use_nor_h):
-                self.build_and_run(use_nor_h)
+        for use_nor_h, h5 in ((False, True), (True, False), (True, True)):
+            with self.subTest(use_nor_h=use_nor_h, h5=h5):
+                self.build_and_run(use_nor_h, h5)
 
-    def build_and_run(self, use_nor_h):
+    def build_and_run(self, use_nor_h, h5):
         with tempfile.TemporaryDirectory(prefix="photons-nor-h-") as temp:
             src = Path(temp) / "test.cpp"
-            src.write_text(firmware(use_nor_h) + "\n" + HARNESS)
+            src.write_text(firmware(use_nor_h, h5) + "\n" + HARNESS)
             binary = Path(temp) / "test"
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2",
                             "-Wall", "-Wextra", "-iquote", str(FW), str(src),

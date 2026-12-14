@@ -13,6 +13,7 @@ NOR9.1 continues the same RTD slope above 33.26 C. NOR10 blends its provisional
 NOR9.1 cooling branch with a warming fit on lagged synthetic temperature.
 NOR11 publishes the raw flight population and records HIGH1 as a diagnostic.
 NOR-H translates each accepted fragment using its own HIGH1 mean.
+NOR-H5 uses the trailing five HIGH1 seconds, not the legacy NOR5 ADC pool.
 """
 import math
 
@@ -27,12 +28,14 @@ NOR9_1_MODEL = "SYNTHETIC_TEMPERATURE_RTD_UNCAPPED_V1"
 NOR10_MODEL = "SYNTHETIC_TEMPERATURE_DIRECTIONAL_V1"
 NOR11_MODEL = "RAW_FLIGHT_V1"
 NOR_H_MODEL = "PD200T_HIGH1_LINEAR_V1"
+NOR_H5_MODEL = "PD200T_HIGH1_MEAN5_LINEAR_V1"
 HIGH1_VOLTAGE_SOURCE = "PD_OUT_HIGH1_MV"
 NOR9_ACQUISITION_ID = 0x4E4F5239
 NOR9_1_ACQUISITION_ID = 0x4E392E31  # ASCII N9.1
 NOR10_ACQUISITION_ID = 0x4E4F3130  # ASCII NO10
 NOR11_ACQUISITION_ID = 0x4E4F3131  # ASCII NO11
 NOR_H_ACQUISITION_ID = 0x4E4F5248  # ASCII NORH
+NOR_H5_ACQUISITION_ID = 0x4E4F4835  # ASCII NOH5
 RTD_MODELS = (NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL)
 THERMAL_MODELS = (THERMAL_MODEL, *RTD_MODELS)
 THERMAL_TEMPERATURE_MODEL_ID = 1697807025
@@ -50,7 +53,7 @@ NOR10_THERMAL_LAG_S = 180
 NOR10_WARM_REFERENCE_C = 32.7
 NOR10_WARM_SLOPE_NS_PER_C = 4.11
 NOR10_WARM_OFFSET_NS = -2.176
-QUADRATIC_MODELS = (QUADRATIC_MODEL, HIGH5_MODEL, SERVO_MODEL, SERVO_LINEAR_MODEL, NONE_MODEL, NOR11_MODEL, NOR_H_MODEL, *THERMAL_MODELS)
+QUADRATIC_MODELS = (QUADRATIC_MODEL, HIGH5_MODEL, SERVO_MODEL, SERVO_LINEAR_MODEL, NONE_MODEL, NOR11_MODEL, NOR_H_MODEL, NOR_H5_MODEL, *THERMAL_MODELS)
 VOLTAGE_MODELS = {
     "PD200T_HIGH_LINEAR_V1": (0x4E4F5231, "FRAGMENT_HIGH_MV"),
     "PD200T_HIGH60_LINEAR_V1": (0x4E4F5232, "PD_OUT_HIGH60_MV"),
@@ -65,6 +68,7 @@ VOLTAGE_MODELS = {
     NOR10_MODEL: (NOR10_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NOR11_MODEL: (NOR11_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NOR_H_MODEL: (NOR_H_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
+    NOR_H5_MODEL: (NOR_H5_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     NONE_MODEL: (0x4E4F4E45, "PD_OUT_HIGH5_MV"),  # ASCII NONE; distinct raw epoch
 }
 QUADRATIC_COEFFICIENTS = {
@@ -135,7 +139,7 @@ FROZEN_QUADRATICS = {QUADRATIC_MODEL: QUADRATIC_COEFFICIENTS,
                      NOR9_1_MODEL: NONE_COEFFICIENTS,
                      NOR10_MODEL: NONE_COEFFICIENTS,
                      NOR11_MODEL: NONE_COEFFICIENTS,
-                     NOR_H_MODEL: NOR_H_COEFFICIENTS}
+                     NOR_H_MODEL: NOR_H_COEFFICIENTS, NOR_H5_MODEL: NOR_H_COEFFICIENTS}
 VOLTAGE_WINDOWS = {
     "PD_OUT_HIGH60_MV": ("high_window", "high60", 60000),
     "PD_OUT_HIGH5_MV": ("high5_window", "high5", 5000),
@@ -273,10 +277,33 @@ def voltage_coefficients(witness):
     return values["reference_mv"], 0.0, values["slope_ns_per_mv"], 0.0
 
 
+def _nor_h5_predictor(witness, current_mv):
+    """Reconstruct from this cut's ADC mean and the producer's four prior cuts."""
+    seconds = witness["high5_seconds"]
+    populated = bool(witness["raw_flight_ns"]["n"])
+    if type(seconds) is not int or not 0 <= seconds <= 5 or bool(seconds) != populated:
+        raise ValueError("NOR-H5 history length disagrees with flight population")
+    values = [float(current_mv)] if populated else []
+    for lag in range(1, 5):
+        key = f"high1_lag{lag}_mv"
+        if (key in witness) != (lag < seconds):
+            raise ValueError("NOR-H5 history is not contiguous")
+        if lag < seconds:
+            values.append(float(witness[key]))
+    if not all(0 <= mv <= 3300 for mv in values):
+        raise ValueError("NOR-H5 input outside ADC range")
+    expected = math.fsum(values) / seconds if seconds else 0.0
+    if not math.isclose(float(witness["high5_mv"]), expected, rel_tol=0, abs_tol=1e-9):
+        raise ValueError("NOR-H5 predictor disagrees with HIGH1 history")
+    return expected
+
+
 def voltage_adjustment(witness, voltage_mv):
     reference, offset, slope, quadratic = voltage_coefficients(witness)
     model = witness["model_id"]
-    if model == NOR11_MODEL or (model == NOR_H_MODEL and not witness["raw_flight_ns"]["n"]):
+    if model == NOR_H5_MODEL:
+        voltage_mv = _nor_h5_predictor(witness, voltage_mv)
+    if model == NOR11_MODEL or (model in (NOR_H_MODEL, NOR_H5_MODEL) and not witness["raw_flight_ns"]["n"]):
         return 0.0
     if model in THERMAL_MODELS:
         if witness["temperature_sequence"] == 0:

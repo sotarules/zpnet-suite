@@ -40,12 +40,15 @@
 static constexpr uint64_t PHOTONS_FRAGMENT_PERIOD_NS = 1000000000ULL;
 static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 
-// Temperature shakeout: NOR11 publishes measured flight, with HIGH1 as telemetry.
-// Match PHOTONS_USE_NOR_H in Pi PHOTONS. A switch requires a new acquisition epoch.
-static constexpr bool PHOTONS_USE_NOR_H = false;
+// NOR-H applies the frozen HIGH1 correction; NOR11 preserves raw flight.
+// Match both switches in Pi PHOTONS. A switch requires a new acquisition epoch.
+static constexpr bool PHOTONS_USE_NOR_H = true;
+static constexpr bool PHOTONS_USE_NOR_H5 = true;
 static constexpr uint32_t PHOTONS_ACQUISITION_ID =
+    PHOTONS_USE_NOR_H && PHOTONS_USE_NOR_H5 ? 0x4E4F4835UL : // NOH5
     PHOTONS_USE_NOR_H ? 0x4E4F5248UL : 0x4E4F3131UL; // NORH / NO11
 static constexpr const char* PHOTONS_LAP_MODEL =
+    PHOTONS_USE_NOR_H && PHOTONS_USE_NOR_H5 ? "PD200T_HIGH1_MEAN5_LINEAR_V1" :
     PHOTONS_USE_NOR_H ? "PD200T_HIGH1_LINEAR_V1" : "RAW_FLIGHT_V1";
 static constexpr const char* PHOTONS_LAP_APPLICATION =
     PHOTONS_USE_NOR_H ? "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN" : "RAW_PASSTHROUGH";
@@ -520,6 +523,12 @@ static uint32_t g_photons_stats_update_count = 0U;
 // Physical publication chronology pairs with statistical update chronology in
 // the exact recovery-successor court below.
 static uint32_t g_fragment_sequence = 0U;
+// Foreground only. Campaign boundaries do not interrupt physical acquisition.
+static photons_nor_h5_t g_nor_h5;
+
+static void photons_nor_h5_reset() {
+  g_nor_h5 = photons_nor_h5_t{};
+}
 static uint32_t g_photons_ppb_current_sequence = 0U;
 static bool g_photons_ppb_endpoint_admitted = false;
 static bool g_photons_ppb_interval_advanced = false;
@@ -1358,6 +1367,7 @@ static void photons_campaign_commit_after_publish(
 
 
 static void photons_instrument_statistics_reset_commit(void) {
+  photons_nor_h5_reset();
   photons_welford_reset(g_lap_time_welford);
   photons_welford_reset(g_accepted_raw_cycles_welford);
   photons_welford_reset(g_excluded_raw_cycles_welford);
@@ -2112,6 +2122,7 @@ struct photons_fragment_drain_result_t {
   uint32_t min_cycles = 0U;
   uint32_t max_cycles = 0U;
   Double high1_mv = 0_D;
+  photons_nor_h5_t nor_h5{};
   Double adjustment_ns = 0_D;
   photons_fragment_welford_snapshot_t raw_flight{};
   photons_fragment_welford_snapshot_t published_flight{};
@@ -2127,7 +2138,18 @@ static FLASHMEM void photons_publish_flight_batch(
   flight = result.raw_flight;
   result.adjustment_ns = 0_D;
   if (PHOTONS_USE_NOR_H) {
-    result.adjustment_ns = PHOTONS_SLOPE_NS_PER_MV * (result.high1_mv - PHOTONS_REFERENCE_MV);
+    Double predictor = result.high1_mv;
+    if (PHOTONS_USE_NOR_H5) {
+      // Expand over the first four seconds. Recompute the small mean to
+      // avoid long-run subtraction drift. Never smooth the LAP itself.
+      if (g_nor_h5.seconds < 5U) ++g_nor_h5.seconds;
+      for (uint32_t i = g_nor_h5.seconds - 1U; i > 0U; --i)
+        g_nor_h5.mv[i] = g_nor_h5.mv[i - 1U];
+      g_nor_h5.mv[0] = result.high1_mv;
+      result.nor_h5 = g_nor_h5;
+      predictor = result.nor_h5.mean();
+    }
+    result.adjustment_ns = PHOTONS_SLOPE_NS_PER_MV * (predictor - PHOTONS_REFERENCE_MV);
     flight.mean += result.adjustment_ns;
     flight.min += result.adjustment_ns;
     flight.max += result.adjustment_ns;
@@ -2202,6 +2224,8 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
     g_photons_lap_science_state.accepted.count += race_batch.accepted_count;
     g_photons_lap_science_state.accepted.count_this_fragment +=
         (uint32_t)race_batch.accepted_count;
+  } else if (PHOTONS_USE_NOR_H && PHOTONS_USE_NOR_H5) {
+    photons_nor_h5_reset();  // No LAP: never bridge a hole in accepted seconds.
   }
 
   if (race_batch.rejected_count != 0ULL) {
@@ -4461,6 +4485,16 @@ static Payload& photons_fragment_payload(
   voltage_normalization.add("voltage_source", "PD_OUT_HIGH1_MV");
   voltage_normalization.add("adc_sample_count", f.pd_out.sample_count);
   voltage_normalization.add("high_mv", toScientificDecimal(f.high1_mv));
+  if (PHOTONS_USE_NOR_H && PHOTONS_USE_NOR_H5) {
+    // Self-contained audit, including at Pi restart or after transport loss.
+    const auto& h = f.nor_h5;
+    voltage_normalization.add("high5_seconds", h.seconds);
+    voltage_normalization.add("high5_mv", toScientificDecimal(h.mean()));
+    static constexpr const char* prior[] = {
+        "high1_lag1_mv", "high1_lag2_mv", "high1_lag3_mv", "high1_lag4_mv"};
+    for (uint32_t i = 1; i < h.seconds; ++i)
+      voltage_normalization.add(prior[i - 1U], toScientificDecimal(h.mv[i]));
+  }
   voltage_normalization.add("reference_mv", toScientificDecimal(PHOTONS_REFERENCE_MV));
   voltage_normalization.add("slope_ns_per_mv", toScientificDecimal(PHOTONS_SLOPE_NS_PER_MV));
   voltage_normalization.add("offset_ns", 0U);
@@ -5025,6 +5059,7 @@ static FLASHMEM void photons_fragment_tick(
   fragment.race_holdoff_min_cycles = race.holdoff_min_cycles;
   fragment.race_holdoff_max_cycles = race.holdoff_max_cycles;
   fragment.high1_mv = drain.high1_mv;
+  fragment.nor_h5 = drain.nor_h5;
   fragment.adjustment_ns = drain.adjustment_ns;
   fragment.raw_flight_this_fragment = drain.raw_flight;
   fragment.race_flight_this_fragment = drain.published_flight;
@@ -5243,6 +5278,7 @@ static void photons_recovery_clear_physical_ancestry(void) {
   // boundary.  Aggregate statistics are installed separately; none of these
   // boot-local physical facts may cross the outage.
   photons_memory_barrier();
+  photons_nor_h5_reset();
   g_previous_fragment_mean_cycles_valid = false;
   g_previous_fragment_mean_cycles = 0_D;
 
@@ -5418,6 +5454,7 @@ FLASHMEM void process_photons_init(void) {
   g_raw_cycles_state = photons_fragment_raw_cycles_snapshot_t{};
   g_projection_state = photons_fragment_projection_snapshot_t{};
   g_photons_lap_science_state = photons_lap_science_snapshot_t{};
+  photons_nor_h5_reset();
   photons_welford_reset(g_lap_time_welford);
   photons_welford_reset(g_accepted_raw_cycles_welford);
   photons_welford_reset(g_excluded_raw_cycles_welford);

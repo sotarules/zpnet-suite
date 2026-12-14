@@ -594,6 +594,19 @@ struct photons_fragment_recovery_snapshot_t {
 };
 
 
+// Newest first. Each entry represents one accepted fragment, never a
+// sample-weighted ADC pool. Freeze the inputs along with the flown LAP.
+struct photons_nor_h5_t {
+  Double mv[5]{};
+  uint32_t seconds = 0U;
+
+  Double mean() const {
+    Double sum = 0_D;
+    for (uint32_t i = 0; i < seconds; ++i) sum += mv[i];
+    return seconds ? sum / Double(seconds) : 0_D;
+  }
+};
+
 // Canonical once-per-second PHOTONS handoff.  The always-on instrument subtree
 // remains authoritative and campaign-independent.  Optional campaign testimony
 // is a recording-relative sibling authored by firmware, matching CLOCKS_FRAGMENT:
@@ -699,6 +712,7 @@ struct photons_fragment_snapshot_t {
   uint32_t race_reference_gate_cycles = 0;
   uint32_t race_seed_count = 0;
   Double high1_mv = 0_D;
+  photons_nor_h5_t nor_h5{};
   Double adjustment_ns = 0_D;
   photons_fragment_welford_snapshot_t raw_flight_this_fragment{};
   photons_fragment_welford_snapshot_t race_flight_this_fragment{};

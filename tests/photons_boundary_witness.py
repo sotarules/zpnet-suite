@@ -17,7 +17,7 @@ import sys
 from datetime import timezone
 
 from zpnet.shared.db import open_db
-from zpnet.shared.photons_voltage import NOR_H_MODEL
+from zpnet.shared.photons_voltage import NOR_H_MODEL, NOR_H5_MODEL
 
 
 # Each field comes from the canonical PHOTONS_V1 campaign_detail.payload.
@@ -126,7 +126,7 @@ def run(campaign, before, after):
         # The historical 435 mV trigger would flag the entire NOR-H fit interval.
         show = (rel % 10 == 0 or -5 <= rel <= 5
                 or (lap1 is not None and lap1 > 5155.0)
-                or (row['model_id'] != NOR_H_MODEL and high1 is not None and high1 < 435.0))
+                or (row['model_id'] not in (NOR_H_MODEL, NOR_H5_MODEL) and high1 is not None and high1 < 435.0))
         if not show:
             continue
         span = (int(row['rolling_sequence']) - int(row['anchor_sequence'])
@@ -138,8 +138,8 @@ def run(campaign, before, after):
               f' {display(row["dac"], 4):>7s}'
               f' {str(span) if span is not None else "---":>9s}')
     print(f'\nREADOUT: Boundary {label} should match stored START LAP.')
-    if any(row['model_id'] == NOR_H_MODEL for row in rows):
-        print('NOR-H publishes LAP1 = RAW1 + ADJ1. Compare RAW1 and HIGH1 near REL 0 for acquisition transients.')
+    if any(row['model_id'] in (NOR_H_MODEL, NOR_H5_MODEL) for row in rows):
+        print('NOR-H/H5 publishes LAP1 = RAW1 + ADJ1. Compare RAW1 and HIGH1 near REL 0 for acquisition transients.')
     else:
         print('A high LAP1 and low HIGH1 near REL 0 indicate an acquisition or DAC transient rather than a bookend-copy error.')
     print('All data are immutable recorded observations; the script performs no writes.')

@@ -43,7 +43,7 @@ SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
     NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
-    NOR_H_MODEL, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
+    NOR_H_MODEL, NOR_H5_MODEL, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
     fragment_high1, voltage_adjustment, voltage_application, voltage_local_slope, voltage_coefficient_fields, voltage_window,
 )
 
@@ -72,6 +72,7 @@ MODEL_FIT_RANGES_MV = {
     NOR11_MODEL: None,
     # PhoChumash2 #104, 239 nonoverlapping 60-second HIGH1 means.
     NOR_H_MODEL: (358.171, 400.444),
+    NOR_H5_MODEL: (358.171, 400.444),
 }
 # The Teensy carries sixteen significant decimal digits; these tolerances
 # cover representation rounding, not unmodeled physical measurement noise.
@@ -270,7 +271,7 @@ def parse_row(row_id, campaign, payload):
     if raw_mode and (adjustment != 0.0 or raw != published):
         raise ValueError('raw acquisition must preserve the measured flight distribution exactly')
     n = int(raw['n'])
-    if fw['model_id'] in (NOR11_MODEL, NOR_H_MODEL):
+    if fw['model_id'] in (NOR11_MODEL, NOR_H_MODEL, NOR_H5_MODEL):
         core = photons['core']
         if core['sequence'] != payload['sequence'] or core['retained_count'] != n:
             raise ValueError('core sequence or retained count differs from the flight population')
@@ -283,7 +284,7 @@ def parse_row(row_id, campaign, payload):
             raise ValueError('empty accepted flight population mismatch')
         if measurement['status'] != 'NO_ACCEPTED_RACES':
             raise ValueError('zero-race row should not claim corrected science')
-        if fw['model_id'] == NOR_H_MODEL and (
+        if fw['model_id'] in (NOR_H_MODEL, NOR_H5_MODEL) and (
                 adjustment != 0.0 or measurement['correction_ns'] is not None
                 or measurement['normalized_flight_ns'] is not None):
             raise ValueError('empty NOR-H fragment carries a correction or normalized measurement')
@@ -299,6 +300,10 @@ def parse_row(row_id, campaign, payload):
     if measurement['normalization_id'] != fw['model_id']:
         raise ValueError('Pi normalized model ID mismatch')
 
+    if fw['model_id'] == NOR_H5_MODEL:
+        voltage = float(fw['high5_mv'])
+        window_n = fw['high5_seconds']
+        complete = window_n == 5
     return Observation(
         id=row_id, sequence=int(payload['sequence']), reset=int(stats['reset_count']),
         campaign=campaign, model=str(fw['model_id']), voltage_mv=voltage,
@@ -358,8 +363,8 @@ def summary(rows):
         'between_fragment_sd_change_pct': ((1 - pub_sd / raw_sd) * 100 if raw_sd else None),
         'high_raw_correlation': pearson(volts, raw),
         'high_published_correlation': pearson(volts, published),
-        'predictor_sample_se_mv_median': statistics.median(r.adc_se_mv for r in rows),
-        'adjustment_predictor_sample_se_ps_median': statistics.median(
+        'predictor_sample_se_mv_median': None if rows[0].model == NOR_H5_MODEL else statistics.median(r.adc_se_mv for r in rows),
+        'adjustment_predictor_sample_se_ps_median': None if rows[0].model == NOR_H5_MODEL else statistics.median(
             abs(r.slope_ns_per_mv) * r.adc_se_mv * 1000 for r in rows),
     }
 
@@ -384,6 +389,7 @@ def print_report(args, rows, older, failures):
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
     print(f'NOR-H adds {NOR_H_COEFFICIENTS["slope_ns_per_mv"]:g} * (HIGH1_mV - '
           f'{NOR_H_COEFFICIENTS["reference_mv"]:g}) ns to the raw LAP of the same fragment.')
+    print('NOR-H5 uses the same coefficients on the trailing mean of up to five HIGH1 seconds.')
     print('The NOR-H fit range describes 60-second HIGH1 means from PhoChumash2. The firmware applies no clamp.')
     print('Fit ranges are model-specific block-mean ranges; NOR4/NOR5 use development data only (approximate); NOR6, NONE, and the thermal models have no fitted voltage range.')
     print(f'Rows: checked={len(rows)}; older/unmodeled={older}; closure_errors={len(failures)}')
@@ -402,6 +408,9 @@ def print_report(args, rows, older, failures):
               f'sequence={info["first_sequence"]}..{info["last_sequence"]} '
               f'accepted={info["accepted_races"]:,} ADC={info["adc_samples"]:,}')
         print(f'  Voltage source:   {info["voltage_source"]}  model={group[0].model}')
+        if group[0].model == NOR_H5_MODEL:
+            print(f'  NOR-H5 maturity:  {info["window_full_rows"]}/{info["fragments"]} full; '
+                  'HIGH = applied mean, N_WINDOW = seconds, N_ADC = current ADC count')
         if info['voltage_source'] in VOLTAGE_WINDOWS:
             label = info['voltage_source'].removeprefix('PD_OUT_').removesuffix('_MV')
             print(f'  {label} maturity:  {info["window_full_rows"]}/{info["fragments"]} complete-window rows; '
@@ -442,6 +451,9 @@ def print_report(args, rows, older, failures):
               f'published={info["published_between_fragment_sd_ps"]:.2f} ps '
               f'change={change_text}')
         print(f'  Corr(HIGH,raw/published): {raw_corr_text} / {pub_corr_text}')
+        if group[0].model == NOR_H5_MODEL:
+            print('  Predictor SE not estimated from a single fragment of the trailing window.')
+            continue
         print(f'  Median predictor-sample SE: {info["predictor_sample_se_mv_median"]:.4f} mV; '
               f'voltage-derived correction SE: {info["adjustment_predictor_sample_se_ps_median"]:.1f} ps*')
     print('\nMOST RECENT PER-FRAGMENT WITNESSES')
@@ -456,8 +468,8 @@ def print_report(args, rows, older, failures):
               f'{"FULL" if r.window_complete else "WARM"}  '
               f'{fit_label}')
     print('\nCLOSURE: raw + adjustment = published; N/M2/SD/SE preserved; Pi/Teensy/model identities agree.')
-    if any(r.model in (NOR11_MODEL, NOR_H_MODEL) for r in rows):
-        print('  NOR11/NOR-H raw LAP matched the retained DWT cycle mean projected at each fragment rate.')
+    if any(r.model in (NOR11_MODEL, NOR_H_MODEL, NOR_H5_MODEL) for r in rows):
+        print('  NOR11/NOR-H/NOR-H5 raw LAP matched the retained DWT cycle mean projected at each fragment rate.')
     print('* Predictor-sample SE assumes independent ADC samples; overlapping voltage windows are correlated.')
     print('  Between-fragment SD is descriptive. Only historical HIGH5 and HIGH60 use overlapping voltage windows.')
     print('  Correction SE uses the local derivative (first-order propagation for NOR4/NOR5).')
