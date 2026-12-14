@@ -58,7 +58,7 @@ from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, se
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
     altitude_text as _altitude_text, fixed_fraction_cell as _fixed_fraction_cell,
-    ocxo_tau, optical_summary, photons_model_label, window_label as _window_label,
+    ocxo_tau, photons_model_label, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_voltage import (
@@ -1115,38 +1115,10 @@ def _header_temperature(value, digits: int = 2) -> str:
     return f"{temperature:.{digits}f}°C"
 
 
-def _optical_header(optics, width):
-    now = _header_temperature(optics["current_c"], 3)
-    target = _header_temperature(optics["target_c"], 3)
-    state = f"HEAT {optics['heater']}"
-    heat = f"{state} {optics['heater_detail']}".rstrip()
-    fan = f"FAN {optics['fan']}"
-    if optics["pwm"] == "PWM FAULT":
-        fan += " PWM!"
-    label = optics["sensor_label"]
-    temps = f"{label} {now}  TARGET {target}"
-    if width is None or width >= 64:
-        line = f"{temps}  {heat}  {fan}"
-        if width is None or len(line) <= width:
-            return line
-        compact = f"{label} {now}/{target} {heat} {fan}"
-        if len(compact) <= width:
-            return compact
-    # Below 64 columns the platform row no longer fits alongside the optics.
-    if len(heat) + 2 + len(fan) > width:
-        heat = state
-    return f"{temps}\n{heat}  {fan}"
-
-
 def status_header(width: int | None = None) -> str:
-    """Lead every panel with optical telemetry from the existing live feeds."""
+    """Show platform telemetry without depending on the optical feed."""
     try:
         s = _HEADER_PI.get()
-        live = None if _PHOTONS_LIVE_TAP.stale() else _PHOTONS_LIVE_TAP.latest()
-        optical = _optical_header(optical_summary(live, s.get("rtd"),
-                                                  fallback_pd=(s.get("environment") or {}).get("pd")), width)
-        if "\n" in optical:
-            return optical
         teensy = _HEADER_TEENSY.get()
         net = s.get("network", {}).get("ssid") or "?"
         pi_temperature = _header_temperature(s.get("pi", {}).get("cpu_temp_c"), 1)
@@ -1164,20 +1136,20 @@ def status_header(width: int | None = None) -> str:
                     if volts is not None:
                         bat_v = f"{volts:.2f}V"
 
-        platform = (f"BAT: {bat_v}  PI: {pi_temperature}"
-                    f"  TEENSY: {teensy_temperature}  ALT: {altitude}")
-        if width is not None:
-            # Keep altitude visible even with a long hotspot name.
-            if len(platform) + 8 > width:
-                platform = platform.replace(": ", ":").replace("  ", " ")
-            room = width - len(platform) - 7  # "NET: " and two spaces
+        battery = f"BAT: {bat_v}"
+        cpus = f"PI: {pi_temperature}  TEENSY: {teensy_temperature}"
+        alt = f"ALT: {altitude}"
+        platform = f"{battery}  {cpus}  {alt}"
+        if width is None or len(platform) + 8 <= width:
+            room = len(net) if width is None else width - len(platform) - 7
             if len(net) > room:
-                net = net[:max(0, room - 1)].rstrip() + "…"
-        telemetry = f"NET: {net}  {platform}"
-        header = f"{optical}  {telemetry}"
-        if width is not None and len(header) > width:
-            return f"{optical}\n{telemetry}"
-        return header
+                net = net[:room - 1].rstrip() + "…"
+            return f"NET: {net}  {platform}"
+        # Two header rows are available on narrow terminals. Keep ALT intact.
+        first = f"{alt}  {battery}  NET: {net}"
+        if len(first) > width:
+            first = first[:max(0, width - 1)].rstrip() + "…"
+        return first[:width] + "\n" + cpus[:width]
     except Exception:
         return " STATUS: UNAVAILABLE"
 
@@ -1186,22 +1158,6 @@ class RtdTemperatureWarning(str):
     """Temperature row whose 1-SEC field needs the advisory color."""
     now_start = 9  # Eight-character sensor label plus separator
     now_end = now_start + PHOTONS_MEAN_WIDTH
-
-
-def _campaign_temperature_lines(monitor):
-    if not monitor:
-        return []
-
-    def cell(key, fmt=".4f"):
-        return _fmt(monitor.get(key), fmt, 0)
-
-    return [
-        (f"CAMP TEMP (C): TARGET {cell('target_c')} +/- {cell('tolerance_c')}"
-         f"  N {cell('n', ',d')}  IN BAND {cell('in_band_pct', '.2f')}%"),
-        (f"TARGET ERROR (C): MIN {cell('min_error_c', '+.4f')}  MAX {cell('max_error_c', '+.4f')}"
-         f"  MEAN {cell('mean_error_c', '+.4f')}  SD {cell('sd_c')}  SE {cell('se_c')}"
-         f"  RMS {cell('rms_error_c')}"),
-    ]
 
 
 def _photons_delta_mv(high, low):
@@ -1522,17 +1478,16 @@ def _clock_campaign_lines(data, r=None):
     altitude = _to_float(r.get("gnss_altitude_m") if r is not None else data.get("end_altitude_m"))
     ratio = data.get("ratio") or {}
     temperature = data.get("temperature_monitor") or {}
-    table = [("CAMP", "OCXO", "START C", "DELTA C", "START WIN", "START PPB", "START ALT",
+    table = [("CAMP", "OCXO", "START C", "START WIN", "START PPB", "START ALT",
               f"{reading} PPB {_window_label(window)}", f"{reading} ALT", "DELTA PPB", "DELTA ALT", "OCXO NS", "VCLOCK NS", "TAU", "N")]
     for lane in ("ocxo1", "ocxo2"):
         ppb = _ppb_bucket(r, lane, window) if r is not None else (data.get("end_ppb") or {}).get(lane)
         start, start_alt, end, end_alt, _, delta, delta_alt = _clock_campaign_cells(data, lane, ppb, altitude)
         table.append((name, lane.upper(), _fmt(temperature.get("start_c"), ".4f", 0),
-                      _fmt(temperature.get("delta_start_c"), "+.4f", 0),
                       _window_label(start_window), start, start_alt, end, end_alt, delta, delta_alt,
                       _comma_int(ratio.get(lane + "_ns"), 0), _comma_int(ratio.get("gnss_ns"), 0),
                       (ocxo_tau(ratio, lane) if ratio else None) or "---", _comma_int(ratio.get("n"), 0)))
-    return _campaign_table_lines(table, 2, separator="  ") + _campaign_temperature_lines(temperature)
+    return _campaign_table_lines(table, 2, separator="  ")
 
 
 def _campaign_table_lines(table, left_columns, *, separator=" "):
@@ -2442,12 +2397,10 @@ def photons_detail_readout() -> list[str]:
         cells = _campaign_cells(footer.get("start_lap_ns"), end, footer.get("start_altitude_m"),
                                 end_alt, _campaign_mean_lap(footer))
         temperature = footer.get("temperature_monitor") or {}
-        table = [("CAMP", "WINDOW", "START C", "DELTA C", "START LAP", "START ALT", f"{reading} LAP", f"{reading} ALT",
+        table = [("CAMP", "WINDOW", "START C", "START LAP", "START ALT", f"{reading} LAP", f"{reading} ALT",
                   "MEAN LAP", "DELTA LAP", "DELTA ALT"),
-                 (footer["campaign"], label, _fmt(temperature.get("start_c"), ".4f", 0),
-                  _fmt(temperature.get("delta_start_c"), "+.4f", 0), *cells)]
-        lines.extend(["", *_campaign_table_lines(table, 1, separator="  "),
-                      *_campaign_temperature_lines(temperature)])
+                 (footer["campaign"], label, _fmt(temperature.get("start_c"), ".4f", 0), *cells)]
+        lines.extend(["", *_campaign_table_lines(table, 1, separator="  ")])
     return lines
 
 

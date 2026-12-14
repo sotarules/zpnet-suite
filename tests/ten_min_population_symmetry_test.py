@@ -270,7 +270,9 @@ def test_metrics_html():
     metrics = source("zpnet/metrics/readout_blocks.py")
     tree = ast.parse(metrics)
     ns = isolate(tree, ["_photons_summary_header", "_photons_summary_line", "_fmt",
-                        "_campaign_cells", "_clock_campaign_cells", "_campaign_mean_ppb"], {
+                        "_campaign_cells", "_clock_campaign_cells", "_campaign_mean_ppb",
+                        "_clock_campaign_lines", "_campaign_table_lines", "_comma_int"], {
+        "_window_label": display.window_label, "ocxo_tau": display.ocxo_tau,
         "PPB_BUCKET_KEYS": ("60_sec", "10_min", "60_min", "8_hour", "24_hour"),
         "PHOTONS_MEAN_WIDTH": 14,
         "_altitude_text": lambda value, signed=False: format(value, "+.0f" if signed else ".0f"),
@@ -278,23 +280,30 @@ def test_metrics_html():
     })
     assert ns["_photons_summary_header"]().split() == [
         "SEC", "1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
+    assert all(token not in metrics for token in ("DELTA C", "CAMP TEMP", "TARGET ERROR"))
     assert "START WIN" in metrics and "END LAP 60-SEC" in metrics
     campaign = {"start_ratio_ppb": {"ocxo1": 1.25}, "ratio": {"ocxo1_ppb": 1.251157407},
                 "start_altitude_m": 2530, "start_ppb": {"ocxo1": 10.0}}
     assert ns["_clock_campaign_cells"](campaign, "ocxo1", 20.0, 2531) == (
         "+10.000000", "2530", "+20.000000", "2531", "+1.251157", "+10.000000", "+1")
+    footer = ns["_clock_campaign_lines"]({
+        "campaign": "Field", "start_ppb": {"ocxo1": 10., "ocxo2": 11.},
+        "end_ppb": {"ocxo1": 20., "ocxo2": 21.},
+        "start_altitude_m": 5, "end_altitude_m": 2530,
+        "temperature_monitor": {"start_c": 31.125, "target_c": 37., "delta_start_c": 1.5},
+    })
+    assert len(footer) == 3 and "START C" in footer[0] and "DELTA ALT" in footer[0]
+    assert all("31.1250" in line and "+2525" in line for line in footer[1:])
     html = source("zpnet/stats/index.html")
-    for name in ("optical_current", "optical_sensor_label", "optical_target",
-                 "optical_heater", "heater_detail", "optical_fan", "fan_pwm"):
-        assert html.count(f'id="{name}"') == 1
-        assert html.index(f'id="{name}"') < html.index('id="system_time"')
+    for removed in ("optical_", "thermal-", "target_c", "heater_detail", "fan_pwm",
+                    "high1_mv", "low1_mv", "delta_mv", "_delta_temp", "temperature_monitor"):
+        assert removed not in html
+    assert 'class="scatter"><dt>SD · 60-SEC' in html
     assert 'PHOTON LAP · 1-SEC</dt><dd id="lap_1s"' in html
-    for name in ("system_time", "altitude", "optical_current", "bme_pd", "max31865", "bme_out", "drv200_v",
-                 "high1_mv", "low1_mv", "delta_mv", "lap_model", "lap_adj_1s",
-                 "lap_raw_1s", "lap_60s", "lap", "lantern_delta_alt", "tempest_delta_alt",
-                 "bme_pi", "photons-band", "clocks-band", "optical_heater", "optical_fan",
-                 "lantern_delta_temp", "tempest_delta_temp"):
-        assert f'id="{name}"' in html
+    for name in ("system_time", "altitude", "bme_pi", "bme_pd", "max31865", "bme_out", "drv200_v",
+                 "lap_model", "lap_adj_1s", "lap_raw_1s", "lap_60s", "lap", "lap_sd_60s_ps",
+                 "lantern_delta_alt", "tempest_delta_alt"):
+        assert html.count(f'id="{name}"') == 1
     for lane in ("ocxo1", "ocxo2"):
         assert f'class="masthead" id="{lane}_60_min"' in html
         for reading in ("delta_ppb", "8_hour", "24_hour"):
@@ -304,47 +313,24 @@ def test_metrics_html():
 
 
 
-def test_optical_header():
-    heater = {"status": "OFF", "relay_on": False, "relay_state_ms": 53421}
-    fan = {"duty_percent": 20, "rpm": 311.2, "raw_rpm": 623.5, "tach_status": "MEASURED",
-           "pwm_error": None, "tach_error": None}
-    live = {"rtd": {"heater": heater}, "optical_fan": fan,
-            "temperature_monitor": {"current_c": 29.496, "target_c": 29.5},
-            "campaign": {"temperature_monitor": {"target_c": 31.0}}}
+def test_platform_header():
     system = {"network": {"ssid": "A very long mobile hotspot name"},
               "pi": {"cpu_temp_c": 45.1}, "gnss": {"altitude_m": 2530},
-              "rtd": {"status": "OK", "raw_temperature_c": 29.481, "temperature_c": 29.1}}
-    tap = SimpleNamespace(latest=lambda: live, stale=lambda: False)
+              "power": {"i2c-1": {"rail": {"label": "Battery", "volts": 13.3}}}}
     tree = ast.parse(source("zpnet/metrics/readout_blocks.py"))
-    render = isolate(tree, ["_header_temperature", "_to_float", "_path_get",
-                            "_optical_header", "status_header"], {
-        "math": math, "_altitude_text": display.altitude_text, "optical_summary": display.optical_summary,
-        "_PHOTONS_LIVE_TAP": tap, "_HEADER_PI": SimpleNamespace(get=lambda: system),
+    render = isolate(tree, ["_header_temperature", "_to_float", "_path_get", "status_header"], {
+        "math": math, "_altitude_text": display.altitude_text,
+        "_HEADER_PI": SimpleNamespace(get=lambda: system),
         "_HEADER_TEENSY": SimpleNamespace(get=lambda: {"cpu_temp_c": 51.7}),
     })["status_header"]
-    header = render()
-    assert header.startswith("MAX31865 29.496°C  TARGET 29.500°C  HEAT OFF 53s  FAN 311.2 RPM")
-    assert "GNSS:" not in header and "SYSTEM:" not in header
-    assert all(label in header for label in ("NET:", "BAT:", "PI:", "TEENSY:", "ALT:"))
-    heater.update(status="HOLD", relay_state_ms=12800)
-    for width in (40, 60, 77, 120, 180):
+    for width in (40, 60, 77, 120, 180, None):
         header = render(width)
         lines = header.splitlines()
-        assert len(lines) <= 2 and all(len(line) <= width for line in lines)
-        assert "OFF (HOLD) 12s" in header
-        if width >= 77:
-            assert "ALT: 2,530 (8,301)" in lines[-1]
-    heater.update(status="HEATING", relay_on=True, relay_state_ms=500)
-    fan.update(duty_percent=0, rpm=0, tach_status="NO_PULSES")
-    assert "HEAT ON 0s  FAN 0.0 RPM" in render()
-    fan["duty_percent"] = 20
-    assert "FAN NO PULSES" in render()
-    heater.update(status="GPIO_FAULT", relay_on=None)
-    live["temperature_monitor"]["current_c"] = None
-    fan.update(rpm=None, tach_status="STALE")
-    assert "MAX31865 ?  TARGET 29.500°C  HEAT GPIO FAULT UNKNOWN  FAN STALE" in render()
-    tap.stale = lambda: True
-    assert "MAX31865 29.481°C  TARGET ?  HEAT UNAVAILABLE  FAN UNAVAILABLE" in render()
+        assert len(lines) <= 2 and all(not width or len(line) <= width for line in lines)
+        assert "ALT: 2,530 (8,301)" in header and "BAT: 13.30V" in header
+        assert "PI: 45.1°C" in header and "TEENSY: 51.7°C" in header
+        assert "NET:" in header
+        assert not any(key in header for key in ("HEAT", "FAN", "TARGET", "BME PD"))
 
 
 def test_photons_detail_lap_source():
@@ -373,7 +359,7 @@ def test_photons_detail_lap_source():
     tail = [cadence(18, 390, 0, model=voltage.NOR11_MODEL)]
     ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
                         "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt",
-                        "_campaign_cells", "_campaign_mean_lap", "_campaign_table_lines", "_campaign_temperature_lines",
+                        "_campaign_cells", "_campaign_mean_lap", "_campaign_table_lines",
                         "_photons_rolling_rows", "_photons_fragment_stats", "_json_object", "_to_int", "_path_get"], {
         "NOR11_MODEL": voltage.NOR11_MODEL, "NOR10_MODEL": voltage.NOR10_MODEL,
         "math": math, "HIGH1_VOLTAGE_SOURCE": voltage.HIGH1_VOLTAGE_SOURCE, "PHOTONS_ROLLING_ROWS": 20,
@@ -432,7 +418,8 @@ def test_photons_detail_lap_source():
         lines = ns["photons_detail_readout"]()
         assert lines[0].startswith("CAMPAIGN: Trial ")
         assert lines[1:3] == ["", ns["_photons_summary_header"]()]
-        assert f"{label} LAP" in lines[-4] and lines[-2].startswith("CAMP TEMP (C):")
+        assert f"{label} LAP" in lines[-2] and "DELTA ALT" in lines[-2] and "START C" in lines[-2]
+        assert all("DELTA C" not in line and "TARGET" not in line and "CAMP TEMP" not in line for line in lines)
 
     del live["lap_scatter"]
     scatter = ns["_photons_lap_scatter_lines"](live)
@@ -652,7 +639,7 @@ def main(argv):
     test_photons_bookends()
     test_stats()
     test_metrics_html()
-    test_optical_header()
+    test_platform_header()
     test_photons_detail_lap_source()
     test_photons_temperature_windows()
     test_photons_campaign_metrics_decoder()
