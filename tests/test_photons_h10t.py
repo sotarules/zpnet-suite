@@ -88,8 +88,18 @@ class TestH10T(unittest.TestCase):
             }})[1]
         self.assertEqual(note(witness(352)), "NOMINAL")
         self.assertEqual(note(witness(356)), "NOMINAL")
-        self.assertEqual(note(witness(345), low=300), "THRESHOLD")
-        self.assertEqual(note(witness(332)), "LOW HEADROOM")
-        self.assertEqual(note(witness(365)), "OUTSIDE FIT")
-        self.assertEqual(note(witness(t=31.0)), "OUTSIDE FIT")
+        self.assertEqual(note(witness(347.993, 32.183), low=201.491), "NOMINAL")
+        for high, low, label in [
+            (270, 200, "THRESHOLD"), (350, 270, "THRESHOLD"),
+            (294, 200, "CRITICAL HEADROOM"), (350, 246, "CRITICAL HEADROOM"),
+            (295, 200, "LOW HEADROOM"), (350, 245, "LOW HEADROOM"),
+            (335, 235, "NOMINAL"), (365, 200, "NOMINAL"),
+            (334, 200, "OUTSIDE BAND"), (366, 200, "OUTSIDE BAND"),
+        ]:
+            self.assertEqual(note(witness(high), low), label)
+        self.assertEqual(note(dict(witness(), high_mv=290)), "CRITICAL HEADROOM")
+        for t in (29.69, 32.50):
+            self.assertEqual(note(witness(t=t)), "NOMINAL")
+        for t in (29.68, 32.51):
+            self.assertEqual(note(witness(t=t)), "OUTSIDE BAND")
         self.assertEqual(note(witness(seconds=9)), "WARMUP")

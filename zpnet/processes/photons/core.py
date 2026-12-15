@@ -613,13 +613,14 @@ class StabilityAccumulator:
 # ======================================================================
 
 TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
-# HIGH1 and BME pressure use the same one-second and minute rings as TEMP.
+# HIGH1, LOW1 and BME pressure use the same one-second and minute rings as TEMP.
 # They are readouts, not inputs to the thermal model or campaign Welfords.
 TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "adjustment")
 ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + ACTIVE_LAP_MODEL
 PRESSURE_LANES = {f"pressure_{key}": key for key in ("pi", "pd", "out")}
 READOUT_SOURCES = {
     "high1": "TEENSY.PHOTONS.PD_OUT.HIGH1",
+    "low1": "TEENSY.PHOTONS.PD_OUT.LOW1.PRELAUNCH_MEDIAN3_V1",
     **{lane: THERMAL_SENSOR_PATHS[key][1] + ".pressure_hpa"
        for lane, key in PRESSURE_LANES.items()},
 }
@@ -656,7 +657,7 @@ def _current_names(values, saved_sources=None, *, rolling=False, missing=None):
     current = _sensor_sources(rolling=rolling)
     by_source = {source: values[name] for name, source in saved_sources.items()
                  if source in current.values()}
-    # Older rings have no pressure and may have no HIGH1. Never backfill
+    # Older rings may lack pressure, HIGH1 or LOW1. Never backfill
     # a missing lane with zero or a sample from another instrument.
     by_source.setdefault(ADJUSTMENT_SOURCE, missing)
     if rolling:
@@ -677,10 +678,61 @@ def _sd_key(name):
     return "sd_" + SENSOR_UNITS[name].lower()
 
 
+# The outgoing minute of a sliding window needs individual readings.
+# Keep each sealed minute immutable across savepoints and queued snapshots.
+# Persist its detail ONCE, in the same transaction as the singleton which
+# references it. A slot is reusable only after its last second expires.
+def _minute_key(index):
+    return f"PHOTONS_MIN_{index % MINUTE_LIMIT:04d}"
+
+
+def _minute_digest(detail):
+    import hashlib
+    return hashlib.sha256(detail.encode("ascii")).hexdigest()
+
+
+def _store_minute_edges(cur, image):
+    """Detach detail from the private persistence copy, never the live ring."""
+    for minute in image.get("minutes", ()):
+        detail = minute.pop("detail", None)
+        if detail is not None and minute["sealed_at"] == image["update_count"]:
+            key = _minute_key(minute["index"])
+            cur.execute("UPDATE config SET payload = %s::jsonb WHERE config_key = %s",
+                        (detail, key))
+            if cur.rowcount == 0:
+                cur.execute("INSERT INTO config (config_key, payload) VALUES (%s, %s::jsonb)",
+                            (key, detail))
+
+
+def _load_minute_edges(minutes):
+    # Old checkpoints have only whole-minute totals. Standalone snapshots
+    # already contain their detail. Only a durable restart needs this read.
+    pending = {_minute_key(m["index"]): m for m in minutes
+               if "digest" in m and "detail" not in m}
+    if not pending:
+        return
+    with open_db(row_dict=True) as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT config_key, payload FROM config WHERE config_key = ANY(%s)",
+                    (list(pending),))
+        for row in cur.fetchall():
+            minute = pending.pop(row["config_key"])
+            detail = json.dumps(_payload(row["payload"]), separators=(",", ":"))
+            if _minute_digest(detail) != minute["digest"]:
+                raise ValueError("PHOTONS rolling minute does not match checkpoint")
+            minute["detail"] = detail
+    if pending:
+        raise ValueError("PHOTONS rolling minute missing from checkpoint")
+
+
+def _edge_fields(minute):
+    return {key: minute[key] for key in ("sealed_at", "digest", "detail") if key in minute}
+
+
 def _minute_json(minute, sensors=ROLLING_SENSORS):
     if minute is None:
         return None
-    return {"index": minute["index"], "slots": minute["slots"],
+    return {**_edge_fields(minute), "index": minute["index"], "slots": minute["slots"],
             "gaps": minute["gaps"],
             "sensors": {name: {"n": minute["counts"][i],
                                _sum_key(name): minute["sums"][i]}
@@ -691,7 +743,7 @@ def _minute_from_json(minute, sources):
     if minute is None:
         return None
     values = _current_names(minute["sensors"], sources, rolling=True)
-    return {"index": minute["index"], "slots": minute["slots"],
+    return {**_edge_fields(minute), "index": minute["index"], "slots": minute["slots"],
             "gaps": minute["gaps"],
             "counts": [values[k]["n"] if values[k] is not None else 0 for k in ROLLING_SENSORS],
             "sums": [values[k][_sum_key(k)] if values[k] is not None else 0 for k in ROLLING_SENSORS]}
@@ -749,7 +801,7 @@ def _quantized(values):
             out.append(MISSING)
             continue
         q = round(float(value) * TEMPERATURE_SCALE)
-        bits = 64 if name in ("adjustment", "high1") else 32
+        bits = 64 if name in ("adjustment", "high1", "low1") else 32
         if q == MISSING or not -(1 << (bits - 1)) < q <= (1 << (bits - 1)) - 1:
             raise ValueError(f"PHOTONS {name} reading exceeds the bounded rolling representation")
         out.append(q)
@@ -879,12 +931,15 @@ class _Window:
         for name, value in values.items():
             if value is not None:
                 _add(self.populations[name], value)
-        while len(self.entries) > self.seconds:
-            _, expired, was_gap = self.entries.popleft()
-            self.gaps -= was_gap
-            for name, value in expired.items():
-                if value is not None:
-                    _remove(self.populations[name], value)
+        if len(self.entries) > self.seconds:
+            self.expire_oldest()
+
+    def expire_oldest(self):
+        _, expired, was_gap = self.entries.popleft()
+        self.gaps -= was_gap
+        for name, value in expired.items():
+            if value is not None:
+                _remove(self.populations[name], value)
 
     def summarize(self):
         # The first entry's gap flag refers to the predecessor OUTSIDE this
@@ -926,6 +981,20 @@ class TemperatureAccumulator:
         self.last_rolling_update_count = None
         self.last_rolling_reset_count = None
 
+    def _seal_minute(self, update_count):
+        minute = self.open_minute
+        index = minute["index"]
+        # A jump can retire even the previous unfinished minute.
+        if (index + 1) * 60 > update_count - TEMPERATURE_WINDOWS[-1]:
+            rows = [[u, gap, *q] for _, u, gap, q in list(self.second_tail)[-60:]
+                    if (u - 1) // 60 == index]
+            if len(rows) != minute["slots"]:
+                raise ValueError("PHOTONS minute and retained seconds disagree")
+            detail = json.dumps([list(ROLLING_SENSORS), rows], separators=(",", ":"))
+            minute.update(sealed_at=update_count, detail=detail, digest=_minute_digest(detail))
+            self.minutes.append(minute)
+        self.open_minute = None
+
     def _append_rolling(self, sequence, update_count, reset_count, values):
         if (self.last_rolling_sequence is not None and
                 (reset_count != self.last_rolling_reset_count
@@ -938,9 +1007,9 @@ class TemperatureAccumulator:
                 or update_count != self.last_rolling_update_count + 1))
         q = _quantized(values)
         entry = (sequence, update_count, int(gap), q)
-        self.second_tail.append(entry)
-        self.short.append(sequence, _rolling_values(q), gap)
-
+        cutoff = update_count - TEMPERATURE_WINDOWS[-1]
+        while self.minutes and (self.minutes[0]["index"] + 1) * 60 <= cutoff:
+            self.minutes.popleft()
         minute_index = (update_count - 1) // 60
         if self.open_minute is None:
             self.open_minute = _new_minute(minute_index)
@@ -949,12 +1018,18 @@ class TemperatureAccumulator:
                 raise ValueError("PHOTONS temperature minute index moved backward")
             # A producer gap can skip some or all of a minute; no synthetic
             # complete interval is invented for the missing observations.
-            self.minutes.append(self.open_minute)
+            self._seal_minute(update_count)
             self.open_minute = _new_minute(minute_index)
+        while self.second_tail and (sequence - self.second_tail[0][0] >= SHORT_LIMIT
+                                    or update_count - self.second_tail[0][1] >= SHORT_LIMIT):
+            self.short.expire_oldest()
+            self.second_tail.popleft()
+        self.second_tail.append(entry)
+        self.short.append(sequence, _rolling_values(q), gap)
+
         _minute_append(self.open_minute, q, gap)
         if update_count % 60 == 0:
-            self.minutes.append(self.open_minute)
-            self.open_minute = None
+            self._seal_minute(update_count)
 
         self.last_rolling_sequence = sequence
         self.last_rolling_update_count = update_count
@@ -975,25 +1050,26 @@ class TemperatureAccumulator:
         return window.summarize()
 
     def _minute_surface(self, span):
-        """Most recent completed producer-minute grid, not a 1-Hz window.
-
-        A mean may be available even when the window has not yet accumulated
-        all 60/480/1440 complete minutes; the resulting incomplete flag is
-        crucial testimony. Missing sensor values reduce N, never interpolate.
-        A gap between physically neighboring complete minutes is represented
-        by a gap in their producer indices or by an interruption in one minute.
-        """
-        count = span // 60
-        current_update = self.last_rolling_update_count or 0
-        end_index = ((current_update - 1) // 60
-                     - (1 if current_update % 60 else 0))
-        # A producer-minute becomes available on its sixtieth sample. A
-        # partially acquired next minute does not replace that endpoint.
-        start_index = end_index - count + 1
-        selected = [m for m in self.minutes if start_index <= m["index"] <= end_index]
-        complete_grid = (len(selected) == count
-                         and all(m["index"] == start_index+i and m["slots"] == 60
-                                 and m["gaps"] == 0 for i,m in enumerate(selected)))
+        """Trailing (update_count - span, update_count], including this second."""
+        cutoff = self.last_rolling_update_count - span
+        selected = [m for m in self.minutes if (m["index"] + 1) * 60 > cutoff]
+        if selected and selected[0]["index"] * 60 <= cutoff and "detail" in selected[0]:
+            oldest = selected.pop(0)
+            names, rows = json.loads(oldest["detail"])
+            edge = _new_minute(oldest["index"])
+            for update, gap, *q in rows:
+                if update > cutoff:
+                    values = dict(zip(names, q))
+                    _minute_append(edge, [values.get(k, MISSING) for k in ROLLING_SENSORS],
+                                   gap and update != cutoff + 1)
+            selected.insert(0, edge)
+        elif selected and selected[0]["index"] * 60 < cutoff:
+            # A legacy aggregate cannot be split. Never prorate its mean.
+            selected.pop(0)
+        if self.open_minute is not None:
+            selected.append(self.open_minute)
+        complete_grid = (sum(m["slots"] for m in selected) == span
+                         and not any(m["gaps"] for m in selected))
         out = {}
         for i, name in enumerate(ROLLING_SENSORS):
             n = sum(m["counts"][i] for m in selected)
@@ -1012,7 +1088,8 @@ class TemperatureAccumulator:
             seconds.append({
                 "sequence": sequence, "update_count": update_count, "gap": bool(gap),
                 "temperature_c": {key: values[key] for key in THERMAL_SENSOR_PATHS},
-                "adjustment_ns": values["adjustment"], "high1_mv": values["high1"],
+                "adjustment_ns": values["adjustment"],
+                "high1_mv": values["high1"], "low1_mv": values["low1"],
                 "pressure_hpa": {key: values[lane] for lane, key in PRESSURE_LANES.items()},
             })
         return {"sequence": self.last_rolling_sequence,
@@ -1037,8 +1114,9 @@ class TemperatureAccumulator:
             readings = dict(entry["temperature_c"])
             if ADJUSTMENT_SOURCE in sources.values():
                 readings["adjustment"] = entry["adjustment_ns"]
-            if "high1" in sources:
-                readings["high1"] = entry["high1_mv"]
+            for lane in ("high1", "low1"):
+                if lane in sources:
+                    readings[lane] = entry[lane + "_mv"]
             for lane, key in PRESSURE_LANES.items():
                 if lane in sources:
                     readings[lane] = entry["pressure_hpa"][key]
@@ -1051,6 +1129,7 @@ class TemperatureAccumulator:
         self.short.gaps = image["short_gaps"]
         self.minutes = deque((_minute_from_json(m, sources) for m in image["minutes"]),
                              maxlen=MINUTE_LIMIT)
+        _load_minute_edges(self.minutes)
         self.open_minute = _minute_from_json(image["open_minute"], sources)
         self.last_rolling_sequence = image["sequence"]
         self.last_rolling_update_count = image["update_count"]
@@ -1408,6 +1487,7 @@ class CheckpointStore:
                 saved.pop("lap_scatter", None)
         if temperature_rolling is not None:
             saved["temperature_rolling"] = copy.deepcopy(temperature_rolling)
+            _store_minute_edges(cur, saved["temperature_rolling"])
         if prior is not None:
             for key in ("restore_operation", "last_restore"):
                 saved.pop(key, None)

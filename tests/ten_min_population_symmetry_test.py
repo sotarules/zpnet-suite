@@ -470,23 +470,29 @@ def test_photons_temperature_windows():
     # Current cells come only from the current fragment, never stale means.
     for index, span in enumerate(("60", "600", "3600", "28800", "86400")):
         windows[span]["high1"] = {"mean_mv": 450 + index}
+        windows[span]["low1"] = {"mean_mv": 210 + index}
         for offset, key in enumerate(("pi", "pd", "out")):
             windows[span]["pressure_" + key] = {"mean_hpa": 1000 + offset + index / 10}
-    assert render(snapshot)[7].split()[:3] == ["mV", "---", "450.000"]
+    assert render(snapshot)[7].split()[:3] == ["HIGH1", "---", "450.000"]
+    assert render(snapshot)[8].split()[:3] == ["LOW1", "---", "210.000"]
     snapshot["photons"] = {"pd_out": {"high1_mv": 340.25, "low1_mv": 204.0}}
     snapshot["environment"]["pi"]["pressure_hpa"] = 1001.25
     snapshot["environment"]["pd"] = {"status": "STALE", "pressure_hpa": 999}
     snapshot["environment"]["out"]["pressure_hpa"] = 1003
     rows = render(snapshot)
-    assert rows[6] == "HIGH1   " + lap_header[8:]
-    assert rows[9] == "BARO hPa" + lap_header[8:]
-    assert rows[7].split() == ["mV", "340.250", "450.000", "451.000", "452.000", "453.000", "454.000"]
-    for offset, (label, live) in enumerate((("BME PI", "1001.25"), ("BME PD", "---"), ("BME OUT", "1003.00"))):
-        line = rows[10 + offset]
+    assert rows[6] == "mV      " + lap_header[8:]
+    assert rows[10] == "BARO hPa" + lap_header[8:]
+    assert rows[7].split() == ["HIGH1", "340.250", "450.000", "451.000", "452.000", "453.000", "454.000"]
+    assert rows[8].split() == ["LOW1", "204.000", "210.000", "211.000", "212.000", "213.000", "214.000"]
+    for offset, (label, live) in enumerate((("BME PI", "1001.250000"), ("BME PD", "---"), ("BME OUT", "1003.000000"))):
+        line = rows[11 + offset]
         assert line[:8].rstrip() == label
-        assert line[8:].split() == [live, *(f"{1000+offset+i/10:.2f}" for i in range(5))]
+        assert line[8:].split() == [live, *(f"{1000+offset+i/10:.6f}" for i in range(5))]
         assert len(line) == len(rows[7]) == len(lap_header)
-    assert not any(term in " ".join(rows) for term in ("SENSOR", "RH(%)", "BARO_ALT", "LOW1", "DELTA"))
+    assert not any(term in " ".join(rows) for term in ("SENSOR", "RH(%)", "BARO_ALT", "DELTA"))
+    # A small movement in a long mean must survive display rounding.
+    windows["86400"]["pressure_pi"]["mean_hpa"] = 1000.400003
+    assert render(snapshot)[11].split()[-1] == "1000.400003"
     clocks = render(snapshot, clocks=True)
     assert clocks[6].split() == ["mV", "HIGH1", "LOW1", "DELTA"]
     assert clocks[7].split() == ["1-SEC", "340.250", "204.000", "136.250"]
@@ -496,12 +502,13 @@ def test_photons_temperature_windows():
     for is_clocks in (False, True):
         assert render(snapshot, clocks=is_clocks)[4].split()[:3] == ["MAX31865", "---", "43.0000"]
     snapshot["rtd"] = {"status": "RETIRED"}
-    assert render(snapshot)[5].startswith("HIGH1")
+    assert render(snapshot)[5].startswith("mV")
     del windows["60"]
     assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "0.0000", "10.0000", "20.0000", "30.0000"]
     del snapshot["temperature_stats"]
-    assert render(snapshot)[6].split() == ["mV", "340.250", *(["---"] * 5)]
-    assert render(snapshot)[9].split() == ["BME", "PI", "1001.25", *(["---"] * 5)]
+    assert render(snapshot)[6].split() == ["HIGH1", "340.250", *(["---"] * 5)]
+    assert render(snapshot)[7].split() == ["LOW1", "204.000", *(["---"] * 5)]
+    assert render(snapshot)[10].split() == ["BME", "PI", "1001.250000", *(["---"] * 5)]
     assert render(snapshot)[1][8:].split() == ["-2.5000", "---", "---", "---", "---", "---"]
 
 

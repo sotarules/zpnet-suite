@@ -6,6 +6,9 @@ import sys
 from unittest import TestCase
 from unittest.mock import patch
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core
 from zpnet.shared.photons_voltage import (
@@ -289,7 +292,7 @@ def sample_with_low(sequence, count=800, low_code=350):
     return row
 
 
-def test_rolling_high_and_fragment_low():
+def test_rolling_high_and_low():
     acc = core.TemperatureAccumulator()
     for seq in range(1, 62):
         row = sample_with_low(seq)
@@ -302,13 +305,24 @@ def test_rolling_high_and_fragment_low():
         assert set(lanes) == {"pi", "pd", "out", "rtd", "adjustment"}
     for span, lanes in surface["windows"].items():
         assert lanes["high1"]["mean_mv"] == surface["observed"]["high1"]
-        assert lanes["high1"]["n"] == (61 if span == "600" else 60)
-        assert "low1" not in lanes
-    assert "low1" not in json.dumps(acc.rolling_checkpoint()).lower()
+        assert lanes["high1"]["n"] == (60 if span == "60" else 61)
+        assert lanes["low1"]["n"] == lanes["high1"]["n"]
+        assert lanes["low1"]["mean_mv"] == row["photons"]["pd_out"]["low1_mv"]
+    row["temperature_stats"] = surface
+    image = acc.rolling_checkpoint()
+    restored = core.TemperatureAccumulator()
+    restored.restore(*json.loads(json.dumps([row, image])))
+    assert restored.rolling_checkpoint() == image
 
     # The prelaunch LOW1 observation survives even without a returned pulse.
     last = sample_with_low(62, count=0, low_code=351)
-    observed = acc.ingest(last)["observed"]
+    result = acc.ingest(last)
+    assert restored.ingest(last) == result
+    minute = result["windows"]["60"]
+    assert minute["low1"]["complete"] and minute["high1"]["n"] == 59
+    expected = (59 * row["photons"]["pd_out"]["low1_mv"] + last["photons"]["pd_out"]["low1_mv"]) / 60
+    assert math.isclose(minute["low1"]["mean_mv"], expected)
+    observed = result["observed"]
     assert observed["high1"] is None
     assert math.isclose(observed["low1"], 351 * 3300 / 4095)
     bad = sample_with_low(63)
@@ -316,6 +330,31 @@ def test_rolling_high_and_fragment_low():
     with TestCase().assertRaisesRegex(ValueError, "LOW1 witness"):
         acc.ingest(bad)
     assert acc.state["sequence"] == 62
+
+    missing = sample_with_low(63, count=0 if core.ACTIVE_LAP_MODEL == Q355_MODEL else 800)
+    pd = missing["photons"]["pd_out"]
+    pd.update(low_sample_count=0, low_sum_counts=0, low_sum_squares_counts=0)
+    del pd["low1_mv"]
+    result = acc.ingest(missing)
+    assert result["observed"]["low1"] is None
+    assert result["windows"]["600"]["low1"]["n"] == 62
+    assert not result["windows"]["60"]["low1"]["complete"]
+
+    # Upgrade a HIGH1-only checkpoint without inventing any LOW1 history.
+    for minute in image["minutes"]:
+        for key in ("digest", "detail", "sealed_at"):
+            del minute[key]
+    del image["sensor_sources"]["low1"], image["short_population"]["low1"]
+    for second in image["seconds"]:
+        del second["low1_mv"]
+    for minute in (*image["minutes"], image["open_minute"]):
+        del minute["sensors"]["low1"]
+    restored.restore(row, image)
+    after = restored.ingest(last)["windows"]
+    assert after["60"]["high1"]["n"] == 59
+    assert after["60"]["low1"]["n"] == 1 and not after["60"]["low1"]["complete"]
+    assert after["600"]["low1"]["mean_mv"] == last["photons"]["pd_out"]["low1_mv"]
+    assert after["3600"]["low1"]["mean_mv"] == last["photons"]["pd_out"]["low1_mv"]
 
 
 def test_retire_checkpoint_voltage_populations():
@@ -330,7 +369,7 @@ def test_retire_checkpoint_voltage_populations():
                          ("low1", "TEENSY.PHOTONS.PD_OUT.LOW1.PRELAUNCH_MEDIAN3_V1")):
         state["sensor_sources"][name] = rolling["sensor_sources"][name] = source
         state["sensor_label_history"][source] = [name]
-        mv = row["temperature_stats"]["observed"][name]
+        mv = round(row["temperature_stats"]["observed"][name], 6)
         for population in (state["total"], state["camp"], rolling["short_population"]):
             population[name] = {"n": seq, "mean": mv, "m2": 0.0}
         for second in rolling["seconds"]:
@@ -365,8 +404,8 @@ def test_readout_history():
         row = sample(seq)
         row["temperature_stats"] = acc.ingest(row)
     windows = row["temperature_stats"]["windows"]
-    for span, start, end in (("60", 6, 65), ("600", 1, 65), ("3600", 1, 60),
-                             ("28800", 1, 60), ("86400", 1, 60)):
+    for span, start, end in (("60", 6, 65), ("600", 1, 65), ("3600", 1, 65),
+                             ("28800", 1, 65), ("86400", 1, 65)):
         seconds = range(start, end + 1)
         high = windows[span]["high1"]
         assert not high["complete"] and high["n"] == len(seconds) - 1
@@ -387,16 +426,19 @@ def test_readout_history():
         assert restored.ingest(sample(seq)) == acc.ingest(sample(seq))
 
     # Before these readouts existed, no old second or minute can supply them.
+    for minute in image["minutes"]:
+        for key in ("digest", "detail", "sealed_at"):
+            del minute[key]
     for lane in core.READOUT_SOURCES:
         del image["sensor_sources"][lane], image["short_population"][lane]
         for minute in (*image["minutes"], image["open_minute"]):
             del minute["sensors"][lane]
     for second in image["seconds"]:
-        del second["high1_mv"], second["pressure_hpa"]
+        del second["high1_mv"], second["low1_mv"], second["pressure_hpa"]
     restored.restore(row, image)
     after = restored.ingest(sample(66))["windows"]
     assert after["60"]["high1"]["n"] == 1 and after["60"]["high1"]["mean_mv"] == 0
-    assert after["3600"]["high1"]["n"] == 0 and after["3600"]["pressure_pi"]["mean_hpa"] is None
+    assert after["3600"]["high1"]["n"] == 1 and after["3600"]["pressure_pi"]["n"] == 1
     assert after["600"]["pressure_out"]["n"] == 1 and after["600"]["out"]["n"] == 66
 
 
@@ -420,7 +462,7 @@ def test_rolling_temperature_minute():
     assert windows["60"]["out"]["mean_c"] is None
     assert windows["600"]["pd"]["n"] == 65 and windows["600"]["pd"]["mean_c"] == -7
     for span in ("3600", "28800", "86400"):
-        assert windows[span]["pd"]["n"] == 60 and windows[span]["pd"]["mean_c"] == -9.5
+        assert windows[span]["pd"]["n"] == 65 and windows[span]["pd"]["mean_c"] == -7
 
     # Older canonical rows already retain the exact second samples in the
     # rolling checkpoint, even though their published surface omits 60-SEC.
@@ -435,6 +477,55 @@ def test_rolling_temperature_minute():
     # A gap longer than the window ages all pre-gap readings out.
     after_gap = acc.ingest(sample(129))["windows"]["60"]["pd"]
     assert after_gap["n"] == 1 and after_gap["mean_c"] == 89 and not after_gap["complete"]
+
+
+def test_sensor_sliding_edges():
+    acc = core.TemperatureAccumulator()
+    values = dict.fromkeys(core.ROLLING_SENSORS, None)
+    # Sparse points force a partial oldest minute in all three long windows.
+    times = [1, 2, 60, 57601, 57602, 82801, 82802, 86399, 86400, 86401]
+    for u in times:
+        values.update(pd=u % 100, low1=200 + u % 7, high1=350 + u % 9)
+        acc._append_rolling(u, u, 1, values)
+        for span in (3600, 28800, 86400):
+            lanes = acc._minute_surface(span)
+            included = [t for t in times if u - span < t <= u]
+            assert lanes["pd"]["n"] == len(included)
+            assert lanes["pd"]["mean_c"] == sum(t % 100 for t in included) / len(included)
+            assert lanes["low1"]["mean_mv"] == sum(200 + t % 7 for t in included) / len(included)
+            assert lanes["high1"]["mean_mv"] == sum(350 + t % 9 for t in included) / len(included)
+            assert lanes["out"]["mean_c"] is None and not lanes["pd"]["complete"]
+    assert acc.short.summarize()["pd"]["n"] == 3
+    # Before this upgrade there was no second detail for the outgoing minute.
+    # Do not substitute 59/60 of that minute or count its expired first sample.
+    del acc.minutes[0]["detail"]
+    assert acc._minute_surface(86400)["pd"]["n"] == len(times) - 3
+
+
+def test_sensor_minute_storage():
+    acc = core.TemperatureAccumulator()
+    for u in range(1, 62):
+        row = sample_with_low(u)
+        row["temperature_stats"] = acc.ingest(row)
+        if u == 60:
+            sealed = acc.rolling_checkpoint()
+    later = acc.rolling_checkpoint()
+    with patch.object(core, "open_db") as db:
+        cur = db.return_value.__enter__.return_value.cursor.return_value
+        cur.rowcount = 0
+        core._store_minute_edges(cur, sealed)
+        assert cur.execute.call_count == 2
+        key, encoded = cur.execute.call_args.args[1]
+        assert key == core._minute_key(0) == core._minute_key(1440)
+        core._store_minute_edges(cur, later)
+        assert cur.execute.call_count == 2 and "detail" not in later["minutes"][0]
+        cur.fetchall.return_value = [{"config_key": key, "payload": json.loads(encoded)}]
+        resumed = core.TemperatureAccumulator()
+        resumed.restore(row, later)
+        assert resumed.rolling_checkpoint() == acc.rolling_checkpoint()
+        cur.fetchall.return_value = [{"config_key": key, "payload": []}]
+        with TestCase().assertRaisesRegex(ValueError, "does not match checkpoint"):
+            resumed.restore(row, later)
 
 
 def test_pi_first_cutover():
@@ -491,10 +582,12 @@ def main(_argv):
     test_h10t_handoff()
     test_independent_cycle_witness()
     test_campaign_means_across_restart()
-    test_rolling_high_and_fragment_low()
+    test_rolling_high_and_low()
     test_retire_checkpoint_voltage_populations()
     test_readout_history()
     test_rolling_temperature_minute()
+    test_sensor_sliding_edges()
+    test_sensor_minute_storage()
     test_pi_first_cutover()
     test_cutover_old_campaign()
     print("PHOTONS rolling sensors, recovery and RAW/NOR-H acquisition cutover PASS")

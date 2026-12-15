@@ -1148,13 +1148,14 @@ def photons_temperature_block(snapshot: dict, *, clocks=False) -> list[str]:
 
     pd_out = _path_get(snapshot, "photons.pd_out", {})
     if not clocks:
-        lines.extend(["", f"{'HIGH1':<8} {columns}",
-                      period_row("mV", pd_out.get("high1_mv"), "high1", "mean_mv", 3),
+        lines.extend(["", f"{'mV':<8} {columns}",
+                      period_row("HIGH1", pd_out.get("high1_mv"), "high1", "mean_mv", 3),
+                      period_row("LOW1", pd_out.get("low1_mv"), "low1", "mean_mv", 3),
                       "", f"{'BARO hPa':<8} {columns}"])
         for key, label in probes:
             reading = environment.get(key) or {}
             pressure = reading.get("pressure_hpa") if reading.get("status") == "OK" else None
-            lines.append(period_row(label, pressure, f"pressure_{key}", "mean_hpa", 2))
+            lines.append(period_row(label, pressure, f"pressure_{key}", "mean_hpa", 6))
         return lines
 
     high, low = pd_out.get("high1_mv"), pd_out.get("low1_mv")

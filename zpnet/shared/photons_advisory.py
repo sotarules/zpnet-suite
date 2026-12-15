@@ -96,6 +96,13 @@ def _photons_race_health(stats: dict, race: dict) -> str:
     return "NOMINAL"
 
 
+# Manual comparator setting; Q355 retains its original 300 mV profile.
+H10T_THRESHOLD_MV = 270.0
+# Provisional operating bands, not a recalibration of the LAP model.
+H10T_HIGH10_MV = (335.0, 365.0)
+H10T_PD_C = (29.69, 32.50)
+
+
 def advisory(payload):
     """Return a severity and operator label for this exact publication."""
     data = (payload or {}).get("photons") or {}
@@ -118,8 +125,9 @@ def advisory(payload):
     high = w.get("high_mv") if thermal else h
     if not all(isinstance(v, (float, int)) and math.isfinite(v) for v in (h, high, low)):
         return "idle", "NO DATA"
-    margin = min(h - 300, high - 300, 300 - low) if thermal else h - 300
-    if margin <= 0 or low >= 300:
+    threshold = H10T_THRESHOLD_MV if thermal else 300.0
+    margin = min(h - threshold, high - threshold, threshold - low) if thermal else h - threshold
+    if margin <= 0 or low >= threshold:
         return "red", "THRESHOLD"
     if margin < 25:
         return "red", "CRITICAL HEADROOM"
@@ -137,9 +145,9 @@ def advisory(payload):
     if margin < 35:
         return "amber", "LOW HEADROOM"
     if thermal:
-        # H10Q-1 minute envelope, rounded outward. Advisory only, never a clamp.
-        if not (345 <= h <= 364 and 29.69 <= w["temperature_c"] <= 30.92):
-            return "amber", "OUTSIDE FIT"
+        if not (H10T_HIGH10_MV[0] <= h <= H10T_HIGH10_MV[1]
+                and H10T_PD_C[0] <= w["temperature_c"] <= H10T_PD_C[1]):
+            return "amber", "OUTSIDE BAND"
         return "green", "NOMINAL"
     if h < 355 and not 133.315 <= h - low <= 137.002:
         return "amber", "SPAN OUT"
