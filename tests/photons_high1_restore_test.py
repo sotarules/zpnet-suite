@@ -9,7 +9,7 @@ from unittest.mock import patch
 from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core
 from zpnet.shared.photons_voltage import (
-    FROZEN_QUADRATICS, NOR11_ACQUISITION_ID, NOR11_MODEL, NOR_H_ACQUISITION_ID,
+    Q355_MODEL, q355_adjustment, FROZEN_QUADRATICS, NOR11_ACQUISITION_ID, NOR11_MODEL, NOR_H_ACQUISITION_ID,
     NOR_H_MODELS, NOR_H_WINDOWS, ROLLING_H, NOR_H_MODEL, NOR_H5_MODEL, NOR_H5_ACQUISITION_ID, VOLTAGE_MODELS, voltage_adjustment, voltage_application,
 )
 
@@ -34,6 +34,12 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
     stamp = f"2026-11-30T00:{sequence // 60:02d}:{sequence % 60:02d}Z"
     predictor = (mean_mv + sum(prior)) / (1 + len(prior))
     adjustment = 0.19714 * (predictor - 380.0) if count and model in NOR_H_WINDOWS else 0.0
+    if model == Q355_MODEL:
+        low = 350 * 3300 / 4095 if count else 0.
+        if count:
+            pd.update(low_sample_count=count, low_sum_counts=count*350, low1_mv=round(low, 6),
+                      low_acquisition="PRELAUNCH_MEDIAN3_V1", low_sum_squares_counts=count*350**2)
+            adjustment = q355_adjustment(predictor, low)
     published = flight.copy()
     if count:
         for field in ("min", "mean", "max"):
@@ -45,6 +51,10 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
         **FROZEN_QUADRATICS[model], "adjustment_ns": adjustment,
         "raw_flight_ns": flight.copy(), "published_flight_ns": published.copy(),
     }
+    if model == Q355_MODEL:
+        witness.update(low1_mv=low, low10_mv=low)
+        for i in range(1, len(prior)+1):
+            witness[f"low1_lag{i}_mv"] = low
     if model in ROLLING_H:
         n = ROLLING_H[model]
         witness[f"high{n}_seconds"] = 1 + len(prior) if count else 0
@@ -67,7 +77,8 @@ def test_matching_builds():
     fw = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy/process_photons.h"
     seconds = core.PHOTONS_NOR_H_SECONDS
     assert f"#define PHOTONS_NOR_H_SECONDS {seconds}" in fw.read_text().splitlines()
-    assert core.ACTIVE_LAP_MODEL == (NOR_H_MODELS[seconds] if seconds else NOR11_MODEL)
+    assert f"#define PHOTONS_USE_Q355 {core.PHOTONS_USE_Q355}" in fw.read_text().splitlines()
+    assert core.ACTIVE_LAP_MODEL == (Q355_MODEL if core.PHOTONS_USE_Q355 else NOR_H_MODELS[seconds] if seconds else NOR11_MODEL)
     assert core.ACQUISITION_ID == VOLTAGE_MODELS[core.ACTIVE_LAP_MODEL][0]
     assert core.ADJUSTMENT_SOURCE.endswith("." + core.ACTIVE_LAP_MODEL)
 
@@ -179,7 +190,7 @@ def test_rolling_windows():
     from zpnet.shared.display_format import photons_model_label
     assert len(set(v[0] for v in VOLTAGE_MODELS.values())) == len(VOLTAGE_MODELS)
     for model, n in ROLLING_H.items():
-        assert photons_model_label(model) == f"NOR-H{n}"
+        assert photons_model_label(model) == ("NOR-H10Q@355" if model == Q355_MODEL else f"NOR-H{n}")
         with patch.object(core, "ACTIVE_LAP_MODEL", model), patch.object(
                 core, "ACQUISITION_ID", VOLTAGE_MODELS[model][0]):
             row = current_row(50, 858, prior=tuple(360 + i / 10 for i in range(n - 1)))

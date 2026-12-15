@@ -1,0 +1,143 @@
+"""Live display only. Never gates acquisition, normalization or recovery."""
+import json
+import math
+
+from zpnet.shared.photons_voltage import Q355_MODEL
+
+CLOCKS_RECOVERY_CONFIG_KEY = "CLOCKS_RECOVERY"
+PHOTONS_RECOVERY_CONFIG_KEY = "PHOTONS_RECOVERY"
+
+
+def _to_bool(v):
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return None
+    s = str(v).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off"):
+        return False
+    return None
+
+
+def recovery_status(config_key: str, open_db) -> str:
+    """Return durable instrument resurrection readiness."""
+    expected_schemas = {
+        CLOCKS_RECOVERY_CONFIG_KEY: "PI_CLOCKS_PPB_RESTORE_CHECKPOINT_V1",
+        PHOTONS_RECOVERY_CONFIG_KEY: "PI_PHOTONS_PPB_RESTORE_CHECKPOINT_V1",
+    }
+    if config_key not in expected_schemas:
+        raise ValueError(f"unsupported recovery config key {config_key!r}")
+
+    with open_db(row_dict=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                # Metrics needs three readiness fields, never the potentially
+                # large resurrection checkpoint attached to this config row.
+                "SELECT jsonb_build_object('schema', payload -> 'schema', "
+                "'valid', payload -> 'valid', 'recoverable', payload -> 'recoverable') "
+                "AS payload FROM config WHERE config_key = %s",
+                (config_key,),
+            )
+            rows = cur.fetchall()
+
+    if not rows:
+        return "UNAVAILABLE"
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"config.{config_key} is not a singleton: rows={len(rows)}"
+        )
+
+    checkpoint = rows[0]["payload"]
+    if isinstance(checkpoint, str):
+        checkpoint = json.loads(checkpoint)
+    if not isinstance(checkpoint, dict):
+        raise RuntimeError(f"config.{config_key} payload is not an object")
+    if checkpoint.get("schema") != expected_schemas[config_key]:
+        raise RuntimeError(
+            f"config.{config_key} has unexpected schema "
+            f"{checkpoint.get('schema')!r}"
+        )
+    if _to_bool(checkpoint.get("valid")) is not True:
+        raise RuntimeError(f"config.{config_key} checkpoint is not valid")
+
+    recoverable = _to_bool(checkpoint.get("recoverable"))
+    if recoverable is None:
+        raise RuntimeError(
+            f"config.{config_key} lacks boolean recoverable testimony"
+        )
+    return "NOMINAL" if recoverable else "HOLD"
+
+# ---------------------------------------------------------------------
+# DAC presentation helpers
+# ---------------------------------------------------------------------
+
+DAC_VOLTAGE_DECIMALS = 9
+DAC_VOLTAGE_EXTRA_DECIMALS = DAC_VOLTAGE_DECIMALS - 6
+
+
+def _photons_race_health(stats: dict, race: dict) -> str:
+    """Display only: one reason per second, never lifetime counters."""
+    if race.get("enqueue_failure_this_fragment"):
+        return "QUEUE LOSS"
+    if race.get("invalid_endpoint_this_fragment"):
+        return "INVALID ENDPOINT"
+    if not stats["n"]:
+        return "NO ACCEPTED LAPS"
+    # Warn at 5% of this second's outcomes. Spurious edges are not flights.
+    outcomes = stats["n"] + stats["excluded"] + stats["missed"]
+    if 20 * stats["missed"] >= outcomes:
+        return "MISSED RETURNS"
+    if 20 * stats["excluded"] >= outcomes:
+        return "LAPS EXCLUDED"
+    if 20 * (stats["spurious"] or 0) >= outcomes:
+        return "SPURIOUS EDGES"
+    return "NOMINAL"
+
+
+def advisory(payload):
+    """Return a severity and operator label for this exact publication."""
+    data = (payload or {}).get("photons") or {}
+    w = data.get("voltage_normalization") or {}
+    if not w:
+        return "idle", "NO DATA"
+    if w.get("model_id") != Q355_MODEL:
+        return "idle", "N/A"
+    race = data.get("race") or {}
+    n = (race.get("flight_ns") or {}).get("n")
+    if n is None:
+        return "idle", "NO DATA"
+    if not n:
+        return "red", "NO LAPS"
+    h, low = w.get("high10_mv"), w.get("low10_mv")
+    if not all(isinstance(v, (float, int)) and math.isfinite(v) for v in (h, low)):
+        return "idle", "NO DATA"
+    if h <= 300 or low >= 300:
+        return "red", "THRESHOLD"
+    if h < 325:
+        return "red", "CRITICAL HEADROOM"
+    excluded = ((data.get("science") or {}).get("excluded") or {}).get("count_this_fragment")
+    missed = race.get("missed_this_fragment")
+    if excluded is None or missed is None:
+        return "idle", "NO DATA"
+    reason = _photons_race_health(dict(n=n, excluded=excluded, missed=missed,
+                                       spurious=race.get("spurious_this_fragment")), race)
+    if reason != "NOMINAL":
+        return "red", reason
+    if w.get("high10_seconds") != 10:
+        return "idle", "WARMUP"
+    # Provisional operating bands, not uncertainty bounds. No span term above join.
+    if h < 335:
+        return "amber", "LOW HEADROOM"
+    if h < 355 and not 133.315 <= h - low <= 137.002:
+        return "amber", "SPAN OUT"
+    if h < 350:
+        return "green", "NOMINAL"
+    if h < 355:
+        return "amber", "TRANSITION"
+    if h < 358.171:
+        return "amber", "FIT GAP"
+    if h > 400.444:
+        return "amber", "OUTSIDE FIT"
+    return "green", "NOMINAL"

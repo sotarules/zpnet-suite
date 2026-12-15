@@ -6,6 +6,9 @@ import json
 import math
 from pathlib import Path
 import threading
+import time
+
+from zpnet.shared.photons_advisory import advisory, recovery_status, PHOTONS_RECOVERY_CONFIG_KEY
 
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
@@ -109,10 +112,28 @@ def lantern_snapshot(photons):
             "delta": number(difference(campaign.get("start_lap_ns"), end), "+.6f")}
 
 
+_recovery = (0., "UNAVAILABLE")
+
+
+def _watch_recovery():
+    """Keep database latency off the web/relay and acquisition paths."""
+    from zpnet.shared.db import open_db
+    global _recovery
+    while True:
+        try:
+            status = recovery_status(PHOTONS_RECOVERY_CONFIG_KEY, open_db)
+        except Exception:
+            status = "UNAVAILABLE"
+        _recovery = (time.monotonic(), status)
+        time.sleep(2)
+
+
 def snapshot(cache):
     clocks = fresh(cache, "CLOCKS")
     photons = fresh(cache, "PHOTONS")
     # Both instruments carry the Pi's SYSTEM observation.
+    tone, note = advisory(photons)
+    stamp, recovery = _recovery
     facts = clocks if clocks is not None else photons
     system_time = field(clocks, "clocks", "system_time_utc") or field(facts, "published_at_utc")
     pd_out = field(photons, "photons", "pd_out")
@@ -142,6 +163,8 @@ def snapshot(cache):
         "low1_mv": number(low1, ".3f"),
         "delta_mv": number(difference(low1, high1), ".3f"),
         "lap_sd_60s_ps": number(field(photons, "lap_scatter", "windows", "60_sec", "sd_ps"), ",.3f"),
+        "photons_recoverable": recovery if time.monotonic()-stamp < 6 else "UNAVAILABLE",
+        "norm_advisory": note, "norm_tone": tone,
         "lap_model": photons_model_label(normalization.get("model_id")),
         "lap_1s": number(flight.get("mean"), ",.6f") if flight.get("n", 0) > 0 else None,
         "lap_raw_1s": number(raw.get("mean"), ",.6f") if raw.get("n", 0) > 0 else None,
@@ -206,6 +229,7 @@ def main():
 
     cache = create_pubsub_cache("CLOCKS", "PHOTONS")
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        threading.Thread(target=_watch_recovery, name="stats-recovery", daemon=True).start()
         threading.Thread(target=_run_relay, args=(read_frame,),
                          name="stats-websocket", daemon=True).start()
         print(f"ZPNet STATS listening on {args.host}:{server.server_port}", flush=True)

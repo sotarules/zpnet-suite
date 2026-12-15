@@ -46,11 +46,13 @@ static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 static constexpr bool PHOTONS_USE_NOR_H = PHOTONS_NOR_H_SECONDS != 0;
 static constexpr bool PHOTONS_ROLLING_H = PHOTONS_NOR_H_SECONDS > 1;
 static constexpr uint32_t PHOTONS_ACQUISITION_ID =
+    PHOTONS_USE_Q355 ? 0x48513335UL :  // HQ35, distinct from linear NH10
     PHOTONS_NOR_H_SECONDS == 0 ? 0x4E4F3131UL :
     PHOTONS_NOR_H_SECONDS == 1 ? 0x4E4F5248UL :
     PHOTONS_NOR_H_SECONDS == 5 ? 0x4E4F4835UL :
     0x4E483030UL + (PHOTONS_NOR_H_SECONDS / 10) * 256U + PHOTONS_NOR_H_SECONDS % 10;
 static constexpr const char* PHOTONS_LAP_MODEL =
+    PHOTONS_USE_Q355 ? "PD200T_H10Q355_V1" :
     !PHOTONS_USE_NOR_H ? "RAW_FLIGHT_V1" :
     !PHOTONS_ROLLING_H ? "PD200T_HIGH1_LINEAR_V1" :
     "PD200T_HIGH1_MEAN" PHOTONS_STR(PHOTONS_NOR_H_SECONDS) "_LINEAR_V1";
@@ -63,6 +65,10 @@ static constexpr const char* PHOTONS_H_MEAN_KEY =
 static constexpr const char* PHOTONS_LAP_APPLICATION =
     PHOTONS_USE_NOR_H ? "UNIFORM_OFFSET_AT_FRAGMENT_DRAIN" : "RAW_PASSTHROUGH";
 // Frozen PhoChumash2 correction. NOR11's 440 mV reference is metadata only.
+static constexpr Double Q355_LINEAR = 3.034_D;
+static constexpr Double Q355_CURVE = 0.215974_D;
+static constexpr Double Q355_SPAN = 0.118344_D;
+static constexpr Double Q355_ANCHOR = 135.17928_D;
 static constexpr Double PHOTONS_REFERENCE_MV = PHOTONS_USE_NOR_H ? 380_D : 440_D;
 static constexpr Double PHOTONS_SLOPE_NS_PER_MV = PHOTONS_USE_NOR_H ? 0.19714_D : 0_D;
 
@@ -2132,6 +2138,7 @@ struct photons_fragment_drain_result_t {
   uint32_t min_cycles = 0U;
   uint32_t max_cycles = 0U;
   Double high1_mv = 0_D;
+  Double low1_mv = 0_D;
   photons_nor_h_t nor_h{};
   Double adjustment_ns = 0_D;
   photons_fragment_welford_snapshot_t raw_flight{};
@@ -2153,13 +2160,26 @@ static FLASHMEM void photons_publish_flight_batch(
       // Expand until the window fills. Recompute the small mean to
       // avoid long-run subtraction drift. Never smooth the LAP itself.
       if (g_nor_h.seconds < PHOTONS_NOR_H_CAPACITY) ++g_nor_h.seconds;
-      for (uint32_t i = g_nor_h.seconds - 1U; i > 0U; --i)
+      for (uint32_t i = g_nor_h.seconds - 1U; i > 0U; --i) {
         g_nor_h.mv[i] = g_nor_h.mv[i - 1U];
+        if (PHOTONS_USE_Q355) g_nor_h.low[i] = g_nor_h.low[i - 1U];
+      }
+      if (PHOTONS_USE_Q355) g_nor_h.low[0] = result.low1_mv;
       g_nor_h.mv[0] = result.high1_mv;
       result.nor_h = g_nor_h;
       predictor = result.nor_h.mean();
     }
     result.adjustment_ns = PHOTONS_SLOPE_NS_PER_MV * (predictor - PHOTONS_REFERENCE_MV);
+    // H10-1, 198-minute fit. Anchor at the linear value at 355 mV;
+    // taper only the pulse-span term between 350 and 355 mV.
+    if (PHOTONS_USE_Q355 && predictor < 355_D) {
+      const Double x = (predictor - 345_D) / 10_D;
+      const Double w = predictor <= 350_D ? 1_D : (355_D - predictor) / 5_D;
+      const Double span = predictor - result.nor_h.low_mean();
+      result.adjustment_ns = PHOTONS_SLOPE_NS_PER_MV * (355_D - PHOTONS_REFERENCE_MV)
+          + Q355_LINEAR * (x - 1_D) - Q355_CURVE * (x * x - 1_D)
+          - Q355_SPAN * w * (span - Q355_ANCHOR);
+    }
     flight.mean += result.adjustment_ns;
     flight.min += result.adjustment_ns;
     flight.max += result.adjustment_ns;
@@ -2207,6 +2227,12 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
 
   if (race_batch.accepted_count != 0ULL) {
     if (pd_out_batch.sample_count == 0ULL) __builtin_trap();
+    if (PHOTONS_USE_Q355) {
+      // Every accepted launch has a prelaunch LOW vote.
+      if (!pd_out_batch.low_sample_count) __builtin_trap();
+      result.low1_mv = Double(pd_out_batch.low_sum) / Double(pd_out_batch.low_sample_count)
+                       * 3300_D / 4095_D;
+    }
     const uint32_t cps = race_cps;
     if (cps == 0U) __builtin_trap();
     const Double n = (Double)race_batch.accepted_count;
@@ -3580,7 +3606,7 @@ PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_pd_out, 1536U);
 // 16-digit scientific value, terminators and Payload directory entry.
 static constexpr size_t PHOTONS_H_EXTRA =
     PHOTONS_NOR_H_CAPACITY > 5 ? 64U * (PHOTONS_NOR_H_CAPACITY - 5U) : 0U;
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_voltage_normalization, 2048U + PHOTONS_H_EXTRA);
+PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_voltage_normalization, 2048U + PHOTONS_H_EXTRA + (PHOTONS_USE_Q355 ? 960U : 0U));
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_raw_cycles, 1024U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_projection, 1024U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_science, 3072U);
@@ -4502,12 +4528,24 @@ static Payload& photons_fragment_payload(
   if (PHOTONS_ROLLING_H) {
     // Self-contained audit, including at Pi restart or after transport loss.
     const auto& h = f.nor_h;
+    if (PHOTONS_USE_Q355) {
+      voltage_normalization.add("q_linear_ns", toScientificDecimal(Q355_LINEAR));
+      voltage_normalization.add("q_curve_ns", toScientificDecimal(Q355_CURVE));
+      voltage_normalization.add("q_span_ns_per_mv", toScientificDecimal(Q355_SPAN));
+      voltage_normalization.add("q_anchor_mv", toScientificDecimal(Q355_ANCHOR));
+      voltage_normalization.add("low1_mv", toScientificDecimal(h.low[0]));
+      voltage_normalization.add("low10_mv", toScientificDecimal(h.low_mean()));
+    }
     voltage_normalization.add(PHOTONS_H_COUNT_KEY, h.seconds);
     voltage_normalization.add(PHOTONS_H_MEAN_KEY, toScientificDecimal(h.mean()));
     for (uint32_t i = 1; i < h.seconds; ++i) {
       char key[20];
       snprintf(key, sizeof(key), "high1_lag%u_mv", (unsigned)i);
       voltage_normalization.add(key, toScientificDecimal(h.mv[i]));
+      if (PHOTONS_USE_Q355) {
+        snprintf(key, sizeof(key), "low1_lag%u_mv", (unsigned)i);
+        voltage_normalization.add(key, toScientificDecimal(h.low[i]));
+      }
     }
   }
   voltage_normalization.add("reference_mv", toScientificDecimal(PHOTONS_REFERENCE_MV));

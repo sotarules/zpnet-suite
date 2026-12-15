@@ -43,7 +43,7 @@ SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
     NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
-    NOR_H_WINDOWS, ROLLING_H, nor_h_label, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
+    Q355_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
     fragment_high1, voltage_adjustment, voltage_application, voltage_local_slope, voltage_coefficient_fields, voltage_window,
 )
 
@@ -72,6 +72,7 @@ MODEL_FIT_RANGES_MV = {
     NOR11_MODEL: None,
     # PhoChumash2 #104, 239 nonoverlapping 60-second HIGH1 means.
     **{model: (358.171, 400.444) for model in NOR_H_WINDOWS},
+    Q355_MODEL: None,
 }
 # The Teensy carries sixteen significant decimal digits; these tolerances
 # cover representation rounding, not unmodeled physical measurement noise.
@@ -429,7 +430,9 @@ def print_report(args, rows, older, failures):
             print('  Thermal uncertainty is not estimated by the ADC voltage SE below.')
         fit_range = info['model_fit_range_mv']
         if fit_range is None:
-            print('  Fit range mV:     NOT APPLICABLE; temperature correction'
+            print("  Q355: H10-1 quadratic below 355 mV; DELTA tapers 350..355; linear above. See live advisory."
+                  if group[0].model == Q355_MODEL else
+                  '  Fit range mV:     NOT APPLICABLE; temperature correction'
                   if group[0].model in THERMAL_MODELS else
                   '  Fit range mV:     UNFITTED; zero-correction baseline')
             fit_note = '  outside_model_fit=n/a'
@@ -460,7 +463,7 @@ def print_report(args, rows, older, failures):
     print(' ID       SEQ    HIGH_mV    RAW_ns    ADJUST_ns   PUB_ns  N_RACE N_ADC N_WINDOW WINDOW  FIT')
     for r in rows[-args.show:] if args.show else []:
         fit_range = MODEL_FIT_RANGES_MV[r.model]
-        fit_label = ("UNFIT" if fit_range is None else
+        fit_label = ("Q" if r.voltage_mv < 355 else "LIN") if r.model == Q355_MODEL else ("UNFIT" if fit_range is None else
                      "IN" if fit_range[0] <= r.voltage_mv <= fit_range[1] else "OUT")
         print(f'{r.id:8d} {r.sequence:7d} {r.voltage_mv:10.4f} {r.raw_ns:10.4f} '
               f'{r.adjustment_ns:+11.4f} {r.published_ns:10.4f} {r.races:7d} '

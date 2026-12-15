@@ -13,7 +13,7 @@ import unittest
 FW = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy"
 
 
-def firmware(seconds):
+def firmware(seconds, hybrid):
     """Extract the file-local publisher and Welford code without the Teensy I/O."""
     source = (FW / "process_photons.cpp").read_text()
 
@@ -23,10 +23,13 @@ def firmware(seconds):
 
     policy = source[source.index("#define PHOTONS_STR_IMPL"):
                     source.index(";", source.index("static constexpr Double PHOTONS_SLOPE_NS_PER_MV")) + 1]
+    header = re.sub(r"(?m)^#define PHOTONS_USE_Q355 [01]$",
+                    f"#define PHOTONS_USE_Q355 {int(hybrid)}",
+                    (FW / "process_photons.h").read_text())
     return "\n".join([
         re.sub(r"(?m)^#define PHOTONS_NOR_H_SECONDS [0-9]+$",
                f"#define PHOTONS_NOR_H_SECONDS {seconds}",
-               (FW / "process_photons.h").read_text()).replace("#pragma once", ""),
+               header).replace("#pragma once", ""),
         '#define FLASHMEM',
         policy,
         definition("static photons_nor_h_t g_nor_h", ";"),
@@ -60,6 +63,8 @@ static void publish(Double high_mv, std::initializer_list<Double> times,
 
   photons_fragment_drain_result_t fragment{};
   fragment.high1_mv = high_mv;
+  fragment.low1_mv = high_mv - 135.17928_D;
+  if (high_mv == 352_D) fragment.low1_mv -= 1_D;
   photons_publish_flight_batch(fragment, raw);
 
   const auto& before = fragment.raw_flight;
@@ -115,6 +120,14 @@ int main() {
     assert(!g_nor_h.seconds && g_nor_h.mean() == 0_D);
     publish(379_D, {100}, -0.19714_D, 401 + 100*width);
     assert(g_nor_h.seconds == 1);
+    if (PHOTONS_USE_Q355) {
+      photons_nor_h_reset();
+      publish(345_D, {100}, -7.746526_D, 401 + 100*width + 92);
+      publish(365_D, {100}, -4.9285_D, 401 + 100*width + 187);
+      assert(g_nor_h.low_mean() == 219.82072_D);
+      photons_nor_h_reset();
+      publish(352_D, {100}, -5.79955966_D, 401 + 100*width + 281);
+    }
     return 0;
   }
   assert(PHOTONS_ACQUISITION_ID == 0x4E4F5248UL);
@@ -142,17 +155,22 @@ class NorHHostTest(unittest.TestCase):
             with self.subTest(seconds=seconds):
                 self.build_and_run(seconds)
 
-    def build_and_run(self, seconds):
+        self.build_and_run(10, True)
+
+    def build_and_run(self, seconds, hybrid=False):
         identity = 0x4E4F4835 if seconds == 5 else int.from_bytes(f"NH{seconds:02}".encode(), "big")
+        model = f"PD200T_HIGH1_MEAN{seconds}_LINEAR_V1"
+        if hybrid:
+            identity, model = 0x48513335, "PD200T_H10Q355_V1"
         expected = f"""
 #define EXPECTED_ID {identity}U
-#define EXPECTED_MODEL "PD200T_HIGH1_MEAN{seconds}_LINEAR_V1"
+#define EXPECTED_MODEL "{model}"
 #define EXPECTED_COUNT "high{seconds}_seconds"
 #define EXPECTED_MEAN "high{seconds}_mv"
 """
         with tempfile.TemporaryDirectory(prefix="photons-nor-h-") as temp:
             src = Path(temp) / "test.cpp"
-            src.write_text(firmware(seconds) + expected + HARNESS)
+            src.write_text(firmware(seconds, hybrid) + expected + HARNESS)
             binary = Path(temp) / "test"
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2",
                             "-Wall", "-Wextra", "-iquote", str(FW), str(src),

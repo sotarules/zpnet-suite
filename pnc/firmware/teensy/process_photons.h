@@ -596,9 +596,11 @@ struct photons_fragment_recovery_snapshot_t {
 
 // Newest first. Each entry represents one accepted fragment, never a
 // sample-weighted ADC pool. Freeze the inputs along with the flown LAP.
-// Set both producer and Pi with: python3 tests/photons_nor_h_select.py 10
+// Set both producer and Pi with: python3 tests/photons_nor_h_select.py 10 --q355
 // Bare decimal seconds: 0 = NOR11 RAW, 1 = original NOR-H, 2..30 = rolling.
 #define PHOTONS_NOR_H_SECONDS 10
+#define PHOTONS_USE_Q355 1
+static_assert(!PHOTONS_USE_Q355 || PHOTONS_NOR_H_SECONDS == 10, "Q355 requires ten seconds");
 static_assert(PHOTONS_NOR_H_SECONDS >= 0 && PHOTONS_NOR_H_SECONDS <= 30,
               "Recheck PHOTONS snapshot and payload budgets above 30 seconds");
 static constexpr uint32_t PHOTONS_NOR_H_CAPACITY =
@@ -606,6 +608,13 @@ static constexpr uint32_t PHOTONS_NOR_H_CAPACITY =
 
 struct photons_nor_h_t {
   Double mv[PHOTONS_NOR_H_CAPACITY]{};
+  Double low[PHOTONS_USE_Q355 ? 10 : 1]{};
+
+  Double low_mean() const {
+    Double sum = 0_D;
+    for (uint32_t i = 0; i < seconds; ++i) sum += low[i];
+    return seconds ? sum / Double(seconds) : 0_D;
+  }
   uint32_t seconds = 0U;
 
   Double mean() const {

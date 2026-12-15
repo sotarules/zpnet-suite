@@ -61,6 +61,7 @@ from zpnet.shared.display_format import (
     ocxo_tau, photons_model_label, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
+from zpnet.shared.photons_advisory import advisory, recovery_status, _photons_race_health
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
 )
@@ -781,59 +782,7 @@ def _servo_state(r: dict) -> str:
 
 
 def _recoverable_status(config_key: str) -> str:
-    """Return durable instrument resurrection readiness."""
-    expected_schemas = {
-        CLOCKS_RECOVERY_CONFIG_KEY: "PI_CLOCKS_PPB_RESTORE_CHECKPOINT_V1",
-        PHOTONS_RECOVERY_CONFIG_KEY: "PI_PHOTONS_PPB_RESTORE_CHECKPOINT_V1",
-    }
-    if config_key not in expected_schemas:
-        raise ValueError(f"unsupported recovery config key {config_key!r}")
-
-    with open_db(row_dict=True) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                # Metrics needs three readiness fields, never the potentially
-                # large resurrection checkpoint attached to this config row.
-                "SELECT jsonb_build_object('schema', payload -> 'schema', "
-                "'valid', payload -> 'valid', 'recoverable', payload -> 'recoverable') "
-                "AS payload FROM config WHERE config_key = %s",
-                (config_key,),
-            )
-            rows = cur.fetchall()
-
-    if not rows:
-        return "UNAVAILABLE"
-    if len(rows) != 1:
-        raise RuntimeError(
-            f"config.{config_key} is not a singleton: rows={len(rows)}"
-        )
-
-    checkpoint = rows[0]["payload"]
-    if isinstance(checkpoint, str):
-        checkpoint = json.loads(checkpoint)
-    if not isinstance(checkpoint, dict):
-        raise RuntimeError(f"config.{config_key} payload is not an object")
-    if checkpoint.get("schema") != expected_schemas[config_key]:
-        raise RuntimeError(
-            f"config.{config_key} has unexpected schema "
-            f"{checkpoint.get('schema')!r}"
-        )
-    if _to_bool(checkpoint.get("valid")) is not True:
-        raise RuntimeError(f"config.{config_key} checkpoint is not valid")
-
-    recoverable = _to_bool(checkpoint.get("recoverable"))
-    if recoverable is None:
-        raise RuntimeError(
-            f"config.{config_key} lacks boolean recoverable testimony"
-        )
-    return "NOMINAL" if recoverable else "HOLD"
-
-# ---------------------------------------------------------------------
-# DAC presentation helpers
-# ---------------------------------------------------------------------
-
-DAC_VOLTAGE_DECIMALS = 9
-DAC_VOLTAGE_EXTRA_DECIMALS = DAC_VOLTAGE_DECIMALS - 6
+    return recovery_status(config_key, open_db)
 
 
 def _dac_value(r: dict, lane: str):
@@ -2154,25 +2103,6 @@ def _get_photons_rolling_payloads() -> list[dict]:
     return _PHOTONS_LIVE_TAP.history()
 
 
-def _photons_race_health(stats: dict, race: dict) -> str:
-    """Display only: one reason per second, never lifetime counters."""
-    if race.get("enqueue_failure_this_fragment"):
-        return "QUEUE LOSS"
-    if race.get("invalid_endpoint_this_fragment"):
-        return "INVALID ENDPOINT"
-    if not stats["n"]:
-        return "NO ACCEPTED LAPS"
-    # Warn at 5% of this second's outcomes. Spurious edges are not flights.
-    outcomes = stats["n"] + stats["excluded"] + stats["missed"]
-    if 20 * stats["missed"] >= outcomes:
-        return "MISSED RETURNS"
-    if 20 * stats["excluded"] >= outcomes:
-        return "LAPS EXCLUDED"
-    if 20 * (stats["spurious"] or 0) >= outcomes:
-        return "SPURIOUS EDGES"
-    return "NOMINAL"
-
-
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     """Pair each published LAP with its optical levels and recorded DAC command."""
     # A retained UI tail can straddle a firmware/model restart. Show only the
@@ -2349,6 +2279,14 @@ def _photons_stability_lines(payload: dict) -> list[str]:
     return lines
 
 
+class NormalizationLine(str):
+    def __new__(cls, prefix, tone, note):
+        line = super().__new__(cls, f"{prefix}  NORM: ● {note}")
+        line.tone = tone
+        line.lamp_start = len(prefix) + 2
+        return line
+
+
 def photons_detail_readout() -> list[str]:
     """Show selected population means/scatter above individual cadence cells."""
     gnss_line = _gnss_status_line(_get_system_snapshot())
@@ -2385,6 +2323,8 @@ def photons_detail_readout() -> list[str]:
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")
     line += f"  RECOVERABLE: {str(recoverable).upper()}"
+    tone, note = ("idle", "STALE") if _PHOTONS_LIVE_TAP.stale() else advisory(live)
+    line = NormalizationLine(line, tone, note)
     lines = [line, "", _photons_summary_header(),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"]),
              "",

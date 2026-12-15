@@ -84,7 +84,8 @@
     <div><dt>BME OUT</dt><dd><span id="bme_out">---</span> <span class="unit">°C</span></dd></div>
   </dl>
   <section aria-labelledby="lantern-title">
-    <p class="campaign-name" id="lantern-title">LANTERN</p>
+    <p class="campaign-name" style="font-size:var(--label-size)"><span id="lantern-title">LANTERN</span>
+      RECOVERABLE: <span id="recovery">---</span> &nbsp;<span id="norm-light">NORM: ● NO DATA</span></p>
     <dl class="lap">
       <div><dt>PHOTON LAP · 1-SEC</dt><dd id="lap_1s">---</dd></div>
       <div class="rolling"><dt>RAW · 1-SEC</dt><dd><span id="lap_raw_1s">---</span> <span class="unit">ns</span></dd></div>
@@ -136,6 +137,10 @@
     setText("bme_pi", Number.isFinite(pi) ? pi.toFixed(3) : stats.bme_pi);
     const lantern = stats.lantern;
     setText("lantern-title", campaignTitle("LANTERN", lantern));
+    setText("recovery", stats.photons_recoverable);
+    setText("norm-light", "NORM: ● " + (stats.norm_advisory ?? "NO DATA"));
+    document.getElementById("norm-light").style.color =
+      ({green:"#85ff85", amber:"#ffd35c", red:"#ff716d"})[stats.norm_tone] ?? "#ccc";
     setText("lantern_delta_alt", lantern?.delta_alt);
     setText("lap_delta", lantern?.delta);
     const deltaLabel = lantern?.active === false ? "LAST LAP DELTA" : "LAP DELTA";

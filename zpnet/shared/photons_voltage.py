@@ -41,10 +41,14 @@ NOR_H_MODELS = {1: NOR_H_MODEL, **{
     n: f"PD200T_HIGH1_MEAN{n}_LINEAR_V1" for n in range(2, 31)
 }}
 NOR_H_WINDOWS = {model: n for n, model in NOR_H_MODELS.items()}
+Q355_MODEL = "PD200T_H10Q355_V1"
+NOR_H_WINDOWS[Q355_MODEL] = 10
 ROLLING_H = {model: n for model, n in NOR_H_WINDOWS.items() if n > 1}
 
 
 def nor_h_label(model):
+    if model == Q355_MODEL:
+        return "NOR-H10Q@355"
     n = NOR_H_WINDOWS[model]
     return "NOR-H" if n == 1 else f"NOR-H{n}"
 
@@ -83,6 +87,7 @@ VOLTAGE_MODELS = {
     NOR_H_MODEL: (NOR_H_ACQUISITION_ID, HIGH1_VOLTAGE_SOURCE),
     **{model: (NOR_H5_ACQUISITION_ID if n == 5 else int.from_bytes(f"NH{n:02d}".encode(), "big"),
                HIGH1_VOLTAGE_SOURCE) for model, n in ROLLING_H.items()},
+    Q355_MODEL: (0x48513335, HIGH1_VOLTAGE_SOURCE),
     NONE_MODEL: (0x4E4F4E45, "PD_OUT_HIGH5_MV"),  # ASCII NONE; distinct raw epoch
 }
 QUADRATIC_COEFFICIENTS = {
@@ -143,6 +148,8 @@ NOR_H_COEFFICIENTS = {
     "slope_ns_per_mv": 0.19714,
     "quadratic_ns_per_mv2": 0.0,
 }
+Q355_TERMS = {"q_linear_ns": 3.034, "q_curve_ns": 0.215974,
+              "q_span_ns_per_mv": 0.118344, "q_anchor_mv": 135.17928}
 FROZEN_QUADRATICS = {QUADRATIC_MODEL: QUADRATIC_COEFFICIENTS,
                      HIGH5_MODEL: HIGH5_COEFFICIENTS,
                      SERVO_MODEL: SERVO_COEFFICIENTS,
@@ -153,7 +160,8 @@ FROZEN_QUADRATICS = {QUADRATIC_MODEL: QUADRATIC_COEFFICIENTS,
                      NOR9_1_MODEL: NONE_COEFFICIENTS,
                      NOR10_MODEL: NONE_COEFFICIENTS,
                      NOR11_MODEL: NONE_COEFFICIENTS,
-                     **{model: NOR_H_COEFFICIENTS for model in NOR_H_WINDOWS}}
+                     **{model: NOR_H_COEFFICIENTS for model in NOR_H_WINDOWS},
+                     Q355_MODEL: {**NOR_H_COEFFICIENTS, **Q355_TERMS}}
 VOLTAGE_WINDOWS = {
     "PD_OUT_HIGH60_MV": ("high_window", "high60", 60000),
     "PD_OUT_HIGH5_MV": ("high5_window", "high5", 5000),
@@ -177,6 +185,11 @@ def fragment_high1(witness, pd_out):
                 or float(witness["high_mv"]) != 0.0 or float(witness["adjustment_ns"]) != 0.0):
             raise ValueError("PHOTONS empty HIGH1 fragment carries a voltage or correction")
         return None
+    if witness["model_id"] == Q355_MODEL and witness["raw_flight_ns"]["n"]:
+        low = pd_out["low_sum_counts"] / pd_out["low_sample_count"] * 3300 / 4095
+        if (not math.isclose(low, witness["low1_mv"], abs_tol=1e-9, rel_tol=0)
+                or not math.isclose(low, pd_out["low1_mv"], abs_tol=1e-6, rel_tol=0)):
+            raise ValueError("Q355 LOW1 witness disagrees with prelaunch ADC mean")
     high = float(pd_out["high1_mv"])
     expected = total / n * 3300 / 4095
     if not all(math.isclose(value, expected, rel_tol=0.0, abs_tol=1e-6)
@@ -226,6 +239,8 @@ def voltage_coefficient_fields(model_id):
     if model_id not in VOLTAGE_MODELS:
         raise ValueError("unknown PHOTONS voltage model: " + str(model_id))
     fields = ("reference_mv", "slope_ns_per_mv")
+    if model_id == Q355_MODEL:
+        return fields + ("offset_ns", "quadratic_ns_per_mv2", *Q355_TERMS)
     if model_id in THERMAL_MODELS:
         fields += ("offset_ns", "quadratic_ns_per_mv2",
                    "temperature_model_id", "reference_temperature_c", "slope_ns_per_c")
@@ -310,11 +325,39 @@ def _nor_h_predictor(witness, current_mv):
     return expected
 
 
+def q355_adjustment(high, low):
+    """Frozen H10-1 QuadDelta, anchored to original H10 above the join."""
+    if high >= 355:
+        return 0.19714 * (high - 380)
+    x = (high - 345) / 10
+    w = min(1., (355 - high) / 5)
+    q = Q355_TERMS
+    return (-4.9285 + q["q_linear_ns"] * (x - 1) - q["q_curve_ns"] * (x*x - 1)
+            - q["q_span_ns_per_mv"] * w * (high - low - q["q_anchor_mv"]))
+
+
+def _low10(witness):
+    n = witness["high10_seconds"]
+    keys = [f"low1_lag{i}_mv" for i in range(1, n)]
+    if set(keys) != {key for key in witness if key.startswith("low1_lag")}:
+        raise ValueError("Q355 LOW history is not contiguous")
+    levels = [witness["low1_mv"], *(witness[k] for k in keys)]
+    if not all(0 <= v <= 3300 for v in levels) or (not n and levels[0]):
+        raise ValueError("Q355 LOW history outside ADC contract")
+    low = math.fsum(levels) / n if n else 0.
+    if not math.isclose(low, witness["low10_mv"], abs_tol=1e-9, rel_tol=0):
+        raise ValueError("Q355 LOW10 disagrees with history")
+    return low
+
+
 def voltage_adjustment(witness, voltage_mv):
     reference, offset, slope, quadratic = voltage_coefficients(witness)
     model = witness["model_id"]
     if model in ROLLING_H:
         voltage_mv = _nor_h_predictor(witness, voltage_mv)
+        if model == Q355_MODEL:
+            low = _low10(witness)
+            return q355_adjustment(voltage_mv, low) if witness["high10_seconds"] else 0.0
     if model == NOR11_MODEL or (model in NOR_H_WINDOWS and not witness["raw_flight_ns"]["n"]):
         return 0.0
     if model in THERMAL_MODELS:
@@ -352,6 +395,13 @@ def voltage_adjustment(witness, voltage_mv):
 
 def voltage_local_slope(witness, voltage_mv):
     reference, _, slope, quadratic = voltage_coefficients(witness)
+    if witness["model_id"] == Q355_MODEL and witness["high10_mv"] < 355:
+        # Partial derivative with LOW10 held fixed; not a joint uncertainty.
+        h = witness["high10_mv"]
+        w = min(1., (355 - h) / 5)
+        dw = -0.2 if h > 350 else 0.
+        return (0.3034 - 0.00431948 * (h - 345)
+                - 0.118344 * (w + dw * (h - witness["low10_mv"] - 135.17928)))
     result = slope + 2.0 * quadratic * (float(voltage_mv) - reference)
     if not math.isfinite(result):
         raise ValueError("PHOTONS polynomial derivative is not finite")

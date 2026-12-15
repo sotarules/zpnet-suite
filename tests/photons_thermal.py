@@ -58,7 +58,7 @@ SCHEMA = "PHOTONS_V1"
 MIN_FIT = 3
 VERSION = "2026-10-27.1"
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, THERMAL_MODELS, VOLTAGE_MODELS,
+    Q355_MODEL, HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, THERMAL_MODELS, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment, voltage_application, voltage_coefficient_fields, voltage_window,
 )
 
@@ -772,7 +772,9 @@ def deployed_comparison(samples, points, canonical_points, sensor):
     source = samples[0].raw_source
     legacy = source == 'LEGACY_RECONSTRUCTED'
     model = samples[0].normalization_id
-    if model in ROLLING_H:
+    if model == Q355_MODEL:
+        print("  NOR-H10Q@355 uses paired HIGH10/LOW10 below 355 mV and linear HIGH10 above.")
+    elif model in ROLLING_H:
         print(f'  {nor_h_label(model)} uses up to {ROLLING_H[model]} trailing HIGH1 seconds to adjust raw LAP.')
     elif samples[0].normalization_id == NOR_H_MODEL:
         print('  NOR-H adds the fragment HIGH1 adjustment to raw LAP. The Pi records correction_ns = -adjustment_ns.')
