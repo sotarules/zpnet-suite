@@ -2356,11 +2356,12 @@ def photons_detail_readout() -> list[str]:
             end_alt = footer.get("end_altitude_m")
         cells = _campaign_cells(footer.get("start_lap_ns"), end, footer.get("start_altitude_m"),
                                 end_alt, _campaign_mean_lap(footer))
-        temperature = footer.get("temperature_monitor") or {}
-        table = [("CAMP", "WINDOW", "START C", "START LAP", "START ALT", f"{reading} LAP", f"{reading} ALT",
-                  "MEAN LAP", "DELTA LAP", "DELTA ALT"),
-                 (footer["campaign"], label, _fmt(temperature.get("start_c"), ".4f", 0), *cells)]
-        lines.extend(["", *_campaign_table_lines(table, 1, separator="  ")])
+        start, start_alt, lap, altitude, mean, delta, delta_alt = cells
+        lap_heading = label if reading == "LIVE" else f"{reading} LAP"
+        table = [("CAMP", "START LAP", "START ALT", lap_heading,
+                  "DELTA LAP", f"{reading} ALT", "CAMP MEAN", "DELTA ALT"),
+                 (footer["campaign"], start, start_alt, lap, delta, altitude, mean, delta_alt)]
+        lines.extend(["", *_campaign_table_lines(table, 1, separator="    ")])
     return lines
 
 

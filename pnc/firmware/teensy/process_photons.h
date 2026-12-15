@@ -596,15 +596,39 @@ struct photons_fragment_recovery_snapshot_t {
 
 // Newest first. Each entry represents one accepted fragment, never a
 // sample-weighted ADC pool. Freeze the inputs along with the flown LAP.
-// Set both producer and Pi with: python3 tests/photons_nor_h_select.py 10 --q355
+// Set both producer and Pi with: zt photons_nor_h_select 10 --h10t (or --q355)
 // Bare decimal seconds: 0 = NOR11 RAW, 1 = original NOR-H, 2..30 = rolling.
 #define PHOTONS_NOR_H_SECONDS 10
 #define PHOTONS_USE_Q355 1
+#define PHOTONS_USE_H10T 0
+static_assert(!PHOTONS_USE_H10T || (!PHOTONS_USE_Q355 && PHOTONS_NOR_H_SECONDS == 10),
+              "H10T requires linear ten-second HIGH1");
 static_assert(!PHOTONS_USE_Q355 || PHOTONS_NOR_H_SECONDS == 10, "Q355 requires ten seconds");
 static_assert(PHOTONS_NOR_H_SECONDS >= 0 && PHOTONS_NOR_H_SECONDS <= 30,
               "Recheck PHOTONS snapshot and payload budgets above 30 seconds");
 static constexpr uint32_t PHOTONS_NOR_H_CAPACITY =
     PHOTONS_NOR_H_SECONDS > 1 ? PHOTONS_NOR_H_SECONDS : 1;
+
+// One-shot Pi BME PD handoff. Sequence zero means no sample; zero Celsius
+// is a physical reading. Never reuse a temperature across production cuts.
+struct photons_h10t_t {
+  uint32_t sequence = 0U;
+  uint32_t age_ms = 0U;
+  int32_t micro_c = 0;
+
+  Double c() const { return Double(micro_c) / 1000000_D; }
+
+  photons_h10t_t take(uint32_t preceding, uint32_t elapsed_ms) {
+    auto pd = *this;
+    *this = photons_h10t_t{};
+    // The Pi fetched its context AFTER the preceding cut. Charging the
+    // full cut interval bounds age without synchronizing the two clocks.
+    if (!pd.sequence || pd.sequence != preceding ||
+        pd.age_ms > 3000U || elapsed_ms > 3000U - pd.age_ms) return {};
+    pd.age_ms += elapsed_ms;
+    return pd;
+  }
+};
 
 struct photons_nor_h_t {
   Double mv[PHOTONS_NOR_H_CAPACITY]{};
@@ -730,6 +754,10 @@ struct photons_fragment_snapshot_t {
   uint32_t race_seed_count = 0;
   Double high1_mv = 0_D;
   photons_nor_h_t nor_h{};
+#if PHOTONS_USE_H10T
+  photons_h10t_t h10t{};
+  uint32_t pd_cut_ms = 0U;
+#endif
   Double adjustment_ns = 0_D;
   photons_fragment_welford_snapshot_t raw_flight_this_fragment{};
   photons_fragment_welford_snapshot_t race_flight_this_fragment{};

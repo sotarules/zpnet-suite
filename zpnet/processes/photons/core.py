@@ -36,6 +36,7 @@ from zpnet.processes.processes import (
     send_command,
     server_setup,
 )
+from zpnet.processes.photons.h10t_feed import H10TFeed
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
@@ -50,7 +51,7 @@ from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR11_MODEL, Q355_MODEL, NOR_H_MODELS, VOLTAGE_MODELS,
+    H10T_MODEL, check_h10t_cut, HIGH1_VOLTAGE_SOURCE, NOR11_MODEL, Q355_MODEL, NOR_H_MODELS, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment, voltage_coefficient_fields,
 )
 
@@ -63,11 +64,16 @@ from zpnet.shared.photons_voltage import (
 # Startup uses this firmware ID to begin a new epoch and preserve old campaigns.
 _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
 
-# Paired build setting: python3 tests/photons_nor_h_select.py 10 --q355
+# Paired build setting: zt photons_nor_h_select 10 --h10t (or --q355)
 PHOTONS_NOR_H_SECONDS = 10
 PHOTONS_USE_Q355 = 1
+PHOTONS_USE_H10T = 0
 PHOTONS_USE_NOR_H = PHOTONS_NOR_H_SECONDS != 0
-ACTIVE_LAP_MODEL = Q355_MODEL if PHOTONS_USE_Q355 else NOR_H_MODELS[PHOTONS_NOR_H_SECONDS] if PHOTONS_USE_NOR_H else NOR11_MODEL
+if (PHOTONS_USE_H10T and PHOTONS_USE_Q355 or
+        (PHOTONS_USE_H10T or PHOTONS_USE_Q355) and PHOTONS_NOR_H_SECONDS != 10):
+    raise ValueError("Select a single ten-second PHOTONS variant")
+ACTIVE_LAP_MODEL = (H10T_MODEL if PHOTONS_USE_H10T else Q355_MODEL if PHOTONS_USE_Q355
+                    else NOR_H_MODELS[PHOTONS_NOR_H_SECONDS] if PHOTONS_USE_NOR_H else NOR11_MODEL)
 ACQUISITION_ID = VOLTAGE_MODELS[ACTIVE_LAP_MODEL][0]
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {
@@ -257,7 +263,8 @@ def _flight_witness(state):
     if ACTIVE_LAP_MODEL == NOR11_MODEL and (adjustment != 0 or published != raw):
         raise ValueError("RAW acquisition must preserve the measured flight population exactly")
     core = photons["core"]
-    if core["sequence"] != state["sequence"] or core["retained_count"] != raw["n"]:
+    held = check_h10t_cut(photons, state["sequence"])
+    if core["sequence"] != state["sequence"] or core["retained_count"] != raw["n"] + held:
         raise ValueError("PHOTONS flight population differs from retained races")
     if published != photons["race"]["flight_ns"]:
         raise ValueError("PHOTONS published flight differs from canonical LAP")
@@ -3381,16 +3388,20 @@ def _validate_photons_fragment(fragment: Payload) -> Tuple[int, int, Optional[in
             "photons.recovery.source_update_count",
             minimum=1,
         )
+        # An H10T source may be an all-held epoch before any fresh PD
+        # reached the producer. It still owns its raw exclusions and cursor.
         source_laps = _require_int(
             recovery.get("source_lap_count"),
             "photons.recovery.source_lap_count",
-            minimum=1,
+            minimum=0 if ACTIVE_LAP_MODEL == H10T_MODEL else 1,
         )
         source_total = _require_int(
             recovery.get("source_total_lap_gnss_ns"),
             "photons.recovery.source_total_lap_gnss_ns",
-            minimum=1,
+            minimum=0 if ACTIVE_LAP_MODEL == H10T_MODEL else 1,
         )
+        if (source_laps == 0) != (source_total == 0):
+            raise ValueError("PHOTONS recovery source count/total mismatch")
         source_custody_laps = _require_int(
             recovery.get("source_custody_lap_count"),
             "photons.recovery.source_custody_lap_count",
@@ -9622,6 +9633,8 @@ def _state_loop() -> None:
     global _hard_failure_state_dropped
     global _cadence_state_thread_id
 
+    # Feed only live, validated cuts; never replay, restore, or report requests.
+    pd_feed = H10TFeed(send_command) if PHOTONS_USE_H10T else None
     _cadence_state_thread_id = threading.get_ident()
     gc.callbacks.append(_cadence_gc_callback)
     _state_worker_started.set()
@@ -9706,6 +9719,8 @@ def _state_loop() -> None:
                     photons, ppb_restore_checkpoint = _make_photons(
                         fragment, system_context, timing
                     )
+                    if pd_feed is not None:
+                        pd_feed.offer(photons, _instantaneous_pd(photons))
                     _cadence_mark(timing, "canonical_complete")
 
                     # Producer-declared rolling custody loss is not an ordinary
@@ -11621,7 +11636,16 @@ def _stats_reset_birth_court(
     if _require_bool(instrument.get("snapshot_ok"), "PHOTONS.photons.snapshot_ok") is not True:
         raise ValueError("PHOTONS STATS_RESET birth row is not a coherent snapshot")
     if _require_bool(instrument.get("valid"), "PHOTONS.photons.valid") is not True:
-        raise ValueError("PHOTONS STATS_RESET birth row is not instrument-valid")
+        # The producer's valid bit includes nonempty LAP statistics. Permit
+        # only the known PD hold, without relaxing clock or interrupt custody.
+        if not (ACTIVE_LAP_MODEL == H10T_MODEL and snapshot["lap_count"] == 0
+                and instrument["voltage_normalization"]["temperature_status"] == "NO_FRESH_PD"
+                and instrument["projection"]["anchor_cache_valid"] is True
+                and instrument["interrupt"]["ancestry_baseline_valid"] is True
+                and instrument["interrupt"]["callback_missing_count_since_ancestry"] == 0
+                and instrument["interrupt"]["inactive_edge_count_since_ancestry"] == 0):
+            raise ValueError("PHOTONS STATS_RESET birth row is not instrument-valid")
+        _flight_witness(state)
 
     stats = _require_dict(instrument.get("stats"), "PHOTONS.photons.stats")
     science = _require_dict(instrument.get("science"), "PHOTONS.photons.science")

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core
 from zpnet.shared.photons_voltage import (
-    Q355_MODEL, q355_adjustment, FROZEN_QUADRATICS, NOR11_ACQUISITION_ID, NOR11_MODEL, NOR_H_ACQUISITION_ID,
+    H10T_MODEL, H10T_SOURCE, Q355_MODEL, q355_adjustment, FROZEN_QUADRATICS, NOR11_ACQUISITION_ID, NOR11_MODEL, NOR_H_ACQUISITION_ID,
     NOR_H_MODELS, NOR_H_WINDOWS, ROLLING_H, NOR_H_MODEL, NOR_H5_MODEL, NOR_H5_ACQUISITION_ID, VOLTAGE_MODELS, voltage_adjustment, voltage_application,
 )
 
@@ -17,7 +17,7 @@ from zpnet.shared.photons_voltage import (
 PREVIOUS_ID = NOR_H_ACQUISITION_ID if core.ACTIVE_LAP_MODEL == NOR_H5_MODEL else NOR_H5_ACQUISITION_ID
 
 
-def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000, prior=()):
+def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000, prior=(), temperature=30.0):
     model = core.ACTIVE_LAP_MODEL
     mean_mv = adc_code * 3300 / 4095 if count else 0.
     pd = {"sample_count": count, "high_sum_counts": adc_code * count,
@@ -28,12 +28,16 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
                 "dwt_cycles_per_second": cps if count else 0}
     if count:
         retained["retained_mean_cycles"] = race_cycles
+    held = count if model == H10T_MODEL and sequence == 1 else 0
+    count -= held  # The first drain has raw core evidence but no preceding PD.
     lap_ns = race_cycles * 1_000_000_000 / cps
     flight = {"n": count, "mean": lap_ns, "min": lap_ns, "max": lap_ns,
               "m2": 0.0, "stddev": 0.0, "stderr": 0.0} if count else {"n": 0}
     stamp = f"2026-11-30T00:{sequence // 60:02d}:{sequence % 60:02d}Z"
-    predictor = (mean_mv + sum(prior)) / (1 + len(prior))
+    predictor = (mean_mv + sum(prior)) / (1 + len(prior)) if count else 0.
     adjustment = 0.19714 * (predictor - 380.0) if count and model in NOR_H_WINDOWS else 0.0
+    if model == H10T_MODEL and count:
+        adjustment -= .860 * (temperature - 30.)
     if model == Q355_MODEL:
         low = 350 * 3300 / 4095 if count else 0.
         if count:
@@ -47,10 +51,17 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
     witness = {
         "schema": "PHOTONS_VOLTAGE_NORMALIZATION_V1", "model_id": model,
         "application": voltage_application(model), "voltage_source": "PD_OUT_HIGH1_MV",
-        "adc_sample_count": count, "high_mv": mean_mv,
+        "adc_sample_count": pd["sample_count"], "high_mv": mean_mv,
         **FROZEN_QUADRATICS[model], "adjustment_ns": adjustment,
         "raw_flight_ns": flight.copy(), "published_flight_ns": published.copy(),
     }
+    if model == H10T_MODEL:
+        witness.update(temperature_source=H10T_SOURCE, pd_cut_ms=sequence * 1000)
+        if sequence == 1:
+            witness.update(temperature_status="NO_FRESH_PD")
+        else:
+            witness.update(temperature_status="OK", temperature_sequence=sequence - 1,
+                           temperature_c=temperature, temperature_age_ms=1500)
     if model == Q355_MODEL:
         witness.update(low1_mv=low, low10_mv=low)
         for i in range(1, len(prior)+1):
@@ -69,6 +80,7 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
         "normalization": {**witness, "normalization_id": model},
         "photons": {"stats": {"acquisition_id": VOLTAGE_MODELS[model][0], "reset_count": 7, "update_count": sequence},
                     "fragment_elapsed_ms": 1000, "core": retained, "race": {"flight_ns": published.copy()},
+                    "science": {"exclusion_reasons": {"projection_invalid_this_fragment": held}},
                     "pd_out": pd, "voltage_normalization": witness},
     }
 
@@ -78,7 +90,10 @@ def test_matching_builds():
     seconds = core.PHOTONS_NOR_H_SECONDS
     assert f"#define PHOTONS_NOR_H_SECONDS {seconds}" in fw.read_text().splitlines()
     assert f"#define PHOTONS_USE_Q355 {core.PHOTONS_USE_Q355}" in fw.read_text().splitlines()
-    assert core.ACTIVE_LAP_MODEL == (Q355_MODEL if core.PHOTONS_USE_Q355 else NOR_H_MODELS[seconds] if seconds else NOR11_MODEL)
+    assert f"#define PHOTONS_USE_H10T {core.PHOTONS_USE_H10T}" in fw.read_text().splitlines()
+    assert not (core.PHOTONS_USE_H10T and core.PHOTONS_USE_Q355)
+    assert core.ACTIVE_LAP_MODEL == (H10T_MODEL if core.PHOTONS_USE_H10T else Q355_MODEL if core.PHOTONS_USE_Q355
+                                     else NOR_H_MODELS[seconds] if seconds else NOR11_MODEL)
     assert core.ACQUISITION_ID == VOLTAGE_MODELS[core.ACTIVE_LAP_MODEL][0]
     assert core.ADJUSTMENT_SOURCE.endswith("." + core.ACTIVE_LAP_MODEL)
 
@@ -190,10 +205,10 @@ def test_rolling_windows():
     from zpnet.shared.display_format import photons_model_label
     assert len(set(v[0] for v in VOLTAGE_MODELS.values())) == len(VOLTAGE_MODELS)
     for model, n in ROLLING_H.items():
-        assert photons_model_label(model) == ("NOR-H10Q@355" if model == Q355_MODEL else f"NOR-H{n}")
+        assert photons_model_label(model) == {Q355_MODEL: "NOR-H10Q@355", H10T_MODEL: "NOR-H10T"}.get(model, f"NOR-H{n}")
         with patch.object(core, "ACTIVE_LAP_MODEL", model), patch.object(
                 core, "ACQUISITION_ID", VOLTAGE_MODELS[model][0]):
-            row = current_row(50, 858, prior=tuple(360 + i / 10 for i in range(n - 1)))
+            row = current_row(50, 858, prior=tuple(360 + i / 10 for i in range(n - 1)), temperature=30.25)
             row["measurement"] = core.Normalizer().measure(row)
             evidence = parse_row(50, "Field", row)
             assert evidence.window_complete and evidence.window_n == n
@@ -204,8 +219,31 @@ def test_rolling_windows():
                     core.Normalizer().measure(row)
 
 
-def test_independent_cycle_witness():
+@patch.object(core, "ACQUISITION_ID", VOLTAGE_MODELS[H10T_MODEL][0])
+@patch.object(core, "ACTIVE_LAP_MODEL", H10T_MODEL)
+def test_h10t_handoff():
     row = current_row(1, 800)
+    row["measurement"] = core.Normalizer().measure(row)
+    assert row["measurement"]["status"] == "NO_ACCEPTED_RACES"
+    assert parse_row(1, "Trial", row) is None
+    reasons = row["photons"]["science"]["exclusion_reasons"]
+    assert reasons["projection_invalid_this_fragment"] == 800
+    reasons["projection_invalid_this_fragment"] -= 1
+    with TestCase().assertRaises(ValueError):
+        core.Normalizer().measure(row)
+    row = current_row(2, 800, temperature=30.4)
+    row["measurement"] = core.Normalizer().measure(row)
+    evidence = parse_row(2, "Trial", row)
+    assert math.isclose(evidence.thermal_term_ns, -.344)
+    w = row["photons"]["voltage_normalization"]
+    for key, bad in (("temperature_sequence", 2), ("temperature_age_ms", 999),
+                     ("temperature_age_ms", 3001), ("temperature_c", 30.3)):
+        with patch.dict(w, {key: bad}), TestCase().assertRaises(ValueError):
+            core.Normalizer().measure(row)
+
+
+def test_independent_cycle_witness():
+    row = current_row(2, 800)
     instrument = row["photons"]
     witness = instrument["voltage_normalization"]
     row["measurement"] = core.Normalizer().measure(row)
@@ -218,15 +256,17 @@ def test_independent_cycle_witness():
     with TestCase().assertRaisesRegex(ValueError, "retained cycles"):
         core.Normalizer().measure(row)
     with TestCase().assertRaisesRegex(ValueError, "retained cycles"):
-        parse_row(1, "Field", row)
+        parse_row(2, "Field", row)
 
 
 def test_campaign_means_across_restart():
     normalizer = core.Normalizer()
     stats = core.StabilityAccumulator()
     for seq in range(1, 61):
-        row = (current_row(seq, 800, 450, race_cycles=3090) if seq <= 30 else
-               current_row(seq, 400, 490, race_cycles=3084))
+        # Start the campaign after boot, once H10T has a preceding PD sample.
+        row = (current_row(seq + 60, 800, 450, race_cycles=3090) if seq <= 30 else
+               current_row(seq + 60, 400, 490, race_cycles=3084))
+        row["campaign"]["public_count"] = seq
         row["measurement"] = normalizer.measure(row)
         row["stability"] = stats.ingest(row)
         if seq == 30:
@@ -448,6 +488,7 @@ def main(_argv):
     test_nor_h_flight()
     test_nor_h5_flight()
     test_rolling_windows()
+    test_h10t_handoff()
     test_independent_cycle_witness()
     test_campaign_means_across_restart()
     test_rolling_high_and_fragment_low()

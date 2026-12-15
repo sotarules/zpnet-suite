@@ -46,12 +46,14 @@ static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 static constexpr bool PHOTONS_USE_NOR_H = PHOTONS_NOR_H_SECONDS != 0;
 static constexpr bool PHOTONS_ROLLING_H = PHOTONS_NOR_H_SECONDS > 1;
 static constexpr uint32_t PHOTONS_ACQUISITION_ID =
+    PHOTONS_USE_H10T ? 0x48313054UL :  // H10T: independent recovery epoch
     PHOTONS_USE_Q355 ? 0x48513335UL :  // HQ35, distinct from linear NH10
     PHOTONS_NOR_H_SECONDS == 0 ? 0x4E4F3131UL :
     PHOTONS_NOR_H_SECONDS == 1 ? 0x4E4F5248UL :
     PHOTONS_NOR_H_SECONDS == 5 ? 0x4E4F4835UL :
     0x4E483030UL + (PHOTONS_NOR_H_SECONDS / 10) * 256U + PHOTONS_NOR_H_SECONDS % 10;
 static constexpr const char* PHOTONS_LAP_MODEL =
+    PHOTONS_USE_H10T ? "PD200T_H10T_V1" :
     PHOTONS_USE_Q355 ? "PD200T_H10Q355_V1" :
     !PHOTONS_USE_NOR_H ? "RAW_FLIGHT_V1" :
     !PHOTONS_ROLLING_H ? "PD200T_HIGH1_LINEAR_V1" :
@@ -69,6 +71,9 @@ static constexpr Double Q355_LINEAR = 3.034_D;
 static constexpr Double Q355_CURVE = 0.215974_D;
 static constexpr Double Q355_SPAN = 0.118344_D;
 static constexpr Double Q355_ANCHOR = 135.17928_D;
+// Provisional H10Q-1 stationary calibration. Subtract the residual PD slope.
+static constexpr Double H10T_REFERENCE = 30_D;
+static constexpr Double H10T_SLOPE = 0.860_D;
 static constexpr Double PHOTONS_REFERENCE_MV = PHOTONS_USE_NOR_H ? 380_D : 440_D;
 static constexpr Double PHOTONS_SLOPE_NS_PER_MV = PHOTONS_USE_NOR_H ? 0.19714_D : 0_D;
 
@@ -541,6 +546,9 @@ static uint32_t g_photons_stats_update_count = 0U;
 static uint32_t g_fragment_sequence = 0U;
 // Foreground only. Campaign boundaries do not interrupt physical acquisition.
 static photons_nor_h_t g_nor_h;
+#if PHOTONS_USE_H10T
+static photons_h10t_t g_next_pd;
+#endif
 
 static void photons_nor_h_reset() {
   g_nor_h = photons_nor_h_t{};
@@ -2140,6 +2148,9 @@ struct photons_fragment_drain_result_t {
   Double high1_mv = 0_D;
   Double low1_mv = 0_D;
   photons_nor_h_t nor_h{};
+#if PHOTONS_USE_H10T
+  photons_h10t_t h10t{};
+#endif
   Double adjustment_ns = 0_D;
   photons_fragment_welford_snapshot_t raw_flight{};
   photons_fragment_welford_snapshot_t published_flight{};
@@ -2170,6 +2181,10 @@ static FLASHMEM void photons_publish_flight_batch(
       predictor = result.nor_h.mean();
     }
     result.adjustment_ns = PHOTONS_SLOPE_NS_PER_MV * (predictor - PHOTONS_REFERENCE_MV);
+#if PHOTONS_USE_H10T
+    if (!result.h10t.sequence) __builtin_trap();
+    result.adjustment_ns -= H10T_SLOPE * (result.h10t.c() - H10T_REFERENCE);
+#endif
     // H10-1, 198-minute fit. Anchor at the linear value at 355 mV;
     // taper only the pulse-span term between 350 and 355 mV.
     if (PHOTONS_USE_Q355 && predictor < 355_D) {
@@ -2195,8 +2210,32 @@ static FLASHMEM void photons_publish_flight_batch(
   g_photons_custody_total_lap_gnss_ns += accepted_ns;
 }
 
+#if PHOTONS_USE_H10T
+// A missing input prevents projection into the selected LAP model. Preserve
+// every raw cycle in the exclusion population and the existing reason ledger.
+// Do not mix H10-only values into published H10T statistics or campaign totals.
+static FLASHMEM void photons_h10t_exclude(photons_race_batch_t& b) {
+  const uint64_t n = b.accepted_count;
+  if (!n) return;
+  if (!b.rejected_count || b.accepted_min_cycles < b.rejected_min_cycles)
+    b.rejected_min_cycles = b.accepted_min_cycles;
+  if (b.accepted_max_cycles > b.rejected_max_cycles)
+    b.rejected_max_cycles = b.accepted_max_cycles;
+  photons_batch_add_checked(b.rejected_count, n);
+  photons_batch_add_checked(b.rejected_sum_cycles, b.accepted_sum_cycles);
+  photons_batch_add_checked(b.rejected_sumsq_cycles, b.accepted_sumsq_cycles);
+  b.accepted_count = b.accepted_sum_cycles = b.accepted_sumsq_cycles = 0ULL;
+  b.accepted_min_cycles = b.accepted_max_cycles = 0U;
+  auto& reasons = g_photons_lap_science_state.exclusion_reasons;
+  photons_batch_add_checked(reasons.projection_invalid, n);
+  reasons.projection_invalid_this_fragment = (uint32_t)n;
+  photons_batch_add_checked(g_projection_state.attempt_count, n);
+  photons_batch_add_checked(g_projection_state.reject_count, n);
+}
+#endif
+
 static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
-    const photons_pd_out_batch_t& pd_out_batch) {
+    const photons_pd_out_batch_t& pd_out_batch, uint32_t elapsed_ms) {
   photons_foreground_owner_assert(photons_foreground_owner_t::FRAGMENT);
   photons_fragment_drain_result_t result{};
 
@@ -2218,6 +2257,13 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
   // bucket, or campaign sees this batch. No averaging across seconds occurs.
   photons_core_finish(race_batch, race_cps, g_fragment_sequence + 1U);
   photons_envelope_finish(race_batch, race_cps, g_fragment_sequence + 1U);
+  // Keep the independent core and envelope evidence even on a PD hold.
+#if PHOTONS_USE_H10T
+  result.h10t = g_next_pd.take(g_fragment_sequence, elapsed_ms);
+  if (!result.h10t.sequence) photons_h10t_exclude(race_batch);
+#else
+  (void)elapsed_ms;
+#endif
 
   // Take the exact ADC mean from this same cut, even if no races survived.
   if (pd_out_batch.sample_count != 0ULL) {
@@ -3606,7 +3652,7 @@ PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_pd_out, 1536U);
 // 16-digit scientific value, terminators and Payload directory entry.
 static constexpr size_t PHOTONS_H_EXTRA =
     PHOTONS_NOR_H_CAPACITY > 5 ? 64U * (PHOTONS_NOR_H_CAPACITY - 5U) : 0U;
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_voltage_normalization, 2048U + PHOTONS_H_EXTRA + (PHOTONS_USE_Q355 ? 960U : 0U));
+PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_voltage_normalization, 2048U + PHOTONS_H_EXTRA + ((PHOTONS_USE_Q355 || PHOTONS_USE_H10T) ? 960U : 0U));
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_raw_cycles, 1024U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_projection, 1024U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_science, 3072U);
@@ -4548,6 +4594,18 @@ static Payload& photons_fragment_payload(
       }
     }
   }
+#if PHOTONS_USE_H10T
+  voltage_normalization.add("pd_cut_ms", f.pd_cut_ms);
+  voltage_normalization.add("temperature_source", "PI.I2C1.BME280.0x77");
+  voltage_normalization.add("reference_temperature_c", toScientificDecimal(H10T_REFERENCE));
+  voltage_normalization.add("slope_ns_per_c", toScientificDecimal(H10T_SLOPE));
+  voltage_normalization.add("temperature_status", f.h10t.sequence ? "OK" : "NO_FRESH_PD");
+  if (f.h10t.sequence) {
+    voltage_normalization.add("temperature_sequence", f.h10t.sequence);
+    voltage_normalization.add("temperature_age_ms", f.h10t.age_ms);
+    voltage_normalization.add("temperature_c", toScientificDecimal(f.h10t.c()));
+  }
+#endif
   voltage_normalization.add("reference_mv", toScientificDecimal(PHOTONS_REFERENCE_MV));
   voltage_normalization.add("slope_ns_per_mv", toScientificDecimal(PHOTONS_SLOPE_NS_PER_MV));
   voltage_normalization.add("offset_ns", 0U);
@@ -4946,7 +5004,7 @@ static FLASHMEM void photons_fragment_tick(
   const uint32_t fragment_elapsed_ms = fragment_cut_ms - g_last_fragment_cut_ms;
   g_last_fragment_cut_ms = fragment_cut_ms;
   const photons_fragment_drain_result_t drain =
-      photons_drain_race_batch(pd_out_batch);
+      photons_drain_race_batch(pd_out_batch, fragment_elapsed_ms);
 
   photons_projection_anchor_value_t current_anchor{};
   const bool current_anchor_snapshot_ok =
@@ -5113,6 +5171,10 @@ static FLASHMEM void photons_fragment_tick(
   fragment.race_holdoff_max_cycles = race.holdoff_max_cycles;
   fragment.high1_mv = drain.high1_mv;
   fragment.nor_h = drain.nor_h;
+#if PHOTONS_USE_H10T
+  fragment.pd_cut_ms = fragment_cut_ms;
+  fragment.h10t = drain.h10t;
+#endif
   fragment.adjustment_ns = drain.adjustment_ns;
   fragment.raw_flight_this_fragment = drain.raw_flight;
   fragment.race_flight_this_fragment = drain.published_flight;
@@ -5385,6 +5447,9 @@ static void photons_start_fragment_publisher(void) {
   // Rebase on every publisher start so disabled/recovery time is not charged
   // to the first batch. Rejected publications still advance the batch boundary.
   g_last_fragment_cut_ms = millis();
+#if PHOTONS_USE_H10T
+  g_next_pd = photons_h10t_t{};
+#endif
   g_photons_fragment_pulse_start_ns = g_photons_applied_pulse_ns;
   g_last_fragment_pulse_change_count = g_photons_pulse_change_count;
   photons_pd_out_rebase();
@@ -7855,7 +7920,35 @@ static FLASHMEM Payload cmd_off(const Payload& /*args*/) {
 // Registration
 // ============================================================================
 
+#if PHOTONS_USE_H10T
+// Foreground only. A late request cannot supply a different cut, even across
+// a Pi backlog, firmware recovery or sequence reuse. First delivery wins.
+static FLASHMEM Payload cmd_h10t_pd(const Payload& args) {
+  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
+  Payload p;
+  photons_h10t_t pd{};
+  uint32_t generation, cut_ms;
+  if (!g_photons_enabled || !g_photons_recovery.publication_started ||
+      g_next_pd.sequence ||
+      !args.tryGetUInt("seq", pd.sequence) || !pd.sequence ||
+      pd.sequence != g_fragment_sequence ||
+      !args.tryGetUInt("generation", generation) || generation != g_photons_recovery.generation ||
+      !args.tryGetUInt("cut_ms", cut_ms) || cut_ms != g_last_fragment_cut_ms ||
+      !args.tryGetUInt("age_ms", pd.age_ms) || pd.age_ms > 3000U ||
+      !args.tryGetInt("micro_c", pd.micro_c) || pd.micro_c < -40000000 || pd.micro_c > 85000000) {
+    p.add("status", "h10t_pd_rejected");
+    return p;
+  }
+  g_next_pd = pd;
+  p.add("status", "h10t_pd_queued");
+  return p;
+}
+#endif
+
 static const process_command_entry_t PHOTONS_COMMANDS[] = {
+#if PHOTONS_USE_H10T
+  { "H10T_PD",             cmd_h10t_pd             },
+#endif
   { "REPORT_HISTOGRAM",    cmd_report_histogram    },
   { "REPORT_ENVELOPE",     cmd_report_envelope     },
   { "REPORT_CORE",         cmd_report_core         },

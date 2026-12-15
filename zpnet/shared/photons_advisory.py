@@ -2,7 +2,7 @@
 import json
 import math
 
-from zpnet.shared.photons_voltage import Q355_MODEL
+from zpnet.shared.photons_voltage import H10T_MODEL, Q355_MODEL
 
 CLOCKS_RECOVERY_CONFIG_KEY = "CLOCKS_RECOVERY"
 PHOTONS_RECOVERY_CONFIG_KEY = "PHOTONS_RECOVERY"
@@ -102,20 +102,26 @@ def advisory(payload):
     w = data.get("voltage_normalization") or {}
     if not w:
         return "idle", "NO DATA"
-    if w.get("model_id") != Q355_MODEL:
+    thermal = w.get("model_id") == H10T_MODEL
+    if not thermal and w.get("model_id") != Q355_MODEL:
         return "idle", "N/A"
+    if thermal and w.get("temperature_status") != "OK":
+        return "red", "NO FRESH PD"
     race = data.get("race") or {}
     n = (race.get("flight_ns") or {}).get("n")
     if n is None:
         return "idle", "NO DATA"
     if not n:
         return "red", "NO LAPS"
-    h, low = w.get("high10_mv"), w.get("low10_mv")
-    if not all(isinstance(v, (float, int)) and math.isfinite(v) for v in (h, low)):
+    h = w.get("high10_mv")
+    low = (data.get("pd_out") or {}).get("low1_mv") if thermal else w.get("low10_mv")
+    high = w.get("high_mv") if thermal else h
+    if not all(isinstance(v, (float, int)) and math.isfinite(v) for v in (h, high, low)):
         return "idle", "NO DATA"
-    if h <= 300 or low >= 300:
+    margin = min(h - 300, high - 300, 300 - low) if thermal else h - 300
+    if margin <= 0 or low >= 300:
         return "red", "THRESHOLD"
-    if h < 325:
+    if margin < 25:
         return "red", "CRITICAL HEADROOM"
     excluded = ((data.get("science") or {}).get("excluded") or {}).get("count_this_fragment")
     missed = race.get("missed_this_fragment")
@@ -128,8 +134,13 @@ def advisory(payload):
     if w.get("high10_seconds") != 10:
         return "idle", "WARMUP"
     # Provisional operating bands, not uncertainty bounds. No span term above join.
-    if h < 335:
+    if margin < 35:
         return "amber", "LOW HEADROOM"
+    if thermal:
+        # H10Q-1 minute envelope, rounded outward. Advisory only, never a clamp.
+        if not (345 <= h <= 364 and 29.69 <= w["temperature_c"] <= 30.92):
+            return "amber", "OUTSIDE FIT"
+        return "green", "NOMINAL"
     if h < 355 and not 133.315 <= h - low <= 137.002:
         return "amber", "SPAN OUT"
     if h < 350:

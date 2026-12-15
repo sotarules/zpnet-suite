@@ -58,7 +58,7 @@ SCHEMA = "PHOTONS_V1"
 MIN_FIT = 3
 VERSION = "2026-10-27.1"
 from zpnet.shared.photons_voltage import (
-    Q355_MODEL, HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, THERMAL_MODELS, VOLTAGE_MODELS,
+    H10T_MODEL, Q355_MODEL, HIGH1_VOLTAGE_SOURCE, NONE_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, THERMAL_MODELS, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment, voltage_application, voltage_coefficient_fields, voltage_window,
 )
 
@@ -329,7 +329,9 @@ def parse_sample(row_id: int, p: Dict[str, Any], sensor: str = "synthetic") -> T
             for key in voltage_coefficient_fields(firmware["model_id"]):
                 if str(policy[key]) != str(firmware[key]):
                     raise ValueError("Pi/Teensy voltage coefficient mismatch: " + key)
-            if firmware["model_id"] in THERMAL_MODELS:
+            if firmware["model_id"] == H10T_MODEL and firmware["temperature_sequence"] != p["sequence"] - 1:
+                raise ValueError("H10T temperature did not originate with the preceding fragment")
+            if firmware["model_id"] in THERMAL_MODELS or firmware["model_id"] == H10T_MODEL:
                 applied_temperature = number(firmware["temperature_c"])
                 correction_age_ms = integer(firmware["temperature_age_ms"])
             if firmware["model_id"] == NOR10_MODEL:
@@ -772,7 +774,12 @@ def deployed_comparison(samples, points, canonical_points, sensor):
     source = samples[0].raw_source
     legacy = source == 'LEGACY_RECONSTRUCTED'
     model = samples[0].normalization_id
-    if model == Q355_MODEL:
+    if model == H10T_MODEL:
+        print('  NOR-H10T adds 0.19714*(HIGH10 - 380 mV) - 0.860*(BME PD - 30 C) ns to raw LAP.')
+        applied = [s.applied_temperature for s in samples]
+        print(f'  Applied BME PD: {min(applied):.6f} .. {max(applied):.6f} C; '
+              f'maximum age bound {max(s.correction_age_ms for s in samples):,} ms.')
+    elif model == Q355_MODEL:
         print("  NOR-H10Q@355 uses paired HIGH10/LOW10 below 355 mV and linear HIGH10 above.")
     elif model in ROLLING_H:
         print(f'  {nor_h_label(model)} uses up to {ROLLING_H[model]} trailing HIGH1 seconds to adjust raw LAP.')

@@ -14,6 +14,7 @@ NOR9.1 cooling branch with a warming fit on lagged synthetic temperature.
 NOR11 publishes the raw flight population and records HIGH1 as a diagnostic.
 NOR-H translates each accepted fragment using its own HIGH1 mean.
 NOR-Hn averages the last n accepted HIGH1 seconds, not the legacy NOR5 ADC pool.
+NOR-H10T uses the BME PD value consumed at drain, not a later SYSTEM report.
 """
 import math
 
@@ -43,10 +44,15 @@ NOR_H_MODELS = {1: NOR_H_MODEL, **{
 NOR_H_WINDOWS = {model: n for n, model in NOR_H_MODELS.items()}
 Q355_MODEL = "PD200T_H10Q355_V1"
 NOR_H_WINDOWS[Q355_MODEL] = 10
+H10T_MODEL = "PD200T_H10T_V1"
+H10T_SOURCE = "PI.I2C1.BME280.0x77"
+NOR_H_WINDOWS[H10T_MODEL] = 10
 ROLLING_H = {model: n for model, n in NOR_H_WINDOWS.items() if n > 1}
 
 
 def nor_h_label(model):
+    if model == H10T_MODEL:
+        return "NOR-H10T"
     if model == Q355_MODEL:
         return "NOR-H10Q@355"
     n = NOR_H_WINDOWS[model]
@@ -88,6 +94,7 @@ VOLTAGE_MODELS = {
     **{model: (NOR_H5_ACQUISITION_ID if n == 5 else int.from_bytes(f"NH{n:02d}".encode(), "big"),
                HIGH1_VOLTAGE_SOURCE) for model, n in ROLLING_H.items()},
     Q355_MODEL: (0x48513335, HIGH1_VOLTAGE_SOURCE),
+    H10T_MODEL: (0x48313054, HIGH1_VOLTAGE_SOURCE),
     NONE_MODEL: (0x4E4F4E45, "PD_OUT_HIGH5_MV"),  # ASCII NONE; distinct raw epoch
 }
 QUADRATIC_COEFFICIENTS = {
@@ -150,6 +157,7 @@ NOR_H_COEFFICIENTS = {
 }
 Q355_TERMS = {"q_linear_ns": 3.034, "q_curve_ns": 0.215974,
               "q_span_ns_per_mv": 0.118344, "q_anchor_mv": 135.17928}
+H10T_TERMS = {"reference_temperature_c": 30.0, "slope_ns_per_c": 0.860}
 FROZEN_QUADRATICS = {QUADRATIC_MODEL: QUADRATIC_COEFFICIENTS,
                      HIGH5_MODEL: HIGH5_COEFFICIENTS,
                      SERVO_MODEL: SERVO_COEFFICIENTS,
@@ -161,6 +169,7 @@ FROZEN_QUADRATICS = {QUADRATIC_MODEL: QUADRATIC_COEFFICIENTS,
                      NOR10_MODEL: NONE_COEFFICIENTS,
                      NOR11_MODEL: NONE_COEFFICIENTS,
                      **{model: NOR_H_COEFFICIENTS for model in NOR_H_WINDOWS},
+                     H10T_MODEL: {**NOR_H_COEFFICIENTS, **H10T_TERMS},
                      Q355_MODEL: {**NOR_H_COEFFICIENTS, **Q355_TERMS}}
 VOLTAGE_WINDOWS = {
     "PD_OUT_HIGH60_MV": ("high_window", "high60", 60000),
@@ -239,6 +248,8 @@ def voltage_coefficient_fields(model_id):
     if model_id not in VOLTAGE_MODELS:
         raise ValueError("unknown PHOTONS voltage model: " + str(model_id))
     fields = ("reference_mv", "slope_ns_per_mv")
+    if model_id == H10T_MODEL:
+        return fields + ("offset_ns", "quadratic_ns_per_mv2", *H10T_TERMS)
     if model_id == Q355_MODEL:
         return fields + ("offset_ns", "quadratic_ns_per_mv2", *Q355_TERMS)
     if model_id in THERMAL_MODELS:
@@ -350,11 +361,56 @@ def _low10(witness):
     return low
 
 
+def h10t_terms(high10_mv, temperature_c):
+    """Two additive contributions, in ns. Temperature slope is subtracted."""
+    return (NOR_H_COEFFICIENTS["slope_ns_per_mv"] * (high10_mv - NOR_H_COEFFICIENTS["reference_mv"]),
+            -H10T_TERMS["slope_ns_per_c"] * (temperature_c - H10T_TERMS["reference_temperature_c"]))
+
+
+def check_h10t_cut(photons, sequence):
+    """Bind the applied sample or the complete projection hold to this publication."""
+    w = photons["voltage_normalization"]
+    if w["model_id"] != H10T_MODEL:
+        return 0
+    held = photons["science"]["exclusion_reasons"]["projection_invalid_this_fragment"]
+    if type(held) is not int or held < 0:
+        raise ValueError("H10T invalid projection exclusion count")
+    if w["temperature_status"] == "OK":
+        if held or w["temperature_sequence"] != sequence - 1:
+            raise ValueError("H10T temperature does not reference the preceding cut")
+        if w["temperature_age_ms"] < photons["fragment_elapsed_ms"]:
+            raise ValueError("H10T age does not include the cut interval")
+    elif w["temperature_status"] != "NO_FRESH_PD" or w["raw_flight_ns"]["n"]:
+        raise ValueError("H10T missing temperature must hold the entire cut")
+    return held
+
+
+def _h10t_adjustment(w, high10_mv):
+    cut = w["pd_cut_ms"]
+    if w["temperature_source"] != H10T_SOURCE or type(cut) is not int or not 0 <= cut <= 0xffffffff:
+        raise ValueError("H10T BME PD source or cut mismatch")
+    status = w["temperature_status"]
+    n = w["raw_flight_ns"]["n"]
+    if status == "NO_FRESH_PD":
+        if n or any(k in w for k in ("temperature_c", "temperature_age_ms", "temperature_sequence")):
+            raise ValueError("H10T missing BME PD cannot carry a sample or accepted laps")
+        return 0.0
+    t, age, seq = w["temperature_c"], w["temperature_age_ms"], w["temperature_sequence"]
+    if (status != "OK" or type(t) not in (int, float) or not -40 <= t <= 85
+            or not math.isclose(t, round(t, 6), abs_tol=1e-12, rel_tol=0)
+            or type(age) is not int or not 0 <= age <= 3000
+            or type(seq) is not int or not 1 <= seq <= 0xffffffff):
+        raise ValueError("H10T requires a fresh BME PD sample")
+    return sum(h10t_terms(high10_mv, t)) if n else 0.0
+
+
 def voltage_adjustment(witness, voltage_mv):
     reference, offset, slope, quadratic = voltage_coefficients(witness)
     model = witness["model_id"]
     if model in ROLLING_H:
         voltage_mv = _nor_h_predictor(witness, voltage_mv)
+        if model == H10T_MODEL:
+            return _h10t_adjustment(witness, voltage_mv)
         if model == Q355_MODEL:
             low = _low10(witness)
             return q355_adjustment(voltage_mv, low) if witness["high10_seconds"] else 0.0

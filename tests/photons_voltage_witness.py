@@ -15,7 +15,8 @@ without an upper limit. Earlier NOR9 records may carry a HIGH5 diagnostic.
 NOR10 records its lagged synthetic input and the fraction of warming correction applied.
 NOR11 publishes the measured LAP and records HIGH1 as telemetry.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
-Both verify raw LAP from the retained cycle mean and fragment DWT rate.
+NOR-H10T adds a second term from the BME PD sample recorded by the producer.
+NOR11 and NOR-H variants verify raw LAP from the retained cycle mean and fragment DWT rate.
 NOR1 historical fragment-HIGH witnesses remain readable as a distinct epoch.
 
 Reconstructs the linear-model correction from the persisted firmware identity,
@@ -38,10 +39,11 @@ from datetime import datetime, timezone
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-12-14.1'
+VERSION = '2026-12-14.2'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
+    H10T_MODEL, h10t_terms, check_h10t_cut,
     NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
     Q355_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
     fragment_high1, voltage_adjustment, voltage_application, voltage_local_slope, voltage_coefficient_fields, voltage_window,
@@ -73,6 +75,7 @@ MODEL_FIT_RANGES_MV = {
     # PhoChumash2 #104, 239 nonoverlapping 60-second HIGH1 means.
     **{model: (358.171, 400.444) for model in NOR_H_WINDOWS},
     Q355_MODEL: None,
+    H10T_MODEL: None,
 }
 # The Teensy carries sixteen significant decimal digits; these tolerances
 # cover representation rounding, not unmodeled physical measurement noise.
@@ -106,6 +109,10 @@ class Observation:
     applied_rtd_temperature_c: float | None
     lagged_temperature_c: float | None
     warm_weight_permille: int | None
+    temperature_age_ms: int | None = None
+    temperature_sequence: int | None = None
+    voltage_term_ns: float | None = None
+    thermal_term_ns: float | None = None
 
 
 def arguments(argv):
@@ -138,6 +145,8 @@ def database_rows(args):
                    'photons', jsonb_build_object(
                        'fragment_elapsed_ms', photons #> '{fragment_elapsed_ms}',
                        'core', photons #> '{core}',
+                       'science', jsonb_build_object(
+                           'exclusion_reasons', photons #> '{science,exclusion_reasons}'),
                        'pd_out', photons #> '{pd_out}',
                        'voltage_normalization', photons #> '{voltage_normalization}',
                        'race', jsonb_build_object(
@@ -254,11 +263,13 @@ def parse_row(row_id, campaign, payload):
                             (window_n * (window_n - 1))) * ADC_SCALE_MV
                   if window_n > 1 else 0.0)
         adc_se = adc_sd / math.sqrt(window_n) if window_n > 1 else 0.0
-        expect_close(adjustment, voltage_adjustment(fw, voltage), 'voltage polynomial')
     else:
         if voltage != 0 or adjustment != 0:
             raise ValueError('zero predictor population published nonzero correction')
         adc_sd = adc_se = 0.0
+    thermal = fw['model_id'] == H10T_MODEL
+    if window_n or thermal:
+        expect_close(adjustment, voltage_adjustment(fw, voltage), 'normalization adjustment')
 
     raw = fw['raw_flight_ns']
     published = fw['published_flight_ns']
@@ -273,7 +284,8 @@ def parse_row(row_id, campaign, payload):
     n = int(raw['n'])
     if fw['model_id'] in (NOR11_MODEL, *NOR_H_WINDOWS):
         core = photons['core']
-        if core['sequence'] != payload['sequence'] or core['retained_count'] != n:
+        held = check_h10t_cut(photons, payload['sequence'])
+        if core['sequence'] != payload['sequence'] or core['retained_count'] != n + held:
             raise ValueError('core sequence or retained count differs from the flight population')
         if n:
             # Use the retained cycle evidence independently of both serialized LAP populations.
@@ -305,10 +317,14 @@ def parse_row(row_id, campaign, payload):
         voltage = float(fw[f'high{width}_mv'])
         window_n = fw[f'high{width}_seconds']
         complete = window_n == width
+    terms = h10t_terms(voltage, fw['temperature_c']) if thermal else (None, None)
     return Observation(
         id=row_id, sequence=int(payload['sequence']), reset=int(stats['reset_count']),
         campaign=campaign, model=str(fw['model_id']), voltage_mv=voltage,
-        applied_temperature_c=(float(fw['temperature_c']) if fw['model_id'] in THERMAL_MODELS else None),
+        applied_temperature_c=(float(fw['temperature_c']) if thermal or fw['model_id'] in THERMAL_MODELS else None),
+        temperature_age_ms=fw['temperature_age_ms'] if thermal else None,
+        temperature_sequence=fw['temperature_sequence'] if thermal else None,
+        voltage_term_ns=terms[0], thermal_term_ns=terms[1],
         applied_rtd_temperature_c=(float(fw['rtd_temperature_c']) if fw['model_id'] in RTD_MODELS else None),
         lagged_temperature_c=(float(fw['lagged_temperature_c']) if fw['model_id'] == NOR10_MODEL else None),
         warm_weight_permille=fw.get('warm_weight_permille'),
@@ -382,7 +398,7 @@ def split_epochs(rows):
     return groups
 
 
-def print_report(args, rows, older, failures):
+def print_report(args, rows, older, failures, no_pd=0):
     print(f'PHOTONS VOLTAGE NORMALIZATION WITNESS {VERSION}')
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
@@ -391,9 +407,10 @@ def print_report(args, rows, older, failures):
     print(f'NOR-H adds {NOR_H_COEFFICIENTS["slope_ns_per_mv"]:g} * (HIGH1_mV - '
           f'{NOR_H_COEFFICIENTS["reference_mv"]:g}) ns to the raw LAP of the same fragment.')
     print('NOR-Hn uses the same coefficients on the trailing mean of up to n HIGH1 seconds.')
+    print('NOR-H10T = H10 - 0.860*(applied BME PD C - 30) ns; no Q355 or LOW term.')
     print('The NOR-H fit range describes 60-second HIGH1 means from PhoChumash2. The firmware applies no clamp.')
     print('Fit ranges are model-specific block-mean ranges; NOR4/NOR5 use development data only (approximate); NOR6, NONE, and the thermal models have no fitted voltage range.')
-    print(f'Rows: checked={len(rows)}; older/unmodeled={older}; closure_errors={len(failures)}')
+    print(f'Rows: checked={len(rows)}; older/unmodeled/empty={older}; H10T NO_FRESH_PD={no_pd}; closure_errors={len(failures)}')
     for ident, why in failures[:20]:
         print(f'  FAIL id={ident}: {why}')
     if len(failures) > 20:
@@ -429,7 +446,12 @@ def print_report(args, rows, older, failures):
                 print(f'  Warm weight:      {min(weights) / 10:g} .. {max(weights) / 10:g}%')
             print('  Thermal uncertainty is not estimated by the ADC voltage SE below.')
         fit_range = info['model_fit_range_mv']
-        if fit_range is None:
+        if group[0].model == H10T_MODEL:
+            temperatures = [r.applied_temperature_c for r in group]
+            print(f'  Applied BME PD:   {min(temperatures):.6f} .. {max(temperatures):.6f} C; '
+                  f'max age bound {max(r.temperature_age_ms for r in group)} ms')
+            fit_note = '  H10T provisional; see live advisory'
+        elif fit_range is None:
             print("  Q355: H10-1 quadratic below 355 mV; DELTA tapers 350..355; linear above. See live advisory."
                   if group[0].model == Q355_MODEL else
                   '  Fit range mV:     NOT APPLICABLE; temperature correction'
@@ -463,8 +485,12 @@ def print_report(args, rows, older, failures):
     print(' ID       SEQ    HIGH_mV    RAW_ns    ADJUST_ns   PUB_ns  N_RACE N_ADC N_WINDOW WINDOW  FIT')
     for r in rows[-args.show:] if args.show else []:
         fit_range = MODEL_FIT_RANGES_MV[r.model]
-        fit_label = ("Q" if r.voltage_mv < 355 else "LIN") if r.model == Q355_MODEL else ("UNFIT" if fit_range is None else
-                     "IN" if fit_range[0] <= r.voltage_mv <= fit_range[1] else "OUT")
+        if r.model == H10T_MODEL:
+            fit_label = (f'H10T PD={r.applied_temperature_c:.6f}C age<={r.temperature_age_ms}ms '
+                         f'seq={r.temperature_sequence} V={r.voltage_term_ns:+.6f}ns T={r.thermal_term_ns:+.6f}ns')
+        else:
+            fit_label = ("Q" if r.voltage_mv < 355 else "LIN") if r.model == Q355_MODEL else ("UNFIT" if fit_range is None else
+                         "IN" if fit_range[0] <= r.voltage_mv <= fit_range[1] else "OUT")
         print(f'{r.id:8d} {r.sequence:7d} {r.voltage_mv:10.4f} {r.raw_ns:10.4f} '
               f'{r.adjustment_ns:+11.4f} {r.published_ns:10.4f} {r.races:7d} '
               f'{r.adc_n:5d} {r.window_n:8d} '
@@ -485,6 +511,7 @@ def main(argv):
     records = []
     failures = []
     older = 0
+    no_pd = 0
     try:
         for row_id, campaign, payload in database_rows(args):
             try:
@@ -493,7 +520,11 @@ def main(argv):
                 failures.append((row_id, str(error)))
             else:
                 if observed is None:
-                    older += 1
+                    fw = payload['photons']['voltage_normalization'] or {}
+                    if fw.get('model_id') == H10T_MODEL and fw['temperature_status'] == 'NO_FRESH_PD':
+                        no_pd += 1
+                    else:
+                        older += 1
                 else:
                     records.append(observed)
     except Exception as error:
@@ -508,10 +539,10 @@ def main(argv):
             print(json.dumps({'kind': 'row', **r.__dict__}, separators=(',', ':')))
         for i, segment in enumerate(split_epochs(records), 1):
             print(json.dumps({'kind': 'segment_summary', 'segment': i, **summary(segment)}, separators=(',', ':')))
-        print(json.dumps({'kind': 'summary', 'checked': len(records), 'older': older,
+        print(json.dumps({'kind': 'summary', 'checked': len(records), 'older': older, 'h10t_no_pd': no_pd,
                           'errors': [{'id': rid, 'reason': reason} for rid, reason in failures]}, separators=(',', ':')))
     else:
-        print_report(args, records, older, failures)
+        print_report(args, records, older, failures, no_pd)
     return 2 if failures or not records else 0
 
 
