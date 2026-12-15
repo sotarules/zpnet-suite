@@ -1,6 +1,6 @@
 """Regression checks for rolling campaign boundaries and whole-campaign means.
 
-Run with: zt ten_min_population_symmetry_test
+Run with: zt ten_min_population_symmetry_test [--nor12]
 Only reads local source files; no database writes, network RPCs or hardware I/O.
 Prints one concise result directly to STDOUT.
 """
@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import ast
 import copy
+from collections import deque
 from threading import RLock
 from types import SimpleNamespace
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -19,6 +21,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from zpnet.shared import display_format as display, photons_voltage as voltage
+from zpnet.shared.photons_advisory import H10T_THRESHOLD_MV, _photons_race_health, advisory
 
 
 def source(name):
@@ -26,7 +29,7 @@ def source(name):
 
 
 def function(tree, name):
-    return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    return next(n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == name)
 
 
 def isolate(tree, names, namespace):
@@ -343,26 +346,33 @@ def test_photons_detail_lap_source():
         code, extra = divmod(total, 220)
         pd_out = {"sample_count": 220, "high_sum_counts": total,
                   "high_sum_squares_counts": (220 - extra) * code**2 + extra * (code + 1)**2,
-                  "high1_mv": high, "low1_mv": 300}
+                  "high1_mv": high, "low1_mv": 226}
         raw = {"n": n, "mean": 5100.0 if n else 0.0, "m2": 0, "stddev": 0, "stderr": 0}
         flight = dict(raw, mean=raw["mean"] + adjustment)
         witness = {"schema": "PHOTONS_VOLTAGE_NORMALIZATION_V1", "model_id": model,
                    "voltage_source": voltage.HIGH1_VOLTAGE_SOURCE, "application": voltage.voltage_application(model),
                    "high_mv": high, "adc_sample_count": 220, **voltage.FROZEN_QUADRATICS[model],
                    "raw_flight_ns": raw, "published_flight_ns": flight, "adjustment_ns": adjustment}
-        return {"photons": {"stats": {"update_count": second}, "pd_out": pd_out, "voltage_normalization": witness,
+        return {"sequence": second, "photons": {
+                            "stats": {"update_count": second, "reset_count": 1, "acquisition_id": 2},
+                            "pd_out": pd_out, "voltage_normalization": witness,
                             "race": {"accounting": "TIMEPOP_CADENCE_V1", "flight_ns": flight, "missed_this_fragment": 0},
                             "projected_laps_this_fragment": n, "science": {"accepted": {"count_this_fragment": n},
                                                                            "excluded": {"count_this_fragment": 0}}},
-                "laser_dac": {"commanded_dac_v": 1.649}}
+                "laser_dac": {"state": "CONFIGURED", "commanded_dac_v": 1.649, "max_output_v": 1.85}}
 
     tail = [cadence(18, 390, 0, model=voltage.NOR11_MODEL)]
-    ns = isolate(tree, ["photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
+    constants = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
+                 if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                 and n.targets[0].id in ("NOR12_SECONDS", "NOR12_GAIN_MV_PER_V", "PHOTONS_ROLLING_ROWS")}
+    ns = isolate(tree, ["NormalizationLine", "photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
                         "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt",
                         "_campaign_cells", "_campaign_mean_lap", "_campaign_table_lines",
-                        "_photons_race_health", "_photons_rolling_rows", "_photons_fragment_stats", "_json_object", "_to_int", "_path_get"], {
+                        "_nor12_observe", "_photons_rolling_rows", "_photons_fragment_stats", "_json_object", "_to_int", "_path_get"], {
         "NOR11_MODEL": voltage.NOR11_MODEL, "NOR10_MODEL": voltage.NOR10_MODEL,
-        "math": math, "HIGH1_VOLTAGE_SOURCE": voltage.HIGH1_VOLTAGE_SOURCE, "PHOTONS_ROLLING_ROWS": 20,
+        **constants, "deque": deque, "H10T_THRESHOLD_MV": H10T_THRESHOLD_MV,
+        "advisory": advisory, "_photons_race_health": _photons_race_health,
+        "math": math, "HIGH1_VOLTAGE_SOURCE": voltage.HIGH1_VOLTAGE_SOURCE,
         "fragment_high1": voltage.fragment_high1, "voltage_adjustment": voltage.voltage_adjustment,
         "PPB_BUCKET_KEYS": tuple(buckets), "PHOTONS_MEAN_WIDTH": 14,
         "_get_system_snapshot": dict, "_gnss_status_line": lambda _: "",
@@ -379,7 +389,7 @@ def test_photons_detail_lap_source():
     assert display.photons_model_label(voltage.NOR9_1_MODEL) == "NOR9.1"
     archive = ns["photons_detail_readout"]()
     assert "NOR11 (RAW)" in archive[0]
-    assert archive[-1].split()[:3] == ["18", "5,100.000000", "+0.000000"]
+    assert archive[-1].split()[:3] == ["18", "5,100.000000", "---"]
     tail.append(cadence(19, 370, -1.9714))
     for n, adjustment, expected in ((1, 1.9714, "5,101.971400"), (0, 0.0, "---")):
         live = cadence(20, 390, adjustment, n)
@@ -395,16 +405,15 @@ def test_photons_detail_lap_source():
         assert lines[header + 3].split()[:4] == ["LAP", "N", str(n), "60"]
         assert lines[header + 4].split()[:4] == ["SD", "PS", "---", "100.000"]
         assert lines[header + 5].split()[:4] == ["SE", "PS", "---", "12.910"]
-        assert lines[-3].split() == ["SEC", "LAP", "ADJ", "(ns)", "HIGH1", "LOW1", "DELTA", "DAC", "V", "ALT", "HEALTH"]
-        lap_end = lines[header].index("1-SEC") + len("1-SEC")
-        assert lines[-3][:lap_end].endswith(" LAP")
-        assert lines[-1][:lap_end] == lines[header + 1][:lap_end]
-        assert lines[-2].split()[:3] == ["19", "5,098.028600", "-1.971400"]
+        assert lines[-4] == ""
+        assert re.split(r" {4,}", lines[-3]) == [
+            "SEC", "RAW LAP (ns)", "LOW5", "HIGH5", "MID", "ERR", "H5 TGT", "dDAC V", "DAC V", "EST DAC V", "HEALTH"]
+        assert lines[-2].split()[:3] == ["19", "5,100.000000", "---"]
         assert lines[-2].endswith("NOMINAL")
         label = "NOMINAL" if n else "NO ACCEPTED LAPS"
         assert lines[-1][lines[-3].index("HEALTH"):] == label
-        assert lines[-1].split() == ["20", expected, "+1.971400" if n else "---",
-                                     "390.000", "300.000", "90.000", "1.649000", "---", *label.split()]
+        assert lines[-1].split() == ["20", "5,100.000000" if n else "---", *(["---"] * 6),
+                                     "1.649000", "WAIT", "2/5", *label.split()]
         assert visible(lines, len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert visible(lines + ["", "CAMP", "Trial"], len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert all("1-SEC RAW LAP" not in line for line in lines)
@@ -430,12 +439,72 @@ def test_photons_detail_lap_source():
         lines = ns["photons_detail_readout"]()
         assert lines[0].startswith("CAMPAIGN: Trial ")
         assert lines[1:3] == ["", ns["_photons_summary_header"]()]
-        assert f"{label} LAP" in lines[-2] and "DELTA ALT" in lines[-2] and "START C" in lines[-2]
-        assert all("DELTA C" not in line and "TARGET" not in line and "CAMP TEMP" not in line for line in lines)
+        assert ("60-SEC" if not stale else "LAST LAP") in lines[-2]
+        assert f"{label} ALT" in lines[-2] and "DELTA ALT" in lines[-2] and "START C" not in lines[-2]
+        assert all("DELTA C" not in line and "TARGET ERROR" not in line and "CAMP TEMP" not in line for line in lines)
 
     del live["lap_scatter"]
     scatter = ns["_photons_lap_scatter_lines"](live)
     assert all(line.split()[2:] == ["---"] * 6 for line in scatter)
+
+    # H10T's longer voltage history and applied BME correction stay in
+    # the published summary. The calculator takes only this second's pair.
+    ns["_PHOTONS_LIVE_TAP"].stale = lambda: False
+    tail.clear()
+    for second in range(100, 105):
+        history = [350] * (second - 99) + [360] * (109 - second)
+        high10 = sum(history) / 10
+        adjustment = sum(voltage.h10t_terms(high10, 31))
+        frame = cadence(second, 350, adjustment, model=voltage.H10T_MODEL)
+        w = frame["photons"]["voltage_normalization"]
+        w.update(high10_seconds=10, high10_mv=high10, pd_cut_ms=4000, temperature_status="OK",
+                 temperature_source=voltage.H10T_SOURCE, temperature_c=31, temperature_age_ms=1300,
+                 temperature_sequence=second - 1)
+        w.update({f"high1_lag{i}_mv": mv for i, mv in enumerate(history[1:], 1)})
+        tail.append(frame)
+    lines = ns["photons_detail_readout"]()
+    assert "NORMALIZATION: NOR-H10T" in lines[0]
+    assert lines[3].split()[1] == f"{5100+adjustment:,.6f}"
+    assert lines[-1].split()[1:4] == ["5,100.000000", "226.000", "350.000"]
+
+    # Five paired seconds, including enough predecessors for all 20 visible rows.
+    tail[:] = [cadence(i, 308 + i % 5, 0, model=voltage.NOR11_MODEL) for i in range(25)]
+    for i, frame in enumerate(tail):
+        frame["photons"]["pd_out"]["low1_mv"] = 224 + i % 5
+    original = copy.deepcopy(tail)
+    lines = ns["photons_detail_readout"]()
+    assert lines == ns["photons_detail_readout"]() and tail == original
+    assert lines[-21].split()[0] == "SEC" and lines[-20].split()[0] == "5"
+    for line in lines[-20:]:
+        assert len(re.split(r" {4,}", line)) == 11
+        assert line.index("NOMINAL") == lines[-21].index("HEALTH")
+        assert line.split()[2:10] == ["226.000", "310.000", "268.000", "+2.000", "314.000",
+                                      f"{4/87.35:+.6f}", "1.649000", f"{1.649+4/87.35:.6f}"]
+    rows = ns["_photons_rolling_rows"]
+    assert rows(tail[:4])[-1]["estimate"] == "WAIT 4/5"
+    assert rows(tail[:4] + tail[5:6])[-1]["estimate"] == "WAIT 1/5"
+    frames = copy.deepcopy(tail[:5])
+    frames[-1]["photons"]["stats"]["reset_count"] += 1
+    assert rows(frames)[-1]["estimate"] == "WAIT 1/5"
+    del frames[-1]["photons"]["pd_out"]["low1_mv"]
+    assert rows(frames + tail[5:7])[-1]["estimate"] == "WAIT 2/5"
+    for frame in tail[5:]:
+        frame["laser_dac"]["commanded_dac_v"] = 1.8
+    assert [r["estimate"] for r in rows(tail[:11])[-6:]] == [
+        "DAC STEP", "WAIT 1/5", "WAIT 2/5", "WAIT 3/5", "WAIT 4/5", f"{1.8+4/87.35:.6f}*"]
+    tail[6]["laser_dac"]["commanded_dac_v"] = 1.7
+    assert [r["estimate"] for r in rows(tail[:8])[-3:]] == ["DAC STEP"] * 3
+    for frame in tail[-6:]:
+        frame["laser_dac"]["commanded_dac_v"] = 1.84
+    assert rows(tail)[-1]["estimate"] == "LIMIT"
+    for frame in tail[-5:]:
+        frame["photons"]["pd_out"]["low1_mv"] = 234
+    assert math.isclose(rows(tail)[-1]["delta_v"], -4/87.35)
+    for frame in tail[-5:]:
+        frame["photons"]["pd_out"]["low1_mv"] = 270
+    assert rows(tail)[-1]["estimate"] == "NO CROSS"
+    tail[-1]["laser_dac"]["state"] = "FAULT"
+    assert rows(tail)[-1]["estimate"] == "NO DAC"
 
 
 def test_photons_temperature_windows():
@@ -654,7 +723,12 @@ def test_photons_campaign_metrics_decoder():
 
 
 def main(argv):
-    assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test"
+    if argv[1:] == ["--nor12"]:
+        test_photons_detail_lap_source()
+        test_photons_temperature_windows()
+        print("PHOTONS NOR12 OBSERVE: paired windows, DAC estimates and live readout PASS")
+        return 0
+    assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test [--nor12]"
     test_photons_bookends()
     test_stats()
     test_metrics_html()

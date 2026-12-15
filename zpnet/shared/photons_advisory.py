@@ -101,7 +101,7 @@ H10T_THRESHOLD_MV = 270.0
 # Provisional operating bands, not a recalibration of the LAP model.
 H10T_HIGH10_MV = (335.0, 390.0)
 H10T_LOW1_WARN_MARGIN_MV = 30.0
-H10T_PD_C = (29.69, 32.50)
+H10T_PD_C = (29.69, 32.75)
 
 
 def advisory(payload):

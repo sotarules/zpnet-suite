@@ -104,8 +104,13 @@ class TestH10T(unittest.TestCase):
         ]:
             self.assertEqual(note(witness(high), low), label)
         self.assertEqual(note(dict(witness(), high_mv=290)), "CRITICAL HEADROOM")
-        for t in (29.69, 32.50):
+        # Warm-side operating point. Widen only the applied BME PD band.
+        warm = dict(witness(355.27, 32.6225), high_mv=355.211)
+        self.assertEqual(note(warm, low=210.512), "NOMINAL")
+        self.assertEqual(note(warm, low=241), "LOW HEADROOM")
+        self.assertEqual(note(dict(warm, temperature_status="NO_FRESH_PD")), "NO FRESH PD")
+        for t in (29.69, 32.50, 32.75):
             self.assertEqual(note(witness(t=t)), "NOMINAL")
-        for t in (29.68, 32.51):
+        for t in (29.68, 32.7501):
             self.assertEqual(note(witness(t=t)), "OUTSIDE BAND")
         self.assertEqual(note(witness(seconds=9)), "WARMUP")

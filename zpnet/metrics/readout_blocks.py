@@ -61,7 +61,9 @@ from zpnet.shared.display_format import (
     ocxo_tau, photons_model_label, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
-from zpnet.shared.photons_advisory import advisory, recovery_status, _photons_race_health
+from zpnet.shared.photons_advisory import (
+    H10T_THRESHOLD_MV, advisory, recovery_status, _photons_race_health,
+)
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
 )
@@ -101,8 +103,11 @@ CLOCKS_RECOVERY_CONFIG_KEY = "CLOCKS_RECOVERY"
 PHOTONS_RECOVERY_CONFIG_KEY = "PHOTONS_RECOVERY"
 CAMPAIGN_TYPE_LANTERN = "LANTERN"
 # Retain twenty complete one-second cadence cells in the operator view.
-# The tap retains one predecessor for continuity with the existing read model.
+# Four prior seconds plus a predecessor to detect a DAC step at the
+# oldest visible window's first sample. Repainting never advances a window.
 PHOTONS_ROLLING_ROWS = 20
+NOR12_SECONDS = 5
+NOR12_GAIN_MV_PER_V = 87.35  # (347.55 - 330.08) mV / (1.80 - 1.60) V, provisional
 # 100,000.000000 ns fits without shifting adjacent mean/temperature columns.
 PHOTONS_MEAN_WIDTH = 14
 
@@ -267,7 +272,7 @@ class _RollingPubSubTap:
 
 _PHOTONS_LIVE_TAP = _RollingPubSubTap(
     PHOTONS_TOPIC,
-    max_payloads=PHOTONS_ROLLING_ROWS + 1,
+    max_payloads=PHOTONS_ROLLING_ROWS + NOR12_SECONDS,
 ).start()
 
 # Mission-control readiness board. The feature payload remains scalar-only;
@@ -2104,6 +2109,62 @@ def _get_photons_rolling_payloads() -> list[dict]:
     return _PHOTONS_LIVE_TAP.history()
 
 
+def _nor12_observe(samples, previous, payload, high, low):
+    """Project a 50% rising-edge crossing from paired ADC means, without issuing a command."""
+    stats = payload["photons"]["stats"]
+    dac = payload.get("laser_dac") or {}
+    volts = _to_float(dac.get("commanded_dac_v"))
+    if dac.get("state") != "CONFIGURED" or volts is None or not math.isfinite(volts):
+        samples.clear()
+        return {"estimate": "NO DAC"}
+
+    row = {"dac_v": volts}
+    seq = payload.get("sequence")
+    update = stats.get("update_count")
+    if seq is None or update is None or any(v is None or not math.isfinite(v) for v in (low, high)):
+        samples.clear()
+        return {**row, "estimate": "NO PAIR"}
+
+    if previous is not None:
+        # The receipt snapshot can postdate some races. Skip the change
+        # fragment, including consecutive changes, then collect five new pairs.
+        prior = previous.get("laser_dac") or {}
+        keys = ("commanded_dac_v", "commanded_code", "write_count", "last_write_at_utc")
+        if prior.get("state") == "CONFIGURED" and any(prior.get(k) != dac.get(k) for k in keys):
+            samples.clear()
+            return {**row, "estimate": "DAC STEP"}
+        before = previous["photons"]["stats"]
+        if samples and (seq != previous["sequence"] + 1 or update != before["update_count"] + 1
+                        or stats.get("reset_count") != before.get("reset_count")
+                        or stats.get("acquisition_id") != before.get("acquisition_id")):
+            samples.clear()
+
+    samples.append((low, high))
+    if len(samples) < NOR12_SECONDS:
+        return {**row, "estimate": f"WAIT {len(samples)}/{NOR12_SECONDS}"}
+
+    # Equal weight per paired second, not per ADC conversion.
+    low5 = math.fsum(lo for lo, _ in samples) / NOR12_SECONDS
+    high5 = math.fsum(hi for _, hi in samples) / NOR12_SECONDS
+    mid = (high5 + low5) / 2
+    error = H10T_THRESHOLD_MV - mid
+    target = 2 * H10T_THRESHOLD_MV - low5
+    row.update(low5=low5, high5=high5, midpoint=mid, error=error, target=target)
+    if not low5 < H10T_THRESHOLD_MV < high5:
+        return {**row, "estimate": "NO CROSS"}
+    # Full hypothetical move, not a clamped command or a simulated feedback loop.
+    delta = (target - high5) / NOR12_GAIN_MV_PER_V
+    estimate = volts + delta
+    ceiling = dac.get("max_output_v")
+    if ceiling is None:
+        return {**row, "estimate": "NO LIMIT"}
+    if not 0 <= estimate <= ceiling:
+        return {**row, "delta_v": delta, "estimate": "LIMIT"}
+    # The measured sweep endpoints were nominal DAC voltages.
+    extrapolated = any(not 1.60 <= round(v, 4) <= 1.80 for v in (volts, estimate))
+    return {**row, "delta_v": delta, "estimate": f"{estimate:.6f}" + ("*" if extrapolated else "")}
+
+
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     """Pair each published LAP with its optical levels and recorded DAC command."""
     # A retained UI tail can straddle a firmware/model restart. Show only the
@@ -2114,6 +2175,8 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         while start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model:
             start -= 1
     rows = []
+    samples = deque(maxlen=NOR12_SECONDS)
+    previous = None
     for current in payloads[start:]:
         stats = _photons_fragment_stats(current)
         campaign = current.get("campaign") or {}
@@ -2153,12 +2216,10 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             "second": seconds,
             "health": _photons_race_health(stats, current["photons"]["race"]),
             "normalized_mean": stats["mean"] if n > 0 else None,
-            "adjustment_ns": adjustment if n > 0 else None,
-            "altitude_m": (current.get("gnss") or {}).get("altitude_m"),
-            "high1_mv": high1_mv,
-            "low1_mv": pd_out.get("low1_mv"),
-            "dac_v": _path_get(current, "laser_dac.commanded_dac_v"),
+            "raw_mean": raw_mean if n > 0 else None,
+            **_nor12_observe(samples, previous, current, high1_mv, pd_out.get("low1_mv")),
         })
+        previous = current
     return rows[-PHOTONS_ROLLING_ROWS:]
 
 
@@ -2330,19 +2391,26 @@ def photons_detail_readout() -> list[str]:
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"]),
              "",
              *_photons_lap_scatter_lines(live)]
-    lines.extend(["", *photons_temperature_block(live), "", gnss_line, "",
-                  f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}} {'ADJ (ns)':>11} "
-                  f"{'HIGH1':>8} {'LOW1':>8} {'DELTA':>8} {'DAC V':>8}  {'ALT':<15}  HEALTH"])
+    lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
+    gap = "    "
+    lines.append(gap.join((
+        "SEC".ljust(8), "RAW LAP (ns)".rjust(PHOTONS_MEAN_WIDTH),
+        "LOW5".rjust(7), "HIGH5".rjust(7), "MID".rjust(7), "ERR".rjust(8),
+        "H5 TGT".rjust(7), "dDAC V".rjust(9), "DAC V".rjust(8), "EST DAC V", "HEALTH",
+    )))
     for row in rolling_rows:
-        lines.append(
-            _fmt(row["second"], 'd', 0).ljust(8)
-            + " " + _fmt(row["normalized_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH)
-            + " " + _fmt(row["adjustment_ns"], ">+11.6f", 11)
-            + " " + _fmt(row["high1_mv"], ">8.3f", 8)
-            + " " + _fmt(row["low1_mv"], ">8.3f", 8)
-            + " " + _fmt(_photons_delta_mv(row["high1_mv"], row["low1_mv"]), ">8.3f", 8)
-            + " " + _fmt(row["dac_v"], ">8.6f", 8)
-            + "  " + _altitude_text(row["altitude_m"]).ljust(15) + "  " + row["health"])
+        lines.append(gap.join((
+            _fmt(row["second"], 'd', 0).ljust(8),
+            _fmt(row["raw_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
+            _fmt(row.get("low5"), ">7.3f", 7),
+            _fmt(row.get("high5"), ">7.3f", 7),
+            _fmt(row.get("midpoint"), ">7.3f", 7),
+            _fmt(row.get("error"), ">+8.3f", 8),
+            _fmt(row.get("target"), ">7.3f", 7),
+            _fmt(row.get("delta_v"), ">+9.6f", 9),
+            _fmt(row.get("dac_v"), ">8.6f", 8),
+            row["estimate"].rjust(9), row["health"],
+        )))
     footer = campaign or last_lantern.get()
     if footer:
         window = footer.get("lap_bookend_window", "60_sec")

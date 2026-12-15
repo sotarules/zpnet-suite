@@ -9,9 +9,15 @@ import math
 
 WINDOWS = (("1_sec", 1), ("60_sec", 60), ("10_min", 600),
            ("60_min", 3600), ("8_hour", 28800), ("24_hour", 86400))
+SECOND_RING_SPAN = 600
+MINUTE_RING_SPAN = 86400
 SCHEMA = "PI_PHOTONS_LAP_SCATTER_V1"
 CHECKPOINT_SCHEMA = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V1"
 ZERO = (0, 0, 0)
+
+
+def _minute_at_or_after(update):
+    return update + (1 - update) % 60
 
 
 def lap_scatter_identity(canonical):
@@ -40,19 +46,32 @@ class LapScatter:
         while endpoints and next(iter(endpoints)) < oldest:
             del endpoints[next(iter(endpoints))]
 
+    def _advance_gap(self, first_missing, update):
+        # A surviving producer can advance while the Pi restarts. A missing
+        # second ages the windows but contributes no sample to N, sum or
+        # sum of squares. Keep the unchanged prefix at each expiration cut,
+        # bounded by the two rings even after a multi-day outage.
+        for cut in range(max(first_missing, update - SECOND_RING_SPAN), update):
+            self.seconds[cut] = self.current
+        first = _minute_at_or_after(max(first_missing, update - MINUTE_RING_SPAN))
+        for cut in range(first, update, 60):
+            self.minutes[cut] = self.current
+
     def ingest(self, canonical):
         identity = lap_scatter_identity(canonical)
         update = identity["update_count"]
         previous = self.identity
-        if (previous is None or identity["sequence"] != previous["sequence"] + 1
-                or update != previous["update_count"] + 1
+        if (previous is None or update <= previous["update_count"]
+                or identity["sequence"] - previous["sequence"] != update - previous["update_count"]
                 or any(identity[key] != previous[key]
                        for key in ("reset_count", "acquisition_id", "model_id"))):
-            # An unknown interval is not an observed zero. Start a new known
-            # suffix, preserving the actual window extent in each publication.
+            # Only the same statistics epoch with matching forward counters
+            # can continue the published population.
             self.reset()
             self.origin = update - 1
             self.seconds[self.origin] = ZERO
+        elif update > previous["update_count"] + 1:
+            self._advance_gap(previous["update_count"] + 1, update)
         self.identity = identity
         flight = canonical["photons"]["race"]["flight_ns"]
         if flight["n"]:
@@ -62,8 +81,8 @@ class LapScatter:
         self.seconds[update] = self.current
         if update % 60 == 1:
             self.minutes[update] = self.current
-        self._expire(self.seconds, update - 600)
-        self._expire(self.minutes, update - 86400)
+        self._expire(self.seconds, update - SECOND_RING_SPAN)
+        self._expire(self.minutes, update - MINUTE_RING_SPAN)
         return self._surface()
 
     def _window(self, span):
@@ -71,13 +90,13 @@ class LapScatter:
         target = update - span
         if target <= self.origin:
             start, before = self.origin, ZERO
-        elif span <= 600:
+        elif span <= SECOND_RING_SPAN:
             start = target
             before = self.seconds[start]
         else:
             # Firmware keeps the first endpoint of each producer minute and
             # selects the first endpoint at or after its requested start.
-            start = 1 + 60 * ((target + 58) // 60)
+            start = _minute_at_or_after(target)
             before = self.minutes[start]
         n, total, squares = (a - b for a, b in zip(self.current, before))
         sd = math.sqrt((n * squares - total * total) / (n * (n - 1))) / 1000 if n > 1 else None
