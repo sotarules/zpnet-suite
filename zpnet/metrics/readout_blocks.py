@@ -62,10 +62,11 @@ from zpnet.shared.display_format import (
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_advisory import (
-    H10T_THRESHOLD_MV, advisory, recovery_status, _photons_race_health,
+    advisory, nor12_control, recovery_status, _photons_race_health,
 )
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
+    NOR12_SECONDS, NOR12_THRESHOLD_MV, NOR12_GAIN_MV_PER_V,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -106,8 +107,6 @@ CAMPAIGN_TYPE_LANTERN = "LANTERN"
 # Four prior seconds plus a predecessor to detect a DAC step at the
 # oldest visible window's first sample. Repainting never advances a window.
 PHOTONS_ROLLING_ROWS = 20
-NOR12_SECONDS = 5
-NOR12_GAIN_MV_PER_V = 87.35  # (347.55 - 330.08) mV / (1.80 - 1.60) V, provisional
 # 100,000.000000 ns fits without shifting adjacent mean/temperature columns.
 PHOTONS_MEAN_WIDTH = 14
 
@@ -2147,10 +2146,10 @@ def _nor12_observe(samples, previous, payload, high, low):
     low5 = math.fsum(lo for lo, _ in samples) / NOR12_SECONDS
     high5 = math.fsum(hi for _, hi in samples) / NOR12_SECONDS
     mid = (high5 + low5) / 2
-    error = H10T_THRESHOLD_MV - mid
-    target = 2 * H10T_THRESHOLD_MV - low5
+    error = NOR12_THRESHOLD_MV - mid
+    target = 2 * NOR12_THRESHOLD_MV - low5
     row.update(low5=low5, high5=high5, midpoint=mid, error=error, target=target)
-    if not low5 < H10T_THRESHOLD_MV < high5:
+    if not low5 < NOR12_THRESHOLD_MV < high5:
         return {**row, "estimate": "NO CROSS"}
     # Full hypothetical move, not a clamped command or a simulated feedback loop.
     delta = (target - high5) / NOR12_GAIN_MV_PER_V
@@ -2167,12 +2166,14 @@ def _nor12_observe(samples, previous, payload, high, low):
 
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     """Pair each published LAP with its optical levels and recorded DAC command."""
-    # A retained UI tail can straddle a firmware/model restart. Show only the
-    # newest model's contiguous suffix under its normalization heading.
+    # NOR11 OBSERVE and NOR12 share a RAW witness but use different columns.
+    # Never label a hypothetical move as a verified DAC decision or vice versa.
     start = len(payloads)
     if payloads:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
-        while start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model:
+        controlled = bool(nor12_control(payloads[-1]))
+        while (start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model
+               and bool(nor12_control(payloads[start - 1])) == controlled):
             start -= 1
     rows = []
     samples = deque(maxlen=NOR12_SECONDS)
@@ -2211,13 +2212,25 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             if not math.isclose(raw_mean + adjustment, stats["mean"],
                                 rel_tol=0.0, abs_tol=1e-6):
                 raise ValueError("PHOTONS RAW + ADJ does not equal NORM")
-        # Use the DAC command captured at fragment receipt, never a later setting.
+        # A live decision belongs to this precise fragment. Don't feed its
+        # DAC changes back into the independent OBSERVE calculator.
+        servo = nor12_control(current)
+        if servo:
+            cells = {
+                "low5": servo["low5_mv"], "high5": servo["high5_mv"],
+                "midpoint": servo["midpoint_mv"], "error": servo["error_mv"],
+                "target": servo["target_high5_mv"], "delta_v": servo["delta_v"],
+                "dac_v": (current.get("laser_dac") or {}).get("commanded_dac_v"),
+                "next_dac_v": servo["next_dac_v"],
+            }
+        else:
+            cells = _nor12_observe(samples, previous, current, high1_mv, pd_out.get("low1_mv"))
         rows.append({
             "second": seconds,
             "health": _photons_race_health(stats, current["photons"]["race"]),
             "normalized_mean": stats["mean"] if n > 0 else None,
             "raw_mean": raw_mean if n > 0 else None,
-            **_nor12_observe(samples, previous, current, high1_mv, pd_out.get("low1_mv")),
+            **cells,
         })
         previous = current
     return rows[-PHOTONS_ROLLING_ROWS:]
@@ -2366,8 +2379,9 @@ def photons_detail_readout() -> list[str]:
     # Only the campaign name retains its operator-selected capitalization.
     witness = live["photons"]["voltage_normalization"]
     model_id = witness["model_id"]
+    servo = nor12_control(live)
     if model_id == NOR11_MODEL:
-        normalization = "NOR11 (RAW)"
+        normalization = "NOR12 (RAW)" if servo else "NOR11 (RAW)"
     elif model_id == NOR10_MODEL:
         if not witness["temperature_sequence"]:
             normalization = "NOR10 (NO THERMAL INPUT)"
@@ -2393,12 +2407,15 @@ def photons_detail_readout() -> list[str]:
              *_photons_lap_scatter_lines(live)]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
     gap = "    "
+    dac_heading = "NEXT DAC V" if servo else "EST DAC V"
     lines.append(gap.join((
         "SEC".ljust(8), "RAW LAP (ns)".rjust(PHOTONS_MEAN_WIDTH),
         "LOW5".rjust(7), "HIGH5".rjust(7), "MID".rjust(7), "ERR".rjust(8),
-        "H5 TGT".rjust(7), "dDAC V".rjust(9), "DAC V".rjust(8), "EST DAC V", "HEALTH",
+        "H5 TGT".rjust(7), "dDAC V".rjust(9), "DAC V".rjust(8), dac_heading, "HEALTH",
     )))
     for row in rolling_rows:
+        next_cell = (_fmt(row["next_dac_v"], ">10.6f", 10) if servo
+                     else row["estimate"].rjust(9))
         lines.append(gap.join((
             _fmt(row["second"], 'd', 0).ljust(8),
             _fmt(row["raw_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
@@ -2409,7 +2426,7 @@ def photons_detail_readout() -> list[str]:
             _fmt(row.get("target"), ">7.3f", 7),
             _fmt(row.get("delta_v"), ">+9.6f", 9),
             _fmt(row.get("dac_v"), ">8.6f", 8),
-            row["estimate"].rjust(9), row["health"],
+            next_cell, row["health"],
         )))
     footer = campaign or last_lantern.get()
     if footer:

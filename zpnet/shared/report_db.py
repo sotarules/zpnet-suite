@@ -57,7 +57,7 @@ def _read(sql, params, *, session=None, fast=False):
 
 
 def campaign_rows(campaign, projection, args, *, descending=False, limit=None,
-                  include_laser_dac=False, include_gnss=False):
+                  include_laser_dac=False, include_gnss=False, include_nor12=False):
     """Yield projected rows; projection is trusted report SQL, never user input.
 
     Schema filtering follows the bounded page, so LIMIT bounds payload reads
@@ -67,6 +67,8 @@ def campaign_rows(campaign, projection, args, *, descending=False, limit=None,
     from zpnet.shared.db import DatabaseWorkerSession
 
     extra_columns = (", laser_dac jsonb" if include_laser_dac else "")
+    if include_nor12:
+        extra_columns += ", nor12 jsonb"
     if include_gnss:
         extra_columns += ", gnss jsonb"
     scan_started = time.monotonic()

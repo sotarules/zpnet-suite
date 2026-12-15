@@ -174,7 +174,12 @@ def test_photons():
                                'cmd_heater_start', 'cmd_heater_stop',
                                'cmd_temperature_target'}), name
         assert not (literal_strings(node) & {'HEATER_START', 'HEATER_STOP', 'HEATER_TARGET'}), name
-    # The only post-startup DAC write path is the explicit field command.
+    # Manual writes belong to SET_DAC. Only the ordered state worker
+    # can feed the separate opt-in NOR12 controller, never a campaign RPC.
+    drivers = {node.name for node in core.body if isinstance(node, ast.FunctionDef)
+               for call in ast.walk(node) if isinstance(call, ast.Call)
+               and ast.unparse(call.func) == '_nor12.step'}
+    assert drivers == {'_state_loop'}, drivers
     writers = {node.name for node in core.body if isinstance(node, ast.FunctionDef)
                and 'set_code' in calls(node)}
     assert writers == {'cmd_set_dac'}, writers

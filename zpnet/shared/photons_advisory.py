@@ -2,7 +2,9 @@
 import json
 import math
 
-from zpnet.shared.photons_voltage import H10T_MODEL, Q355_MODEL
+from zpnet.shared.photons_voltage import (
+    H10T_MODEL, NOR11_MODEL, Q355_MODEL, NOR12_SECONDS, photons_race_health as _photons_race_health,
+)
 
 CLOCKS_RECOVERY_CONFIG_KEY = "CLOCKS_RECOVERY"
 PHOTONS_RECOVERY_CONFIG_KEY = "PHOTONS_RECOVERY"
@@ -77,25 +79,6 @@ DAC_VOLTAGE_DECIMALS = 9
 DAC_VOLTAGE_EXTRA_DECIMALS = DAC_VOLTAGE_DECIMALS - 6
 
 
-def _photons_race_health(stats: dict, race: dict) -> str:
-    """Display only: one reason per second, never lifetime counters."""
-    if race.get("enqueue_failure_this_fragment"):
-        return "QUEUE LOSS"
-    if race.get("invalid_endpoint_this_fragment"):
-        return "INVALID ENDPOINT"
-    if not stats["n"]:
-        return "NO ACCEPTED LAPS"
-    # Warn at 5% of this second's outcomes. Spurious edges are not flights.
-    outcomes = stats["n"] + stats["excluded"] + stats["missed"]
-    if 20 * stats["missed"] >= outcomes:
-        return "MISSED RETURNS"
-    if 20 * stats["excluded"] >= outcomes:
-        return "LAPS EXCLUDED"
-    if 20 * (stats["spurious"] or 0) >= outcomes:
-        return "SPURIOUS EDGES"
-    return "NOMINAL"
-
-
 # Manual comparator setting; Q355 retains its original 300 mV profile.
 H10T_THRESHOLD_MV = 270.0
 # Provisional operating bands, not a recalibration of the LAP model.
@@ -104,12 +87,35 @@ H10T_LOW1_WARN_MARGIN_MV = 30.0
 H10T_PD_C = (29.69, 32.75)
 
 
+def nor12_control(payload):
+    """NOR12 controls the DAC on RAW; a disarming fault remains visible."""
+    decision = (payload or {}).get("nor12")
+    if decision and (decision["enabled"] or decision["status"] == "FAULT"):
+        if payload["photons"]["voltage_normalization"]["model_id"] == NOR11_MODEL:
+            return decision
+    return None
+
+
 def advisory(payload):
     """Return a severity and operator label for this exact publication."""
     data = (payload or {}).get("photons") or {}
     w = data.get("voltage_normalization") or {}
     if not w:
         return "idle", "NO DATA"
+    servo = nor12_control(payload)
+    if servo:
+        status = servo["status"]
+        if status == "WARMUP":
+            return "idle", f"WARMUP {servo['samples']}/{NOR12_SECONDS}"
+        if status == "SETTLING":
+            return "idle", status
+        if status == "LOCKED":
+            return "green", status
+        if status in ("HOLD", "FAULT") and servo["reason"]:
+            note = f"{status}: {servo['reason']}"
+        else:
+            note = status
+        return ("red" if status == "FAULT" else "amber"), note
     thermal = w.get("model_id") == H10T_MODEL
     if not thermal and w.get("model_id") != Q355_MODEL:
         return "idle", "N/A"

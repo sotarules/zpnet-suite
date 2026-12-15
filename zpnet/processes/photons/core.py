@@ -3,8 +3,8 @@
 The Teensy owns physical races, science admission, GNSS projection, HIGH1
 statistics, campaign boundaries and recovery. NOR11 publishes GNSS-projected
 flight times unchanged. NOR-Hn translates each fragment using trailing HIGH1 seconds.
-The Pi records one-second HIGH1 and LOW1 diagnostics. Only the operator
-changes the DRV200 setting after DAC startup.
+The Pi records one-second HIGH1 and LOW1 diagnostics. Only SET_DAC or
+explicitly armed NOR12 (RAW only) changes the DRV200 setting after startup.
 
 The Pi preserves the instrument subtree, validates the recorded correction,
 adds thermal witnesses and actual-ADJ populations, and persists canonical
@@ -38,6 +38,7 @@ from zpnet.processes.processes import (
 )
 from zpnet.processes.photons.h10t_feed import H10TFeed
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
+from zpnet.processes.photons.nor12 import Nor12Servo
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
 from zpnet.processes.photons.optical_heater import OpticalHeater
@@ -2214,6 +2215,20 @@ def _repair_active() -> bool:
     return _repair_event.is_set()
 
 
+def _nor12_ready():
+    # No lifecycle/state locks under the command lock. Maintenance first
+    # closes admission, then disarms before it takes ownership of the stream.
+    return (ACTIVE_LAP_MODEL == NOR11_MODEL
+            and _subsystem_lifecycle_known.is_set() and _subsystem_enabled.is_set()
+            and _campaign_control_ready.is_set()
+            and _operational_state["state"] == OPERATIONAL_STATE_RUNNING
+            and not (_runtime_recovery_hold.is_set() or _maintenance_queue_hold.is_set()
+                     or _stats_reset_in_progress.is_set() or _repair_active() or _hard_failure_active()))
+
+
+_nor12 = Nor12Servo(_laser_dac, _nor12_ready, lambda: _latest_fragment_received_monotonic)
+
+
 def _subsystem_lifecycle_surface() -> Dict[str, Any]:
     return {
         "known": _subsystem_lifecycle_known.is_set(),
@@ -2301,6 +2316,7 @@ def _enter_hard_failure(
         }
 
         _hard_failure_event.set()
+        _nor12.stop("HARD FAILURE")
         _campaign_control_ready.clear()
         _hard_failure_entries += 1
         snapshot = _set_operational_state(
@@ -9639,6 +9655,7 @@ def _retire_persist_queue_via_owner(reason: str) -> int:
 def _enter_maintenance_queue_hold(reason: str) -> None:
     reason = str(reason or "maintenance")
     _maintenance_queue_hold.set()
+    _nor12.stop(reason)
     try:
         if _state_worker_started.is_set():
             _wait_for_queue_owner_event(
@@ -9940,6 +9957,12 @@ def _state_loop() -> None:
                         )
                     continue
 
+                # Act only on a fully admitted live row, outside rollback and
+                # never during replay. Keep the ingress DAC witness untouched.
+                decision = _nor12.step(photons, fragment["_pi_ingress"]["monotonic"])
+                if decision is not None:
+                    photons["nor12"] = decision
+
                 with _state_lock:
                     _cadence_mark(timing, "latest_state_lock")
                     _latest_photons = copy.deepcopy(photons)
@@ -10192,6 +10215,7 @@ def _runtime_reconcile_teensy_generation(previous_generation: int,
 
     _runtime_recovery_hold.set()
     _campaign_control_ready.clear()
+    _nor12.stop("RECOVERY")
     _set_operational_state(
         OPERATIONAL_STATE_RECOVERING,
         reason="teensy_rpc_generation_changed",
@@ -12490,6 +12514,7 @@ def cmd_stats_reset(_: Optional[dict]) -> Dict[str, Any]:
             "completion_report": "PHOTONS_INFO.last_maintenance",
         }
         _stats_reset_in_progress.set()
+        _nor12.stop("STATS RESET")
         with _state_lock:
             _last_maintenance = copy.deepcopy(accepted)
         threading.Thread(
@@ -12940,6 +12965,7 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
             _repair_requests += 1
             _last_repair = copy.deepcopy(record)
         _repair_event.set()
+        _nor12.stop("REPAIR")
         try:
             threading.Thread(
                 target=_repair_worker,
@@ -12971,12 +12997,32 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
     }
 
 
-def cmd_dac_info(_: Optional[dict]) -> Dict[str, Any]:
+def cmd_nor12_start(args: Optional[dict]) -> Dict[str, Any]:
+    if args:
+        return {"success": False, "message": "NOR12_START takes no arguments"}
     try:
-        payload = _laser_dac.readback()
+        return {"success": True, "message": "NOR12 armed on RAW", "payload": _nor12.start()}
     except Exception as exc:
-        return {"success": False, "message": str(exc),
-                "payload": _laser_dac.snapshot()}
+        return {"success": False, "message": str(exc), "payload": _nor12.info()}
+
+
+def cmd_nor12_stop(_: Optional[dict]) -> Dict[str, Any]:
+    return {"success": True, "message": "NOR12 off; DAC unchanged", "payload": _nor12.stop()}
+
+
+def cmd_nor12_info(_: Optional[dict]) -> Dict[str, Any]:
+    return {"success": True, "message": "OK", "payload": _nor12.info()}
+
+
+def cmd_dac_info(_: Optional[dict]) -> Dict[str, Any]:
+    with _nor12.lock:
+        try:
+            payload = _laser_dac.readback()
+        except Exception as exc:
+            if _nor12.enabled:
+                _nor12.fault("DAC")
+            return {"success": False, "message": str(exc),
+                    "payload": _laser_dac.snapshot()}
     return {"success": True, "message": "OK", "payload": payload}
 
 
@@ -12986,7 +13032,9 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
     except (ValueError, TypeError, OverflowError) as exc:
         return {"success": False, "message": str(exc)}
     try:
-        payload = _laser_dac.set_code(code)
+        with _nor12.lock:
+            _nor12.stop("MANUAL")
+            payload = _laser_dac.set_code(code)
     except Exception as exc:
         logging.exception("[photons/dac] explicit laser DAC command failed")
         return {"success": False, "message": str(exc),
@@ -13120,6 +13168,9 @@ COMMANDS = {
     "FAN_INFO": cmd_fan_info,
     "FAN_SPEED": cmd_fan_speed,
     "FAN_STOP": cmd_fan_stop,
+    "NOR12_START": cmd_nor12_start,
+    "NOR12_STOP": cmd_nor12_stop,
+    "NOR12_INFO": cmd_nor12_info,
     "SET_DAC": cmd_set_dac,
     "DAC_INFO": cmd_dac_info,
     "ENABLE": cmd_enable,
@@ -13147,6 +13198,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
     "HEATER_INFO",
     "FAN_INFO",
     "DAC_INFO",
+    "NOR12_INFO",
     "REPORT_HISTOGRAM",
     "REPORT",
     "REPORT_PHOTONS",
@@ -13158,7 +13210,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
 
 
 _STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {
-    "STATS_RESET", "REPAIR", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP",
+    "STATS_RESET", "REPAIR", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP", "NOR12_STOP",
 }
 
 
@@ -13192,7 +13244,7 @@ def _hard_failure_guard_command(
         if (
             _hard_failure_active()
             and command not in _HARD_FAILURE_READ_ONLY_COMMANDS
-            and command not in {"REPAIR", "DISABLE", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP"}
+            and command not in {"REPAIR", "DISABLE", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP", "NOR12_STOP"}
         ):
             return {
                 "success": False,
@@ -13630,6 +13682,8 @@ def run() -> None:
     try:
         _run()
     finally:
+        _campaign_control_ready.clear()
+        _nor12.stop("SHUTDOWN")
         try:
             _thermal_servo.close()
         finally:

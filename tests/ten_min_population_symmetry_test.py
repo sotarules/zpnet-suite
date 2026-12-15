@@ -21,7 +21,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from zpnet.shared import display_format as display, photons_voltage as voltage
-from zpnet.shared.photons_advisory import H10T_THRESHOLD_MV, _photons_race_health, advisory
+from zpnet.shared.photons_advisory import _photons_race_health, advisory, nor12_control
 
 
 def source(name):
@@ -132,6 +132,8 @@ def test_stats():
     ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference", "ocxo_window_snapshot",
                         "campaign_alt_delta", "tempest_snapshot", "lantern_snapshot", "snapshot"], {
         "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display.altitude_text,
+        "advisory": advisory, "nor12_control": nor12_control,
+        "_recovery": (1., "NOMINAL"), "time": SimpleNamespace(monotonic=lambda: 2.),
         "optical_summary": display.optical_summary,
         "optical_fan_text": display.optical_fan_text,
         "optical_heater_text": display.optical_heater_text, "photons_model_label": display.photons_model_label,
@@ -208,6 +210,17 @@ def test_stats():
     assert drive["lap"] == "5,147.500000" and drive["lantern"]["delta"] == "+0.400000"
     assert drive["lap_raw_1s"] == "5,149.125000" and drive["lap_60s"] == "5,110.000000"
     assert (drive["lap_model"], drive["lap_adj_1s"], drive["lap_1s"]) == ("NOR-H", "+11.828400", "5,160.953400")
+    controlled = copy.deepcopy(photons)
+    controlled["photons"]["voltage_normalization"].update(model_id=voltage.NOR11_MODEL, adjustment_ns=0)
+    controlled["photons"]["race"]["flight_ns"] = controlled["photons"]["voltage_normalization"]["raw_flight_ns"]
+    controlled["nor12"] = dict(schema="PI_PHOTONS_NOR12_V1", enabled=True, status="LOCKED")
+    active = Cache(clocks, controlled)
+    lock = ns["snapshot"](active)
+    assert lock["lap_raw_1s"] == lock["lap_1s"] and lock["lap_adj_1s"] == "+0.000000"
+    assert lock["lap_model"] == "NOR12 (RAW)"
+    assert (lock["norm_advisory"], lock["norm_tone"]) == ("LOCKED", "green")
+    active.ages["PHOTONS"] = 10
+    assert ns["snapshot"](active)["norm_tone"] == "idle"
     photons["photons"]["race"]["flight_ns"] = {"n": 0}
     photons["photons"]["voltage_normalization"].update(raw_flight_ns={"n": 0}, adjustment_ns=0)
     empty = ns["snapshot"](cache)
@@ -364,14 +377,15 @@ def test_photons_detail_lap_source():
     tail = [cadence(18, 390, 0, model=voltage.NOR11_MODEL)]
     constants = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
                  if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
-                 and n.targets[0].id in ("NOR12_SECONDS", "NOR12_GAIN_MV_PER_V", "PHOTONS_ROLLING_ROWS")}
+                 and n.targets[0].id == "PHOTONS_ROLLING_ROWS"}
     ns = isolate(tree, ["NormalizationLine", "photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
                         "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt",
                         "_campaign_cells", "_campaign_mean_lap", "_campaign_table_lines",
                         "_nor12_observe", "_photons_rolling_rows", "_photons_fragment_stats", "_json_object", "_to_int", "_path_get"], {
         "NOR11_MODEL": voltage.NOR11_MODEL, "NOR10_MODEL": voltage.NOR10_MODEL,
-        **constants, "deque": deque, "H10T_THRESHOLD_MV": H10T_THRESHOLD_MV,
-        "advisory": advisory, "_photons_race_health": _photons_race_health,
+        **constants, "deque": deque, "NOR12_THRESHOLD_MV": voltage.NOR12_THRESHOLD_MV,
+        "NOR12_SECONDS": voltage.NOR12_SECONDS, "NOR12_GAIN_MV_PER_V": voltage.NOR12_GAIN_MV_PER_V,
+        "advisory": advisory, "nor12_control": nor12_control, "_photons_race_health": _photons_race_health,
         "math": math, "HIGH1_VOLTAGE_SOURCE": voltage.HIGH1_VOLTAGE_SOURCE,
         "fragment_high1": voltage.fragment_high1, "voltage_adjustment": voltage.voltage_adjustment,
         "PPB_BUCKET_KEYS": tuple(buckets), "PHOTONS_MEAN_WIDTH": 14,
@@ -505,6 +519,45 @@ def test_photons_detail_lap_source():
     assert rows(tail)[-1]["estimate"] == "NO CROSS"
     tail[-1]["laser_dac"]["state"] = "FAULT"
     assert rows(tail)[-1]["estimate"] == "NO DAC"
+
+    # The producer already had a complete control window before Metrics
+    # joined. Its actual step is smaller than the OBSERVE projection.
+    live = cadence(25, 355, 0, model=voltage.NOR11_MODEL)
+    servo = live["nor12"] = dict(
+        schema="PI_PHOTONS_NOR12_V1", enabled=True, status="TRACKING", reason="",
+        samples=5, sequence=25, low5_mv=210, high5_mv=350, midpoint_mv=280,
+        error_mv=-10, target_high5_mv=330, delta_v=-0.020, next_dac_v=1.629)
+    tail.append(live)
+    original = copy.deepcopy(tail)
+    lines = ns["photons_detail_readout"]()
+    assert tail == original
+    assert "NORMALIZATION: NOR12 (RAW)" in lines[0] and lines[0].endswith("TRACKING")
+    assert lines[3].split()[1] == "5,100.000000"
+    assert lines[-3] == "" and "NEXT DAC V" in lines[-2] and "EST DAC V" not in lines[-2]
+    assert lines[-1].split() == ["25", "5,100.000000", "210.000", "350.000", "280.000", "-10.000",
+                                 "330.000", "-0.020000", "1.649000", "1.629000", "NOMINAL"]
+    assert lines[-1].index("NOMINAL") == lines[-2].index("HEALTH")
+    for status, tone in (("LOCKED", "green"), ("SETTLING", "idle"), ("LIMIT LOW", "amber"),
+                         ("LIMIT HIGH", "amber"), ("TRACKING", "amber")):
+        servo.update(status=status)
+        assert advisory(live) == (tone, status)
+    ns["_PHOTONS_LIVE_TAP"].stale = lambda: True
+    assert ns["photons_detail_readout"]()[0].endswith("STALE")
+    ns["_PHOTONS_LIVE_TAP"].stale = lambda: False
+    servo.update(status="WARMUP", samples=1, low5_mv=None, high5_mv=None, midpoint_mv=None,
+                 error_mv=None, target_high5_mv=None, delta_v=0, next_dac_v=1.649)
+    assert advisory(live) == ("idle", "WARMUP 1/5")
+    assert ns["photons_detail_readout"]()[-1].split()[2:10] == [
+        *(["---"] * 5), "+0.000000", "1.649000", "1.649000"]
+    servo.update(status="HOLD", reason="NO PAIR")
+    assert advisory(live) == ("amber", "HOLD: NO PAIR")
+    servo.update(status="FAULT", enabled=False, reason="DAC", delta_v=None, next_dac_v=None)
+    assert advisory(live) == ("red", "FAULT: DAC")
+    assert ns["photons_detail_readout"]()[-1].split()[7:10] == ["---", "1.649000", "---"]
+    tail.append(cadence(26, 355, 0, model=voltage.NOR11_MODEL))
+    lines = ns["photons_detail_readout"]()
+    assert "NORMALIZATION: NOR11 (RAW)" in lines[0] and lines[-3] == ""
+    assert "EST DAC V" in lines[-2] and "WAIT 1/5" in lines[-1]
 
 
 def test_photons_temperature_windows():
@@ -726,7 +779,7 @@ def main(argv):
     if argv[1:] == ["--nor12"]:
         test_photons_detail_lap_source()
         test_photons_temperature_windows()
-        print("PHOTONS NOR12 OBSERVE: paired windows, DAC estimates and live readout PASS")
+        print("PHOTONS NOR12: OBSERVE estimates, RAW servo decisions and live readout PASS")
         return 0
     assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test [--nor12]"
     test_photons_bookends()

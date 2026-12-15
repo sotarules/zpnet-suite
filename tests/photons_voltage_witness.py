@@ -14,6 +14,7 @@ mean. NOR9 caps the RTD term. NOR9.1 extends the same slope above the knee
 without an upper limit. Earlier NOR9 records may carry a HIGH5 diagnostic.
 NOR10 records its lagged synthetic input and the fraction of warming correction applied.
 NOR11 publishes the measured LAP and records HIGH1 as telemetry.
+NOR12 records a Pi DAC decision beside that same unchanged RAW witness.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
 NOR-H10T adds a second term from the BME PD sample recorded by the producer.
 NOR11 and NOR-H variants verify raw LAP from the retained cycle mean and fragment DWT rate.
@@ -39,7 +40,7 @@ from datetime import datetime, timezone
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-12-14.2'
+VERSION = '2026-12-15.1'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
@@ -113,6 +114,7 @@ class Observation:
     temperature_sequence: int | None = None
     voltage_term_ns: float | None = None
     thermal_term_ns: float | None = None
+    nor12: dict | None = None
 
 
 def arguments(argv):
@@ -141,6 +143,7 @@ def database_rows(args):
                    'sequence', sequence,
                    'published_at_utc', published_at_utc,
                    'normalization', normalization,
+                   'nor12', nor12,
                    'measurement', measurement,
                    'photons', jsonb_build_object(
                        'fragment_elapsed_ms', photons #> '{fragment_elapsed_ms}',
@@ -159,7 +162,7 @@ def database_rows(args):
                    )
                ) AS witness
     """
-    for row in campaign_rows(args.campaign, projection, args, descending=True, limit=args.rows):
+    for row in campaign_rows(args.campaign, projection, args, descending=True, limit=args.rows, include_nor12=True):
         value = row['witness']
         payload = json.loads(value) if isinstance(value, str) else value
         yield int(row['id']), row['campaign'], payload
@@ -281,6 +284,10 @@ def parse_row(row_id, campaign, payload):
 
     if raw_mode and (adjustment != 0.0 or raw != published):
         raise ValueError('raw acquisition must preserve the measured flight distribution exactly')
+    decision = payload.get('nor12')
+    if decision is not None and (fw['model_id'] != NOR11_MODEL
+                                 or decision['sequence'] != payload['sequence']):
+        raise ValueError('NOR12 requires a matching RAW fragment')
     n = int(raw['n'])
     if fw['model_id'] in (NOR11_MODEL, *NOR_H_WINDOWS):
         core = photons['core']
@@ -324,7 +331,7 @@ def parse_row(row_id, campaign, payload):
         applied_temperature_c=(float(fw['temperature_c']) if thermal or fw['model_id'] in THERMAL_MODELS else None),
         temperature_age_ms=fw['temperature_age_ms'] if thermal else None,
         temperature_sequence=fw['temperature_sequence'] if thermal else None,
-        voltage_term_ns=terms[0], thermal_term_ns=terms[1],
+        voltage_term_ns=terms[0], thermal_term_ns=terms[1], nor12=decision,
         applied_rtd_temperature_c=(float(fw['rtd_temperature_c']) if fw['model_id'] in RTD_MODELS else None),
         lagged_temperature_c=(float(fw['lagged_temperature_c']) if fw['model_id'] == NOR10_MODEL else None),
         warm_weight_permille=fw.get('warm_weight_permille'),
@@ -391,6 +398,7 @@ def split_epochs(rows):
     for row in rows:
         if (not groups or row.sequence != groups[-1][-1].sequence + 1
                 or row.reset != groups[-1][-1].reset
+                or bool(row.nor12) != bool(groups[-1][-1].nor12)
                 or row.model != groups[-1][-1].model
                 or row.voltage_source != groups[-1][-1].voltage_source):
             groups.append([])
@@ -419,13 +427,17 @@ def print_report(args, rows, older, failures, no_pd=0):
         print('No usable voltage and LAP observations in the selected database tail.')
         return
     epochs = split_epochs(rows)
-    print(f'Continuous segments: {len(epochs)} (split on model/reset/sequence discontinuity)')
+    print(f'Continuous segments: {len(epochs)} (split on model/controller/reset/sequence discontinuity)')
     for i, group in enumerate(epochs, 1):
         info = summary(group)
         print(f'\nSEGMENT {i}: rows={info["fragments"]} ids={info["first_id"]}..{info["last_id"]} '
               f'sequence={info["first_sequence"]}..{info["last_sequence"]} '
               f'accepted={info["accepted_races"]:,} ADC={info["adc_samples"]:,}')
         print(f'  Voltage source:   {info["voltage_source"]}  model={group[0].model}')
+        if group[0].nor12:
+            states = [r.nor12['status'] for r in group]
+            print('  NOR12 (RAW) servo: ' + ' '.join(
+                f'{s}={states.count(s)}' for s in sorted(set(states))))
         if group[0].model in ROLLING_H:
             print(f'  {nor_h_label(group[0].model)} maturity:  {info["window_full_rows"]}/{info["fragments"]} full; '
                   'HIGH = applied mean, N_WINDOW = seconds, N_ADC = current ADC count')
@@ -485,7 +497,14 @@ def print_report(args, rows, older, failures, no_pd=0):
     print(' ID       SEQ    HIGH_mV    RAW_ns    ADJUST_ns   PUB_ns  N_RACE N_ADC N_WINDOW WINDOW  FIT')
     for r in rows[-args.show:] if args.show else []:
         fit_range = MODEL_FIT_RANGES_MV[r.model]
-        if r.model == H10T_MODEL:
+        if r.nor12:
+            d = r.nor12
+            fit_label = f"NOR12 {d['status']} {d['reason']}".rstrip()
+            if d['midpoint_mv'] is not None:
+                fit_label += f" MID={d['midpoint_mv']:.3f} ERR={d['error_mv']:+.3f}mV"
+            if d['next_dac_v'] is not None:
+                fit_label += f" dDAC={d['delta_v']:+.6f} NEXT={d['next_dac_v']:.6f}V"
+        elif r.model == H10T_MODEL:
             fit_label = (f'H10T PD={r.applied_temperature_c:.6f}C age<={r.temperature_age_ms}ms '
                          f'seq={r.temperature_sequence} V={r.voltage_term_ns:+.6f}ns T={r.thermal_term_ns:+.6f}ns')
         else:

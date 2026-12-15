@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 import time
 
-from zpnet.shared.photons_advisory import advisory, recovery_status, PHOTONS_RECOVERY_CONFIG_KEY
+from zpnet.shared.photons_advisory import advisory, nor12_control, recovery_status, PHOTONS_RECOVERY_CONFIG_KEY
 
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
@@ -165,7 +165,8 @@ def snapshot(cache):
         "lap_sd_60s_ps": number(field(photons, "lap_scatter", "windows", "60_sec", "sd_ps"), ",.3f"),
         "photons_recoverable": recovery if time.monotonic()-stamp < 6 else "UNAVAILABLE",
         "norm_advisory": note, "norm_tone": tone,
-        "lap_model": photons_model_label(normalization.get("model_id")),
+        "lap_model": ("NOR12 (RAW)" if nor12_control(photons)
+                      else photons_model_label(normalization.get("model_id"))),
         "lap_1s": number(flight.get("mean"), ",.6f") if flight.get("n", 0) > 0 else None,
         "lap_raw_1s": number(raw.get("mean"), ",.6f") if raw.get("n", 0) > 0 else None,
         "lap_adj_1s": number(normalization.get("adjustment_ns"), "+.6f") if flight.get("n", 0) > 0 else None,

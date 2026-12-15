@@ -28,6 +28,10 @@ NOR9_MODEL = "SYNTHETIC_TEMPERATURE_RTD_BOUNDED_V1"
 NOR9_1_MODEL = "SYNTHETIC_TEMPERATURE_RTD_UNCAPPED_V1"
 NOR10_MODEL = "SYNTHETIC_TEMPERATURE_DIRECTIONAL_V1"
 NOR11_MODEL = "RAW_FLIGHT_V1"
+# Shared by the hypothetical calculator and the physical RAW controller.
+NOR12_SECONDS = 5
+NOR12_THRESHOLD_MV = 270.0
+NOR12_GAIN_MV_PER_V = 87.35  # (347.55 - 330.08) mV / (1.80 - 1.60) V, provisional
 NOR_H_MODEL = "PD200T_HIGH1_LINEAR_V1"
 NOR_H5_MODEL = "PD200T_HIGH1_MEAN5_LINEAR_V1"
 HIGH1_VOLTAGE_SOURCE = "PD_OUT_HIGH1_MV"
@@ -175,6 +179,25 @@ VOLTAGE_WINDOWS = {
     "PD_OUT_HIGH60_MV": ("high_window", "high60", 60000),
     "PD_OUT_HIGH5_MV": ("high5_window", "high5", 5000),
 }
+
+
+def photons_race_health(stats: dict, race: dict) -> str:
+    """Race quality for the readout and NOR12; never use lifetime counters."""
+    if race.get("enqueue_failure_this_fragment"):
+        return "QUEUE LOSS"
+    if race.get("invalid_endpoint_this_fragment"):
+        return "INVALID ENDPOINT"
+    if not stats["n"]:
+        return "NO ACCEPTED LAPS"
+    # Warn at 5% of this second's outcomes. Spurious edges are not flights.
+    outcomes = stats["n"] + stats["excluded"] + stats["missed"]
+    if 20 * stats["missed"] >= outcomes:
+        return "MISSED RETURNS"
+    if 20 * stats["excluded"] >= outcomes:
+        return "LAPS EXCLUDED"
+    if 20 * (stats["spurious"] or 0) >= outcomes:
+        return "SPURIOUS EDGES"
+    return "NOMINAL"
 
 
 def fragment_high1(witness, pd_out):

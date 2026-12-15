@@ -1,7 +1,7 @@
-"""Manual DRV200 amplitude via the Pi-owned AD5693R.
+"""DRV200 amplitude via the Pi-owned AD5693R.
 
 Construction performs no I/O. Startup keeps a nonzero powered input or
-commissions a zero-scale DAC once. Only SET_DAC changes the code thereafter.
+commissions a zero-scale DAC once. Only SET_DAC or armed NOR12 can change it thereafter.
 The input register describes a digital setting, independent of analog VOUT.
 """
 
@@ -58,6 +58,10 @@ class LaserDac:
         """Memory only: safe for fragment ingress; never accesses I2C."""
         with self._lock:
             return copy.deepcopy(self._state)
+
+    def set_automatic(self, enabled):
+        """Ownership at ingress. This changes no register."""
+        self._update(mode="NOR12" if enabled else "MANUAL")
 
     def _update(self, **changes):
         with self._lock:
@@ -137,6 +141,8 @@ class LaserDac:
             raise ValueError(f"code must be an integer in 0..{MAX_CODE}")
         with self._io_lock:
             initialize = self._state["state"] != "CONFIGURED"
+            if initialize and self._state["mode"] == "NOR12":
+                raise RuntimeError("Automatic DAC control cannot commission hardware")
             self._update(state="APPLYING")
             try:
                 if initialize:
