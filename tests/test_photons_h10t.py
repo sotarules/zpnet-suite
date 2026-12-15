@@ -89,12 +89,18 @@ class TestH10T(unittest.TestCase):
         self.assertEqual(note(witness(352)), "NOMINAL")
         self.assertEqual(note(witness(356)), "NOMINAL")
         self.assertEqual(note(witness(347.993, 32.183), low=201.491), "NOMINAL")
+        # Cold-side operating point: HIGH1 and the applied HIGH10 are distinct.
+        cold = dict(witness(384.0, 30.2751), high_mv=384.319)
+        self.assertEqual(note(cold, low=237.772), "NOMINAL")
+        self.assertEqual(note(dict(cold, high_mv=304), low=237.772), "LOW HEADROOM")
         for high, low, label in [
             (270, 200, "THRESHOLD"), (350, 270, "THRESHOLD"),
             (294, 200, "CRITICAL HEADROOM"), (350, 246, "CRITICAL HEADROOM"),
             (295, 200, "LOW HEADROOM"), (350, 245, "LOW HEADROOM"),
             (335, 235, "NOMINAL"), (365, 200, "NOMINAL"),
-            (334, 200, "OUTSIDE BAND"), (366, 200, "OUTSIDE BAND"),
+            (334, 200, "OUTSIDE BAND"), (390.001, 200, "OUTSIDE BAND"),
+            (390, 240, "NOMINAL"), (384, 240.001, "LOW HEADROOM"),
+            (384, 245, "LOW HEADROOM"), (384, 245.001, "CRITICAL HEADROOM"),
         ]:
             self.assertEqual(note(witness(high), low), label)
         self.assertEqual(note(dict(witness(), high_mv=290)), "CRITICAL HEADROOM")

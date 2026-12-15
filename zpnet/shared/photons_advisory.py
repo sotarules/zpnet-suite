@@ -99,7 +99,8 @@ def _photons_race_health(stats: dict, race: dict) -> str:
 # Manual comparator setting; Q355 retains its original 300 mV profile.
 H10T_THRESHOLD_MV = 270.0
 # Provisional operating bands, not a recalibration of the LAP model.
-H10T_HIGH10_MV = (335.0, 365.0)
+H10T_HIGH10_MV = (335.0, 390.0)
+H10T_LOW1_WARN_MARGIN_MV = 30.0
 H10T_PD_C = (29.69, 32.50)
 
 
@@ -126,7 +127,9 @@ def advisory(payload):
     if not all(isinstance(v, (float, int)) and math.isfinite(v) for v in (h, high, low)):
         return "idle", "NO DATA"
     threshold = H10T_THRESHOLD_MV if thermal else 300.0
-    margin = min(h - threshold, high - threshold, threshold - low) if thermal else h - threshold
+    high_margin = min(h, high) - threshold
+    low_margin = threshold - low
+    margin = min(high_margin, low_margin) if thermal else high_margin
     if margin <= 0 or low >= threshold:
         return "red", "THRESHOLD"
     if margin < 25:
@@ -142,7 +145,7 @@ def advisory(payload):
     if w.get("high10_seconds") != 10:
         return "idle", "WARMUP"
     # Provisional operating bands, not uncertainty bounds. No span term above join.
-    if margin < 35:
+    if high_margin < 35 or (thermal and low_margin < H10T_LOW1_WARN_MARGIN_MV):
         return "amber", "LOW HEADROOM"
     if thermal:
         if not (H10T_HIGH10_MV[0] <= h <= H10T_HIGH10_MV[1]
