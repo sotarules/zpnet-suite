@@ -4,7 +4,7 @@
     zt photons_voltage_witness --rows 300 --show 30
     zt photons_voltage_witness --campaign HeatCool2 --rows 600
     zt photons_voltage_witness --rows 120 --jsonl
-    zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor12r
+    zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor13b
 
 Reads latest persisted LANTERN/PHOTONS_V1 campaign_detail rows, including
 campaign-less observations. Does not listen to PUBSUB, invoke firmware RPC,
@@ -16,7 +16,7 @@ without an upper limit. Earlier NOR9 records may carry a HIGH5 diagnostic.
 NOR10 records its lagged synthetic input and the fraction of warming correction applied.
 NOR11 publishes the measured LAP and records HIGH1 as telemetry.
 NOR12 records a Pi DAC decision beside that same unchanged RAW witness.
-NOR12R records the Pi's residual correction separately from RAW timing.
+NOR12R and NOR13-B record their Pi corrections separately from RAW timing.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
 NOR-H10T adds a second term from the BME PD sample recorded by the producer.
 NOR11 and NOR-H variants verify raw LAP from the retained cycle mean and fragment DWT rate.
@@ -42,7 +42,9 @@ from datetime import datetime, timezone
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-12-15.4'
+VERSION = '2026-12-16.1'
+NOR12R_SCHEMA = 'PI_PHOTONS_NOR12R_V1'
+NOR13B_SCHEMA = 'PI_PHOTONS_NOR13B_V1'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
@@ -121,6 +123,11 @@ class Observation:
     raw_60s_ns: float | None = None
 
     @property
+    def pi_model(self):
+        if self.nor12r is not None:
+            return 'NOR13-B' if self.nor12r['schema'] == NOR13B_SCHEMA else 'NOR12R'
+
+    @property
     def servo_mode(self):
         # Paused/manual or waiting rows are RAW but not under feedback.
         if self.nor12 and self.nor12.get("enabled") is False:
@@ -139,8 +146,11 @@ def arguments(argv):
                    help='select exact persisted campaign name; default includes campaign-less observations')
     p.add_argument('--jsonl', action='store_true',
                    help='print structured row and summary results as JSON lines')
-    p.add_argument('--require-nor12r', action='store_true',
-                   help='require Pi NOR12R evidence on every selected PHOTONS row, even off the rail')
+    required = p.add_mutually_exclusive_group()
+    required.add_argument('--require-nor12r', action='store_true',
+                          help='require Pi NOR12R evidence on every selected PHOTONS row, even off the rail')
+    required.add_argument('--require-nor13b', action='store_true',
+                          help='require NOR13-B evidence on every row and at least one normalized LAP')
     add_read_arguments(p)
     args = p.parse_args(argv[1:])
     validate_read_arguments(p, args)
@@ -159,6 +169,7 @@ def database_rows(args):
                    'normalization', normalization,
                    'nor12', nor12,
                    'nor12r', nor12r,
+                   'code', laser_dac -> 'commanded_code',
                    'measurement', measurement,
                    'photons', jsonb_build_object(
                        'fragment_elapsed_ms', photons #> '{fragment_elapsed_ms}',
@@ -178,7 +189,8 @@ def database_rows(args):
                    )
                ) AS witness
     """
-    for row in campaign_rows(args.campaign, projection, args, descending=True, limit=args.rows, include_nor12=True):
+    for row in campaign_rows(args.campaign, projection, args, descending=True, limit=args.rows,
+                             include_nor12=True, include_laser_dac=True):
         value = row['witness']
         payload = json.loads(value) if isinstance(value, str) else value
         yield int(row['id']), row['campaign'], payload
@@ -210,16 +222,60 @@ def check_welford(raw, published, delta):
     return n
 
 
+def check_nor13b(payload, raw, result, d):
+    """Reconstruct the correction from the crossing fraction, not from ERR5."""
+    if result['model'] != 'NOR13-B' or result['scale_ns'] != 39.89854:
+        raise ValueError('unexpected NOR13-B policy')
+    if raw['n']:
+        expect_close(result['raw_ns'], raw['mean'], 'NOR13-B RAW mean')
+    elif result['raw_ns'] is not None:
+        raise ValueError('NOR13-B assigned RAW to empty fragment')
+    if raw['n'] and d['status'] == 'FIXED':
+        code = payload.get('code', (payload.get('laser_dac') or {}).get('commanded_code'))
+        lo, hi = finite(d['low5_mv'], 'LOW5'), finite(d['high5_mv'], 'HIGH5')
+        if not (d['enabled'] and d['mode'] == 'rolling' and d['samples'] == 5
+                and d['threshold_mv'] == 270 and 0 <= lo < 270 < hi <= 3300
+                and d['step_in_window'] is False and d['delta_v'] == 0
+                and code == d['next_code'] == 45875):
+            raise ValueError('NOR13-B FIXED decision or DAC receipt mismatch')
+        mid = (lo + hi) / 2
+        expect_close(d['midpoint_mv'], mid, 'NOR13-B MID5', CLOSURE_MV)
+        expect_close(d['error_mv'], 270 - mid, 'NOR13-B ERR5', CLOSURE_MV)
+        adjustment = 39.89854 * (.5 - (270 - lo) / (hi - lo))
+        expect_close(result['adjustment_ns'], adjustment, 'NOR13-B signed adjustment', 1e-9)
+        expect_close(result['lap_ns'], raw['mean'] + adjustment, 'NOR13-B corrected LAP', 1e-9)
+        check_welford(raw, result['normalized_flight_ns'], adjustment)
+    elif any(result[k] is not None for k in ('adjustment_ns', 'lap_ns', 'normalized_flight_ns')):
+        raise ValueError('NOR13-B assigned a correction without a FIXED crossing')
+
+    # Only admitted races are counted. Prior RAW history is not a substitute.
+    buckets = payload['photons']['stats']['lap_buckets']
+    corrected = result['lap_buckets']
+    if not isinstance(corrected, dict) or corrected.keys() != buckets.keys():
+        raise ValueError('missing NOR13-B rolling buckets')
+    for key, bucket in corrected.items():
+        if bucket is None:
+            if raw['n'] and result['lap_ns'] is not None and buckets[key]:
+                raise ValueError(f'missing NOR13-B {key} population')
+            continue
+        count = bucket['sample_count']
+        if type(count) is not int or not 0 < count <= buckets[key]['sample_count']:
+            raise ValueError(f'bad NOR13-B {key} race population')
+        finite(bucket['mean_lap_ns'], 'NOR13-B ' + key)
+
+
 def check_nor12r(payload, raw):
     """Independent per-second reconstruction. Never substitute a corrected LAP for RAW."""
     result = payload['nor12r']
     d = payload['nor12']
-    if (not isinstance(result, dict) or result['schema'] != 'PI_PHOTONS_NOR12R_V1'
+    if (not isinstance(result, dict) or result['schema'] not in (NOR12R_SCHEMA, NOR13B_SCHEMA)
             or result['sequence'] != payload['sequence']
             or payload['measurement']['normalization_id'] != NOR11_MODEL
             or not isinstance(d, dict) or d['schema'] != 'PI_PHOTONS_NOR12_V1'
             or type(d['enabled']) is not bool or not isinstance(d['status'], str)):
-        raise ValueError('NOR12R result or servo decision identity mismatch')
+        raise ValueError('Pi result or controller decision identity mismatch')
+    if result['schema'] == NOR13B_SCHEMA:
+        return check_nor13b(payload, raw, result, d)
     if result['k_ns_per_mv'] != 1.0:
         raise ValueError('unexpected NOR12R coefficient')
     # The upstream RAW and NOR12 decision sequence/producer checks also apply.
@@ -268,7 +324,7 @@ def parse_row(row_id, campaign, payload):
     fw = photons['voltage_normalization']
     if fw is None:
         if payload.get('nor12r') is not None:
-            raise ValueError('NOR12R without RAW firmware witness')
+            raise ValueError('Pi correction without RAW firmware witness')
         return None
     if fw['schema'] != FIRMWARE_SCHEMA or fw['model_id'] not in VOLTAGE_MODELS:
         raise ValueError('unexpected Teensy normalization model identity')
@@ -467,14 +523,16 @@ def summary(rows):
             abs(r.slope_ns_per_mv) * r.adc_se_mv * 1000 for r in rows),
     }
     if rows[0].nor12r is not None:
-        additions = [r.nor12r['adjustment_ns'] for r in rows]
-        laps = [r.nor12r['lap_ns'] for r in rows]
+        admitted = [r.nor12r for r in rows if r.nor12r['lap_ns'] is not None]
+        additions = [r['adjustment_ns'] for r in admitted]
+        laps = [r['lap_ns'] for r in admitted]
         info['nor12r'] = {
+            'model': rows[0].pi_model, 'admitted': len(admitted),
             'limit_low': sum(r.nor12['status'] == 'LIMIT LOW' for r in rows),
             'adjusted': sum(v != 0 for v in additions),
-            'adjustment_range_ns': [min(additions), max(additions)],
-            'lap_range_ns': [min(laps), max(laps)],
-            'between_fragment_sd_ps': sd(laps) * 1000,
+            'adjustment_range_ns': [min(additions), max(additions)] if laps else None,
+            'lap_range_ns': [min(laps), max(laps)] if laps else None,
+            'between_fragment_sd_ps': sd(laps) * 1000 if laps else None,
         }
     return info
 
@@ -485,7 +543,7 @@ def split_epochs(rows):
         if (not groups or row.sequence != groups[-1][-1].sequence + 1
                 or row.reset != groups[-1][-1].reset
                 or row.servo_mode != groups[-1][-1].servo_mode
-                or (row.nor12r is None) != (groups[-1][-1].nor12r is None)
+                or row.pi_model != groups[-1][-1].pi_model
                 or row.model != groups[-1][-1].model
                 or row.voltage_source != groups[-1][-1].voltage_source):
             groups.append([])
@@ -495,32 +553,40 @@ def split_epochs(rows):
 
 def check_nor12r_windows(rows, failures):
     """Independently sum complete observed minutes, not producer prefix rings."""
-    checked = 0
+    checked = {'NOR12R': 0, 'NOR13-B': 0}
     for group in split_epochs(rows):
-        if group[0].nor12r is None:
+        model = group[0].pi_model
+        if not model:
             continue
         for end in range(60, len(group) + 1):
             minute = group[end-60:end]
             last = minute[-1]
             bucket = last.nor12r['lap_buckets'].get('60_sec')
-            n = sum(r.races for r in minute)
-            if not bucket or bucket['sample_count'] != n:
-                failures.append((last.id, 'NOR12R 60-SEC does not match last 60 race counts'))
+            admitted = [r for r in minute if r.nor12r['lap_ns'] is not None]
+            n = sum(r.races for r in admitted)
+            if not n and bucket is None:
                 continue
-            added = math.fsum(r.races * r.nor12r['adjustment_ns'] for r in minute) / n
-            if abs(bucket['mean_lap_ns'] - last.raw_60s_ns - added) > 1e-6:
-                failures.append((last.id, 'NOR12R 60-SEC race-weighted adjustment mismatch'))
+            if not n or not bucket or bucket['sample_count'] != n:
+                failures.append((last.id, f'{model} 60-SEC admitted race count mismatch'))
                 continue
-            checked += 1
+            if model == 'NOR13-B':
+                expected = math.fsum(r.races * r.nor12r['lap_ns'] for r in admitted) / n
+            else:
+                expected = last.raw_60s_ns + math.fsum(r.races * r.nor12r['adjustment_ns'] for r in minute) / n
+            if abs(bucket['mean_lap_ns'] - expected) > 1e-6:
+                failures.append((last.id, f'{model} 60-SEC race-weighted LAP mismatch'))
+                continue
+            checked[model] += 1
     return checked
 
 
-def print_report(args, rows, older, failures, no_pd=0, checked_windows=0):
+def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(f'PHOTONS VOLTAGE NORMALIZATION WITNESS {VERSION}')
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
-    print('NOR12: Pi rolling optical feedback; measured RAW LAP is unchanged. Earlier models are historical.')
+    print('NOR13-B: Pi LAP = RAW + 39.89854 * (MID - 270) / (HIGH5 - LOW5) at fixed drive.')
+    print('RAW, ADJUSTMENT and PUBLISHED below are firmware values, before any Pi correction.')
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
     print(f'NOR-H adds {NOR_H_COEFFICIENTS["slope_ns_per_mv"]:g} * (HIGH1_mV - '
           f'{NOR_H_COEFFICIENTS["reference_mv"]:g}) ns to the raw LAP of the same fragment.')
@@ -537,7 +603,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=0):
         print('No usable voltage and LAP observations in the selected database tail.')
         return
     epochs = split_epochs(rows)
-    print(f'Continuous segments: {len(epochs)} (split on model/controller/NOR12R/reset/sequence discontinuity)')
+    print(f'Continuous segments: {len(epochs)} (split on model/controller/Pi policy/reset/sequence discontinuity)')
     for i, group in enumerate(epochs, 1):
         info = summary(group)
         print(f'\nSEGMENT {i}: rows={info["fragments"]} ids={info["first_id"]}..{info["last_id"]} '
@@ -557,10 +623,14 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=0):
         if 'nor12r' in info:
             r = info['nor12r']
             tested = '' if r['adjusted'] else ' (nonzero correction not exercised)'
-            print(f'  Pi NOR12R: LIMIT LOW={r["limit_low"]} adjusted={r["adjusted"]}/{len(group)}{tested}')
-            print(f'  Pi addition ns: {r["adjustment_range_ns"][0]:+.6f} .. {r["adjustment_range_ns"][1]:+.6f} '
-                  f'LAP ns: {r["lap_range_ns"][0]:.6f} .. {r["lap_range_ns"][1]:.6f} '
-                  f'SD={r["between_fragment_sd_ps"]:.2f} ps')
+            if r['model'] == 'NOR13-B':
+                print(f'  Pi NOR13-B: admitted={r["admitted"]}/{len(group)} adjusted={r["adjusted"]}{tested}')
+            else:
+                print(f'  Pi NOR12R: LIMIT LOW={r["limit_low"]} adjusted={r["adjusted"]}/{len(group)}{tested}')
+            if r['admitted']:
+                print(f'  Pi addition ns: {r["adjustment_range_ns"][0]:+.6f} .. {r["adjustment_range_ns"][1]:+.6f} '
+                      f'LAP ns: {r["lap_range_ns"][0]:.6f} .. {r["lap_range_ns"][1]:.6f} '
+                      f'SD={r["between_fragment_sd_ps"]:.2f} ps')
         if group[0].model in ROLLING_H:
             print(f'  {nor_h_label(group[0].model)} maturity:  {info["window_full_rows"]}/{info["fragments"]} full; '
                   'HIGH = applied mean, N_WINDOW = seconds, N_ADC = current ADC count')
@@ -630,8 +700,13 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=0):
             if d.get('step_in_window'):
                 fit_label += " STEP IN WINDOW"
             if r.nor12r is not None:
-                fit_label += (f' NOR12R w={r.nor12r["weight"]:.4f} '
-                              f'ADJ={r.nor12r["adjustment_ns"]:+.6f} LAP={r.nor12r["lap_ns"]:.6f}ns')
+                fit_label += f' {r.pi_model}'
+                if r.pi_model == 'NOR12R':
+                    fit_label += f' w={r.nor12r["weight"]:.4f}'
+                if r.nor12r['lap_ns'] is None:
+                    fit_label += ' NO LAP'
+                else:
+                    fit_label += f' ADJ={r.nor12r["adjustment_ns"]:+.6f} LAP={r.nor12r["lap_ns"]:.6f}ns'
         elif r.model == H10T_MODEL:
             fit_label = (f'H10T PD={r.applied_temperature_c:.6f}C age<={r.temperature_age_ms}ms '
                          f'seq={r.temperature_sequence} V={r.voltage_term_ns:+.6f}ns T={r.thermal_term_ns:+.6f}ns')
@@ -644,9 +719,10 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=0):
               f'{"FULL" if r.window_complete else "WARM"}  '
               f'{fit_label}')
     print('\nCLOSURE (checked rows): firmware raw + adjustment = published; N/M2/SD/SE preserved.')
-    if any(r.nor12r is not None for r in rows):
-        print('  Pi NOR12R: checked gating and RAW + signed addition = LAP per row; '
-              f'complete 60-SEC weighted windows verified={checked_windows}.')
+    for model in ('NOR12R', 'NOR13-B'):
+        if any(r.pi_model == model for r in rows):
+            print(f'  Pi {model}: checked gating and RAW + signed addition = LAP per admitted row; '
+                  f'complete 60-SEC weighted windows verified={(checked_windows or {}).get(model, 0)}.')
     if any(r.model in (NOR11_MODEL, *NOR_H_WINDOWS) for r in rows):
         print('  NOR11/NOR-H family raw LAP matched the retained DWT cycle mean projected at each fragment rate.')
     print('* Predictor-sample SE assumes independent ADC samples; overlapping voltage windows are correlated.')
@@ -665,8 +741,11 @@ def main(argv):
     try:
         for row_id, campaign, payload in database_rows(args):
             try:
-                if args.require_nor12r and payload.get('nor12r') is None:
+                pi = payload.get('nor12r') or {}
+                if args.require_nor12r and pi.get('schema') != NOR12R_SCHEMA:
                     raise ValueError('missing required NOR12R result')
+                if args.require_nor13b and pi.get('schema') != NOR13B_SCHEMA:
+                    raise ValueError('missing required NOR13-B result')
                 observed = parse_row(row_id, campaign, payload)
             except (ValueError, KeyError, TypeError, ZeroDivisionError) as error:
                 failures.append((row_id, str(error)))
@@ -686,6 +765,8 @@ def main(argv):
     # Parse newest-first without retaining JSON; report chronologically as before.
     records.reverse()
     failures.reverse()
+    if args.require_nor13b and records and not any(r.nor12r['lap_ns'] is not None for r in records):
+        failures.append((records[-1].id, 'no admitted NOR13-B LAP'))
     checked_windows = check_nor12r_windows(records, failures)
     if args.jsonl:
         for r in records:
@@ -693,7 +774,8 @@ def main(argv):
         for i, segment in enumerate(split_epochs(records), 1):
             print(json.dumps({'kind': 'segment_summary', 'segment': i, **summary(segment)}, separators=(',', ':')))
         print(json.dumps({'kind': 'summary', 'checked': len(records), 'older': older, 'h10t_no_pd': no_pd,
-                          'nor12r_60s_checked': checked_windows,
+                          'nor12r_60s_checked': checked_windows['NOR12R'],
+                          'nor13b_60s_checked': checked_windows['NOR13-B'],
                           'errors': [{'id': rid, 'reason': reason} for rid, reason in failures]}, separators=(',', ':')))
     else:
         print_report(args, records, older, failures, no_pd, checked_windows)

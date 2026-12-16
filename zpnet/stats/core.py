@@ -173,7 +173,7 @@ def snapshot(cache):
         "lap_sd_60s_ps": number(field(photons, "lap_scatter", "windows", "60_sec", "sd_ps"), ",.3f"),
         "photons_recoverable": recovery if time.monotonic()-stamp < 6 else "UNAVAILABLE",
         "norm_advisory": note, "norm_tone": tone,
-        "lap_model": ("NOR12R" if residual else "NOR12 (RAW)" if nor12_control(photons)
+        "lap_model": (residual.get("model", "NOR12R") if residual else "NOR12 (RAW)" if nor12_control(photons)
                       else photons_model_label(normalization.get("model_id"))),
         "lap_1s": number(lap, ",.6f") if flight.get("n", 0) > 0 else None,
         "lap_raw_1s": number(raw.get("mean"), ",.6f") if raw.get("n", 0) > 0 else None,

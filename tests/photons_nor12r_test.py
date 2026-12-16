@@ -179,7 +179,13 @@ class Residual(unittest.TestCase):
                 decision = row.pop("nor12")
                 saved = analysis.memory()
                 row["measurement"] = analysis.normalizer.measure(row)
-                if seq > 1:
+                if seq == 1:
+                    # The preceding (final) cut is also a legacy campaign, not
+                    # a new private B observation. Preserve the old boundary.
+                    row["campaign"] = dict(campaign="Prior", campaign_id=41, public_count=1,
+                                           final=True, lap_bookend_window="60_min", end_lap_ns=5150.,
+                                           stats=dict(lap_count=count, mean_lap_ns=5150.))
+                else:
                     fw = dict(campaign="Trial", schema=core.LANTERN_FRAGMENT_SCHEMA, start_after_sequence=1,
                               public_count=seq-1, final=seq == 3, stop_after_sequence=3,
                               stats=dict(lap_count=sum(counts.values())-100, mean_lap_ns=5150.))

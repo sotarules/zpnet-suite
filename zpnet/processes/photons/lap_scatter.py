@@ -6,7 +6,7 @@ minute grid (1, 61, 121, ...) as the firmware LAP mean buckets.
 """
 import math
 
-from zpnet.processes.photons.nor12r import race_adjustment_fs
+from zpnet.processes.photons.nor12r import B_SCHEMA, race_adjustment_fs
 
 
 WINDOWS = (("1_sec", 1), ("60_sec", 60), ("10_min", 600),
@@ -16,8 +16,11 @@ MINUTE_RING_SPAN = 86400
 SCHEMA = "PI_PHOTONS_LAP_SCATTER_V1"
 LEGACY_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V1"
 CHECKPOINT_SCHEMA = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V2"
+B_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V3"
 # Equal-second N/sum/squares, then a *race-weighted* additive correction.
 ZERO = (0, 0, 0, 0)
+# B replaces the additive correction with normalized race sum and count.
+B_ZERO = (0, 0, 0, 0, 0)
 
 
 def _minute_at_or_after(update):
@@ -27,9 +30,12 @@ def _minute_at_or_after(update):
 def lap_scatter_identity(canonical):
     instrument = canonical["photons"]
     stats = instrument["stats"]
-    return {"sequence": canonical["sequence"], "update_count": stats["update_count"],
-            "reset_count": stats["reset_count"], "acquisition_id": stats["acquisition_id"],
-            "model_id": instrument["voltage_normalization"]["model_id"]}
+    identity = {"sequence": canonical["sequence"], "update_count": stats["update_count"],
+                "reset_count": stats["reset_count"], "acquisition_id": stats["acquisition_id"],
+                "model_id": instrument["voltage_normalization"]["model_id"]}
+    if canonical.get("nor12r", {}).get("schema") == B_SCHEMA:
+        identity["pi_model"] = B_SCHEMA
+    return identity
 
 
 class LapScatter:
@@ -44,6 +50,10 @@ class LapScatter:
         self.current = ZERO
         self.seconds = {}
         self.minutes = {}
+
+    @property
+    def is_b(self):
+        return self.identity is not None and self.identity.get("pi_model") == B_SCHEMA
 
     @staticmethod
     def _expire(endpoints, oldest):
@@ -66,6 +76,7 @@ class LapScatter:
         update = identity["update_count"]
         previous = self.identity
         if (previous is None or update <= previous["update_count"]
+                or identity.get("pi_model") != previous.get("pi_model")
                 or identity["sequence"] - previous["sequence"] != update - previous["update_count"]
                 or any(identity[key] != previous[key]
                        for key in ("reset_count", "acquisition_id", "model_id"))):
@@ -73,17 +84,21 @@ class LapScatter:
             # can continue the published population.
             self.reset()
             self.origin = update - 1
-            self.seconds[self.origin] = ZERO
+            self.current = self.seconds[self.origin] = B_ZERO if "pi_model" in identity else ZERO
         elif update > previous["update_count"] + 1:
             self._advance_gap(previous["update_count"] + 1, update)
         self.identity = identity
         flight = canonical["photons"]["race"]["flight_ns"]
-        if flight["n"]:
+        if flight["n"] and (not self.is_b or canonical["nor12r"]["lap_ns"] is not None):
             mean = canonical["nor12r"]["lap_ns"] if "nor12r" in canonical else flight["mean"]
             value = round(mean * 1_000_000)
-            n, total, squares, delta = self.current
-            self.current = (n + 1, total + value, squares + value * value,
-                            delta + race_adjustment_fs(canonical))
+            n, total, squares = self.current[:3]
+            if self.is_b:
+                weighted, races = self.current[3:]
+                tail = (weighted + value * flight["n"], races + flight["n"])
+            else:
+                tail = (self.current[3] + race_adjustment_fs(canonical),)
+            self.current = (n + 1, total + value, squares + value * value, *tail)
         self.seconds[update] = self.current
         if update % 60 == 1:
             self.minutes[update] = self.current
@@ -94,16 +109,12 @@ class LapScatter:
     def _window(self, span):
         update = self.identity["update_count"]
         target = update - span
-        if target <= self.origin:
-            start, before = self.origin, ZERO
-        elif span <= SECOND_RING_SPAN:
-            start = target
-            before = self.seconds[start]
-        else:
-            # Firmware keeps the first endpoint of each producer minute and
-            # selects the first endpoint at or after its requested start.
-            start = _minute_at_or_after(target)
-            before = self.minutes[start]
+        # A Pi-only model can begin in the middle of a producer minute.
+        # Align the OLD edge before clipping it to this model's origin.
+        if span > SECOND_RING_SPAN and target > (0 if self.is_b else self.origin):
+            target = _minute_at_or_after(target)
+        start = max(self.origin, target)
+        before = self._prefix(start)
         n, total, squares = (a - b for a, b in zip(self.current[:3], before))
         sd = math.sqrt((n * squares - total * total) / (n * (n - 1))) / 1000 if n > 1 else None
         return {"n": n, "start_after_update_count": start, "end_update_count": update,
@@ -115,23 +126,36 @@ class LapScatter:
         return {"schema": SCHEMA, "population": "PUBLISHED_ONE_SECOND_LAP_MEANS",
                 "windows": {key: self._window(span) for key, span in WINDOWS}}
 
+    def _prefix(self, cut):
+        if cut <= self.origin:
+            return B_ZERO if self.is_b else ZERO
+        if cut >= self.identity["update_count"]:
+            return self.current
+        # An hour's old edge is a minute anchor beyond the 601 second cuts.
+        ring = self.seconds if cut in self.seconds else self.minutes
+        return ring[cut]
+
     def correction_between(self, start, end):
-        """Race-weighted correction at an exact missed START, before ingest."""
-        def prefix(cut):
-            if cut <= self.origin:
-                return 0
-            if cut >= self.identity["update_count"]:
-                return self.current[3]
-            # An hour's old edge is a minute anchor beyond the 601 second cuts.
-            ring = self.seconds if cut in self.seconds else self.minutes
-            return ring[cut][3]
-        return prefix(end) - prefix(start)
+        """Legacy race-weighted correction at a missed START, before ingest."""
+        return self._prefix(end)[3] - self._prefix(start)[3]
+
+    def _b_bucket(self, start, end):
+        before, after = self._prefix(start), self._prefix(end)
+        races = after[4] - before[4]
+        if not races:
+            return None
+        return {"sample_count": races, "mean_lap_ns": (after[3] - before[3]) / (1_000_000 * races)}
+
+    def b_mean_between(self, start, end):
+        """Use only the actual B races at the missed campaign boundary."""
+        bucket = self._b_bucket(start, end)
+        return bucket["mean_lap_ns"] if bucket else None
 
     def corrected_buckets(self, canonical):
-        """Use the producer's exact anchors and denominators, not scatter N.
+        """Use the producer's exact anchors, not scatter N.
 
-        Prior RAW history and gaps contribute no invented correction. Keep
-        unobserved races in the producer's population at their RAW values.
+        B uses its own race count. Only legacy NOR12R kept unobserved
+        races in its population at their RAW values.
         """
         stats = canonical["photons"]["stats"]
         result = {}
@@ -139,12 +163,11 @@ class LapScatter:
             if not bucket:
                 result[key] = bucket
                 continue
-            delta = self.current[3]
-            if key != "total":
-                anchor = stats["rolling_ppb_checkpoint"][key]["anchor"]["sequence"]
-                if anchor > self.origin:
-                    ring = self.seconds if key in ("60_sec", "10_min") else self.minutes
-                    delta -= ring[anchor][3]
+            anchor = 0 if key == "total" else stats["rolling_ppb_checkpoint"][key]["anchor"]["sequence"]
+            if self.is_b:
+                result[key] = self._b_bucket(anchor, self.identity["update_count"])
+                continue
+            delta = self.current[3] - self._prefix(anchor)[3]
             result[key] = {**bucket, "mean_lap_ns": bucket["mean_lap_ns"] +
                            delta / (1_000_000 * bucket["sample_count"])}
         return result
@@ -152,7 +175,8 @@ class LapScatter:
     def checkpoint(self):
         # Only the recovery singleton gets the bounded prefix rings. Every
         # campaign_detail row gets the six small statistical surfaces instead.
-        return {"schema": CHECKPOINT_SCHEMA, "identity": dict(self.identity),
+        schema = B_CHECKPOINT if self.is_b else CHECKPOINT_SCHEMA
+        return {"schema": schema, "identity": dict(self.identity),
                 "origin": self.origin, "current": list(self.current),
                 "seconds": [[i, *moments] for i, moments in self.seconds.items()],
                 "minutes": [[i, *moments] for i, moments in self.minutes.items()]}
@@ -164,8 +188,10 @@ class LapScatter:
                 raise ValueError("LAP scatter checkpoint has no owning publication")
             return  # Earlier software has no observed scatter history to restore.
         legacy = image is not None and image["schema"] == LEGACY_CHECKPOINT and "nor12r" not in canonical
-        if (image is None or not (legacy or image["schema"] == CHECKPOINT_SCHEMA)
-                or image["identity"] != lap_scatter_identity(canonical)):
+        identity = lap_scatter_identity(canonical)
+        schema = B_CHECKPOINT if identity.get("pi_model") == B_SCHEMA else CHECKPOINT_SCHEMA
+        if (image is None or not (legacy or image["schema"] == schema)
+                or image["identity"] != identity):
             raise ValueError("LAP scatter recovery identity mismatch")
         self.identity = dict(image["identity"])
         self.origin = image["origin"]
@@ -176,4 +202,4 @@ class LapScatter:
         if self._surface() != canonical["lap_scatter"]:
             raise ValueError("LAP scatter recovery population mismatch")
         if "nor12r" in canonical and self.corrected_buckets(canonical) != canonical["nor12r"]["lap_buckets"]:
-            raise ValueError("NOR12R rolling LAP recovery mismatch")
+            raise ValueError("Pi rolling LAP recovery mismatch")

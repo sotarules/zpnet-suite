@@ -255,6 +255,23 @@ def test_stats():
     result = ns["snapshot"](Cache(clocks, corrected))
     assert all(result[k] is None for k in ("lap_1s", "lap_raw_1s", "lap_adj_1s"))
     assert result["lap_60s"] == "5,149.500000"
+
+    fixed = copy.deepcopy(controlled)
+    fixed["nor12"].update(status="FIXED", reason="NOR13")
+    fixed["campaign"].update(lap_bookend_window="60_min")
+    fixed["nor12r"] = dict(schema="PI_PHOTONS_NOR13B_V1", model="NOR13-B",
+                           adjustment_ns=0., lap_ns=5149.125, lap_buckets={"60_min": {"mean_lap_ns": 5148.}})
+    snapshot = ns["snapshot"](Cache(clocks, fixed))
+    assert (snapshot["lap_model"], snapshot["norm_tone"], snapshot["lap_adj_1s"]) == ("NOR13-B", "green", "+0.000000")
+    assert snapshot["lantern"]["delta"] == "+0.900000" and snapshot["lap_60s"] is None
+    fixed["nor12r"].update(adjustment_ns=None, lap_ns=None, lap_buckets={})
+    for status, reason, label in (("WARMUP", "", "WARMUP"), ("HOLD", "NO CROSS", "HOLD: NO CROSS")):
+        fixed["nor12"].update(status=status, reason=reason)
+        snapshot = ns["snapshot"](Cache(clocks, fixed))
+        assert (snapshot["norm_tone"], snapshot["norm_advisory"]) == ("amber", label)
+        assert snapshot["lap_raw_1s"] == "5,149.125000" and snapshot["lantern"]["delta"] is None
+        assert all(snapshot[k] is None for k in ("lap_1s", "lap_adj_1s", "lap_60s", "lap", "lap_1h"))
+
     for status in ("TRACKING", "LIMIT LOW", "LIMIT HIGH", "SETTLING", "WARMUP"):
         controlled["nor12"].update(status=status)
         frame = ns["snapshot"](active)
@@ -653,6 +670,20 @@ def test_photons_detail_lap_source():
     lines = ns["photons_detail_readout"]()
     assert lines[0].endswith("FIXED") and lines[-4].split()[1] == "5,100.000000"
     assert lines[-4].split()[9] == f"{5100+.280719*1.5:,.6f}"
+    # A new schema starts a fresh tail. B is published; A still starts at RAW.
+    fixed = copy.deepcopy(frame)
+    fixed["nor12"].update(reason="LOW HEADROOM", low5_mv=241., high5_mv=381., midpoint_mv=311.)
+    adj = 39.89854 * 41 / 140
+    fixed["nor12r"] = dict(schema="PI_PHOTONS_NOR13B_V1", model="NOR13-B", raw_ns=5100.,
+                           adjustment_ns=adj, lap_ns=5100+adj, lap_buckets={})
+    tail.append(fixed)
+    lines = ns["photons_detail_readout"]()
+    assert "NORMALIZATION: NOR13-B" in lines[0] and lines[0].endswith("NOMINAL")
+    assert lines[-6] == "" and "B ADJ (ns)" in lines[-5]
+    assert lines[-4].split()[1:4] == [f"{5100+adj:,.6f}", f"{adj:+.6f}", "5,100.000000"]
+    assert lines[-4].split()[9] == f"{5100+.280719*41:,.6f}"
+    assert lines[3].split()[1:3] == [f"{5100+adj:,.6f}", "---"]
+    tail.pop()
     frame["nor12"].update(status="PAUSED", enabled=False, reason="MANUAL")
     lines = ns["photons_detail_readout"]()
     assert lines[0].endswith("MANUAL") and lines[-4].split()[2:4] == ["+0.000000", "5,100.000000"]
@@ -896,7 +927,7 @@ def main(argv):
         test_photons_detail_lap_source()
         test_photons_temperature_windows()
         test_photons_campaign_metrics_decoder()
-        print("PHOTONS: hour bookends, NOR12R and NOR13-A preview Metrics/Stats PASS")
+        print("PHOTONS: hour bookends, NOR12R, NOR13-B and NOR13-A preview Metrics/Stats PASS")
         return 0
     assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test [--nor12]"
     test_photons_bookends()

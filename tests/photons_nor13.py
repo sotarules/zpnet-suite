@@ -3,6 +3,7 @@
     zt photons_nor13 NOR12R-4 --fast --block 300
     zt photons_nor13 NOR12R-4 --fast --split-limits
     zt photons_nor13 NOR13-1 --fast
+    zt photons_nor13 NOR13B-1 --fast --block 60
 
 CSV to stdout, metadata/comment lines start with '#'. Progress goes to stderr.
 Use --block 1 with inclusive --from-id and --through-id for exact chronology.
@@ -64,6 +65,7 @@ class Point:
     seq: int
     update: int
     mode: str
+    pi_model: str | None
     status: str
     code: int
     next_code: int
@@ -119,6 +121,10 @@ def low1(pd):
 def point(row):
     """Return a witnessed observation or a reason for a break. Never impute ERR."""
     d = row["nor12"]
+    # Check B even on a hold: those seconds must have no Pi LAP.
+    is_b = (row["nor12r"] or {}).get("schema") == witness.NOR13B_SCHEMA
+    if is_b:
+        o = witness.parse_row(int(row["id"]), row["campaign"], row)
     if not d:
         return "no decision"
     if not d["enabled"] or d["status"] not in STATES:
@@ -130,9 +136,12 @@ def point(row):
         return "bad snapshot"
     if row["code"] is None or not row["receipt"]:
         return "missing DAC receipt"
-    o = witness.parse_row(int(row["id"]), row["campaign"], row)
+    if not is_b:
+        o = witness.parse_row(int(row["id"]), row["campaign"], row)
     if o is None:
         return "no measured LAP"
+    if is_b and o.nor12r["lap_ns"] is None:
+        return "no NOR13-B LAP"
     if (o.model != witness.NOR11_MODEL or o.adjustment_ns != 0
             or o.servo_mode not in ("rolling", "settled")
             or d["schema"] != "PI_PHOTONS_NOR12_V1" or d["threshold_mv"] != 270):
@@ -159,7 +168,7 @@ def point(row):
     # FIXED still has mode=rolling. Split it from feedback even within one epoch.
     mode = "fixed" if status == "FIXED" else o.servo_mode
     return Point(o.id, stamp.timestamp(), o.reset, o.sequence, ph["stats"]["update_count"],
-                 mode, status, code, nxt, d.get("step_in_window"), o.races,
+                 mode, o.pi_model, status, code, nxt, d.get("step_in_window"), o.races,
                  witness.finite(row["measurement"]["raw_flight_ns"]["m2"], "RAW M2"),
                  o.raw_ns, o.nor12r["adjustment_ns"] if o.nor12r is not None else None,
                  low1(pd), pd["high_sum_counts"] * witness.ADC_SCALE_MV / o.adc_n,
@@ -170,7 +179,7 @@ def contiguous(p, q):
     # campaign_detail IDs interleave with other producers. Never use id+1.
     return (p.reset == q.reset and p.seq+1 == q.seq and p.update+1 == q.update
             and .5 <= q.time-p.time <= 1.5 and p.mode == q.mode
-            and p.next_code == q.code and (p.adj is None) == (q.adj is None))
+            and p.next_code == q.code and p.pi_model == q.pi_model)
 
 
 def limit(s):
@@ -207,7 +216,7 @@ def navigation(group, prior):
 COLUMNS = ("run,id0,id1,utc,reset,seq,update,mode,n,low,high,lock,track,settle,fixed,"
            "writes,step5,cmin,cmean,cmax,next,gt170,races,raw,adj,sd,piSD,raceSD,medSD60,"
            "L1,H1,L5,H5,E,B,F,EE,EB,BB,FF,EF,yE,yB,yF,Emin,Emax,Amin,Amax,"
-           "pd,rtd,out,pi,hPa,nGPS,alt,dAlt,box,hop")
+           "pd,rtd,out,pi,hPa,nGPS,alt,dAlt,box,hop,pi_model")
 
 
 def summarize(run, group, prior):
@@ -254,7 +263,7 @@ def summarize(run, group, prior):
         sum(c*LSB > 1.70 for c in codes), races,
         field(mean, 6), field(adj, 6), field(1000*stdev(raw) if n > 1 else None, 2),
         field(pi_sd, 2), field(race_sd, 2), field(median(minute_sd) if minute_sd else None, 2),
-        *(field(x, 6) for x in optics + features), *sensors, *navigation(group, prior)]
+        *(field(x, 6) for x in optics + features), *sensors, *navigation(group, prior), p.pi_model or "."]
     return ",".join(map(str, row))
 
 
@@ -306,13 +315,13 @@ def extract(rows, args):
     parts = (len(lines)+PART_SIZE-1)//PART_SIZE
     if args.part is not None and not 1 <= args.part <= parts:
         raise ValueError(f"--part must be 1..{parts}")
-    print(f"# PHOTONS NOR13 v1 READ ONLY campaign={args.campaign} ids={first}..{last} "
+    print(f"# PHOTONS NOR13 v2 READ ONLY campaign={args.campaign} ids={first}..{last} "
           f"block={args.block} split_limits={int(args.split_limits)}")
     print(f"# PHOTONS={seen} kept={sum(states.values())} excluded={sum(skips.values())} "
           f"runs={runs} blocks={len(lines)} parts={parts}")
     print(f"# Kept {dict(states)}; excluded {dict(skips)}")
     print("# Disjoint equal seconds incl short tails. utc/reset/seq/update at first receipt. "
-          "Break on gaps, epoch, DAC discontinuity, mode or residual availability.")
+          "Break on gaps, epoch, DAC discontinuity, mode or Pi model change.")
     print("# low..fixed=count by status (low/high=LIMIT only); writes=code changes commanded; "
           "step5=windows containing a step. gt170=count above 1.70 V.")
     print("# c*=commanded codes at receipt, not per-race settings; next=final decision; V=code*2.5/65536.")
@@ -321,6 +330,7 @@ def extract(rows, args):
     print("# medSD60=median RAW sd (ps) of disjoint complete 60s slices within this block.")
     print("# mV: L1,H1,L5,H5. E=270-(H5+L5)/2; A=H5-L5; B=A-140; F=1000*E/A. "
           "Products averaged per second; y=1000*(raw_i-raw) ps. Crossing fraction=.5+F/1000.")
+    print("# pi_model identifies the recorded Pi policy. NOR13-B: adj=-39.89854*F/1000 ns.")
     print("# pd,rtd,out,pi C and OUT hPa require >=80% fresh. nGPS=fresh NAV rows; "
           "meters: alt=mean,dAlt=range,box=horizontal extent,hop=max adjacent horizontal step. .=missing.")
     print("# Fixed versus feedback is observational. Keep travel out of calibration. "

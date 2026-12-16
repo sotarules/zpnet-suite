@@ -1945,7 +1945,7 @@ def _photons_producer_lap_buckets(payload: dict | None, *, historical: bool = Fa
     stats = (root.get("photons") or {}).get("stats") or {}
     semantics = stats.get("lap_semantics")
     if semantics == "MEAN_LAP_NS_V1":
-        # NOR12R owns the displayed means. Never fill gaps from the RAW windows.
+        # The Pi owns corrected means. Never fill gaps from the RAW windows.
         buckets = (root.get("nor12r") or stats).get("lap_buckets")
         if not isinstance(buckets, dict):
             raise ValueError("PHOTONS lap_buckets are missing")
@@ -2079,8 +2079,8 @@ def _get_lantern_campaign_summaries() -> list[dict]:
                        AS lap_bookend_window,
                    master.payload @> '{"stop_boundary_pending":true}'::jsonb AS stop_pending,
                    master.payload #>> '{report,campaign_public_count}' AS seconds,
-                   COALESCE(master.payload ->> 'mean_lap_ns',
-                            master.payload #>> '{report,campaign_stats,mean_lap_ns}') AS mean_lap_ns
+                   CASE WHEN master.payload ? 'mean_lap_ns' THEN master.payload ->> 'mean_lap_ns'
+                        ELSE master.payload #>> '{report,campaign_stats,mean_lap_ns}' END AS mean_lap_ns
             FROM campaign_master AS master
             WHERE master.campaign_type = %s
             ORDER BY master.ts DESC, master.id DESC
@@ -2163,9 +2163,9 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     if payloads:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
         controlled = bool(nor12_control(payloads[-1]))
-        residual = bool(payloads[-1].get("nor12r"))
+        schema = (payloads[-1].get("nor12r") or {}).get("schema")
         while (start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model
-               and bool(payloads[start - 1].get("nor12r")) == residual
+               and (payloads[start - 1].get("nor12r") or {}).get("schema") == schema
                and bool(nor12_control(payloads[start - 1])) == controlled):
             start -= 1
     rows = []
@@ -2384,7 +2384,7 @@ def photons_detail_readout() -> list[str]:
     servo = nor12_control(live)
     residual = live.get("nor12r")
     if residual:
-        normalization = "NOR12R"
+        normalization = residual.get("model", "NOR12R")
     elif model_id == NOR11_MODEL:
         normalization = "NOR12 (RAW)" if servo else "NOR11 (RAW)"
     elif model_id == NOR10_MODEL:
@@ -2413,8 +2413,9 @@ def photons_detail_readout() -> list[str]:
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
     gap = "    "
     # SEC and LAP share the first two column positions of the mean table above.
+    adjustment = "B ADJ (ns)" if normalization == "NOR13-B" else "ADJ (ns)"
     lines.append(gap.join((
-        f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}}", "ADJ (ns)".rjust(10),
+        f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}}", adjustment.rjust(10),
         "RAW LAP".rjust(PHOTONS_MEAN_WIDTH), "LOW5".rjust(7), "HIGH5".rjust(7),
         "MID".rjust(7), "MID-270".rjust(8), "A ADJ".rjust(10), "NOR13-A PREVIEW", "HEALTH",
     )))

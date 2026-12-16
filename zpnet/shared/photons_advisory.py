@@ -108,12 +108,15 @@ def advisory(payload):
         return "red", f"FAULT: {decision['reason']}" if decision["reason"] else "FAULT"
     servo = nor12_control(payload)
     if servo:
-        # The lamp describes measurement health, not lock or compensation.
-        # LOW HEADROOM inhibits motion but still has a measured crossing.
-        # Keep the actual status and reason in the decision and NOR12_INFO.
         status = servo["status"]
-        if (status in ("WARMUP", "SETTLING", "LOCKED", "TRACKING", "LIMIT LOW", "LIMIT HIGH")
-                or (status == "HOLD" and servo["reason"] == "LOW HEADROOM")):
+        result = payload.get("nor12r") or {}
+        if result.get("model") == "NOR13-B":
+            # LOW HEADROOM is diagnostic at fixed drive. Only a published
+            # LAP (including an exact zero correction) earns the green lamp.
+            if status == "FIXED":
+                return ("green", "NOMINAL") if result["lap_ns"] is not None else ("amber", "NO LAP")
+        elif (status in ("WARMUP", "SETTLING", "LOCKED", "TRACKING", "LIMIT LOW", "LIMIT HIGH")
+              or (status == "HOLD" and servo["reason"] == "LOW HEADROOM")):
             return "green", "NOMINAL"
         if status == "PAUSED" and servo["reason"] == "MANUAL":
             return "amber", "MANUAL"

@@ -28,7 +28,10 @@ DETAIL_SQL = """
                 ELSE COALESCE(payload #>> '{{photons,stats,lap_buckets,{window},mean_lap_ns}}',
                               CASE WHEN '{window}' = '60_sec' THEN payload ->> 'lap_60s_ns' END)
                 END AS window_lap,
-           payload #>> '{{photons,stats,lap_buckets,{window},sample_count}}' AS window_n,
+           CASE WHEN payload ? 'nor12r'
+                THEN payload #>> '{{nor12r,lap_buckets,{window},sample_count}}'
+                ELSE payload #>> '{{photons,stats,lap_buckets,{window},sample_count}}'
+                END AS window_n,
            CASE WHEN payload ? 'nor12r' THEN payload #>> '{{nor12r,lap_ns}}'
                 ELSE payload #>> '{{photons,race,flight_ns,mean}}' END AS lap1,
            payload #>> '{{measurement,raw_flight_ns,mean}}' AS raw1,

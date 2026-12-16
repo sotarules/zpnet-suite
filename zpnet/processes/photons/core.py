@@ -1,9 +1,9 @@
-"""ZPNet PHOTONS: RAW Teensy acquisition and Pi-owned NOR12 feedback.
+"""ZPNet PHOTONS: RAW Teensy acquisition and Pi-owned NOR13-B timing.
 
 The Teensy owns physical races, admission, GNSS projection, HIGH1/LOW1,
 campaign boundaries and recovery. The RAW_FLIGHT_V1 witness and acquisition
-identity are unchanged. Only the Pi controls the DAC; neither processor
-translates measured flight times. Feedback sees admitted live cuts only.
+identity are unchanged. The Pi translates a separate LAP population using
+the fixed-drive crossing measured on each admitted live cut.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ from zpnet.shared.photons_voltage import (
 
 _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
 
-# Wire identities, not a model selector. NOR12 changes illumination, never LAP.
+# Wire identities, not a model selector. The producer stays RAW.
 ACTIVE_LAP_MODEL = NOR11_MODEL
 ACQUISITION_ID = NOR11_ACQUISITION_ID
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
@@ -412,7 +412,8 @@ class StabilityAccumulator:
         policy = model_semantics(model)
         name = (model.get("normalization_id") or model.get("calibration_basis")) if policy else None
         if "nor12r" in canonical:
-            name, policy = "NOR12R", {"schema": nor12r.SCHEMA}
+            name = canonical["nor12r"].get("model", "NOR12R")
+            policy = {"schema": canonical["nor12r"]["schema"]}
         existing = canonical.get("stability")
         if existing is not None:
             self._state = copy.deepcopy(existing["checkpoint"])
@@ -471,7 +472,7 @@ class StabilityAccumulator:
         sequence = int(photons["sequence"])
         measurement = photons["measurement"]
         if "nor12r" in photons:
-            measurement = {**measurement, "normalization_id": "NOR12R",
+            measurement = {**measurement, "normalization_id": photons["nor12r"].get("model", "NOR12R"),
                            "normalized_flight_ns": photons["nor12r"]["normalized_flight_ns"]}
         campaign = photons.get("campaign") or {}
         stamp = photons["published_at_utc"]
@@ -492,7 +493,7 @@ class StabilityAccumulator:
 
         if not isinstance(public_count, int) or public_count <= 0:
             raise ValueError("PHOTONS stability requires positive campaign public_count")
-        policy = ({"schema": nor12r.SCHEMA} if "nor12r" in photons
+        policy = ({"schema": photons["nor12r"]["schema"]} if "nor12r" in photons
                   else model_semantics(photons.get("normalization")))
         fresh = (s["campaign_id"] != campaign_id
                  or s["acquisition_id"] != measurement["acquisition_id"])
@@ -595,7 +596,8 @@ TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
 # They are readouts, not inputs to the thermal model or campaign Welfords.
 TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "adjustment")
 RAW_ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + ACTIVE_LAP_MODEL
-ADJUSTMENT_SOURCE = "PI.PHOTONS.NOR12R.ADJ." + ACTIVE_LAP_MODEL
+LEGACY_ADJUSTMENT_SOURCE = "PI.PHOTONS.NOR12R.ADJ." + ACTIVE_LAP_MODEL
+ADJUSTMENT_SOURCE = "PI.PHOTONS.ADJ." + ACTIVE_LAP_MODEL
 PRESSURE_LANES = {f"pressure_{key}": key for key in ("pi", "pd", "out")}
 READOUT_SOURCES = {
     "high1": "TEENSY.PHOTONS.PD_OUT.HIGH1",
@@ -634,9 +636,9 @@ def _current_names(values, saved_sources=None, *, rolling=False, missing=None):
                          "out" if "out" in values else "otdr": "PI.I2C2.BME280.0x77",
                          "rtd": "TEENSY.SPI1.MAX31865"}
     current = _sensor_sources(rolling=rolling)
-    # A NOR11 RAW checkpoint contains genuine zero adjustments. Preserve
-    # their population across cutover, not adjustments from older models.
-    if saved_sources.get("adjustment") == RAW_ADJUSTMENT_SOURCE:
+    # This diagnostic is the actual applied addition through time. Neither
+    # its history nor a prior model's zero offsets enter B's LAP population.
+    if saved_sources.get("adjustment") in (RAW_ADJUSTMENT_SOURCE, LEGACY_ADJUSTMENT_SOURCE):
         saved_sources = {**saved_sources, "adjustment": ADJUSTMENT_SOURCE}
     by_source = {source: values[name] for name, source in saved_sources.items()
                  if source in current.values()}
@@ -1107,7 +1109,7 @@ class TemperatureAccumulator:
         self.short = _Window(SHORT_LIMIT)
         for entry in image["seconds"]:
             readings = dict(entry["temperature_c"])
-            if sources.get("adjustment") in (ADJUSTMENT_SOURCE, RAW_ADJUSTMENT_SOURCE):
+            if sources.get("adjustment") in (ADJUSTMENT_SOURCE, LEGACY_ADJUSTMENT_SOURCE, RAW_ADJUSTMENT_SOURCE):
                 readings["adjustment"] = entry["adjustment_ns"]
             for lane in ("high1", "low1"):
                 if lane in sources:
@@ -1161,7 +1163,9 @@ class TemperatureAccumulator:
             if stats["acquisition_id"] == ACQUISITION_ID:
                 if canonical["photons"]["voltage_normalization"]["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
                     raise ValueError("PHOTONS requires a HIGH1 checkpoint")
-                allowed = (ADJUSTMENT_SOURCE,) if "nor12r" in canonical else (ADJUSTMENT_SOURCE, RAW_ADJUSTMENT_SOURCE)
+                allowed = (ADJUSTMENT_SOURCE, LEGACY_ADJUSTMENT_SOURCE)
+                if "nor12r" not in canonical:
+                    allowed += (RAW_ADJUSTMENT_SOURCE,)
                 if (sources is None or sources.get("adjustment") not in allowed
                         or rolling_checkpoint is None
                         or rolling_checkpoint["sensor_sources"].get("adjustment") != sources["adjustment"]):
@@ -1224,8 +1228,8 @@ class TemperatureAccumulator:
         values["high1"] = fragment_high1(normalization, pd)
         low = _pd_low_statistics(pd)
         values["low1"] = low["mean"] if low is not None else None
-        adjustment = float(canonical.get("nor12r", normalization)["adjustment_ns"])
-        if not math.isfinite(adjustment):
+        adjustment = canonical.get("nor12r", normalization)["adjustment_ns"]
+        if adjustment is not None and not math.isfinite(adjustment):
             raise ValueError("PHOTONS applied adjustment must be finite")
         values["adjustment"] = (adjustment
                                  if normalization["raw_flight_ns"]["n"] > 0 else None)
@@ -1786,7 +1790,10 @@ class AnalysisState:
     def populations(self, row, timing):
         """Admit all populations before allowing any live actuator operation."""
         phase = "nor12r_" if "nor12" in row else ""
-        row["nor12r"] = nor12r.result(row)
+        # Only an existing campaign may still own the legacy bookends.
+        campaign = row.get("campaign")
+        legacy = campaign and campaign.get("lap_model") != nor12r.B_MODEL
+        row["nor12r"] = nor12r.result(row) if legacy else nor12r.fixed_result(row)
         prepared = self.temperature.preflight(row)
         _cadence_mark(timing, phase + "temperature_preflight")
         row["stability"] = self.stability.ingest(row)
@@ -1798,10 +1805,11 @@ class AnalysisState:
         _cadence_mark(timing, phase + "lap_scatter")
 
     def finish_nor12r(self, row, saved, timing):
-        # Only LIMIT LOW can change the provisional RAW observation. Replace
-        # it from the pre-row population image, never append it twice. Do not
-        # rewind the normalizer, firmware proofs, campaign cursor or actuator.
-        if row["nor12"]["status"] == "LIMIT LOW":
+        # Admission precedes the one live controller call. Replace the provisional
+        # observation from its savepoint even when the true B correction is zero.
+        # No replay of the normalizer, firmware proofs, campaign cursor or DAC.
+        is_b = row["nor12r"]["schema"] == nor12r.B_SCHEMA
+        if row["nor12"]["status"] == ("FIXED" if is_b else "LIMIT LOW"):
             self._restore_populations(saved)
             self.populations(row, timing)
         if row.get("campaign"):
@@ -3710,6 +3718,8 @@ def _missed_start_lap(checkpoint, end_sequence, window, scatter=None):
         return None
     bucket = _lap_value_from_endpoints(end, start)
     if scatter is not None:
+        if scatter.is_b:
+            return scatter.b_mean_between(start["sequence"], end_sequence)
         # The last observed prefix remains constant through the unobserved gap.
         delta = scatter.correction_between(start["sequence"], end_sequence)
         return bucket["mean_lap_ns"] + delta / (1_000_000 * bucket["sample_count"])
@@ -7582,7 +7592,7 @@ def _rehydrate_pi_campaign(
             "mean_lap_ns": _master_campaign_mean_lap(master_payload),
         }
         for key in ("start_lap_ns", "start_altitude_m", "temperature_monitor",
-                    "raw_start_lap_ns", "nor12r_adjustment_fs"):
+                    "raw_start_lap_ns", "nor12r_adjustment_fs", "lap_model", "nor13b_population"):
             if key in master_payload:
                 window[key] = master_payload[key]
         if allow_first_public_count_splice:
@@ -9255,7 +9265,8 @@ def _campaign_public_decoration(window: Dict[str, Any]) -> Dict[str, Any]:
     if window.get("stopped_at"):
         out["stopped_at"] = str(window["stopped_at"])
     for key in ("start_lap_ns", "start_altitude_m", "end_lap_ns", "end_altitude_m",
-                "temperature_monitor", "raw_start_lap_ns", "nor12r_adjustment_fs"):
+                "temperature_monitor", "raw_start_lap_ns", "nor12r_adjustment_fs",
+                "lap_model", "nor13b_population"):
         if key in window:
             out[key] = window[key]
     start_after = window.get("start_after_sequence")
@@ -9363,7 +9374,12 @@ def _campaign_decoration_from_firmware(
                     window["start_lap_ns"] = _missed_start_lap(
                         checkpoint, boundary_update, bookend_window, _analysis.lap_scatter
                     )
+                elif window.get("lap_model") == "NOR13-B":
+                    window["start_lap_ns"] = None  # No B prefix at this cut; never substitute RAW.
                 window["start_altitude_m"] = None
+            if (window.get("lap_model") == "NOR13-B"
+                    and predecessor.get("nor12r", {}).get("model") != "NOR13-B"):
+                window["start_lap_ns"] = None  # Never anchor B to a prior model across a gap.
 
         if "temperature_monitor" in window:
             window["temperature_monitor"] = next_campaign_temperature(
@@ -9399,14 +9415,28 @@ def _campaign_decoration_from_firmware(
 
 
 def _finish_nor12r_campaign(row):
-    """One race-weighted sum per campaign, independent of instrument STATS_RESET."""
+    """One race-weighted Pi population, independent of instrument STATS_RESET."""
     campaign = row["campaign"]
     raw = campaign["stats"]
-    delta = campaign.get("nor12r_adjustment_fs", 0) + nor12r.race_adjustment_fs(row)
-    campaign["nor12r_adjustment_fs"] = delta
     campaign.setdefault("raw_start_lap_ns", campaign.get("start_lap_ns"))
-    if raw["lap_count"]:
-        campaign["mean_lap_ns"] = raw["mean_lap_ns"] + delta / (1_000_000 * raw["lap_count"])
+    if row["nor12r"]["schema"] == nor12r.B_SCHEMA:
+        # Missing crossings and missed Pi seconds stay in the firmware record
+        # only. Use the same femtosecond quantization as B's rolling means.
+        prior = campaign.get("nor13b_population", {"races": 0, "sum_fs": 0})
+        races, total = prior["races"], prior["sum_fs"]
+        lap = row["nor12r"]["lap_ns"]
+        if lap is not None:
+            n = row["photons"]["race"]["flight_ns"]["n"]
+            races += n
+            total += n * round(lap * 1_000_000)
+        key = "nor13b_population"
+        campaign[key] = {"races": races, "sum_fs": total}
+        campaign["mean_lap_ns"] = total / (1_000_000 * races) if races else None
+    else:
+        key = "nor12r_adjustment_fs"
+        campaign[key] = campaign.get(key, 0) + nor12r.race_adjustment_fs(row)
+        if raw["lap_count"]:
+            campaign["mean_lap_ns"] = raw["mean_lap_ns"] + campaign[key] / (1_000_000 * raw["lap_count"])
     if campaign["final"]:
         campaign["raw_end_lap_ns"] = campaign["end_lap_ns"]
         campaign["end_lap_ns"] = _lap_bookend(row, campaign["lap_bookend_window"])
@@ -9414,10 +9444,10 @@ def _finish_nor12r_campaign(row):
     with _campaign_lock:
         for window in (_active_campaign, *_closing_campaigns):
             if window and window["campaign_id"] == campaign["campaign_id"]:
-                window["nor12r_adjustment_fs"] = delta
+                window[key] = campaign[key]
                 window["mean_lap_ns"] = campaign["mean_lap_ns"]
                 return
-        raise RuntimeError("NOR12R campaign lost its lifecycle owner")
+        raise RuntimeError("PHOTONS campaign lost its lifecycle owner")
 
 
 def _lantern_report_from_photons(photons: Payload) -> Dict[str, Any]:
@@ -9619,8 +9649,10 @@ def _persist_photons(
                 boundary_payload.update(
                     raw_latest_lap_ns=_lap_bookend(photons, campaign["lap_bookend_window"], raw=True),
                     raw_start_lap_ns=campaign["raw_start_lap_ns"],
-                    nor12r_adjustment_fs=campaign["nor12r_adjustment_fs"],
                 )
+                for key in ("lap_model", "nor13b_population", "nor12r_adjustment_fs"):
+                    if key in campaign:
+                        boundary_payload[key] = campaign[key]
                 if campaign["final"]:
                     boundary_payload["raw_end_lap_ns"] = campaign["raw_end_lap_ns"]
             if "temperature_monitor" in campaign:
@@ -10105,11 +10137,11 @@ def _state_loop() -> None:
                 except Exception as exc:
                     # Never re-dispatch a live decision or publish partial timing.
                     _enter_hard_failure(
-                        "nor12r_publication_failed",
+                        "pi_lap_publication_failed",
                         {"sequence": photons["sequence"], "error": str(exc)},
-                        source="PHOTONS_NOR12R",
+                        source="PHOTONS_PI_LAP",
                     )
-                    logging.exception("[photons] NOR12R publication failed")
+                    logging.exception("[photons] Pi LAP publication failed")
                     continue
 
                 with _state_lock:
@@ -11025,6 +11057,14 @@ def cmd_start(args: Optional[dict]) -> dict:
     except Exception as exc:
         return {"success": False, "message": str(exc)}
 
+    # No hot cut from a legacy model. A partial B hour is permitted while
+    # warming, but a RAW or NOR12R predecessor cannot anchor a B campaign.
+    latest_lap = latest_photons.get("nor12r", {})
+    if latest_lap.get("schema") != nor12r.B_SCHEMA:
+        return {"success": False, "message": "STOP any legacy campaign and wait for NOR13-B before START"}
+    if latest_lap["lap_ns"] is None or _lap_bookend(latest_photons, LANTERN_LAP_BOOKEND_WINDOW) is None:
+        return {"success": False, "message": "Wait for a current NOR13-B LAP before START"}
+
     with _campaign_lock:
         if _closing_campaigns:
             return {
@@ -11125,6 +11165,7 @@ def cmd_start(args: Optional[dict]) -> dict:
                     "boundary_contract": "TEENSY_AUTHORED_PUBLISHED_FRAGMENT_BOUNDARY",
                     "start_boundary_pending": True,
                     "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
+                    "lap_model": nor12r.B_MODEL,
                     "instrument_always_on": True,
                     "starts_physical_measurement": False,
                     "location": start_location,
@@ -11178,6 +11219,7 @@ def cmd_start(args: Optional[dict]) -> dict:
             "start_after_sequence": None,
             "firmware_public_count": 0,
             "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
+            "lap_model": nor12r.B_MODEL,
             "temperature_monitor": temperature_monitor,
             **({"flash_cut_from": previous["campaign"]} if flash_cut else {}),
         }
@@ -11752,7 +11794,7 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
                 "temperature_monitor": payload.get("temperature_monitor"),
                 "mean_lap_ns": _master_campaign_mean_lap(payload),
                 **({
-                    "lap_model": "NOR12R",
+                    "lap_model": report["nor12r"].get("model", "NOR12R"),
                     "raw_start_lap_ns": payload.get("raw_start_lap_ns"),
                     "raw_latest_lap_ns": payload.get("raw_latest_lap_ns"),
                     "raw_end_lap_ns": payload.get("raw_end_lap_ns"),

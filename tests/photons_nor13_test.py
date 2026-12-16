@@ -115,6 +115,25 @@ class Extract(unittest.TestCase):
             k*k*(float(a["FF"])-float(a["F"])**2)-2*k*float(a["yF"]))
         self.assertAlmostEqual(variance**.5, stdev(1000*x-k*z for x, z in zip(raw, f)), delta=.02)
 
+    def test_fixed_cutover_and_signed_b(self):
+        rows = [row(i, "FIXED", err=e, low=200.) for i, e in enumerate((-2., -2., 3.), 1)]
+        for item in rows[1:]:
+            result, d = item["nor12r"], item["nor12"]
+            gain = 39.89854
+            adj = -gain * d["error_mv"] / (d["high5_mv"] - d["low5_mv"])
+            flight = result["normalized_flight_ns"]
+            for key in ("mean", "min", "max"):
+                flight[key] += adj
+            result.update(schema="PI_PHOTONS_NOR13B_V1", model="NOR13-B", scale_ns=gain,
+                          adjustment_ns=adj, lap_ns=flight["mean"])
+        old, b = self.report(rows)
+        self.assertEqual((old["pi_model"], b["pi_model"], b["n"]), ("NOR12R", "NOR13-B", "2"))
+        self.assertNotEqual(old["run"], b["run"])
+        self.assertAlmostEqual(float(b["adj"]), -39.89854 * float(b["F"]) / 1000, delta=1e-6)
+        self.assertEqual(b["raw"], old["raw"])
+        rows[-1]["nor12r"]["adjustment_ns"] *= -1
+        self.report(rows, fail="NOR13-B signed adjustment")
+
     def test_both_limits_lock_at_floor_and_legacy_raw(self):
         rows = [row(1, "LIMIT LOW", err=-.625), row(2, code=27525),
                 row(3, "LIMIT HIGH", err=5.), row(4, "FIXED")]
