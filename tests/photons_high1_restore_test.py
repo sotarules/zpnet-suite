@@ -1,4 +1,4 @@
-"""Exercise per-fragment readings, temperature recovery and RAW/NOR-H cutovers."""
+"""Exercise RAW acquisition, rolling recovery and read-only legacy campaign replay."""
 import json
 import math
 from pathlib import Path
@@ -12,16 +12,37 @@ if __name__ == "__main__":
 from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core
 from zpnet.shared.photons_voltage import (
-    H10T_MODEL, H10T_SOURCE, Q355_MODEL, q355_adjustment, FROZEN_QUADRATICS, NOR11_ACQUISITION_ID, NOR11_MODEL, NOR_H_ACQUISITION_ID,
-    NOR_H_MODELS, NOR_H_WINDOWS, ROLLING_H, NOR_H_MODEL, NOR_H5_MODEL, NOR_H5_ACQUISITION_ID, VOLTAGE_MODELS, voltage_adjustment, voltage_application,
+    FROZEN_QUADRATICS, H10T_MODEL, H10T_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL,
+    NOR_H_MODEL, NOR_H5_MODEL, NOR_H_WINDOWS, Q355_MODEL, ROLLING_H, VOLTAGE_MODELS,
+    q355_adjustment, voltage_adjustment, voltage_application,
 )
 
 
-PREVIOUS_ID = NOR_H_ACQUISITION_ID if core.ACTIVE_LAP_MODEL == NOR_H5_MODEL else NOR_H5_ACQUISITION_ID
+PREVIOUS_ID = VOLTAGE_MODELS[Q355_MODEL][0]
 
 
-def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000, prior=(), temperature=30.0):
-    model = core.ACTIVE_LAP_MODEL
+def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000):
+    return _fragment(NOR11_MODEL, sequence, count, adc_code, race_cycles, cps)
+
+
+def _archived_row(model, sequence, count, *args, **kwargs):
+    # Build historical evidence without switching the live producer or Pi policy.
+    row = _fragment(model, sequence, count, *args, **kwargs)
+    w = row["photons"]["voltage_normalization"]
+    accepted = w["raw_flight_ns"]["n"]
+    row["measurement"] = {
+        "authority": "TEENSY.PHOTONS", "normalization_id": model,
+        "acquisition_id": VOLTAGE_MODELS[model][0],
+        "status": "FIRMWARE_CORRECTED" if accepted else "NO_ACCEPTED_RACES",
+        "raw_flight_ns": w["raw_flight_ns"].copy(),
+        "normalized_flight_ns": w["published_flight_ns"].copy() if accepted else None,
+        "correction_ns": -w["adjustment_ns"] if accepted else None,
+    }
+    return row
+
+
+def _fragment(model, sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000,
+              prior=(), temperature=30.0):
     mean_mv = adc_code * 3300 / 4095 if count else 0.
     pd = {"sample_count": count, "high_sum_counts": adc_code * count,
           "high_sum_squares_counts": adc_code**2 * count}
@@ -89,20 +110,16 @@ def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000
 
 
 def test_matching_builds():
-    fw = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy/process_photons.h"
-    seconds = core.PHOTONS_NOR_H_SECONDS
-    assert f"#define PHOTONS_NOR_H_SECONDS {seconds}" in fw.read_text().splitlines()
-    assert f"#define PHOTONS_USE_Q355 {core.PHOTONS_USE_Q355}" in fw.read_text().splitlines()
-    assert f"#define PHOTONS_USE_H10T {core.PHOTONS_USE_H10T}" in fw.read_text().splitlines()
-    assert not (core.PHOTONS_USE_H10T and core.PHOTONS_USE_Q355)
-    assert core.ACTIVE_LAP_MODEL == (H10T_MODEL if core.PHOTONS_USE_H10T else Q355_MODEL if core.PHOTONS_USE_Q355
-                                     else NOR_H_MODELS[seconds] if seconds else NOR11_MODEL)
-    assert core.ACQUISITION_ID == VOLTAGE_MODELS[core.ACTIVE_LAP_MODEL][0]
-    assert core.ADJUSTMENT_SOURCE.endswith("." + core.ACTIVE_LAP_MODEL)
+    fw = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy/process_photons.cpp"
+    source = fw.read_text()
+    assert core.ACTIVE_LAP_MODEL == NOR11_MODEL
+    assert core.ACQUISITION_ID == NOR11_ACQUISITION_ID
+    assert core.ADJUSTMENT_SOURCE.endswith("." + NOR11_MODEL)
+    assert f"PHOTONS_ACQUISITION_ID = 0x{core.ACQUISITION_ID:08X}UL;" in source
+    assert f'PHOTONS_LAP_MODEL = "{NOR11_MODEL}";' in source
+    assert f'PHOTONS_LAP_APPLICATION = "{voltage_application(NOR11_MODEL)}";' in source
 
 
-@patch.object(core, "ACQUISITION_ID", NOR11_ACQUISITION_ID)
-@patch.object(core, "ACTIVE_LAP_MODEL", NOR11_MODEL)
 def test_raw_flight():
     for seq, (code, count) in enumerate(((0, 800), (490, 800), (4095, 1), (0, 0)), 1):
         row = current_row(seq, count, code)
@@ -129,69 +146,51 @@ def test_raw_flight():
     with TestCase().assertRaisesRegex(ValueError, "RAW acquisition"):
         core.Normalizer().measure(row)
 
-
-@patch.object(core, "ACQUISITION_ID", NOR_H_ACQUISITION_ID)
-@patch.object(core, "ACTIVE_LAP_MODEL", NOR_H_MODEL)
-def test_nor_h_flight():
-    normalizer = core.Normalizer()
-    witness = current_row(1, 800)["photons"]["voltage_normalization"]
-    for mv, adj in ((370, -1.9714), (380, 0), (390, 1.9714), (400, 3.9428)):
-        assert math.isclose(voltage_adjustment(witness, mv), adj)
-    for seq, (code, temp) in enumerate(((450, None), (490, 22.0), (490, 40.0)), 1):
-        row = current_row(seq, 800, code, cps=599_981_237)
-        if temp is not None:
-            row["photons"]["recovery"] = {"generation": 1}
-            row["rtd"] = {"status": "OK", "age_ms": 0, "sample_sequence": seq,
-                          "raw_temperature_c": temp, "sampled_at_ms32": seq * 1000}
-        measurement = normalizer.measure(row)
-        expected = (code * 3300 / 4095 - 380) * 0.19714
-        assert measurement["status"] == "FIRMWARE_CORRECTED"
-        assert measurement["correction_ns"] == -expected
-        assert measurement["normalized_flight_ns"] == row["photons"]["race"]["flight_ns"]
-        row["measurement"] = measurement
-        replay = parse_row(seq, "Field", row)
-        assert replay.published_ns == replay.raw_ns + expected
-        assert replay.adjustment_ns == expected
-
     # An ADC sample may survive even when every race was rejected.
-    for adc_count in (0, 800):
-        row = current_row(4, 0)
-        if adc_count:
-            source = current_row(4, adc_count)["photons"]
-            row["photons"]["pd_out"] = source["pd_out"]
-            row["photons"]["voltage_normalization"].update(
-                adc_sample_count=adc_count, high_mv=source["voltage_normalization"]["high_mv"])
-        row["measurement"] = empty = normalizer.measure(row)
-        assert empty["status"] == "NO_ACCEPTED_RACES"
-        assert empty["normalized_flight_ns"] is None and empty["correction_ns"] is None
-        assert parse_row(4, "Field", row) is None
+    row = current_row(4, 0)
+    source = current_row(4, 800)["photons"]
+    row["photons"]["pd_out"] = source["pd_out"]
+    row["photons"]["voltage_normalization"].update(
+        adc_sample_count=800, high_mv=source["voltage_normalization"]["high_mv"])
+    row["measurement"] = empty = core.Normalizer().measure(row)
+    assert empty["status"] == "NO_ACCEPTED_RACES"
+    assert empty["normalized_flight_ns"] is None and empty["correction_ns"] is None
+    assert parse_row(4, "Field", row) is None
 
-    for key, value in (("adjustment_ns", 0), ("offset_ns", 1e-12), ("reference_mv", 390),
-                       ("slope_ns_per_mv", -0.19714), ("model_id", NOR11_MODEL),
-                       ("application", "RAW_PASSTHROUGH")):
-        row = current_row(1, 800)
-        row["photons"]["voltage_normalization"][key] = value
-        with TestCase().assertRaises(ValueError):
-            normalizer.measure(row)
     for field in ("n", "mean", "min", "max", "m2", "stddev", "stderr"):
         row = current_row(1, 800)
         ph = row["photons"]
         ph["race"]["flight_ns"][field] += 1
         with TestCase().assertRaises(ValueError):
-            normalizer.measure(row)
+            core.Normalizer().measure(row)
         ph["voltage_normalization"]["published_flight_ns"][field] += 1
         with TestCase().assertRaises(ValueError):
-            normalizer.measure(row)
+            core.Normalizer().measure(row)
 
 
-@patch.object(core, "ACQUISITION_ID", NOR_H5_ACQUISITION_ID)
-@patch.object(core, "ACTIVE_LAP_MODEL", NOR_H5_MODEL)
-def test_nor_h5_flight():
-    from zpnet.shared.display_format import photons_model_label
-    assert photons_model_label(NOR_H5_MODEL) == "NOR-H5"
+def test_archived_nor_h():
+    witness = _archived_row(NOR_H_MODEL, 1, 800)["photons"]["voltage_normalization"]
+    for mv, adj in ((370, -1.9714), (380, 0), (390, 1.9714), (400, 3.9428)):
+        assert math.isclose(voltage_adjustment(witness, mv), adj)
+    for seq, code in enumerate((450, 490), 1):
+        row = _archived_row(NOR_H_MODEL, seq, 800, code, cps=599_981_237)
+        expected = (code * 3300 / 4095 - 380) * 0.19714
+        replay = parse_row(seq, "Field", row)
+        assert replay.published_ns == replay.raw_ns + expected
+        assert replay.adjustment_ns == expected
+        with TestCase().assertRaisesRegex(ValueError, "acquisition identity"):
+            core.Normalizer().measure(row)
+
+    for key, value in (("adjustment_ns", 0), ("offset_ns", 1e-12), ("reference_mv", 390),
+                       ("slope_ns_per_mv", -0.19714), ("model_id", NOR11_MODEL),
+                       ("application", "RAW_PASSTHROUGH")):
+        with patch.dict(row["photons"]["voltage_normalization"], {key: value}), TestCase().assertRaises(ValueError):
+            parse_row(seq, "Field", row)
+
+
+def test_archived_nor_h5():
     for n in range(5):
-        row = current_row(5, 800, prior=(360., 370., 390., 400.)[:n])
-        row["measurement"] = core.Normalizer().measure(row)
+        row = _archived_row(NOR_H5_MODEL, 5, 800, prior=(360., 370., 390., 400.)[:n])
         replay = parse_row(5, "Field", row)
         w = row["photons"]["voltage_normalization"]
         assert replay.voltage_mv == w["high5_mv"]
@@ -199,9 +198,8 @@ def test_nor_h5_flight():
     for key, bad in (("high5_seconds", 4), ("high5_mv", 380), ("high1_lag2_mv", 0),
                      ("high1_lag3_mv", math.nan), ("adjustment_ns", 0.0)):
         with patch.dict(w, {key: bad}), TestCase().assertRaises(ValueError):
-            core.Normalizer().measure(row)
-    row = current_row(6, 0)
-    assert core.Normalizer().measure(row)["status"] == "NO_ACCEPTED_RACES"
+            parse_row(5, "Field", row)
+    assert parse_row(6, "Field", _archived_row(NOR_H5_MODEL, 6, 0)) is None
 
 
 def test_rolling_windows():
@@ -209,40 +207,36 @@ def test_rolling_windows():
     assert len(set(v[0] for v in VOLTAGE_MODELS.values())) == len(VOLTAGE_MODELS)
     for model, n in ROLLING_H.items():
         assert photons_model_label(model) == {Q355_MODEL: "NOR-H10Q@355", H10T_MODEL: "NOR-H10T"}.get(model, f"NOR-H{n}")
-        with patch.object(core, "ACTIVE_LAP_MODEL", model), patch.object(
-                core, "ACQUISITION_ID", VOLTAGE_MODELS[model][0]):
-            row = current_row(50, 858, prior=tuple(360 + i / 10 for i in range(n - 1)), temperature=30.25)
-            row["measurement"] = core.Normalizer().measure(row)
-            evidence = parse_row(50, "Field", row)
-            assert evidence.window_complete and evidence.window_n == n
-            w = row["photons"]["voltage_normalization"]
-            for key, value in ((f"high{n}_seconds", n+1), (f"high{n}_mv", 0),
-                               (f"high1_lag{n}_mv", 360), (f"high1_lag{n-1}_mv", 0)):
-                with patch.dict(w, {key: value}), TestCase().assertRaises(ValueError):
-                    core.Normalizer().measure(row)
+        row = _archived_row(model, 50, 858, prior=tuple(360 + i / 10 for i in range(n - 1)), temperature=30.25)
+        evidence = parse_row(50, "Field", row)
+        assert evidence.window_complete and evidence.window_n == n
+        with TestCase().assertRaisesRegex(ValueError, "acquisition identity"):
+            core.Normalizer().measure(row)
+        with patch.dict(row, nor12={"sequence": 50}), TestCase().assertRaisesRegex(ValueError, "NOR12"):
+            parse_row(50, "Field", row)
+        w = row["photons"]["voltage_normalization"]
+        for key, value in ((f"high{n}_seconds", n+1), (f"high{n}_mv", 0),
+                           (f"high1_lag{n}_mv", 360), (f"high1_lag{n-1}_mv", 0)):
+            with patch.dict(w, {key: value}), TestCase().assertRaises(ValueError):
+                parse_row(50, "Field", row)
 
 
-@patch.object(core, "ACQUISITION_ID", VOLTAGE_MODELS[H10T_MODEL][0])
-@patch.object(core, "ACTIVE_LAP_MODEL", H10T_MODEL)
-def test_h10t_handoff():
-    row = current_row(1, 800)
-    row["measurement"] = core.Normalizer().measure(row)
-    assert row["measurement"]["status"] == "NO_ACCEPTED_RACES"
+def test_archived_h10t_handoff():
+    row = _archived_row(H10T_MODEL, 1, 800)
     assert parse_row(1, "Trial", row) is None
     reasons = row["photons"]["science"]["exclusion_reasons"]
     assert reasons["projection_invalid_this_fragment"] == 800
     reasons["projection_invalid_this_fragment"] -= 1
     with TestCase().assertRaises(ValueError):
-        core.Normalizer().measure(row)
-    row = current_row(2, 800, temperature=30.4)
-    row["measurement"] = core.Normalizer().measure(row)
+        parse_row(1, "Trial", row)
+    row = _archived_row(H10T_MODEL, 2, 800, temperature=30.4)
     evidence = parse_row(2, "Trial", row)
     assert math.isclose(evidence.thermal_term_ns, -.344)
     w = row["photons"]["voltage_normalization"]
     for key, bad in (("temperature_sequence", 2), ("temperature_age_ms", 999),
                      ("temperature_age_ms", 3001), ("temperature_c", 30.3)):
         with patch.dict(w, {key: bad}), TestCase().assertRaises(ValueError):
-            core.Normalizer().measure(row)
+            parse_row(2, "Trial", row)
 
 
 def test_independent_cycle_witness():
@@ -266,7 +260,7 @@ def test_campaign_means_across_restart():
     normalizer = core.Normalizer()
     stats = core.StabilityAccumulator()
     for seq in range(1, 61):
-        # Start the campaign after boot, once H10T has a preceding PD sample.
+        # Campaign numbering is independent of the producer sequence.
         row = (current_row(seq + 60, 800, 450, race_cycles=3090) if seq <= 30 else
                current_row(seq + 60, 400, 490, race_cycles=3084))
         row["campaign"]["public_count"] = seq
@@ -277,9 +271,8 @@ def test_campaign_means_across_restart():
             stats.restore(row)
     minute = row["stability"]["windows"]["60"]
     # The first half has twice as many accepted races per second.
-    expected_adj = ((2 * 450 + 490) / 3 * 3300 / 4095 - 380) * 0.19714 if core.PHOTONS_USE_NOR_H else 0
     assert abs(minute["raw"]["completed_mean_ns"] - (5150 - 10/3)) < 1e-9
-    assert abs(minute["normalized"]["completed_mean_ns"] - (5150 - 10/3 + expected_adj)) < 1e-9
+    assert minute["normalized"]["completed_mean_ns"] == minute["raw"]["completed_mean_ns"]
 
 
 def sample_with_low(sequence, count=800, low_code=350):
@@ -331,7 +324,7 @@ def test_rolling_high_and_low():
         acc.ingest(bad)
     assert acc.state["sequence"] == 62
 
-    missing = sample_with_low(63, count=0 if core.ACTIVE_LAP_MODEL == Q355_MODEL else 800)
+    missing = sample_with_low(63)
     pd = missing["photons"]["pd_out"]
     pd.update(low_sample_count=0, low_sum_counts=0, low_sum_squares_counts=0)
     del pd["low1_mv"]
@@ -576,10 +569,10 @@ def test_cutover_old_campaign():
 def main(_argv):
     test_matching_builds()
     test_raw_flight()
-    test_nor_h_flight()
-    test_nor_h5_flight()
+    test_archived_nor_h()
+    test_archived_nor_h5()
     test_rolling_windows()
-    test_h10t_handoff()
+    test_archived_h10t_handoff()
     test_independent_cycle_witness()
     test_campaign_means_across_restart()
     test_rolling_high_and_low()
@@ -590,7 +583,7 @@ def main(_argv):
     test_sensor_minute_storage()
     test_pi_first_cutover()
     test_cutover_old_campaign()
-    print("PHOTONS rolling sensors, recovery and RAW/NOR-H acquisition cutover PASS")
+    print("PHOTONS RAW acquisition, rolling recovery and legacy campaign replay PASS")
     return 0
 
 

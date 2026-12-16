@@ -2,9 +2,10 @@
 from pathlib import Path
 import copy
 import io
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from types import SimpleNamespace
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -14,10 +15,12 @@ if __name__ == "__main__":
 from tests.photons_high1_restore_test import current_row
 from tests.photons_voltage_witness import parse_row, print_report, split_epochs
 from zpnet.processes.photons import core
-from zpnet.processes.photons.laser_dac import LaserDac, WRITE_DAC_AND_INPUT, requested_code
+from zpnet.processes.photons.laser_dac import (
+    LaserDac, STARTUP_DAC_V, WRITE_CONTROL, WRITE_DAC_AND_INPUT, requested_code,
+)
 from zpnet.processes.photons.nor12 import Nor12Servo, MIN_CODE, MAX_CODE, STEP_CODES
 from zpnet.shared.photons_advisory import advisory
-from zpnet.shared.photons_voltage import NOR11_MODEL, NOR11_ACQUISITION_ID, H10T_MODEL
+from zpnet.shared.photons_voltage import NOR11_MODEL
 
 
 class Loop(unittest.TestCase):
@@ -27,21 +30,33 @@ class Loop(unittest.TestCase):
         self.observations = []
         self.register = MAX_CODE
         self.log = []
-        self.dac = LaserDac()
-        self.dac._read = lambda: self.register
-        self.dac._write = self.write
-        self.dac.startup()
-        self.loop = Nor12Servo(self.dac, core._nor12_ready,
-                              lambda: self.received, lambda: self.now)
+        storage = tempfile.TemporaryDirectory()
+        self.addCleanup(storage.cleanup)
+        self.hold = Path(storage.name) / "state" / "nor12-hold"
         selected = patch.multiple(
-            core, _nor12=self.loop, _laser_dac=self.dac, ACTIVE_LAP_MODEL=NOR11_MODEL,
-            ACQUISITION_ID=NOR11_ACQUISITION_ID, _operational_state={"state": "RUNNING"})
+            core, _nor12=None, _laser_dac=None, _operational_state={"state": "RUNNING"})
         selected.start()
         self.addCleanup(selected.stop)
         for event in (core._subsystem_lifecycle_known, core._subsystem_enabled, core._campaign_control_ready):
             if not event.is_set():
                 event.set()
                 self.addCleanup(event.clear)
+
+        self.restart()
+
+    def restart(self, *, before_adoption=None):
+        self.dac = core._laser_dac = LaserDac()
+        self.dac._read = lambda: self.register
+        self.dac._write = self.write
+        self.loop = core._nor12 = Nor12Servo(
+            self.dac, core._nor12_ready, lambda: self.received, lambda: self.now,
+            hold_path=self.hold)
+        # Capture expected startup warnings for simulated stop/fault cases.
+        with self.assertLogs(level="WARNING") if self.hold.exists() else nullcontext():
+            self.loop.restore_hold()
+        if before_adoption:
+            before_adoption()
+        self.loop.startup_dac()
 
     def write(self, command, code):
         self.assertEqual(command, WRITE_DAC_AND_INPUT)
@@ -53,8 +68,8 @@ class Loop(unittest.TestCase):
         self.assertEqual(reply["success"], ok, reply)
         return reply.get("payload")
 
-    def arm(self, **args):
-        state = self.command("NOR12_START", **args)
+    def arm(self):
+        state = self.command("NOR12_START")
         self.assertTrue(state["enabled"])
         # Use a healthy first pair even for the simulated rail positions.
         self.assertEqual(self.tick(hi=330.)["status"], "SETTLING")
@@ -97,6 +112,158 @@ class Loop(unittest.TestCase):
             self.assertEqual(obs.adjustment_ns, 0)
             self.assertEqual(obs.raw_ns, obs.published_ns)
         return result
+
+    def test_startup_and_recovery_only_arm_on_fresh_live_data(self):
+        with patch.object(self.dac, "_read", wraps=self.dac._read) as read:
+            for event in (core._subsystem_lifecycle_known, core._subsystem_enabled,
+                          core._campaign_control_ready):
+                event.clear()
+                try:
+                    self.assertEqual(self.tick()["status"], "WAITING")
+                    self.command("NOR12_START", ok=False)
+                finally:
+                    event.set()
+            for event in (core._runtime_recovery_hold, core._maintenance_queue_hold,
+                          core._stats_reset_in_progress, core._repair_event):
+                event.set()
+                try:
+                    self.assertEqual(self.tick()["status"], "WAITING")
+                finally:
+                    event.clear()
+            with patch.dict(core._operational_state, state="STARTING"):
+                self.assertEqual(self.tick()["status"], "WAITING")
+            with patch.object(self.loop, "latest", return_value=9999):
+                self.assertEqual(self.tick()["status"], "WAITING")
+            self.assertEqual(self.tick(age=0.9)["status"], "WAITING")
+            read.assert_not_called()
+            self.assertEqual(self.tick()["status"], "WARMUP")
+            read.assert_called_once()
+        for reason in ("RECOVERY", "STATS RESET", "REPAIR", "maintenance"):
+            for _ in range(5):
+                self.tick()
+            self.assertEqual(len(self.loop.pairs), 4)
+            self.loop.suspend(reason)
+            self.assertFalse(self.loop.enabled)
+            self.assertEqual(self.tick()["samples"], 0)
+            self.assertTrue(self.loop.enabled)
+        self.loop.suspend("SHUTDOWN")
+        self.restart()
+        self.assertTrue(self.tick()["enabled"])
+        self.assertFalse(self.log)
+        self.assertFalse(self.hold.exists())
+
+    def test_recovery_during_readback_is_not_a_fault(self):
+        def read():
+            core._runtime_recovery_hold.set()
+            return self.register
+        try:
+            with patch.object(self.dac, "_read", side_effect=read):
+                self.assertEqual(self.tick()["status"], "WAITING")
+            self.assertFalse(self.hold.exists())
+            self.assertFalse(self.loop.enabled)
+        finally:
+            core._runtime_recovery_hold.clear()
+        self.assertEqual(self.tick()["status"], "WARMUP")
+        self.assertFalse(self.log)
+
+    def test_durable_stop_and_override(self):
+        self.tick()
+        self.command("NOR12_STOP")
+        self.loop.suspend("RECOVERY")
+        self.restart()
+        for _ in range(10):
+            self.assertEqual(self.tick()["reason"], "OPERATOR")
+        self.assertFalse(self.log)
+        self.arm()
+        self.assertFalse(self.hold.exists())
+        self.command("SET_DAC", volts=1.5)
+        self.loop.suspend("SHUTDOWN")
+        self.restart()
+        for _ in range(10):
+            self.assertEqual(self.tick()["reason"], "MANUAL")
+        self.assertEqual(len(self.log), 1)
+        self.arm()
+        self.assertFalse(self.hold.exists())
+        self.restart()
+        self.assertTrue(self.tick()["enabled"])
+
+    def test_explicit_resume_requires_verified_input(self):
+        self.command("NOR12_STOP")
+        with patch.object(self.dac, "_read", return_value=0):
+            self.command("NOR12_START", ok=False)
+        self.assertEqual(self.tick()["status"], "FAULT")
+        self.restart()
+        self.assertFalse(self.tick()["enabled"])
+        self.assertFalse(self.log)
+
+    def test_cold_commission_once_then_automatic_feedback(self):
+        self.register = 0
+        transactions = []
+        def write(command, value):
+            transactions.append((command, value))
+            if command == WRITE_DAC_AND_INPUT:
+                self.register = value
+        with patch.object(self, "write", new=write):
+            self.restart()
+            self.loop.startup_dac()
+            self.assertTrue(self.tick()["enabled"])
+        self.assertEqual(transactions, [(WRITE_DAC_AND_INPUT, 0), (WRITE_CONTROL, 0),
+                                       (WRITE_DAC_AND_INPUT, requested_code({"volts": STARTUP_DAC_V}))])
+
+    def test_startup_fault_survives_restart(self):
+        with self.assertLogs(level="ERROR"):
+            self.restart(before_adoption=lambda: setattr(self.dac, "_read", lambda: -1))
+        self.assertEqual(self.tick(hi=330.)["status"], "FAULT")
+        self.restart()
+        self.assertEqual(self.tick(hi=330.)["reason"], "DAC")
+        self.assertFalse(self.log)
+
+    def test_manual_zero_and_early_stop_block_commissioning(self):
+        self.command("SET_DAC", code=0)
+        self.restart()
+        self.assertEqual(self.tick(hi=330.)["reason"], "MANUAL")
+        self.assertEqual(self.register, 0)
+        self.assertEqual(len(self.log), 1)
+        self.hold.unlink()  # simulate a separate fresh install
+        self.restart(before_adoption=lambda: self.command("NOR12_STOP"))
+        self.assertEqual(self.tick(hi=330.)["reason"], "OPERATOR")
+        self.assertEqual(len(self.log), 1)
+
+    def test_unreadable_intent_and_failed_acknowledgement(self):
+        self.hold.parent.mkdir()
+        self.hold.write_bytes(b"")
+        self.restart()
+        self.assertEqual(self.tick()["reason"], "STORAGE")
+        self.arm()
+        with patch.object(self.loop, "_save_hold", side_effect=OSError("disk full")):
+            self.command("NOR12_STOP", ok=False)
+            self.assertEqual(self.tick()["status"], "FAULT")
+            with self.assertLogs(level="ERROR"):
+                self.command("SET_DAC", ok=False, volts=1.6)
+            self.assertEqual(self.tick()["reason"], "STORAGE")
+        self.assertFalse(self.log)
+
+    def test_auto_readback_fault_not_retried(self):
+        with patch.object(self.dac, "_read", side_effect=OSError("I2C")) as read:
+            with self.assertLogs(level="ERROR"):
+                self.assertEqual(self.tick()["status"], "FAULT")
+            for _ in range(8):
+                self.assertEqual(self.tick()["reason"], "DAC")
+            read.assert_called_once()
+        self.loop.suspend("RECOVERY")
+        self.restart()
+        self.assertEqual(self.tick()["status"], "FAULT")
+        self.assertFalse(self.log)
+        self.arm()
+
+    def test_no_automatic_clamp(self):
+        self.register = MAX_CODE + 1
+        self.restart()
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(self.tick()["reason"], "DAC RANGE")
+        self.assertEqual(self.tick()["status"], "FAULT")
+        self.assertFalse(self.log)
+        self.assertEqual(self.register, MAX_CODE + 1)
 
     def test_first_cut_and_motion_interlocks(self):
         def light(decision):
@@ -146,10 +313,11 @@ class Loop(unittest.TestCase):
         for hi in [330.] * 5 + [320.]:
             self.tick(lo=220., hi=hi)
         self.command("NOR12_STOP")
-        self.arm(mode="settled")
-        # No sequence gap, but don't pool these results. Older rows predate mode.
-        self.observations[-1].nor12.pop("mode")
+        self.arm()
         self.tick()
+        # Historical samples predate mode. No live selector is needed to read them.
+        for obs in self.observations[-2:]:
+            obs.nor12.pop("mode")
         self.assertEqual([len(g) for g in split_epochs(self.observations)], [7, 2])
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -160,6 +328,16 @@ class Loop(unittest.TestCase):
         self.assertIn("mode=settled writes=0", buf.getvalue())
         self.assertIn("mean=-4.5000 RMS=4.5277", buf.getvalue())
         self.assertIn("STEP IN WINDOW", buf.getvalue())
+
+    def test_witness_separates_manual_from_feedback(self):
+        self.tick()
+        self.command("SET_DAC", volts=1.5)
+        self.tick()
+        self.tick()
+        self.arm()
+        groups = split_epochs(self.observations)
+        self.assertEqual([g[0].servo_mode for g in groups], ["rolling", "paused", "rolling"])
+        self.assertEqual([len(g) for g in groups], [1, 2, 1])
 
     def test_rolling_delayed_response(self):
         self.arm()
@@ -190,9 +368,12 @@ class Loop(unittest.TestCase):
             self.assertEqual((self.register, len(self.log) - before), (rail, 1))
             self.command("NOR12_STOP")
 
-    def test_settled_raw_closed_loop(self):
-        self.assertIsNone(self.tick())
-        self.assertEqual(self.arm(mode="settled")["max_step_codes"], STEP_CODES)
+    def test_automatic_raw_closed_loop(self):
+        self.assertEqual(self.command("NOR12_INFO")["status"], "WAITING")
+        self.assertEqual(self.tick()["status"], "WARMUP")
+        self.assertTrue(self.loop.enabled)
+        self.assertEqual(self.tick()["status"], "SETTLING")
+        self.assertEqual(self.command("NOR12_INFO")["max_step_codes"], 87)
         for n in range(1, 5):
             self.assertEqual(self.tick()["samples"], n)
         self.assertFalse(self.log)
@@ -200,8 +381,8 @@ class Loop(unittest.TestCase):
         self.assertEqual(first["status"], "TRACKING")
         self.assertAlmostEqual(first["midpoint_mv"], 282.5, places=3)
         self.assertAlmostEqual(first["target_high5_mv"], 330., places=3)
-        self.assertTrue(-0.020 <= first["delta_v"] < 0)
-        self.assertEqual(self.tick()["status"], "SETTLING")
+        self.assertTrue(-0.00332 <= first["delta_v"] < 0)
+        self.assertEqual(self.tick()["status"], "TRACKING")
         for lo in (210., 206., 213.):
             for _ in range(150):
                 result = self.tick(lo)
@@ -216,7 +397,7 @@ class Loop(unittest.TestCase):
         self.assertTrue(any(code > old for _, old, code in self.log))
         self.assertTrue(all(MIN_CODE <= code <= MAX_CODE and 0 < abs(old-code) <= STEP_CODES
                             for _, old, code in self.log))
-        self.assertTrue(all(b[0]-a[0] >= 6 for a, b in zip(self.log, self.log[1:])))
+        self.assertFalse(self.hold.exists())
         buf = io.StringIO()
         with redirect_stdout(buf):
             print_report(SimpleNamespace(rows=300, campaign="NOR12", show=5),
@@ -245,8 +426,7 @@ class Loop(unittest.TestCase):
         self.assertFalse(self.log)
 
     def test_mode_manual_stop_and_limits(self):
-        with patch.object(core, "ACTIVE_LAP_MODEL", H10T_MODEL):
-            self.command("NOR12_START", ok=False)
+        self.command("NOR12_START", ok=False, mode="rolling")
         self.command("NOR12_START", ok=False, target=300)
         self.arm()
         for _ in range(5):
@@ -263,7 +443,7 @@ class Loop(unittest.TestCase):
             result = self.tick(hi=351.)
         self.assertEqual(result["status"], "LIMIT LOW")
         self.command("NOR12_STOP")
-        self.assertIsNone(self.tick())
+        self.assertEqual(self.tick()["status"], "PAUSED")
         self.assertEqual(len(self.log), 1)
         self.assertEqual(self.register, MIN_CODE)
         self.command("SET_DAC", volts=1.0)
@@ -283,8 +463,10 @@ class Loop(unittest.TestCase):
         self.command("NOR12_START", ok=False)
         self.assertFalse(self.log)
         self.assertEqual(self.tick()["status"], "FAULT")
-        fresh = Nor12Servo(self.dac, lambda: True, lambda: self.received)
-        self.assertFalse(fresh.info()["enabled"])
+        self.restart()
+        self.assertEqual(self.tick(hi=330.)["status"], "FAULT")
+        self.assertFalse(self.loop.enabled)
+        self.assertFalse(self.log)
 
     def test_prewrite_freshness_and_readback(self):
         self.arm()

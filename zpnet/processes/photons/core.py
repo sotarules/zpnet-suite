@@ -1,15 +1,9 @@
-"""ZPNet PHOTONS: Teensy acquisition/normalization and durable Pi witnesses.
+"""ZPNet PHOTONS: RAW Teensy acquisition and Pi-owned NOR12 feedback.
 
-The Teensy owns physical races, science admission, GNSS projection, HIGH1
-statistics, campaign boundaries and recovery. NOR11 publishes GNSS-projected
-flight times unchanged. NOR-Hn translates each fragment using trailing HIGH1 seconds.
-The Pi records one-second HIGH1 and LOW1 diagnostics. Only SET_DAC or
-explicitly armed NOR12 (RAW only) changes the DRV200 setting after startup.
-
-The Pi preserves the instrument subtree, validates the recorded correction,
-adds thermal witnesses and actual-ADJ populations, and persists canonical
-PHOTONS in order. Firmware model changes require a new acquisition epoch;
-startup closes the old campaign and preserves its historical database rows.
+The Teensy owns physical races, admission, GNSS projection, HIGH1/LOW1,
+campaign boundaries and recovery. The RAW_FLIGHT_V1 witness and acquisition
+identity are unchanged. Only the Pi controls the DAC; neither processor
+translates measured flight times. Feedback sees admitted live cuts only.
 """
 
 from __future__ import annotations
@@ -36,7 +30,6 @@ from zpnet.processes.processes import (
     send_command,
     server_setup,
 )
-from zpnet.processes.photons.h10t_feed import H10TFeed
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.nor12 import Nor12Servo
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
@@ -44,7 +37,7 @@ from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
 from zpnet.processes.photons.optical_heater import OpticalHeater
 from zpnet.processes.photons.optical_thermal import OpticalThermalServo, ThermalAutoIntent
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
-from zpnet.shared.constants import CACHE_PATH, Payload
+from zpnet.shared.constants import CACHE_PATH, ZPNET_ROOT, Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
@@ -52,8 +45,8 @@ from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
 from zpnet.shared.photons_voltage import (
-    H10T_MODEL, check_h10t_cut, HIGH1_VOLTAGE_SOURCE, NOR11_MODEL, Q355_MODEL, NOR_H_MODELS, VOLTAGE_MODELS,
-    fragment_high1, voltage_adjustment, voltage_coefficient_fields,
+    HIGH1_VOLTAGE_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL,
+    fragment_high1, voltage_coefficients, voltage_coefficient_fields,
 )
 
 
@@ -61,21 +54,11 @@ from zpnet.shared.photons_voltage import (
 # PHOTONS: LAP acquisition and physical sensor identities
 # ======================================================================
 
-# A different correction changes the meaning of accumulated LAP values.
-# Startup uses this firmware ID to begin a new epoch and preserve old campaigns.
 _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
 
-# Paired build setting: zt photons_nor_h_select 10 --h10t (or --q355)
-PHOTONS_NOR_H_SECONDS = 10
-PHOTONS_USE_Q355 = 1
-PHOTONS_USE_H10T = 0
-PHOTONS_USE_NOR_H = PHOTONS_NOR_H_SECONDS != 0
-if (PHOTONS_USE_H10T and PHOTONS_USE_Q355 or
-        (PHOTONS_USE_H10T or PHOTONS_USE_Q355) and PHOTONS_NOR_H_SECONDS != 10):
-    raise ValueError("Select a single ten-second PHOTONS variant")
-ACTIVE_LAP_MODEL = (H10T_MODEL if PHOTONS_USE_H10T else Q355_MODEL if PHOTONS_USE_Q355
-                    else NOR_H_MODELS[PHOTONS_NOR_H_SECONDS] if PHOTONS_USE_NOR_H else NOR11_MODEL)
-ACQUISITION_ID = VOLTAGE_MODELS[ACTIVE_LAP_MODEL][0]
+# Wire identities, not a model selector. NOR12 changes illumination, never LAP.
+ACTIVE_LAP_MODEL = NOR11_MODEL
+ACQUISITION_ID = NOR11_ACQUISITION_ID
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {
     "pi": (("environment", "pi"), "PI.I2C1.BME280.0x76"),
@@ -253,19 +236,12 @@ def _flight_witness(state):
         raise ValueError(f"PHOTONS requires the {ACTIVE_LAP_MODEL} flight model")
     pd = photons["pd_out"]
     fragment_high1(firmware, pd)
-    # Compute from ADC moments, independent of the rounded HIGH1 display.
-    high = pd["high_sum_counts"] / pd["sample_count"] * 3300 / 4095 if pd["sample_count"] else 0.0
-    expected = voltage_adjustment(firmware, high)
-    adjustment = firmware["adjustment_ns"]
-    if not math.isclose(adjustment, expected, rel_tol=0.0, abs_tol=1e-10):
-        raise ValueError("PHOTONS adjustment differs from the active flight model")
-
+    voltage_coefficients(firmware)  # Includes frozen RAW metadata and application.
     raw, published = firmware["raw_flight_ns"], firmware["published_flight_ns"]
-    if ACTIVE_LAP_MODEL == NOR11_MODEL and (adjustment != 0 or published != raw):
+    if firmware["adjustment_ns"] != 0 or published != raw:
         raise ValueError("RAW acquisition must preserve the measured flight population exactly")
     core = photons["core"]
-    held = check_h10t_cut(photons, state["sequence"])
-    if core["sequence"] != state["sequence"] or core["retained_count"] != raw["n"] + held:
+    if core["sequence"] != state["sequence"] or core["retained_count"] != raw["n"]:
         raise ValueError("PHOTONS flight population differs from retained races")
     if published != photons["race"]["flight_ns"]:
         raise ValueError("PHOTONS published flight differs from canonical LAP")
@@ -274,12 +250,8 @@ def _flight_witness(state):
         measured = core["retained_mean_cycles"] * 1_000_000_000 / core["dwt_cycles_per_second"]
         if not math.isclose(raw["mean"], measured, rel_tol=0.0, abs_tol=2e-9):
             raise ValueError("PHOTONS raw LAP differs from retained cycles")
-        if (any(published[k] != raw[k] for k in ("n", "m2", "stddev", "stderr"))
-                or any(not math.isclose(published[k], raw[k] + adjustment, rel_tol=0.0, abs_tol=1e-9)
-                       for k in ("min", "mean", "max"))):
-            raise ValueError("PHOTONS requires a uniform translation of the raw flight population")
-    elif adjustment != 0 or published != raw:
-        raise ValueError("PHOTONS empty fragment carries a correction")
+        if not all(math.isfinite(raw[k]) for k in ("min", "mean", "max", "m2", "stddev", "stderr")):
+            raise ValueError("PHOTONS requires finite raw flight times")
     return firmware
 
 
@@ -307,11 +279,9 @@ class Normalizer:
             "thermal": self.history.observe(state),
             "normalization_id": ACTIVE_LAP_MODEL,
             "raw_flight_ns": copy.deepcopy(raw),
-            "normalized_flight_ns": copy.deepcopy(firmware["published_flight_ns"]) if raw["n"] else None,
-            # Historical Pi convention: raw = published + correction_ns.
-            "correction_ns": -firmware["adjustment_ns"] if raw["n"] else None,
-            "status": ("NO_ACCEPTED_RACES" if not raw["n"] else
-                       "FIRMWARE_RAW" if ACTIVE_LAP_MODEL == NOR11_MODEL else "FIRMWARE_CORRECTED"),
+            "normalized_flight_ns": copy.deepcopy(raw) if raw["n"] else None,
+            "correction_ns": 0.0 if raw["n"] else None,
+            "status": "FIRMWARE_RAW" if raw["n"] else "NO_ACCEPTED_RACES",
         }
 
 # ======================================================================
@@ -2218,15 +2188,15 @@ def _repair_active() -> bool:
 def _nor12_ready():
     # No lifecycle/state locks under the command lock. Maintenance first
     # closes admission, then disarms before it takes ownership of the stream.
-    return (ACTIVE_LAP_MODEL == NOR11_MODEL
-            and _subsystem_lifecycle_known.is_set() and _subsystem_enabled.is_set()
+    return (_subsystem_lifecycle_known.is_set() and _subsystem_enabled.is_set()
             and _campaign_control_ready.is_set()
             and _operational_state["state"] == OPERATIONAL_STATE_RUNNING
             and not (_runtime_recovery_hold.is_set() or _maintenance_queue_hold.is_set()
                      or _stats_reset_in_progress.is_set() or _repair_active() or _hard_failure_active()))
 
 
-_nor12 = Nor12Servo(_laser_dac, _nor12_ready, lambda: _latest_fragment_received_monotonic)
+_nor12 = Nor12Servo(_laser_dac, _nor12_ready, lambda: _latest_fragment_received_monotonic,
+                    hold_path=ZPNET_ROOT.parent / ".local/state/zpnet/photons-nor12-hold")
 
 
 def _subsystem_lifecycle_surface() -> Dict[str, Any]:
@@ -2316,7 +2286,7 @@ def _enter_hard_failure(
         }
 
         _hard_failure_event.set()
-        _nor12.stop("HARD FAILURE")
+        _nor12.suspend("HARD FAILURE")
         _campaign_control_ready.clear()
         _hard_failure_entries += 1
         snapshot = _set_operational_state(
@@ -3484,17 +3454,15 @@ def _validate_photons_fragment(fragment: Payload) -> Tuple[int, int, Optional[in
             "photons.recovery.source_update_count",
             minimum=1,
         )
-        # An H10T source may be an all-held epoch before any fresh PD
-        # reached the producer. It still owns its raw exclusions and cursor.
         source_laps = _require_int(
             recovery.get("source_lap_count"),
             "photons.recovery.source_lap_count",
-            minimum=0 if ACTIVE_LAP_MODEL == H10T_MODEL else 1,
+            minimum=1,
         )
         source_total = _require_int(
             recovery.get("source_total_lap_gnss_ns"),
             "photons.recovery.source_total_lap_gnss_ns",
-            minimum=0 if ACTIVE_LAP_MODEL == H10T_MODEL else 1,
+            minimum=1,
         )
         if (source_laps == 0) != (source_total == 0):
             raise ValueError("PHOTONS recovery source count/total mismatch")
@@ -9655,7 +9623,7 @@ def _retire_persist_queue_via_owner(reason: str) -> int:
 def _enter_maintenance_queue_hold(reason: str) -> None:
     reason = str(reason or "maintenance")
     _maintenance_queue_hold.set()
-    _nor12.stop(reason)
+    _nor12.suspend(reason)
     try:
         if _state_worker_started.is_set():
             _wait_for_queue_owner_event(
@@ -9730,8 +9698,6 @@ def _state_loop() -> None:
     global _hard_failure_state_dropped
     global _cadence_state_thread_id
 
-    # Feed only live, validated cuts; never replay, restore, or report requests.
-    pd_feed = H10TFeed(send_command) if PHOTONS_USE_H10T else None
     _cadence_state_thread_id = threading.get_ident()
     gc.callbacks.append(_cadence_gc_callback)
     _state_worker_started.set()
@@ -9816,8 +9782,6 @@ def _state_loop() -> None:
                     photons, ppb_restore_checkpoint = _make_photons(
                         fragment, system_context, timing
                     )
-                    if pd_feed is not None:
-                        pd_feed.offer(photons, _instantaneous_pd(photons))
                     _cadence_mark(timing, "canonical_complete")
 
                     # Producer-declared rolling custody loss is not an ordinary
@@ -9959,9 +9923,7 @@ def _state_loop() -> None:
 
                 # Act only on a fully admitted live row, outside rollback and
                 # never during replay. Keep the ingress DAC witness untouched.
-                decision = _nor12.step(photons, fragment["_pi_ingress"]["monotonic"])
-                if decision is not None:
-                    photons["nor12"] = decision
+                photons["nor12"] = _nor12.step(photons, fragment["_pi_ingress"]["monotonic"])
 
                 with _state_lock:
                     _cadence_mark(timing, "latest_state_lock")
@@ -10215,7 +10177,7 @@ def _runtime_reconcile_teensy_generation(previous_generation: int,
 
     _runtime_recovery_hold.set()
     _campaign_control_ready.clear()
-    _nor12.stop("RECOVERY")
+    _nor12.suspend("RECOVERY")
     _set_operational_state(
         OPERATIONAL_STATE_RECOVERING,
         reason="teensy_rpc_generation_changed",
@@ -11740,16 +11702,7 @@ def _stats_reset_birth_court(
     if _require_bool(instrument.get("snapshot_ok"), "PHOTONS.photons.snapshot_ok") is not True:
         raise ValueError("PHOTONS STATS_RESET birth row is not a coherent snapshot")
     if _require_bool(instrument.get("valid"), "PHOTONS.photons.valid") is not True:
-        # The producer's valid bit includes nonempty LAP statistics. Permit
-        # only the known PD hold, without relaxing clock or interrupt custody.
-        if not (ACTIVE_LAP_MODEL == H10T_MODEL and snapshot["lap_count"] == 0
-                and instrument["voltage_normalization"]["temperature_status"] == "NO_FRESH_PD"
-                and instrument["projection"]["anchor_cache_valid"] is True
-                and instrument["interrupt"]["ancestry_baseline_valid"] is True
-                and instrument["interrupt"]["callback_missing_count_since_ancestry"] == 0
-                and instrument["interrupt"]["inactive_edge_count_since_ancestry"] == 0):
-            raise ValueError("PHOTONS STATS_RESET birth row is not instrument-valid")
-        _flight_witness(state)
+        raise ValueError("PHOTONS STATS_RESET birth row is not instrument-valid")
 
     stats = _require_dict(instrument.get("stats"), "PHOTONS.photons.stats")
     science = _require_dict(instrument.get("science"), "PHOTONS.photons.science")
@@ -12514,7 +12467,7 @@ def cmd_stats_reset(_: Optional[dict]) -> Dict[str, Any]:
             "completion_report": "PHOTONS_INFO.last_maintenance",
         }
         _stats_reset_in_progress.set()
-        _nor12.stop("STATS RESET")
+        _nor12.suspend("STATS RESET")
         with _state_lock:
             _last_maintenance = copy.deepcopy(accepted)
         threading.Thread(
@@ -12965,7 +12918,7 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
             _repair_requests += 1
             _last_repair = copy.deepcopy(record)
         _repair_event.set()
-        _nor12.stop("REPAIR")
+        _nor12.suspend("REPAIR")
         try:
             threading.Thread(
                 target=_repair_worker,
@@ -12998,17 +12951,20 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
 
 
 def cmd_nor12_start(args: Optional[dict]) -> Dict[str, Any]:
-    if args and set(args) != {"mode"}:
-        return {"success": False, "message": "NOR12_START accepts only mode=rolling or mode=settled"}
+    if args:
+        return {"success": False, "message": "NOR12_START takes no arguments"}
     try:
-        payload = _nor12.start(**(args or {}))
-        return {"success": True, "message": "NOR12 armed on RAW", "payload": payload}
+        payload = _nor12.start()
+        return {"success": True, "message": "NOR12 running on RAW", "payload": payload}
     except Exception as exc:
         return {"success": False, "message": str(exc), "payload": _nor12.info()}
 
 
 def cmd_nor12_stop(_: Optional[dict]) -> Dict[str, Any]:
-    return {"success": True, "message": "NOR12 off; DAC unchanged", "payload": _nor12.stop()}
+    try:
+        return {"success": True, "message": "NOR12 paused; DAC unchanged", "payload": _nor12.stop()}
+    except OSError as exc:
+        return {"success": False, "message": str(exc), "payload": _nor12.info()}
 
 
 def cmd_nor12_info(_: Optional[dict]) -> Dict[str, Any]:
@@ -13020,8 +12976,7 @@ def cmd_dac_info(_: Optional[dict]) -> Dict[str, Any]:
         try:
             payload = _laser_dac.readback()
         except Exception as exc:
-            if _nor12.enabled:
-                _nor12.fault("DAC")
+            _nor12.fault("DAC")
             return {"success": False, "message": str(exc),
                     "payload": _laser_dac.snapshot()}
     return {"success": True, "message": "OK", "payload": payload}
@@ -13035,7 +12990,11 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
     try:
         with _nor12.lock:
             _nor12.stop("MANUAL")
-            payload = _laser_dac.set_code(code)
+            try:
+                payload = _laser_dac.set_code(code)
+            except Exception:
+                _nor12.fault("DAC")
+                raise
     except Exception as exc:
         logging.exception("[photons/dac] explicit laser DAC command failed")
         return {"success": False, "message": str(exc),
@@ -13684,7 +13643,7 @@ def run() -> None:
         _run()
     finally:
         _campaign_control_ready.clear()
-        _nor12.stop("SHUTDOWN")
+        _nor12.suspend("SHUTDOWN")
         try:
             _thermal_servo.close()
         finally:
@@ -13727,6 +13686,8 @@ def _run() -> None:
     # Commands can cancel pending restoration even before recovery finishes.
     _thermal_servo.startup(lambda: _temperature_target.settings()["target_c"]
                            if _subsystem_enabled.is_set() else None)
+    # Commands may arrive before DAC adoption. Read any durable stop first.
+    _nor12.restore_hold()
     server_setup(
         subsystem=SUBSYSTEM,
         commands=COMMANDS,
@@ -13744,7 +13705,7 @@ def _run() -> None:
 
     # Adopt an existing DAC setting before recovery may need returning photons.
     # A DAC fault remains observable and needs an explicit SET_DAC to recover.
-    _laser_dac.startup()
+    _nor12.startup_dac()
 
     # ENABLE/DISABLE is a system-level authority boundary. A normal Teensy boot
     # initializes PHOTONS enabled; a Pi-only restart may find an explicit DISABLE.

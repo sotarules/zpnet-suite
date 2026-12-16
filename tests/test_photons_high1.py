@@ -110,7 +110,7 @@ class High1Test(TestCase):
         old.update(snapshot_ok=True, normalization=old["voltage_normalization"])
         self.assertIsNone(photons_multi_fit.observation(2, {"photons": old}))
 
-    def test_high1_matches_active_policy_without_driving_dac(self):
+    def test_raw_measurement_without_driving_dac(self):
         commands = core.COMMANDS
         self.assertTrue({"SET_DAC", "DAC_INFO", "TEMPERATURE_TARGET", "HEATER_START",
                          "HEATER_STOP", "HEATER_INFO"} <= commands.keys())
@@ -122,18 +122,18 @@ class High1Test(TestCase):
         dac.startup()
         acc = core.TemperatureAccumulator()
         normalizer = core.Normalizer()
-        with patch.object(core, "_laser_dac", dac):
+        with patch.object(core, "_laser_dac", dac), patch.object(core, "_nor12") as servo:
             for seq, adc in enumerate((0, 4095, 410, 425, 500), 1):
                 row = current_row(seq, 800, adc_code=adc)
                 measurement = normalizer.measure(row)
-                self.assertAlmostEqual(
-                    measurement["normalized_flight_ns"]["mean"] - measurement["raw_flight_ns"]["mean"],
-                    0.19714 * (adc * 3300 / 4095 - 380) if core.PHOTONS_USE_NOR_H else 0, places=9)
+                self.assertEqual(measurement["normalized_flight_ns"], measurement["raw_flight_ns"])
+                self.assertEqual(measurement["correction_ns"], 0)
                 self.assertIsNotNone(acc.ingest(row)["observed"]["high1"])
                 self.assertEqual(dac.snapshot()["commanded_code"], 30000)
             dac._write.assert_not_called()
             result = commands["SET_DAC"](args)
             self.assertTrue(result["success"])
+            servo.stop.assert_called_once_with("MANUAL")
             info = commands["DAC_INFO"](None)
             self.assertEqual(info["payload"], result["payload"])
             self.assertEqual(info["payload"]["mode"], "MANUAL")

@@ -1,13 +1,13 @@
-"""Opt-in midpoint feedback for RAW PHOTONS. No LAP correction or replay.
+"""PHOTONS integral rolling midpoint feedback. No LAP correction or replay.
 
 The physical comparator stays at 270 mV. Changing DRV200 amplitude moves
 the pulse midpoint, not the threshold. A digital DAC readback is not VOUT.
-
-pc photons nor12_start               Rolling five-second control, one decision per cut.
-pc photons nor12_start mode=settled  Original fixed-setting five-second measurements.
+Automatic on fresh live data; only a manual override, stop or fault latches
+inhibition. No saved DAC target, controller history or selectable algorithm.
 """
 import logging
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -22,7 +22,10 @@ from zpnet.shared.photons_voltage import (
 # approach lower estimates in small, independently remeasured steps.
 MIN_CODE = requested_code({"volts": 1.05})
 MAX_CODE = requested_code({"volts": 1.80})
-STEP_CODES = int(0.020 * CODE_SCALE / REFERENCE_V)
+# Spread the original half-response and 20 mV budget across a transition
+# plus five measurement cuts. Decide once per fresh second.
+STEP_CODES = int(0.020 * CODE_SCALE / REFERENCE_V) // (1 + NOR12_SECONDS)
+RESPONSE = 0.5 / (1 + NOR12_SECONDS)
 DEADBAND_MV = 0.25
 MIN_MARGIN_MV = 30.0
 MAX_AGE_S = 0.75
@@ -31,7 +34,7 @@ MAX_AGE_S = 0.75
 class Nor12Servo:
     """One owner for manual override, readback and live feedback decisions."""
 
-    def __init__(self, dac, ready, latest, clock=time.monotonic):
+    def __init__(self, dac, ready, latest, clock=time.monotonic, *, hold_path):
         self.dac = dac
         self.ready = ready
         self.latest = latest
@@ -39,15 +42,57 @@ class Nor12Servo:
         self.lock = threading.RLock()
         self.pairs = deque(maxlen=NOR12_SECONDS)
         self.enabled = False
-        self.mode = "rolling"
+        self.hold_path = hold_path
         self.writes = 0
-        self.last = {"status": "OFF", "reason": "", "sequence": None}
+        self.last = self._decision(None, "WAITING", None, "STARTUP")
 
     @property
-    def _spread(self):
-        # A settled move costs one transition cut plus five fresh cuts. Spread
-        # both the response and the code budget over those six rolling decisions.
-        return 1 + NOR12_SECONDS if self.mode == "rolling" else 1
+    def _inhibited(self):
+        return self.last["status"] in ("PAUSED", "FAULT")
+
+    def restore_hold(self):
+        """Before opening the command socket; only absence means automatic."""
+        with self.lock:
+            try:
+                reason = self.hold_path.read_text().strip()
+            except FileNotFoundError:
+                return
+            except (OSError, UnicodeError):
+                logging.exception("[photons/nor12] cannot read hold; remaining disarmed")
+                reason = "STORAGE"
+            if reason not in ("OPERATOR", "MANUAL", "CONTROL", "NOT RAW", "DAC", "DAC RANGE"):
+                reason = "STORAGE"
+            self.last = self._inhibition(reason)
+            logging.warning("[photons/nor12] restored %s: %s", self.last["status"], reason)
+
+    def startup_dac(self):
+        """Adopt retained input. Never commission a zero input through a stop."""
+        with self.lock:
+            state = self.dac.startup(commission=not self._inhibited)
+            if state["state"] == "FAULT":
+                self.fault("DAC")
+
+    def _inhibition(self, reason, seq=None):
+        status = "PAUSED" if reason in ("OPERATOR", "MANUAL") else "FAULT"
+        return self._decision(seq, status, None, reason)
+
+    def _save_hold(self, reason):
+        # The directory entry itself inhibits motion; even a truncated file
+        # means FAULT. Only a deliberate resume after readback may unlink it.
+        path = self.hold_path
+        if reason:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w") as f:
+                f.write(reason + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        else:
+            path.unlink(missing_ok=True)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     @property
     def _step_in_window(self):
@@ -57,8 +102,8 @@ class Nor12Servo:
         with self.lock:
             out = dict(self.last, enabled=self.enabled, writes=self.writes,
                        threshold_mv=NOR12_THRESHOLD_MV, deadband_mv=DEADBAND_MV,
-                       min_code=MIN_CODE, max_code=MAX_CODE, max_step_codes=STEP_CODES // self._spread,
-                       response_fraction=0.5 / self._spread,
+                       min_code=MIN_CODE, max_code=MAX_CODE, max_step_codes=STEP_CODES,
+                       response_fraction=RESPONSE,
                        gain_mv_per_v=NOR12_GAIN_MV_PER_V)
             if self.enabled:
                 out["age_s"] = self.clock() - self.last_received
@@ -66,50 +111,76 @@ class Nor12Servo:
                     out.update(status="HOLD", reason="STALE")
             return out
 
-    def start(self, *, mode="rolling"):
+    def start(self):
+        """Explicit resume. There are no selectable modes or targets."""
         with self.lock:
-            if mode not in ("rolling", "settled"):
-                raise ValueError("NOR12 mode must be rolling or settled")
-            if not self.ready():
-                raise RuntimeError("NOR12 requires running PHOTONS on matching NOR11 RAW builds")
-            if self.enabled:
-                if mode != self.mode:
-                    raise RuntimeError("NOR12_STOP before changing mode")
-                return self.info()
-            state = self.dac.readback()
-            if state["state"] != "CONFIGURED":
-                raise RuntimeError("DAC not configured; check DAC_INFO and use SET_DAC")
-            if not MIN_CODE <= state["commanded_code"] <= MAX_CODE:
-                raise ValueError("NOR12 requires an initial DAC setting in 1.05..1.80 V")
-            self.mode = mode
-            self.pairs.clear()
-            self.previous = None
-            self.writes = 0
-            self.last_received = self.armed_at = self.clock()
-            self.verified_at = self.armed_at
-            self.settling = True  # the first cut may include pre-arm/manual races
-            self.enabled = True
-            self.dac.set_automatic(True)
-            self.last = self._decision(None, "WARMUP", state)
-            logging.info("[photons/nor12] armed on RAW mode=%s code=%d", mode, state["commanded_code"])
+            if self.ready() and not self.enabled:
+                self._arm()
+            if not self.enabled:
+                raise RuntimeError("NOR12 requires running PHOTONS on RAW")
             return self.info()
 
-    def stop(self, reason="OPERATOR"):
-        """Relinquish control without writing, zeroing or restoring an old code."""
+    def _arm(self, seq=None):
+        """Under the command lock. Check readiness again after the I2C read."""
+        try:
+            state = self.dac.readback()
+        except Exception:
+            self.fault("DAC")
+            raise
+        if not self.ready():
+            return  # lifecycle changed during readback; wait for another live cut
+        if state["state"] != "CONFIGURED":
+            self.fault("DAC")
+            raise RuntimeError("DAC not configured; check DAC_INFO and use SET_DAC")
+        if not MIN_CODE <= state["commanded_code"] <= MAX_CODE:
+            self.fault("DAC RANGE")
+            raise ValueError("NOR12 requires an initial DAC setting in 1.05..1.80 V")
+        if self._inhibited:  # Only an explicit START can reach this branch.
+            try:
+                self._save_hold(None)
+            except OSError:
+                self.fault("STORAGE")
+                raise
+        self.pairs.clear()
+        self.previous = None
+        self.writes = 0
+        self.last_received = self.armed_at = self.clock()
+        self.verified_at = self.armed_at
+        self.settling = True  # the first cut may include pre-arm/manual races
+        self.enabled = True
+        self.dac.set_automatic(True)
+        self.last = self._decision(seq, "WARMUP", state)
+        logging.info("[photons/nor12] rolling on RAW code=%d", state["commanded_code"])
+
+    def suspend(self, reason):
+        """Temporary lifecycle pause; do not erase a stop or a fault."""
         with self.lock:
+            if self._inhibited:
+                return
             if self.enabled:
-                logging.info("[photons/nor12] disarmed: %s", reason)
+                logging.info("[photons/nor12] suspended: %s", reason)
                 self.dac.set_automatic(False)
             self.enabled = False
             self.pairs.clear()
-            self.last = {"status": "OFF", "reason": reason, "sequence": None}
+            self.last = self._decision(None, "WAITING", None, reason)
+
+    def stop(self, reason="OPERATOR", seq=None):
+        """Stop before acknowledging an override; never write or restore a code."""
+        with self.lock:
+            self.suspend(reason)
+            self.last = self._inhibition(reason, seq)
+            try:
+                self._save_hold(reason)
+            except OSError:
+                self.last = self._inhibition("STORAGE", seq)
+                raise
             return self.info()
 
     def _decision(self, seq, status, state, reason="", **fields):
         return {
             "schema": "PI_PHOTONS_NOR12_V1", "sequence": seq, "enabled": self.enabled,
             "status": status, "reason": reason, "samples": len(self.pairs),
-            "mode": self.mode, "step_in_window": self._step_in_window,
+            "mode": "rolling", "step_in_window": self._step_in_window,
             "threshold_mv": NOR12_THRESHOLD_MV, "deadband_mv": DEADBAND_MV,
             "gain_mv_per_v": NOR12_GAIN_MV_PER_V,
             "low5_mv": None, "high5_mv": None, "midpoint_mv": None,
@@ -121,28 +192,30 @@ class Nor12Servo:
         }
 
     def fault(self, reason, seq=None):
-        with self.lock:
-            self.stop(reason)
-            self.last = self._decision(seq, "FAULT", None, reason)
+        try:
+            self.stop(reason, seq)
+        except OSError:
+            logging.exception("[photons/nor12] stopped but could not persist fault %s", reason)
+
+    def _live(self, received):
+        return (received == self.latest() and 0 <= self.clock() - received <= MAX_AGE_S
+                and self.ready())
 
     def _fresh(self, received):
-        return (received > self.armed_at and received == self.latest()
-                and 0 <= self.clock() - received <= MAX_AGE_S and self.ready())
+        return received > self.armed_at and self._live(received)
 
     def step(self, row, received):
         """Only the ordered live worker calls this, after canonical validation."""
         with self.lock:
-            if self.enabled:
+            if not self._inhibited:
                 try:
-                    self.last_received = received
                     self.last = self._step(row, received)
                 except Exception:
                     # A failed actuator must not cost us the accepted science row.
                     logging.exception("[photons/nor12] feedback failed; disarming")
-                    self.fault("DAC" if self.dac.snapshot()["state"] == "FAULT" else "CONTROL",
-                               row["sequence"])
-            if self.last["status"] == "OFF":
-                return None
+                    if not self._inhibited:
+                        self.fault("DAC" if self.dac.snapshot()["state"] == "FAULT" else "CONTROL",
+                                   row["sequence"])
             return {**self.last, "sequence": row["sequence"]}
 
     def _step(self, row, received):
@@ -156,6 +229,14 @@ class Nor12Servo:
             self.fault("NOT RAW", seq)
             return self.last
 
+        if not self.enabled:
+            # This receipt precedes adoption. Do not feed it (or old pending
+            # fragments) into the window. Campaign boundaries are irrelevant.
+            if self._live(received):
+                self._arm(seq)
+            return self.last
+
+        self.last_received = received
         state = self.dac.snapshot()
         if (state["state"] != "CONFIGURED" or state["mode"] != "NOR12"
                 or not MIN_CODE <= state["commanded_code"] <= MAX_CODE):
@@ -196,9 +277,9 @@ class Nor12Servo:
             return hold("NO CROSS")
         if min(NOR12_THRESHOLD_MV - lo, hi - NOR12_THRESHOLD_MV) < MIN_MARGIN_MV:
             return hold("LOW HEADROOM")
-        # Always discard the first cut after arming. Only rolling mode keeps
-        # the window across our own writes. The next cut may span two codes;
-        # retain its observed levels, not an estimate at the receipt code.
+        # Discard the first cut after arming. Keep the rolling window across
+        # our own writes. A cut may span two codes: retain its observed levels,
+        # not an estimate at the receipt code.
         if transition and not self.pairs:
             return self._decision(seq, "SETTLING", state)
         self.pairs.append((lo, hi, transition))
@@ -213,16 +294,15 @@ class Nor12Servo:
         fields = dict(low5_mv=low5, high5_mv=high5, midpoint_mv=mid,
                       error_mv=error, target_high5_mv=target)
         code = state["commanded_code"]
-        change = round(0.5 / self._spread * (target - high5) / NOR12_GAIN_MV_PER_V
+        change = round(RESPONSE * (target - high5) / NOR12_GAIN_MV_PER_V
                        * CODE_SCALE / REFERENCE_V)
-        cap = STEP_CODES // self._spread
-        step = max(-cap, min(cap, change))
+        step = max(-STEP_CODES, min(STEP_CODES, change))
         locked = abs(error) <= DEADBAND_MV
         goal = code if locked else min(MAX_CODE, max(MIN_CODE, code + step))
         # An overlapping mean can lag a reversal. The newest second can veto
         # a move but can never order a move on its own.
         newest = NOR12_THRESHOLD_MV - (lo + hi) / 2
-        wait = self.mode == "rolling" and goal != code and (
+        wait = goal != code and (
             abs(newest) <= DEADBAND_MV or newest * error < 0)
         if wait:
             goal = code
@@ -247,7 +327,5 @@ class Nor12Servo:
         decision = self._decision(seq, "TRACKING", after,
                                   delta_v=after["commanded_dac_v"] - state["commanded_dac_v"],
                                   **fields)
-        if self.mode == "settled":
-            self.pairs.clear()
         self.settling = True
         return decision

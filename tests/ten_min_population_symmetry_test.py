@@ -226,6 +226,12 @@ def test_stats():
         assert controlled["nor12"]["status"] == status
     controlled["nor12"].update(status="HOLD", reason="NO CROSS")
     assert ns["snapshot"](active)["norm_advisory"] == "HOLD: NO CROSS"
+    for status, reason, label in (("PAUSED", "MANUAL", "MANUAL"), ("PAUSED", "OPERATOR", "PAUSED"),
+                                  ("WAITING", "RECOVERY", "WAITING")):
+        controlled["nor12"].update(enabled=False, status=status, reason=reason)
+        snapshot = ns["snapshot"](active)
+        assert snapshot["lap_model"] == "NOR12 (RAW)"
+        assert (snapshot["norm_tone"], snapshot["norm_advisory"]) == ("amber", label)
     controlled["nor12"].update(enabled=False, status="FAULT", reason="NOT RAW")
     controlled["photons"]["voltage_normalization"]["model_id"] = voltage.H10T_MODEL
     assert ns["snapshot"](active)["norm_advisory"] == "FAULT: NOT RAW"
@@ -565,6 +571,10 @@ def test_photons_detail_lap_source():
     for reason in ("NO PAIR", "NO CROSS", "STALE", "DAC CHANGED", "MISSED RETURNS"):
         servo.update(reason=reason)
         assert advisory(live) == ("amber", f"HOLD: {reason}")
+    servo.update(status="PAUSED", enabled=False, reason="MANUAL", delta_v=None, next_dac_v=None)
+    lines = ns["photons_detail_readout"]()
+    assert lines[0].endswith("MANUAL") and "NEXT DAC V" in lines[-2]
+    assert "EST DAC V" not in lines[-2]
     servo.update(status="FAULT", enabled=False, reason="DAC", delta_v=None, next_dac_v=None)
     assert advisory(live) == ("red", "FAULT: DAC")
     assert ns["photons_detail_readout"]()[-1].split()[7:10] == ["---", "1.649000", "---"]

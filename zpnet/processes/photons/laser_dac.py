@@ -1,7 +1,7 @@
 """DRV200 amplitude via the Pi-owned AD5693R.
 
 Construction performs no I/O. Startup keeps a nonzero powered input or
-commissions a zero-scale DAC once. Only SET_DAC or armed NOR12 can change it thereafter.
+commissions a zero-scale DAC once unless inhibited. Only SET_DAC or NOR12 can change it thereafter.
 The input register describes a digital setting, independent of analog VOUT.
 """
 
@@ -75,7 +75,7 @@ class LaserDac:
     def _read():
         return read_input(DAC_BUS, DAC_ADDRESS)
 
-    def startup(self):
+    def startup(self, *, commission=True):
         """Serialize adoption and commissioning against an early SET_DAC."""
         with self._io_lock:
             if self._state["state"] != "UNCONFIGURED":
@@ -83,6 +83,8 @@ class LaserDac:
             try:
                 state = self.adopt_live_input()
                 if state is None:
+                    if not commission:
+                        return self.snapshot()
                     state = self.set_code(requested_code({"volts": STARTUP_DAC_V}))
             except Exception as exc:
                 self._update(state="FAULT", last_error=str(exc))

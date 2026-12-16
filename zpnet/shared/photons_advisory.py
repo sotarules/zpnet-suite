@@ -88,9 +88,9 @@ H10T_PD_C = (29.69, 32.75)
 
 
 def nor12_control(payload):
-    """NOR12 controls the DAC on RAW; a disarming fault remains visible."""
+    """RAW with a controller decision, including explicit stops and faults."""
     decision = (payload or {}).get("nor12")
-    if decision and (decision["enabled"] or decision["status"] == "FAULT"):
+    if decision and (decision["enabled"] or decision["status"] in ("WAITING", "PAUSED", "FAULT")):
         if payload["photons"]["voltage_normalization"]["model_id"] == NOR11_MODEL:
             return decision
     return None
@@ -115,6 +115,8 @@ def advisory(payload):
         if (status in ("WARMUP", "SETTLING", "LOCKED", "TRACKING", "LIMIT LOW", "LIMIT HIGH")
                 or (status == "HOLD" and servo["reason"] == "LOW HEADROOM")):
             return "green", "NOMINAL"
+        if status == "PAUSED" and servo["reason"] == "MANUAL":
+            return "amber", "MANUAL"
         if status == "HOLD" and servo["reason"]:
             return "amber", f"HOLD: {servo['reason']}"
         return "amber", status

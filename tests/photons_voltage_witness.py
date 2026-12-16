@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-12-15.2'
+VERSION = '2026-12-15.3'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
@@ -118,6 +118,9 @@ class Observation:
 
     @property
     def servo_mode(self):
+        # Paused/manual or waiting rows are RAW but not under feedback.
+        if self.nor12 and self.nor12.get("enabled") is False:
+            return self.nor12["status"].lower()
         # Every NOR12 decision before the rolling release was fixed-setting.
         return self.nor12.get("mode", "settled") if self.nor12 else None
 
@@ -416,6 +419,7 @@ def print_report(args, rows, older, failures, no_pd=0):
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
+    print('NOR12: Pi rolling optical feedback; measured RAW LAP is unchanged. Earlier models are historical.')
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
     print(f'NOR-H adds {NOR_H_COEFFICIENTS["slope_ns_per_mv"]:g} * (HIGH1_mV - '
           f'{NOR_H_COEFFICIENTS["reference_mv"]:g}) ns to the raw LAP of the same fragment.')

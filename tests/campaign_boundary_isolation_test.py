@@ -175,7 +175,12 @@ def test_photons():
                                'cmd_temperature_target'}), name
         assert not (literal_strings(node) & {'HEATER_START', 'HEATER_STOP', 'HEATER_TARGET'}), name
     # Manual writes belong to SET_DAC. Only the ordered state worker
-    # can feed the separate opt-in NOR12 controller, never a campaign RPC.
+    # can feed integral NOR12. Campaign boundaries never change ownership.
+    for name in ('cmd_start', 'cmd_stop', 'cmd_flash_cut'):
+        assert '_nor12' not in ast.unparse(fn(core, name)), name
+    startup = ast.unparse(fn(core, '_run'))
+    assert startup.index('_nor12.restore_hold()') < startup.index('server_setup(')
+    assert startup.index('server_setup(') < startup.index('_nor12.startup_dac()')
     drivers = {node.name for node in core.body if isinstance(node, ast.FunctionDef)
                for call in ast.walk(node) if isinstance(call, ast.Call)
                and ast.unparse(call.func) == '_nor12.step'}
