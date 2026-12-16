@@ -674,6 +674,18 @@ def _minute_digest(detail):
     return hashlib.sha256(detail.encode("ascii")).hexdigest()
 
 
+def _prepare_queued_minute_edges(image):
+    """Trim only the detached queue image, never the live or standalone checkpoint.
+
+    The FIFO writer stores detail only on the sealing update. Older detail
+    already belongs to an earlier transaction (possibly still in this FIFO).
+    Keep the same digest, slot, totals and seal identity on every row.
+    """
+    for minute in image.get("minutes", ()):
+        if "detail" in minute and minute["sealed_at"] != image["update_count"]:
+            del minute["detail"]
+
+
 def _store_minute_edges(cur, image):
     """Detach detail from the private persistence copy, never the live ring."""
     for minute in image.get("minutes", ()):
@@ -2156,6 +2168,7 @@ _runtime_recovery_rows_retired = 0
 _runtime_recovery_last: Optional[Dict[str, Any]] = None
 
 _ppb_checkpoint_lock = threading.RLock()
+_ppb_checkpoint_changed = threading.Condition(_ppb_checkpoint_lock)
 _ppb_checkpoint_runtime: Optional[Dict[str, Any]] = None
 _ppb_checkpoint_rows_verified = 0
 _ppb_checkpoint_recoverable_rows = 0
@@ -5308,13 +5321,32 @@ def _restore_photons_pi_state(snapshot):
         _latest_photons = copy.deepcopy(canonical)
 
 
+def _ppb_rollback_image(runtime):
+    """Detach both histories and both optional gap-slot rings for rollback.
+
+    Producer endpoints are flat dictionaries of three integers. Copy every
+    dictionary, preserve None holes and maxlen, and deep-copy all other state
+    (including the nested proof). No shared mutable endpoints with live state.
+    """
+    if runtime is None:
+        return None
+    saved = {}
+    for key, value in runtime.items():
+        if key in ("second_history", "minute_history", "second_slots", "minute_slots"):
+            saved[key] = deque((None if e is None else e.copy() for e in value),
+                               maxlen=value.maxlen)
+        else:
+            saved[key] = copy.deepcopy(value)
+    return saved
+
+
 def _state_transaction_savepoint(timing):
     # Called with the existing maintenance lock held by the state owner.
     with _ppb_checkpoint_lock, _campaign_lock:
         _cadence_mark(timing, "savepoint_locks")
         analysis = _analysis.memory()
         _cadence_mark(timing, "savepoint_analysis_copy")
-        ppb = copy.deepcopy(_ppb_checkpoint_runtime)
+        ppb = _ppb_rollback_image(_ppb_checkpoint_runtime)
         _cadence_mark(timing, "savepoint_ppb_copy")
         active = copy.deepcopy(_active_campaign)
         closing = copy.deepcopy(_closing_campaigns)
@@ -5514,10 +5546,11 @@ def _make_photons(
     # config.PHOTONS_RECOVERY; canonical PHOTONS never transports the bounded ring.
     with _ppb_checkpoint_lock:
         _cadence_mark(timing, "ppb_lock")
-        checkpoint_before = copy.deepcopy(_ppb_checkpoint_runtime)
+        checkpoint_before = _ppb_rollback_image(_ppb_checkpoint_runtime)
         _cadence_mark(timing, "ppb_rollback_copy")
         try:
             checkpoint = _ppb_checkpoint_ingest(stats)
+            _ppb_checkpoint_changed.notify_all()
             _cadence_mark(timing, "ppb_ingest_snapshot")
         except Exception as exc:
             _ppb_checkpoint_runtime = checkpoint_before
@@ -6993,14 +7026,48 @@ def _refresh_ppb_checkpoint_from_live_photons() -> Dict[str, Any]:
         return _refresh_ppb_checkpoint_from_live_photons_owned()
 
 
+def _wait_for_ppb_export_locked(meta, deadline):
+    """Hold one stable export fixed while ordered Pi ingestion advances to it."""
+    target = meta["update_count"]
+    announced = False
+    while True:
+        runtime = _ppb_checkpoint_runtime_ensure_locked()
+        reset = runtime["reset_count"]
+        update = runtime["last_update_count"]
+        if reset is not None and reset != meta["reset_count"]:
+            raise RuntimeError(
+                f"PHOTONS epoch changed during rendezvous: pi={reset} export={meta['reset_count']}"
+            )
+        if update is None or update >= target:
+            # The caller still checks exact identity; overshoot needs a new export.
+            return _ppb_checkpoint_snapshot_locked(runtime)
+        if _hard_failure_active() and not _repair_active():
+            raise RuntimeError("PHOTONS failed while waiting for live checkpoint")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"PHOTONS pinned export timed out: reset={reset} pi={update} target={target}"
+            )
+        if not announced:
+            logging.info(
+                "[photons/ppb] pinned stable export: reset=%s pi=%d target=%d lag=%d",
+                reset, update, target, target - update,
+            )
+            announced = True
+        # Release the checkpoint RLock while waiting. Ingestion can replace the
+        # runtime on a gap, so re-read it on every wake, not just its counter.
+        _ppb_checkpoint_changed.wait(timeout=min(remaining, 1.0))
+
+
 def _refresh_ppb_checkpoint_from_live_photons_owned() -> Dict[str, Any]:
     """Reacquire exact Better-Buckets rings from a proved surviving PHOTONS producer."""
     started = time.monotonic()
     attempts = 0
+    max_attempts = 60
     learned_second_history: List[Dict[str, Any]] = []
     learned_minute_history: List[Dict[str, Any]] = []
 
-    while attempts < 12:
+    while attempts < max_attempts:
         attempts += 1
         meta = _fetch_teensy_ppb_export_meta()
         with _ppb_checkpoint_lock:
@@ -7025,9 +7092,10 @@ def _refresh_ppb_checkpoint_from_live_photons_owned() -> Dict[str, Any]:
         if not second_complete:
             logging.info(
                 "⏳ [photons/ppb] live SECOND window moved during paging; "
-                "retaining %d exact endpoints and retrying META (attempt=%d/12)",
+                "retaining %d exact endpoints and retrying META (attempt=%d/%d)",
                 len(second_history),
                 attempts,
+                max_attempts,
             )
             time.sleep(0.05)
             continue
@@ -7044,9 +7112,10 @@ def _refresh_ppb_checkpoint_from_live_photons_owned() -> Dict[str, Any]:
         if not minute_complete:
             logging.info(
                 "⏳ [photons/ppb] live MINUTE window moved during paging; "
-                "retaining %d exact endpoints and retrying META (attempt=%d/12)",
+                "retaining %d exact endpoints and retrying META (attempt=%d/%d)",
                 len(minute_history),
                 attempts,
+                max_attempts,
             )
             time.sleep(0.05)
             continue
@@ -7069,13 +7138,18 @@ def _refresh_ppb_checkpoint_from_live_photons_owned() -> Dict[str, Any]:
             )
         ) and _ppb_endpoints_equal(final_meta.get("current"), meta.get("current"))
         if not stable_meta:
+            logging.info(
+                "[photons/ppb] META moved during export: update=%s -> %s (attempt=%d/%d)",
+                meta["update_count"], final_meta["update_count"], attempts, max_attempts,
+            )
             time.sleep(0.05)
             continue
 
         retry_rendezvous = False
-        with _ppb_checkpoint_lock:
-            runtime = _ppb_checkpoint_runtime_ensure_locked()
-            live_snapshot = _ppb_checkpoint_snapshot_locked(runtime)
+        with _ppb_checkpoint_changed:
+            live_snapshot = _wait_for_ppb_export_locked(
+                meta, started + PHOTONS_RECOVERY_PROOF_TIMEOUT_S
+            )
             if (
                 live_snapshot.get("reset_count") != meta["reset_count"]
                 or live_snapshot.get("update_count") != meta["update_count"]
@@ -7159,7 +7233,13 @@ def _refresh_ppb_checkpoint_from_live_photons_owned() -> Dict[str, Any]:
                 )
 
         if retry_rendezvous:
-            time.sleep(0.05)
+            logging.info(
+                "[photons/ppb] live rendezvous pending: Pi reset/update=%s/%s "
+                "export=%s/%s (attempt=%d/%d)",
+                live_snapshot.get("reset_count"), live_snapshot.get("update_count"),
+                meta["reset_count"], meta["update_count"], attempts, max_attempts,
+            )
+            time.sleep(0.2)
             continue
 
         result = {
@@ -7194,7 +7274,7 @@ def _refresh_ppb_checkpoint_from_live_photons_owned() -> Dict[str, Any]:
 
     raise RuntimeError(
         "proved PHOTONS Better-Buckets export could not reach an exact live rendezvous "
-        "after 12 attempts"
+        f"after {attempts} attempts in {time.monotonic() - started:.3f}s"
     )
 
 
@@ -10033,6 +10113,7 @@ def _state_loop() -> None:
                 }
                 _cadence_mark(timing, "persistence_item_copy")
                 try:
+                    _prepare_queued_minute_edges(temperature_rolling)
                     _persist_queue.put_nowait(persist_item)
                 except Exception as exc:
                     # A staging failure is a custody failure, never permission

@@ -1,7 +1,7 @@
 """DRV200 amplitude via the Pi-owned AD5693R.
 
-Construction performs no I/O. Startup keeps a nonzero powered input or
-commissions a zero-scale DAC once unless inhibited. Only SET_DAC or NOR12 can change it thereafter.
+Construction performs no I/O. Startup adopts the input and applies the NOR13
+setting unless inhibited. Explicit SET_DAC remains available.
 The input register describes a digital setting, independent of analog VOUT.
 """
 
@@ -18,7 +18,7 @@ DAC_BUS = I2C_BUS_EXPANDED
 DAC_ADDRESS = 0x4C
 REFERENCE_V = 2.5
 CODE_SCALE = 65536
-STARTUP_DAC_V = 1.78
+STARTUP_DAC_V = 1.75
 # Bench ceiling: 1.85 V before the 47 ohm resistor is about 0.954 V
 # into 50 ohms. This is a nominal circuit estimate, not an overshoot limit.
 MAX_OUTPUT_V = 1.85
@@ -82,10 +82,11 @@ class LaserDac:
                 return self.snapshot()
             try:
                 state = self.adopt_live_input()
-                if state is None:
-                    if not commission:
-                        return self.snapshot()
-                    state = self.set_code(requested_code({"volts": STARTUP_DAC_V}))
+                if not commission:
+                    return self.snapshot()
+                target = requested_code({"volts": STARTUP_DAC_V})
+                if state is None or state["commanded_code"] != target:
+                    state = self.set_code(target)
             except Exception as exc:
                 self._update(state="FAULT", last_error=str(exc))
                 logging.exception("[photons/dac] startup failed, explicit SET_DAC required")

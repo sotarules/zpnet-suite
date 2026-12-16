@@ -2603,6 +2603,7 @@ _last_tempest_candidate_monotonic: Optional[float] = None
 # worker is ingesting producer-authored deltas. It contains only firmware facts
 # and Pi custody metadata; no bucket value is authored here.
 _ppb_checkpoint_lock = threading.RLock()
+_ppb_checkpoint_changed = threading.Condition(_ppb_checkpoint_lock)
 _ppb_checkpoint_runtime: Optional[Dict[str, Any]] = None
 
 # While Pi CLOCKS is explicitly staging PPB_RESTORE_* into Alpha, firmware
@@ -5936,6 +5937,7 @@ def _ppb_checkpoint_ingest(stats: Dict[str, Any]) -> Dict[str, Any]:
             "expected_minute_count": snapshot.get("expected_minute_count"),
             "gap_count": snapshot.get("gap_count"),
         }
+        _ppb_checkpoint_changed.notify_all()
         return snapshot
 
 
@@ -7536,6 +7538,39 @@ def _ppb_export_collect_history(
     return ordered, complete
 
 
+def _wait_for_ppb_export_locked(meta, deadline):
+    """Hold one stable export fixed while ordered Pi ingestion advances to it."""
+    target = meta["update_count"]
+    announced = False
+    while True:
+        runtime = _ppb_checkpoint_runtime_ensure_locked()
+        reset = runtime["reset_count"]
+        update = runtime["last_update_count"]
+        if reset is not None and reset != meta["reset_count"]:
+            raise RuntimeError(
+                f"CLOCKS epoch changed during rendezvous: pi={reset} export={meta['reset_count']}"
+            )
+        if update is None or update >= target:
+            # The caller still checks exact identity; overshoot needs a new export.
+            return _ppb_checkpoint_snapshot_locked(runtime)
+        if _hard_failure_active() and not _hard_failure_stats_repair_active():
+            raise RuntimeError("CLOCKS failed while waiting for live checkpoint")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"CLOCKS pinned export timed out: reset={reset} pi={update} target={target}"
+            )
+        if not announced:
+            logging.info(
+                "[clocks/ppb] pinned stable export: reset=%s pi=%d target=%d lag=%d",
+                reset, update, target, target - update,
+            )
+            announced = True
+        # Release the checkpoint RLock while waiting. Ingestion can replace the
+        # runtime on a gap, so re-read it on every wake, not just its counter.
+        _ppb_checkpoint_changed.wait(timeout=min(remaining, 1.0))
+
+
 def _refresh_ppb_checkpoint_from_proved_alpha() -> Dict[str, Any]:
     """Reacquire exact Better-Buckets rings from a proved live Alpha.
 
@@ -7646,9 +7681,12 @@ def _refresh_ppb_checkpoint_from_proved_alpha() -> Dict[str, Any]:
                 time.sleep(0.05)
                 continue
 
-            with _ppb_checkpoint_lock:
-                runtime = _ppb_checkpoint_runtime_ensure_locked()
-                live_snapshot = _ppb_checkpoint_snapshot_locked(runtime)
+            # Match the update count, not current_sequence: an excluded
+            # Alpha observation can advance only the former.
+            with _ppb_checkpoint_changed:
+                live_snapshot = _wait_for_ppb_export_locked(
+                    meta, started + HOLISTIC_RESTORE_TIMEOUT_S
+                )
                 live_reset = live_snapshot.get("reset_count")
                 live_update = live_snapshot.get("update_count")
 
@@ -7659,7 +7697,7 @@ def _refresh_ppb_checkpoint_from_proved_alpha() -> Dict[str, Any]:
                             f"(pi={live_reset}/{live_update} teensy="
                             f"{meta['reset_count']}/{meta['update_count']})"
                         )
-                    time.sleep(0.05)
+                    # Release the lock immediately; the target was missed.
                     continue
 
                 # Current cumulative state must agree before historical custody is

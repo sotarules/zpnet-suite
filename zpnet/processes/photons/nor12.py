@@ -1,10 +1,4 @@
-"""PHOTONS integral rolling midpoint feedback. No LAP correction or replay.
-
-The physical comparator stays at 270 mV. Changing DRV200 amplitude moves
-the pulse midpoint, not the threshold. A digital DAC readback is not VOUT.
-Automatic on fresh live data; only a manual override, stop or fault latches
-inhibition. No saved DAC target, controller history or selectable algorithm.
-"""
+"""NOR13 fixed drive. Keep NOR12 rolling diagnostics and wire schema."""
 import logging
 import math
 import os
@@ -12,7 +6,7 @@ import threading
 import time
 from collections import deque
 
-from zpnet.processes.photons.laser_dac import CODE_SCALE, REFERENCE_V, requested_code
+from zpnet.processes.photons.laser_dac import CODE_SCALE, REFERENCE_V, STARTUP_DAC_V, requested_code
 from zpnet.shared.photons_voltage import (
     NOR11_ACQUISITION_ID, NOR11_MODEL, NOR12_GAIN_MV_PER_V, NOR12_SECONDS, NOR12_THRESHOLD_MV,
     photons_race_health,
@@ -135,6 +129,13 @@ class Nor12Servo:
         if not MIN_CODE <= state["commanded_code"] <= MAX_CODE:
             self.fault("DAC RANGE")
             raise ValueError("NOR12 requires an initial DAC setting in 1.05..1.80 V")
+        target = requested_code({"volts": STARTUP_DAC_V})
+        if state["commanded_code"] != target:
+            try:
+                state = self.dac.set_code(target)
+            except Exception:
+                self.fault("DAC")
+                raise
         if self._inhibited:  # Only an explicit START can reach this branch.
             try:
                 self._save_hold(None)
@@ -293,39 +294,10 @@ class Nor12Servo:
         target = 2 * NOR12_THRESHOLD_MV - low5
         fields = dict(low5_mv=low5, high5_mv=high5, midpoint_mv=mid,
                       error_mv=error, target_high5_mv=target)
-        code = state["commanded_code"]
-        change = round(RESPONSE * (target - high5) / NOR12_GAIN_MV_PER_V
-                       * CODE_SCALE / REFERENCE_V)
-        step = max(-STEP_CODES, min(STEP_CODES, change))
-        locked = abs(error) <= DEADBAND_MV
-        goal = code if locked else min(MAX_CODE, max(MIN_CODE, code + step))
-        # An overlapping mean can lag a reversal. The newest second can veto
-        # a move but can never order a move on its own.
-        newest = NOR12_THRESHOLD_MV - (lo + hi) / 2
-        wait = goal != code and (
-            abs(newest) <= DEADBAND_MV or newest * error < 0)
-        if wait:
-            goal = code
-
-        # Verify the input register before AND after every move. Never run
-        # the DAC's commissioning / zero sequence from the feedback path.
-        # Poll at most once per five seconds when locked or at a rail.
-        if goal != code or received - self.verified_at >= NOR12_SECONDS:
+        # NOR13 observes the midpoint without driving it.
+        if received - self.verified_at >= NOR12_SECONDS:
             self.dac.readback()
             self.verified_at = received
             if not self._fresh(received):
                 return hold("STALE")
-        if goal == code:
-            # Only declare lock or saturation after a fixed-setting window.
-            if wait or self._step_in_window:
-                return self._decision(seq, "SETTLING", state, **fields)
-            status = "LOCKED" if locked else ("LIMIT LOW" if change < 0 else "LIMIT HIGH")
-            return self._decision(seq, status, state, **fields)
-
-        after = self.dac.set_code(goal)
-        self.writes += 1
-        decision = self._decision(seq, "TRACKING", after,
-                                  delta_v=after["commanded_dac_v"] - state["commanded_dac_v"],
-                                  **fields)
-        self.settling = True
-        return decision
+        return self._decision(seq, "FIXED", state, "NOR13", **fields)
