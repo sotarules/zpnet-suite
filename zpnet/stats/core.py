@@ -113,7 +113,7 @@ def lantern_snapshot(photons):
     return {"name": campaign["campaign"], "active": active,
             "delta_alt": campaign_alt_delta(campaign, photons, active),
             "temperature_monitor": campaign.get("temperature_monitor"),
-            "lap_window": "10-MIN" if window == "10_min" else "60-SEC",
+            "lap_window": window_label(window),
             "delta": number(difference(campaign.get("start_lap_ns"), end), "+.6f")}
 
 
@@ -180,6 +180,7 @@ def snapshot(cache):
         "lap_adj_1s": number(adjustment, "+.6f") if flight.get("n", 0) > 0 else None,
         "lap_60s": number(field(buckets, "60_sec", "mean_lap_ns"), ",.6f"),
         "lap": number(field(buckets, "10_min", "mean_lap_ns"), ",.6f"),
+        "lap_1h": number(field(buckets, "60_min", "mean_lap_ns"), ",.6f"),
         "lantern": lantern_snapshot(photons),
         "tempest": tempest_snapshot(clocks),
         "ocxo_ppb": ocxo_window_snapshot(clocks),

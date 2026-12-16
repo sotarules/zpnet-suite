@@ -66,7 +66,7 @@ from zpnet.shared.photons_advisory import (
 )
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
-    NOR12_SECONDS, NOR12_THRESHOLD_MV, NOR12_GAIN_MV_PER_V,
+    NOR12_SECONDS, NOR12_THRESHOLD_MV,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -109,6 +109,8 @@ CAMPAIGN_TYPE_LANTERN = "LANTERN"
 PHOTONS_ROLLING_ROWS = 20
 # 100,000.000000 ns fits without shifting adjacent mean/temperature columns.
 PHOTONS_MEAN_WIDTH = 14
+# Frozen NOR13-A slope for the side-by-side preview only.
+NOR13_A_NS_PER_MV = 0.280719
 
 _LIVE_CACHE = create_pubsub_cache(CLOCKS_TOPIC)
 
@@ -2062,6 +2064,7 @@ def _get_lantern_campaign_summaries() -> list[dict]:
                    master.payload ->> 'start_lap_ns' AS start_lap_ns,
                    CASE
                        WHEN master.payload #> '{report,nor12r}' IS NOT NULL
+                            OR master.payload ->> 'lap_bookend_window' = '60_min'
                            THEN master.payload ->> (CASE WHEN master.active THEN 'latest_lap_ns'
                                                          ELSE 'end_lap_ns' END)
                        ELSE COALESCE(
@@ -2115,20 +2118,19 @@ def _get_photons_rolling_payloads() -> list[dict]:
 
 
 def _nor12_observe(samples, previous, payload, high, low):
-    """Project a 50% rising-edge crossing from paired ADC means, without issuing a command."""
+    """Reconstruct paired optical levels only on feeds without a producer decision."""
     stats = payload["photons"]["stats"]
     dac = payload.get("laser_dac") or {}
     volts = _to_float(dac.get("commanded_dac_v"))
     if dac.get("state") != "CONFIGURED" or volts is None or not math.isfinite(volts):
         samples.clear()
-        return {"estimate": "NO DAC"}
+        return {}
 
-    row = {"dac_v": volts}
     seq = payload.get("sequence")
     update = stats.get("update_count")
     if seq is None or update is None or any(v is None or not math.isfinite(v) for v in (low, high)):
         samples.clear()
-        return {**row, "estimate": "NO PAIR"}
+        return {}
 
     if previous is not None:
         # The receipt snapshot can postdate some races. Skip the change
@@ -2137,7 +2139,7 @@ def _nor12_observe(samples, previous, payload, high, low):
         keys = ("commanded_dac_v", "commanded_code", "write_count", "last_write_at_utc")
         if prior.get("state") == "CONFIGURED" and any(prior.get(k) != dac.get(k) for k in keys):
             samples.clear()
-            return {**row, "estimate": "DAC STEP"}
+            return {}
         before = previous["photons"]["stats"]
         if samples and (seq != previous["sequence"] + 1 or update != before["update_count"] + 1
                         or stats.get("reset_count") != before.get("reset_count")
@@ -2146,34 +2148,17 @@ def _nor12_observe(samples, previous, payload, high, low):
 
     samples.append((low, high))
     if len(samples) < NOR12_SECONDS:
-        return {**row, "estimate": f"WAIT {len(samples)}/{NOR12_SECONDS}"}
+        return {}
 
     # Equal weight per paired second, not per ADC conversion.
     low5 = math.fsum(lo for lo, _ in samples) / NOR12_SECONDS
     high5 = math.fsum(hi for _, hi in samples) / NOR12_SECONDS
-    mid = (high5 + low5) / 2
-    error = NOR12_THRESHOLD_MV - mid
-    target = 2 * NOR12_THRESHOLD_MV - low5
-    row.update(low5=low5, high5=high5, midpoint=mid, error=error, target=target)
-    if not low5 < NOR12_THRESHOLD_MV < high5:
-        return {**row, "estimate": "NO CROSS"}
-    # Full hypothetical move, not a clamped command or a simulated feedback loop.
-    delta = (target - high5) / NOR12_GAIN_MV_PER_V
-    estimate = volts + delta
-    ceiling = dac.get("max_output_v")
-    if ceiling is None:
-        return {**row, "estimate": "NO LIMIT"}
-    if not 0 <= estimate <= ceiling:
-        return {**row, "delta_v": delta, "estimate": "LIMIT"}
-    # The measured sweep endpoints were nominal DAC voltages.
-    extrapolated = any(not 1.60 <= round(v, 4) <= 1.80 for v in (volts, estimate))
-    return {**row, "delta_v": delta, "estimate": f"{estimate:.6f}" + ("*" if extrapolated else "")}
+    return dict(low5=low5, high5=high5, midpoint=(high5 + low5) / 2)
 
 
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
-    """Pair each published LAP with its optical levels and recorded DAC command."""
-    # NOR11 OBSERVE, NOR12 and NOR12R share a RAW witness but use different columns.
-    # Never label a hypothetical move as a verified DAC decision or vice versa.
+    """Keep published LAP and its adjustment separate from a preview based on RAW."""
+    # Do not mix normalization or optical window sources in the live tail.
     start = len(payloads)
     if payloads:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
@@ -2220,19 +2205,23 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             if not math.isclose(raw_mean + adjustment, stats["mean"],
                                 rel_tol=0.0, abs_tol=1e-6):
                 raise ValueError("PHOTONS RAW + ADJ does not equal NORM")
-        # A live decision belongs to this precise fragment. Don't feed its
-        # DAC changes back into the independent OBSERVE calculator.
+        # The producer owns the five-second pair, including its warmup gaps.
         servo = nor12_control(current)
         if servo:
             cells = {
                 "low5": servo["low5_mv"], "high5": servo["high5_mv"],
-                "midpoint": servo["midpoint_mv"], "error": servo["error_mv"],
-                "target": servo["target_high5_mv"], "delta_v": servo["delta_v"],
-                "dac_v": (current.get("laser_dac") or {}).get("commanded_dac_v"),
-                "next_dac_v": servo["next_dac_v"],
+                "midpoint": servo["midpoint_mv"],
             }
         else:
             cells = _nor12_observe(samples, previous, current, high1_mv, pd_out.get("low1_mv"))
+        # NOR13-A preview starts from RAW, never from an already corrected LAP.
+        offset = preview_adj = preview_lap = None
+        if (n and cells.get("midpoint") is not None
+                and cells["low5"] < NOR12_THRESHOLD_MV < cells["high5"]):
+            offset = cells["midpoint"] - NOR12_THRESHOLD_MV
+            preview_adj = NOR13_A_NS_PER_MV * offset
+            preview_lap = raw_mean + preview_adj
+
         # The Pi correction is a separate layer, not a firmware adjustment.
         result = current.get("nor12r")
         lap = result["lap_ns"] if result else stats["mean"]
@@ -2240,8 +2229,9 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             "second": seconds,
             "health": _photons_race_health(stats, current["photons"]["race"]),
             "normalized_mean": lap if n else None,
-            "adjustment_ns": result["adjustment_ns"] if result and n else None,
+            "adjustment_ns": (result["adjustment_ns"] if result else adjustment) if n else None,
             "raw_mean": raw_mean if n > 0 else None,
+            "offset_mv": offset, "preview_adj_ns": preview_adj, "preview_lap_ns": preview_lap,
             **cells,
         })
         previous = current
@@ -2422,32 +2412,24 @@ def photons_detail_readout() -> list[str]:
              *_photons_lap_scatter_lines(live)]
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
     gap = "    "
-    dac_heading = "NEXT DAC V" if servo else "EST DAC V"
-    lap_headings = ("ADJ (ns)".rjust(10), "LAP (ns)".rjust(PHOTONS_MEAN_WIDTH)) if residual else ()
+    # SEC and LAP share the first two column positions of the mean table above.
     lines.append(gap.join((
-        "SEC".ljust(8), "RAW LAP (ns)".rjust(PHOTONS_MEAN_WIDTH), *lap_headings,
-        "LOW5".rjust(7), "HIGH5".rjust(7), "MID".rjust(7), "ERR".rjust(8),
-        "H5 TGT".rjust(7), "dDAC V".rjust(9), "DAC V".rjust(8), dac_heading, "HEALTH",
+        f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}}", "ADJ (ns)".rjust(10),
+        "RAW LAP".rjust(PHOTONS_MEAN_WIDTH), "LOW5".rjust(7), "HIGH5".rjust(7),
+        "MID".rjust(7), "MID-270".rjust(8), "A ADJ".rjust(10), "NOR13-A PREVIEW", "HEALTH",
     )))
     for row in rolling_rows:
-        next_cell = (_fmt(row["next_dac_v"], ">10.6f", 10) if servo
-                     else row["estimate"].rjust(9))
-        lap_cells = (
-            _fmt(row["adjustment_ns"], ">+10.6f", 10),
-            _fmt(row["normalized_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
-        ) if residual else ()
         lines.append(gap.join((
-            _fmt(row["second"], 'd', 0).ljust(8),
+            _fmt(row["second"], "d", 0).ljust(8) + " "
+            + _fmt(row["normalized_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
+            _fmt(row["adjustment_ns"], ">+10.6f", 10),
             _fmt(row["raw_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
-            *lap_cells,
             _fmt(row.get("low5"), ">7.3f", 7),
             _fmt(row.get("high5"), ">7.3f", 7),
             _fmt(row.get("midpoint"), ">7.3f", 7),
-            _fmt(row.get("error"), ">+8.3f", 8),
-            _fmt(row.get("target"), ">7.3f", 7),
-            _fmt(row.get("delta_v"), ">+9.6f", 9),
-            _fmt(row.get("dac_v"), ">8.6f", 8),
-            next_cell, row["health"],
+            _fmt(row["offset_mv"], ">+8.3f", 8),
+            _fmt(row["preview_adj_ns"], ">+10.6f", 10),
+            _fmt(row["preview_lap_ns"], ">15,.6f", 15), row["health"],
         )))
     footer = campaign or last_lantern.get()
     if footer:
@@ -2465,6 +2447,8 @@ def photons_detail_readout() -> list[str]:
                                 end_alt, _campaign_mean_lap(footer))
         start, start_alt, lap, altitude, mean, delta, delta_alt = cells
         lap_heading = label if reading == "LIVE" else f"{reading} LAP"
+        if reading != "LIVE" and window == "60_min":
+            lap_heading += f" {label}"
         table = [("CAMP", "START LAP", "START ALT", lap_heading,
                   "DELTA LAP", f"{reading} ALT", "CAMP MEAN", "DELTA ALT"),
                  (footer["campaign"], start, start_alt, lap, delta, altitude, mean, delta_alt)]
@@ -2473,7 +2457,7 @@ def photons_detail_readout() -> list[str]:
 
 
 def photons_campaigns_readout() -> list[str]:
-    """Show each run's latest or final 60-SEC LAP alongside its whole-campaign mean."""
+    """Show each run's own bookends alongside its independent whole-campaign mean."""
     tail = _get_photons_rolling_payloads()
     live = tail[-1] if tail else {}
     live_campaign = live.get("campaign") or {}
@@ -2494,7 +2478,7 @@ def photons_campaigns_readout() -> list[str]:
     lines = [f"\0LANTERN_CAMPAIGN:{newest_identity}"]
     if not rows:
         return lines + ["", "NO LANTERN CAMPAIGNS"]
-    table = [("CAMPAIGN", "SEC", "START WIN", "START LAP", "START ALT", "END LAP 60-SEC", "END ALT",
+    table = [("CAMPAIGN", "SEC", "START WIN", "START LAP", "START ALT", "END LAP", "END ALT",
               "DELTA LAP", "DELTA ALT", "CAMP LAP")]
     for row in rows:
         active = bool(row.get("active"))
@@ -2515,7 +2499,9 @@ def photons_campaigns_readout() -> list[str]:
                 seconds = campaign["public_count"]
                 start = campaign.get("start_lap_ns", start)
                 start_alt = campaign.get("start_altitude_m", start_alt)
-                end = _photons_producer_lap_buckets(frame)["60_sec"]
+                window = campaign.get("lap_bookend_window", window)
+                end = (campaign.get("end_lap_ns") if final
+                       else _photons_producer_lap_buckets(frame)[window])
                 end_alt = (frame.get("gnss") or {}).get("altitude_m")
                 mean = _campaign_mean_lap(campaign)
                 active = not final
@@ -2528,7 +2514,7 @@ def photons_campaigns_readout() -> list[str]:
             start, end, start_alt, end_alt, mean)
         table.append((_campaign_cell(name, active, 18).rstrip(), _fmt(seconds, "d", 0),
                       _window_label(window), start_cell, start_alt, end_cell, end_alt,
-                      delta if window == "60_sec" else "---", delta_alt, camp))
+                      delta if window in ("60_sec", "60_min") else "---", delta_alt, camp))
     for index, line in enumerate(_campaign_table_lines(table, 1, separator="  ")):
         if index > 1:
             lines.append("")

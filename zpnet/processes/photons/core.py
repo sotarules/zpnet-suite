@@ -1850,8 +1850,8 @@ PHOTONS_RACE_SEED_QUORUM = 3
 PHOTONS_EMPTY_HEARTBEAT_LEGACY_LAUNCH_SURROGATE = "LD_ON_FALLING_EDGE"
 PHOTONS_LAP_SEMANTICS = "MEAN_LAP_NS_V1"
 PHOTONS_LEGACY_PPB_SEMANTICS = "LAP_BASELINE_NS_OFFSET_V1"
-# Freeze the window at START. In-flight and archived 10-MIN campaigns retain theirs.
-LANTERN_LAP_BOOKEND_WINDOW = "60_sec"
+# Freeze at START. Keep 60_sec as the historical default for untagged campaigns.
+LANTERN_LAP_BOOKEND_WINDOW = "60_min"
 
 PHOTONS_RECOVERY_SCHEMA_VERSION = 1
 PHOTONS_RECOVERY_CHUNK_MAX_ENDPOINTS = 4
@@ -3661,7 +3661,7 @@ def _lap_value_from_endpoints(
 
 def _lap_bookend(row, window, *, raw=False):
     """Campaign's frozen window, with the original RAW bookend still available."""
-    if window not in ("60_sec", "10_min"):
+    if window not in ("60_sec", "10_min", "60_min"):
         raise ValueError(f"unsupported LANTERN bookend window: {window!r}")
     if window == "60_sec" and "lap_60s_ns" in row:
         return row["lap_60s_ns"]  # Pre-bucket historic durable row.
@@ -3670,24 +3670,48 @@ def _lap_bookend(row, window, *, raw=False):
     return bucket.get("mean_lap_ns")
 
 
+def _missed_hour_anchor(checkpoint, end_sequence):
+    """Mirror the firmware minute ring at the START cut, not at the later receipt."""
+    target = max(0, end_sequence - PHOTONS_RECOVERY_60_MIN_SECONDS)
+    history = checkpoint["minute_history"]
+    if not target:
+        # A young instrument can use the actual epoch origin, never a later substitute.
+        return next((e for e in history if e["sequence"] == 0), None)
+    first = _ppb_minute_key(target)
+    minutes = [e for e in history if e["sequence"] <= end_sequence
+               and _ppb_minute_key(e["sequence"]) >= first]
+    # One retained endpoint per minute key. Do not shorten the hour over a hole.
+    if len(minutes) != _ppb_minute_key(end_sequence) - first + 1:
+        return None
+    return next((e for e in minutes if e["sequence"] >= target), None)
+
+
 def _missed_start_lap(checkpoint, end_sequence, window, scatter=None):
     """Recover the START mean over the campaign's original window."""
-    seconds = (PHOTONS_RECOVERY_10_MIN_SECONDS if window == "10_min"
-               else PHOTONS_RECOVERY_60_SEC_SECONDS)
-    start_sequence = max(0, end_sequence - seconds)
-    endpoints = [e for e in checkpoint["second_history"]
-                 if start_sequence <= e["sequence"] <= end_sequence]
-    if not endpoints:
-        return None
-    start, end = endpoints[0], endpoints[-1]
-    if (start["sequence"] != start_sequence or end["sequence"] != end_sequence
-            or (start_sequence and len(endpoints) != end_sequence - start_sequence + 1)
-            or end["lap_count"] == start["lap_count"]):
+    if window == "60_min":
+        start = _missed_hour_anchor(checkpoint, end_sequence)
+        end = next((e for e in reversed(checkpoint["second_history"])
+                    if e["sequence"] == end_sequence), None)
+        if start is None or end is None:
+            return None
+    else:
+        seconds = {"60_sec": PHOTONS_RECOVERY_60_SEC_SECONDS,
+                   "10_min": PHOTONS_RECOVERY_10_MIN_SECONDS}[window]
+        target = max(0, end_sequence - seconds)
+        endpoints = [e for e in checkpoint["second_history"]
+                     if target <= e["sequence"] <= end_sequence]
+        if not endpoints:
+            return None
+        start, end = endpoints[0], endpoints[-1]
+        if (start["sequence"] != target or end["sequence"] != end_sequence
+                or (target and len(endpoints) != end_sequence - target + 1)):
+            return None
+    if end["lap_count"] == start["lap_count"]:
         return None
     bucket = _lap_value_from_endpoints(end, start)
     if scatter is not None:
         # The last observed prefix remains constant through the unobserved gap.
-        delta = scatter.correction_between(start_sequence, end_sequence)
+        delta = scatter.correction_between(start["sequence"], end_sequence)
         return bucket["mean_lap_ns"] + delta / (1_000_000 * bucket["sample_count"])
     return bucket["mean_lap_ns"]
 

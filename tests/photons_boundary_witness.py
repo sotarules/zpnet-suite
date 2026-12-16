@@ -23,13 +23,18 @@ from zpnet.shared.photons_voltage import NOR_H_WINDOWS
 # Each field comes from the canonical PHOTONS_V1 campaign_detail.payload.
 DETAIL_SQL = """
     SELECT id, ts, campaign, sequence,
-           COALESCE(payload #>> '{{photons,stats,lap_buckets,{window},mean_lap_ns}}',
-                    CASE WHEN '{window}' = '60_sec' THEN payload ->> 'lap_60s_ns' END) AS window_lap,
+           CASE WHEN payload ? 'nor12r'
+                THEN payload #>> '{{nor12r,lap_buckets,{window},mean_lap_ns}}'
+                ELSE COALESCE(payload #>> '{{photons,stats,lap_buckets,{window},mean_lap_ns}}',
+                              CASE WHEN '{window}' = '60_sec' THEN payload ->> 'lap_60s_ns' END)
+                END AS window_lap,
            payload #>> '{{photons,stats,lap_buckets,{window},sample_count}}' AS window_n,
-           payload #>> '{{photons,race,flight_ns,mean}}' AS lap1,
+           CASE WHEN payload ? 'nor12r' THEN payload #>> '{{nor12r,lap_ns}}'
+                ELSE payload #>> '{{photons,race,flight_ns,mean}}' END AS lap1,
            payload #>> '{{measurement,raw_flight_ns,mean}}' AS raw1,
            payload #>> '{{photons,voltage_normalization,model_id}}' AS model_id,
-           payload #>> '{{photons,voltage_normalization,adjustment_ns}}' AS adj1,
+           CASE WHEN payload ? 'nor12r' THEN payload #>> '{{nor12r,adjustment_ns}}'
+                ELSE payload #>> '{{photons,voltage_normalization,adjustment_ns}}' END AS adj1,
            payload #>> '{{photons,pd_out,high1_mv}}' AS high1,
            payload #>> '{{laser_dac,commanded_dac_v}}' AS dac,
            payload #>> '{{photons,stats,rolling_ppb_current_sequence}}' AS rolling_sequence,
@@ -66,7 +71,7 @@ def run(campaign, before, after):
 
         payload = master['payload']
         window = payload.get('lap_bookend_window', '60_sec')
-        label = {'60_sec': '60-SEC', '10_min': '10-MIN'}[window]
+        label = {'60_sec': '60-SEC', '10_min': '10-MIN', '60_min': '1-HOUR'}[window]
         boundary_sequence = int(payload['start_after_sequence'])
         saved_start = number(payload['start_lap_ns'])
         first = db.execute("""
@@ -111,7 +116,7 @@ def run(campaign, before, after):
         print('Physical boundary row:', predecessor['id'],
               '| previous campaign:', predecessor['campaign'],
               '| UTC:', stamp(predecessor['ts']))
-        print(f'Boundary producer {label} LAP:', display(actual, 6), 'ns',
+        print(f'Boundary published {label} LAP:', display(actual, 6), 'ns',
               '| difference (stored - boundary):',
               display(saved_start - actual, 6) if saved_start is not None and actual is not None else '---', 'ns')
         print(f'{label} window sample count:', predecessor['window_n'],

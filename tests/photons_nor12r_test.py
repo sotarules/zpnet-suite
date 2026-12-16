@@ -76,7 +76,7 @@ class Residual(unittest.TestCase):
         empty = nor12r.result(sample(3, n=0))
         self.assertEqual((empty["raw_ns"], empty["lap_ns"], empty["adjustment_ns"]), (None, None, 0))
 
-    def test_real_rolling_servo_and_independent_witness(self):
+    def test_fixed_drive_and_historical_residual_witness(self):
         rig = servo.Loop()
         self.addCleanup(rig.doCleanups)
         rig.setUp()
@@ -101,13 +101,20 @@ class Residual(unittest.TestCase):
             for _ in range(6):
                 rig.tick(lo=225., hi=315.)
         self.assertEqual(len(rig.log), before)
-        self.assertEqual(seen[7]["nor12"]["status"], "LIMIT LOW")
-        self.assertAlmostEqual(seen[7]["nor12r"]["adjustment_ns"], 1.5, places=3)
-        self.assertEqual(seen[-1]["nor12"]["status"], "LOCKED")
-        self.assertEqual(seen[-1]["nor12r"]["adjustment_ns"], 0)
-        seen[7]["nor12r"]["adjustment_ns"] *= -1
+        # Fixed drive reports the same optical error but must not apply the preview.
+        self.assertAlmostEqual(seen[7]["nor12"]["error_mv"], -1.5, places=3)
+        for row in (seen[7], seen[-1]):
+            self.assertEqual(row["nor12"]["status"], "FIXED")
+            self.assertEqual(row["nor12r"]["adjustment_ns"], 0)
+        # Replay the old controller decisions through the independent witness too.
+        for original, status, expected in ((seen[-1], "LOCKED", 0.), (seen[7], "LIMIT LOW", 1.5)):
+            historical = copy.deepcopy(original)
+            historical["nor12"].update(status=status, reason="")
+            inspect(historical["sequence"], "Test", historical)
+            self.assertAlmostEqual(historical["nor12r"]["adjustment_ns"], expected, places=3)
+        historical["nor12r"]["adjustment_ns"] *= -1
         with self.assertRaises(ValueError):
-            parse_row(9, "Test", seen[7])
+            parse_row(historical["sequence"], "Test", historical)
 
     def test_race_weighting_expiration_gaps_and_recovery(self):
         acc = LapScatter()
@@ -132,9 +139,35 @@ class Residual(unittest.TestCase):
         with self.assertRaises(ValueError):
             LapScatter().restore(row, image)
 
+    def test_missed_hour_boundary_after_restart(self):
+        # At cut 3662 the minute anchor is 121. Its prefix must be subtracted
+        # even though that cut has expired from the second history.
+        acc = LapScatter()
+        counts = {1: 100, 121: 200, 122: 300, 3661: 100}
+        for seq, n in counts.items():
+            row = sample(seq, n, status="LOCKED" if seq == 3661 else "LIMIT LOW")
+            buckets(row, counts)
+            row["nor12r"] = nor12r.result(row)
+            row["lap_scatter"] = acc.ingest(row)
+            row["nor12r"]["lap_buckets"] = acc.corrected_buckets(row)
+        restored = LapScatter()
+        restored.restore(row, json.loads(json.dumps(acc.checkpoint())))
+        self.assertNotIn(121, restored.seconds)
+
+        def point(seq):
+            n = sum(v for i, v in counts.items() if i <= seq)
+            return dict(sequence=seq, lap_count=n, total_lap_gnss_ns=n * 5150)
+
+        image = dict(minute_history=[point(i) for i in range(1, 3664, 60)],
+                     second_history=[point(i) for i in range(3063, 3664)])
+        self.assertEqual(core._missed_start_lap(image, 3662, "60_min"), 5150.)
+        self.assertEqual(core._missed_start_lap(image, 3662, "60_min", restored),
+                         5150. + .3125 * 300 / 400)
+
     def test_admission_restart_and_campaign_bookends(self):
         analysis = core.AnalysisState()
-        owner = dict(campaign="Trial", campaign_id=42, started_at="UTC", start_after_sequence=1)
+        owner = dict(campaign="Trial", campaign_id=42, started_at="UTC", start_after_sequence=1,
+                     lap_bookend_window=core.LANTERN_LAP_BOOKEND_WINDOW)
         with patch.multiple(core, _active_campaign=owner, _closing_campaigns=[],
                             _latest_photons=None, _cadence_mark=lambda *args: None):
             counts = {}
@@ -172,7 +205,8 @@ class Residual(unittest.TestCase):
                     self.assertEqual(report["nor12r"], row["nor12r"])
                     self.assertEqual(report["campaign_stats"]["mean_lap_ns"], 5150.)
                     self.assertEqual(boundary["raw_latest_lap_ns"], 5150.)
-                    self.assertEqual(boundary["latest_lap_ns"], core._lap_bookend(row, "60_sec"))
+                    self.assertEqual(boundary["lap_bookend_window"], "60_min")
+                    self.assertEqual(boundary["latest_lap_ns"], core._lap_bookend(row, "60_min"))
                     self.assertEqual(boundary["mean_lap_ns"], row["campaign"]["mean_lap_ns"])
                 if seq == 2:
                     snapshot = dict(temperature_rolling=thermal, lap_scatter=scatter,

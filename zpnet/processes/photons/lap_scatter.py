@@ -116,13 +116,15 @@ class LapScatter:
                 "windows": {key: self._window(span) for key, span in WINDOWS}}
 
     def correction_between(self, start, end):
-        """Short-window correction at a missed START boundary, before ingest."""
+        """Race-weighted correction at an exact missed START, before ingest."""
         def prefix(cut):
             if cut <= self.origin:
                 return 0
             if cut >= self.identity["update_count"]:
                 return self.current[3]
-            return self.seconds[cut][3]
+            # An hour's old edge is a minute anchor beyond the 601 second cuts.
+            ring = self.seconds if cut in self.seconds else self.minutes
+            return ring[cut][3]
         return prefix(end) - prefix(start)
 
     def corrected_buckets(self, canonical):

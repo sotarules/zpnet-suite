@@ -42,19 +42,22 @@ def isolate(tree, names, namespace):
 
 def test_photons_bookends():
     tree = ast.parse(source("zpnet/processes/photons/core.py"))
-    ns = isolate(tree, ["_lap_value_from_endpoints", "_lap_bookend", "_missed_start_lap",
+    ns = isolate(tree, ["_lap_value_from_endpoints", "_lap_bookend", "_ppb_minute_key",
+                        "_missed_hour_anchor", "_missed_start_lap",
                         "_campaign_public_decoration", "_campaign_decoration_from_firmware",
                         "_master_campaign_mean_lap"], {
         "copy": copy, "_campaign_lock": RLock(), "_state_lock": RLock(),
         "_closing_campaigns": [],
         "PHOTONS_RECOVERY_60_SEC_SECONDS": 60,
         "PHOTONS_RECOVERY_10_MIN_SECONDS": 600,
+        "PHOTONS_RECOVERY_60_MIN_SECONDS": 3600,
         "LANTERN_CAMPAIGN_SCHEMA": "LANTERN_CAMPAIGN_V1",
         "CAMPAIGN_TYPE_LANTERN": "LANTERN",
     })
     row = {"photons": {"stats": {"lap_buckets": {
         "60_sec": {"mean_lap_ns": 5147.4},
         "10_min": {"mean_lap_ns": 5147.6},
+        "60_min": {"mean_lap_ns": 5147.8},
     }}}}
     assert ns["_lap_bookend"](row, "10_min") == 5147.6
     assert ns["_lap_bookend"](row, "60_sec") == 5147.4
@@ -71,6 +74,20 @@ def test_photons_bookends():
     assert abs(ten - (550 * 5100 + 50 * 5200) / 600) < 1e-9
     assert abs(minute - (10 * 5100 + 50 * 5200) / 60) < 1e-9
     assert ns["_missed_start_lap"]({"second_history": endpoints[200:]}, 700, "10_min") is None
+    # Delayed START: use the producer minute grid even when the old edge
+    # has long since expired from the second ring. Never bridge a missing key.
+    def point(seq):
+        return dict(sequence=seq, lap_count=seq, total_lap_gnss_ns=5100 * seq + 100 * min(seq, 121))
+
+    history = [point(0)] + [point(s) for s in range(1, 3670, 60)]
+    image = dict(minute_history=history, second_history=[point(s) for s in range(3069, 3670)])
+    missed = ns["_missed_start_lap"]
+    assert missed(image, 3661, "60_min") == (5100 * 3600 + 100 * 60) / 3600  # anchor 61
+    assert missed(image, 3662, "60_min") == 5100  # anchor 121, not 62
+    assert missed(image, 3600, "60_min") == point(3600)["total_lap_gnss_ns"] / 3600
+    assert missed(dict(image, minute_history=history[1:]), 3600, "60_min") is None
+    assert missed(dict(image, second_history=[]), 3662, "60_min") is None
+    assert missed(dict(image, minute_history=history[:9] + history[10:]), 3662, "60_min") is None
     decoration = ns["_campaign_public_decoration"]({
         "campaign": "Sample", "campaign_id": 1, "started_at": "UTC",
         "lap_bookend_window": "10_min"})
@@ -81,7 +98,7 @@ def test_photons_bookends():
     # The boundary window belongs to the campaign. The independent mean belongs
     # to its accepted races, including unequal populations in successive seconds.
     ns["_latest_photons"] = dict(row, sequence=700, gnss={"altitude_m": 77})
-    for window, expected_start in (("60_sec", 5147.4), ("10_min", 5147.6)):
+    for window, expected_start in (("60_sec", 5147.4), ("10_min", 5147.6), ("60_min", 5147.8)):
         ns["_active_campaign"] = {"campaign": "Drive", "campaign_id": 1,
                                   "started_at": "UTC", "lap_bookend_window": window}
         fragment = {"campaign": "Drive", "schema": "LANTERN_FRAGMENT_V1",
@@ -104,7 +121,7 @@ def test_photons_bookends():
     assert ns["_master_campaign_mean_lap"]({"report": {"instrument_stats": stats}}) is None
 
     code = source("zpnet/processes/photons/core.py")
-    for required in ('LANTERN_LAP_BOOKEND_WINDOW = "60_sec"',
+    for required in ('LANTERN_LAP_BOOKEND_WINDOW = "60_min"',
                      '"lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW',
                      '"lap_bookend_window": master_payload.get("lap_bookend_window", "60_sec")',
                      '"latest_lap_ns": _lap_bookend(',
@@ -332,7 +349,7 @@ def test_metrics_html():
     assert ns["_photons_summary_header"]().split() == [
         "SEC", "1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR"]
     assert all(token not in metrics for token in ("DELTA C", "CAMP TEMP", "TARGET ERROR"))
-    assert "START WIN" in metrics and "END LAP 60-SEC" in metrics
+    assert "START WIN" in metrics and "END LAP 60-SEC" not in metrics
     campaign = {"start_ratio_ppb": {"ocxo1": 1.25}, "ratio": {"ocxo1_ppb": 1.251157407},
                 "start_altitude_m": 2530, "start_ppb": {"ocxo1": 10.0}}
     assert ns["_clock_campaign_cells"](campaign, "ocxo1", 20.0, 2531) == (
@@ -349,10 +366,10 @@ def test_metrics_html():
     for removed in ("optical_", "thermal-", "target_c", "heater_detail", "fan_pwm",
                     "high1_mv", "low1_mv", "delta_mv", "_delta_temp", "temperature_monitor"):
         assert removed not in html
-    assert 'class="scatter"><dt>SD · 60-SEC' in html
+    assert 'class="rolling"><dt>SD · 60-SEC' in html
     assert 'PHOTON LAP · 1-SEC</dt><dd id="lap_1s"' in html
-    for name in ("system_time", "altitude", "bme_pi", "bme_pd", "max31865", "bme_out", "drv200_v",
-                 "lap_model", "lap_adj_1s", "lap_raw_1s", "lap_60s", "lap", "lap_sd_60s_ps",
+    for name in ("system_time", "altitude", "bme_pd", "max31865", "bme_out", "norm-light",
+                 "lap_1h", "lap_60s", "lap", "lap_sd_60s_ps",
                  "lantern_delta_alt", "tempest_delta_alt"):
         assert html.count(f'id="{name}"') == 1
     for lane in ("ocxo1", "ocxo2"):
@@ -412,14 +429,14 @@ def test_photons_detail_lap_source():
     tail = [cadence(18, 390, 0, model=voltage.NOR11_MODEL)]
     constants = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
                  if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
-                 and n.targets[0].id == "PHOTONS_ROLLING_ROWS"}
+                 and n.targets[0].id in ("PHOTONS_ROLLING_ROWS", "NOR13_A_NS_PER_MV")}
     ns = isolate(tree, ["NormalizationLine", "photons_detail_readout", "_photons_summary_header", "_photons_summary_line",
                         "_photons_lap_scatter_lines", "_photons_delta_mv", "_to_float", "_fmt",
                         "_campaign_cells", "_campaign_mean_lap", "_campaign_table_lines",
                         "_nor12_observe", "_photons_rolling_rows", "_photons_fragment_stats", "_json_object", "_to_int", "_path_get"], {
         "NOR11_MODEL": voltage.NOR11_MODEL, "NOR10_MODEL": voltage.NOR10_MODEL,
         **constants, "deque": deque, "NOR12_THRESHOLD_MV": voltage.NOR12_THRESHOLD_MV,
-        "NOR12_SECONDS": voltage.NOR12_SECONDS, "NOR12_GAIN_MV_PER_V": voltage.NOR12_GAIN_MV_PER_V,
+        "NOR12_SECONDS": voltage.NOR12_SECONDS,
         "advisory": advisory, "nor12_control": nor12_control, "_photons_race_health": _photons_race_health,
         "math": math, "HIGH1_VOLTAGE_SOURCE": voltage.HIGH1_VOLTAGE_SOURCE,
         "fragment_high1": voltage.fragment_high1, "voltage_adjustment": voltage.voltage_adjustment,
@@ -438,7 +455,7 @@ def test_photons_detail_lap_source():
     assert display.photons_model_label(voltage.NOR9_1_MODEL) == "NOR9.1"
     archive = ns["photons_detail_readout"]()
     assert "NOR11 (RAW)" in archive[0]
-    assert archive[-1].split()[:3] == ["18", "5,100.000000", "---"]
+    assert archive[-1].split()[:3] == ["18", "5,100.000000", "+0.000000"]
     tail.append(cadence(19, 370, -1.9714))
     for n, adjustment, expected in ((1, 1.9714, "5,101.971400"), (0, 0.0, "---")):
         live = cadence(20, 390, adjustment, n)
@@ -456,13 +473,14 @@ def test_photons_detail_lap_source():
         assert lines[header + 5].split()[:4] == ["SE", "PS", "---", "12.910"]
         assert lines[-4] == ""
         assert re.split(r" {4,}", lines[-3]) == [
-            "SEC", "RAW LAP (ns)", "LOW5", "HIGH5", "MID", "ERR", "H5 TGT", "dDAC V", "DAC V", "EST DAC V", "HEALTH"]
-        assert lines[-2].split()[:3] == ["19", "5,100.000000", "---"]
+            "SEC", "LAP", "ADJ (ns)", "RAW LAP", "LOW5", "HIGH5", "MID", "MID-270", "A ADJ", "NOR13-A PREVIEW", "HEALTH"]
+        assert lines[-2].split()[:4] == ["19", "5,098.028600", "-1.971400", "5,100.000000"]
         assert lines[-2].endswith("NOMINAL")
         label = "NOMINAL" if n else "NO ACCEPTED LAPS"
         assert lines[-1][lines[-3].index("HEALTH"):] == label
-        assert lines[-1].split() == ["20", "5,100.000000" if n else "---", *(["---"] * 6),
-                                     "1.649000", "WAIT", "2/5", *label.split()]
+        assert lines[-1].split() == ["20", expected, "+1.971400" if n else "---",
+                                     "5,100.000000" if n else "---", *(["---"] * 6), *label.split()]
+        assert lines[header + 1][9:23] == lines[-1][9:23]
         assert visible(lines, len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert visible(lines + ["", "CAMP", "Trial"], len(lines) - 1)[-2:] == [lines[-3], lines[-1]]
         assert all("1-SEC RAW LAP" not in line for line in lines)
@@ -514,7 +532,8 @@ def test_photons_detail_lap_source():
     lines = ns["photons_detail_readout"]()
     assert "NORMALIZATION: NOR-H10T" in lines[0]
     assert lines[3].split()[1] == f"{5100+adjustment:,.6f}"
-    assert lines[-1].split()[1:4] == ["5,100.000000", "226.000", "350.000"]
+    assert lines[-1].split()[1] == lines[3].split()[1]
+    assert lines[-1].split()[3:6] == ["5,100.000000", "226.000", "350.000"]
 
     # Five paired seconds, including enough predecessors for all 20 visible rows.
     tail[:] = [cadence(i, 308 + i % 5, 0, model=voltage.NOR11_MODEL) for i in range(25)]
@@ -527,36 +546,34 @@ def test_photons_detail_lap_source():
     for line in lines[-20:]:
         assert len(re.split(r" {4,}", line)) == 11
         assert line.index("NOMINAL") == lines[-21].index("HEALTH")
-        assert line.split()[2:10] == ["226.000", "310.000", "268.000", "+2.000", "314.000",
-                                      f"{4/87.35:+.6f}", "1.649000", f"{1.649+4/87.35:.6f}"]
+        assert line.split()[4:10] == ["226.000", "310.000", "268.000", "-2.000", "-0.561438", "5,099.438562"]
     rows = ns["_photons_rolling_rows"]
-    assert rows(tail[:4])[-1]["estimate"] == "WAIT 4/5"
-    assert rows(tail[:4] + tail[5:6])[-1]["estimate"] == "WAIT 1/5"
+    assert rows(tail[:4])[-1]["preview_lap_ns"] is None
+    assert rows(tail[:4] + tail[5:6])[-1]["preview_lap_ns"] is None
     frames = copy.deepcopy(tail[:5])
     frames[-1]["photons"]["stats"]["reset_count"] += 1
-    assert rows(frames)[-1]["estimate"] == "WAIT 1/5"
+    assert rows(frames)[-1]["preview_lap_ns"] is None
     del frames[-1]["photons"]["pd_out"]["low1_mv"]
-    assert rows(frames + tail[5:7])[-1]["estimate"] == "WAIT 2/5"
+    assert rows(frames + tail[5:7])[-1]["preview_lap_ns"] is None
     for frame in tail[5:]:
         frame["laser_dac"]["commanded_dac_v"] = 1.8
-    assert [r["estimate"] for r in rows(tail[:11])[-6:]] == [
-        "DAC STEP", "WAIT 1/5", "WAIT 2/5", "WAIT 3/5", "WAIT 4/5", f"{1.8+4/87.35:.6f}*"]
+    # Skip the change itself and require five fresh pairs at the new drive.
+    assert [r["preview_lap_ns"] for r in rows(tail[:11])[-6:]] == [None] * 5 + [5100 - .561438]
     tail[6]["laser_dac"]["commanded_dac_v"] = 1.7
-    assert [r["estimate"] for r in rows(tail[:8])[-3:]] == ["DAC STEP"] * 3
+    assert [r["preview_lap_ns"] for r in rows(tail[:8])[-3:]] == [None] * 3
     for frame in tail[-6:]:
         frame["laser_dac"]["commanded_dac_v"] = 1.84
-    assert rows(tail)[-1]["estimate"] == "LIMIT"
+    assert rows(tail)[-1]["preview_lap_ns"] == 5100 - .561438
     for frame in tail[-5:]:
         frame["photons"]["pd_out"]["low1_mv"] = 234
-    assert math.isclose(rows(tail)[-1]["delta_v"], -4/87.35)
+    assert math.isclose(rows(tail)[-1]["preview_adj_ns"], .561438)
     for frame in tail[-5:]:
         frame["photons"]["pd_out"]["low1_mv"] = 270
-    assert rows(tail)[-1]["estimate"] == "NO CROSS"
+    assert rows(tail)[-1]["preview_lap_ns"] is None
     tail[-1]["laser_dac"]["state"] = "FAULT"
-    assert rows(tail)[-1]["estimate"] == "NO DAC"
+    assert "low5" not in rows(tail)[-1]
 
-    # The producer already had a complete control window before Metrics
-    # joined. Its actual step is smaller than the OBSERVE projection.
+    # The producer had a complete paired window before Metrics joined.
     live = cadence(25, 355, 0, model=voltage.NOR11_MODEL)
     servo = live["nor12"] = dict(
         schema="PI_PHOTONS_NOR12_V1", enabled=True, status="TRACKING", reason="",
@@ -568,9 +585,9 @@ def test_photons_detail_lap_source():
     assert tail == original
     assert "NORMALIZATION: NOR12 (RAW)" in lines[0] and lines[0].endswith("NOMINAL")
     assert lines[3].split()[1] == "5,100.000000"
-    assert lines[-3] == "" and "NEXT DAC V" in lines[-2] and "EST DAC V" not in lines[-2]
-    assert lines[-1].split() == ["25", "5,100.000000", "210.000", "350.000", "280.000", "-10.000",
-                                 "330.000", "-0.020000", "1.649000", "1.629000", "NOMINAL"]
+    assert lines[-3] == "" and "NOR13-A PREVIEW" in lines[-2] and "DAC" not in lines[-2]
+    assert lines[-1].split() == ["25", "5,100.000000", "+0.000000", "5,100.000000", "210.000", "350.000",
+                                 "280.000", "+10.000", "+2.807190", "5,102.807190", "NOMINAL"]
     assert lines[-1].index("NOMINAL") == lines[-2].index("HEALTH")
     for status in ("LOCKED", "SETTLING", "LIMIT LOW", "LIMIT HIGH", "TRACKING"):
         servo.update(status=status)
@@ -583,8 +600,7 @@ def test_photons_detail_lap_source():
     servo.update(status="WARMUP", samples=1, low5_mv=None, high5_mv=None, midpoint_mv=None,
                  error_mv=None, target_high5_mv=None, delta_v=0, next_dac_v=1.649)
     assert advisory(live) == ("green", "NOMINAL")
-    assert ns["photons_detail_readout"]()[-1].split()[2:10] == [
-        *(["---"] * 5), "+0.000000", "1.649000", "1.649000"]
+    assert ns["photons_detail_readout"]()[-1].split()[4:10] == ["---"] * 6
     servo.update(status="HOLD", reason="LOW HEADROOM")
     assert advisory(live) == ("green", "NOMINAL")
     for reason in ("NO PAIR", "NO CROSS", "STALE", "DAC CHANGED", "MISSED RETURNS"):
@@ -592,18 +608,17 @@ def test_photons_detail_lap_source():
         assert advisory(live) == ("amber", f"HOLD: {reason}")
     servo.update(status="PAUSED", enabled=False, reason="MANUAL", delta_v=None, next_dac_v=None)
     lines = ns["photons_detail_readout"]()
-    assert lines[0].endswith("MANUAL") and "NEXT DAC V" in lines[-2]
-    assert "EST DAC V" not in lines[-2]
+    assert lines[0].endswith("MANUAL") and "DAC" not in lines[-2]
     servo.update(status="FAULT", enabled=False, reason="DAC", delta_v=None, next_dac_v=None)
     assert advisory(live) == ("red", "FAULT: DAC")
-    assert ns["photons_detail_readout"]()[-1].split()[7:10] == ["---", "1.649000", "---"]
+    assert ns["photons_detail_readout"]()[-1].split()[7:10] == ["---"] * 3
     tail.append(cadence(26, 355, 0, model=voltage.NOR11_MODEL))
     lines = ns["photons_detail_readout"]()
     assert "NORMALIZATION: NOR11 (RAW)" in lines[0] and lines[-3] == ""
-    assert "EST DAC V" in lines[-2] and "WAIT 1/5" in lines[-1]
+    assert "DAC" not in lines[-2] and lines[-1].split()[4:10] == ["---"] * 6
 
     # The new Pi publication starts a fresh table, retaining the RAW witness
-    # and the DAC decision while the masthead and DELTA use corrected means.
+    # and preview while the masthead and DELTA use published means.
     isolate(tree, ["_photons_producer_lap_buckets", "_photons_summary"], ns)
     frame = cadence(26, 317, 0, model=voltage.NOR11_MODEL)
     frame["photons"]["stats"].update(lap_semantics="MEAN_LAP_NS_V1",
@@ -615,19 +630,29 @@ def test_photons_detail_lap_source():
     frame["nor12r"] = dict(schema="PI_PHOTONS_NOR12R_V1", raw_ns=5100.0,
                            adjustment_ns=1.5, lap_ns=5101.5, weight=1.0,
                            lap_buckets={k: {"sample_count": 60, "mean_lap_ns": 5101.25} for k in buckets})
-    frame["campaign"] = dict(campaign="Trial", public_count=26, start_lap_ns=5101.0, mean_lap_ns=5101.125)
+    frame["nor12r"]["lap_buckets"]["60_min"]["mean_lap_ns"] = 5101.75
+    frame["campaign"] = dict(campaign="Trial", public_count=26, start_lap_ns=5101.0,
+                             lap_bookend_window="60_min", mean_lap_ns=5101.125)
     tail[:] = [live, frame]
     lines = ns["photons_detail_readout"]()
     assert "NORMALIZATION: NOR12R" in lines[0] and lines[0].endswith("NOMINAL")
-    assert lines[3].split() == ["26", "5,101.500000", *(["5,101.250000"] * 5)]
-    assert re.split(r" {4,}", lines[-5])[:4] == ["SEC", "RAW LAP (ns)", "ADJ (ns)", "LAP (ns)"]
-    assert lines[-4].split() == ["26", "5,100.000000", "+1.500000", "5,101.500000", "226.000",
-                                 "317.000", "271.500", "-1.500", "314.000", "+0.000000",
-                                 "1.050000", "1.050000", "NOMINAL"]
-    assert lines[-4].index("NOMINAL") == lines[-5].index("HEALTH")
-    assert lines[-1].split()[3:5] == ["5,101.250000", "+0.250000"]
+    assert lines[3].split() == ["26", "5,101.500000", "5,101.250000", "5,101.250000",
+                               "5,101.750000", "5,101.250000", "5,101.250000"]
+    assert re.split(r" {4,}", lines[-5])[:4] == ["SEC", "LAP", "ADJ (ns)", "RAW LAP"]
+    assert lines[-4].split() == ["26", "5,101.500000", "+1.500000", "5,100.000000", "226.000",
+                                 "317.000", "271.500", "+1.500", f"{.280719*1.5:+.6f}",
+                                 f"{5100+.280719*1.5:,.6f}", "NOMINAL"]
+    assert lines[-4][9:23] == lines[3][9:23] and lines[-4].index("NOMINAL") == lines[-5].index("HEALTH")
+    assert "1-HOUR" in lines[-2] and lines[-1].split()[3:5] == ["5,101.750000", "+0.750000"]
     assert "5,101.125000" in lines[-1]
+    frame["campaign"].update(final=True, end_lap_ns=5100.75)
+    lines = ns["photons_detail_readout"]()
+    assert "END LAP 1-HOUR" in lines[-2] and lines[-1].split()[3:5] == ["5,100.750000", "-0.250000"]
     frame["nor12r"].update(weight=0.0, adjustment_ns=0.0, lap_ns=5100.0)
+    frame["nor12"].update(status="FIXED", reason="NOR13")
+    lines = ns["photons_detail_readout"]()
+    assert lines[0].endswith("FIXED") and lines[-4].split()[1] == "5,100.000000"
+    assert lines[-4].split()[9] == f"{5100+.280719*1.5:,.6f}"
     frame["nor12"].update(status="PAUSED", enabled=False, reason="MANUAL")
     lines = ns["photons_detail_readout"]()
     assert lines[0].endswith("MANUAL") and lines[-4].split()[2:4] == ["+0.000000", "5,100.000000"]
@@ -820,7 +845,18 @@ def test_photons_campaign_metrics_decoder():
     live["nor12r"] = {"lap_buckets": {"60_sec": {"sample_count": 4500, "mean_lap_ns": 5155.25}}}
     assert listed_rows()[0][5:8] == ["5,155.250000", "5.4", "+7.850000"]
     assert namespace["_photons_summary"](live)["buckets"]["10_min"] is None
+    for record in (rows[0], live["campaign"]):
+        record["lap_bookend_window"] = "60_min"
+    assert listed_rows()[0][5:8] == ["---", "5.4", "---"]
+    live["nor12r"]["lap_buckets"]["60_min"] = {"sample_count": 8000, "mean_lap_ns": 5148.25}
+    assert listed_rows()[0][2:8] == ["1-HOUR", "5,147.400000", "5.2", "5,148.250000", "5.4", "+0.850000"]
+    live["campaign"].update(final=True, end_lap_ns=5147.15)
+    assert listed_rows()[0][5:8] == ["5,147.150000", "5.4", "-0.250000"]
+    del live["campaign"]["final"], live["campaign"]["end_lap_ns"]
     del live["nor12r"]
+    assert listed_rows()[0][5:8] == ["5,148.100000", "5.4", "+0.700000"]
+    for record in (rows[0], live["campaign"]):
+        record["lap_bookend_window"] = "60_sec"
 
     expected_durable = ["Drive", "11", "60-SEC", "5,147.400000", "5.2", "5,151.000000",
                         "5.3", "+3.600000", "0.1", "5,150.100000"]
@@ -854,11 +890,13 @@ def test_photons_campaign_metrics_decoder():
 
 def main(argv):
     if argv[1:] == ["--nor12"]:
+        test_photons_bookends()
         test_stats()
+        test_metrics_html()
         test_photons_detail_lap_source()
         test_photons_temperature_windows()
         test_photons_campaign_metrics_decoder()
-        print("PHOTONS NOR12: OBSERVE, RAW servo and NOR12R Metrics/Stats PASS")
+        print("PHOTONS: hour bookends, NOR12R and NOR13-A preview Metrics/Stats PASS")
         return 0
     assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test [--nor12]"
     test_photons_bookends()

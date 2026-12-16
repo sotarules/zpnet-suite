@@ -25,6 +25,7 @@ def main():
           "_recovery": (1., "NOMINAL"), "time": SimpleNamespace(monotonic=lambda: 2.),
           "optical_summary": display.optical_summary, "optical_fan_text": display.optical_fan_text,
           "optical_heater_text": display.optical_heater_text, "photons_model_label": display.photons_model_label,
+          "window_label": display.window_label,
           "altitude_text": lambda value, **kwargs: "---",
           "last_lantern": SimpleNamespace(get=lambda: None),
           "last_tempest": SimpleNamespace(get=lambda: None)}
@@ -38,9 +39,22 @@ def main():
     assert snapshot(cache)["lap_sd_60s_ps"] == "80.307"
     assert snapshot(cache)["drv200_v"] == "1.780"
     raw = {"mean": 5150., "n": 800}
-    photons["photons"] = {"race": {"flight_ns": raw}, "voltage_normalization": {"raw_flight_ns": raw}}
-    photons["nor12r"] = dict(lap_ns=5150.3125, adjustment_ns=.3125, lap_buckets={})
+    photons["photons"] = {"race": {"flight_ns": raw}, "voltage_normalization": {"raw_flight_ns": raw},
+                          "stats": {"lap_buckets": {"60_min": {"mean_lap_ns": 5148.0}}}}
+    photons["campaign"] = dict(campaign="Pinos", lap_bookend_window="60_min", start_lap_ns=5149.0)
+    assert snapshot(cache)["lap_1h"] == "5,148.000000"
+    buckets = {"60_sec": {"mean_lap_ns": 5150.125}, "10_min": {"mean_lap_ns": 5149.5}}
+    photons["nor12r"] = dict(lap_ns=5150.3125, adjustment_ns=.3125, lap_buckets=buckets)
+    # No substitution of the unadjusted or shorter means when the hour is absent.
     frame = snapshot(cache)
+    assert frame["lap_1h"] is None and frame["lantern"]["delta"] is None
+    buckets["60_min"] = {"mean_lap_ns": 5148.25}
+    frame = snapshot(cache)
+    assert (frame["lap_60s"], frame["lap"], frame["lap_1h"]) == (
+        "5,150.125000", "5,149.500000", "5,148.250000")
+    assert (frame["lantern"]["lap_window"], frame["lantern"]["delta"]) == ("1-HOUR", "-0.750000")
+    photons["campaign"].update(final=True, end_lap_ns=5149.375)
+    assert snapshot(cache)["lantern"]["delta"] == "+0.375000"
     assert frame["lap_model"] == "NOR12R" and frame["lap_sd_60s_ps"] == "80.307"
     assert (frame["lap_raw_1s"], frame["lap_adj_1s"], frame["lap_1s"]) == (
         "5,150.000000", "+0.312500", "5,150.312500")
@@ -53,19 +67,25 @@ def main():
     photons["lap_scatter"] = {"windows": {"60_sec": {"sd_ps": 80.307}}}
     ages["PHOTONS"] = 5.0
     stale = snapshot(cache)
-    assert stale["lap_sd_60s_ps"] is None and stale["drv200_v"] is None
+    assert all(stale[key] is None for key in ("lap_1h", "lap_sd_60s_ps", "drv200_v"))
 
     html = (ROOT / "zpnet/stats/index.html").read_text()
     facts = html.split('<dl class="facts">', 1)[1].split('</dl>', 1)[0]
     lantern = html.split('<section aria-labelledby="lantern-title">', 1)[1].split('</section>', 1)[0]
-    assert 'id="drv200_v"' not in facts
+    for removed in ("bme_pi", "drv200_v", "recovery", "RECOVERABLE", "lap_raw_1s", "lap_adj_1s", "lap_model"):
+        assert removed not in html
     assert 'id="lap_sd_60s_ps"' not in facts
-    assert lantern.index('id="drv200_v"') < lantern.index('id="lap_sd_60s_ps"')
+    assert 'id="norm-light"' in lantern
+    assert '<div><dt>PHOTON LAP · 1-SEC</dt><dd id="lap_1s">' in lantern
+    assert '<div><dt>1-HOUR</dt><dd id="lap_1h">' in lantern
+    for label in ("60-SEC", "10-MIN", "SD · 60-SEC"):
+        assert f'<div class="rolling"><dt>{label}</dt>' in lantern
     for lane in ("ocxo1", "ocxo2"):
         assert f'class="masthead" id="{lane}_delta_ppb"' in html
     assert html.count('id="lap_sd_60s_ps"') == 1
-    assert '"lap_sd_60s_ps"' in html.split('const fields = ', 1)[1].split(';', 1)[0]
-    print("STATS: authoritative 60-SEC LAP SD, missing/stale feed, section placement and delta prominence PASS")
+    fields = html.split('const fields = ', 1)[1].split(';', 1)[0]
+    assert '"lap_1h"' in fields and '"lap_sd_60s_ps"' in fields
+    print("STATS: normalized LAP, 1-HOUR delta, 60-SEC SD, stale feed and layout PASS")
     return 0
 
 

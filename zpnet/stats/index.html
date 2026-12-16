@@ -39,6 +39,11 @@
   dd { white-space: nowrap; }
   section { margin-top: 0.45rem; border-top: 1px solid #285428; padding-top: 0.35rem; }
   .campaign-name { margin-bottom: 0.2rem; overflow-wrap: anywhere; }
+  .lantern-heading {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+    column-gap: 0.5rem; font-size: var(--label-size);
+  }
+  #norm-light { font-size: var(--reading-size); }
   .campaign-alt { margin-top: 0.2rem; justify-content: space-between; }
   .campaign-alt span { white-space: nowrap; }
   .lap div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
@@ -47,8 +52,6 @@
   .lap dt, .clock-ppb dt { min-width: 0; }
   .lap dd, .clock-ppb dd { flex-shrink: 0; }
   .lap .rolling dd { font-size: inherit; }
-  .lap .scatter { flex-wrap: wrap; gap: 0 0.5rem; }
-  .lap .scatter dd { margin-left: auto; font-size: clamp(2rem, min(10vw, 6dvh), 3.75rem); }
   .clock-ppb { line-height: 1.1; }
   .clock-ppb + .clock-ppb { margin-top: 0.3rem; }
   #status { margin-top: 0.5rem; color: #ffdc67; }
@@ -78,22 +81,19 @@
   <dl class="facts">
     <div><dt>SYSTEM TIME</dt><dd><span id="system_time">---</span> <span class="unit">UTC</span></dd></div>
     <div><dt>ALT</dt><dd id="altitude">---</dd></div>
-    <div><dt>BME PI</dt><dd><span id="bme_pi">---</span> <span class="unit">°C</span></dd></div>
     <div><dt>BME PD</dt><dd><span id="bme_pd">---</span> <span class="unit">°C</span></dd></div>
     <div><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
     <div><dt>BME OUT</dt><dd><span id="bme_out">---</span> <span class="unit">°C</span></dd></div>
   </dl>
   <section aria-labelledby="lantern-title">
-    <p class="campaign-name" style="font-size:var(--label-size)"><span id="lantern-title">LANTERN</span>
-      RECOVERABLE: <span id="recovery">---</span> &nbsp;<span id="norm-light">NORM: ● NO DATA</span></p>
+    <p class="campaign-name lantern-heading"><span id="lantern-title">LANTERN</span>
+      <span id="norm-light">NORM: ● NO DATA</span></p>
     <dl class="lap">
       <div><dt>PHOTON LAP · 1-SEC</dt><dd id="lap_1s">---</dd></div>
-      <div class="rolling"><dt>RAW · 1-SEC</dt><dd><span id="lap_raw_1s">---</span> <span class="unit">ns</span></dd></div>
-      <div class="rolling"><dt><span id="lap_model">---</span> ADJ</dt><dd><span id="lap_adj_1s">---</span> <span class="unit">ns</span></dd></div>
       <div class="rolling"><dt>60-SEC</dt><dd id="lap_60s">---</dd></div>
       <div class="rolling"><dt>10-MIN</dt><dd id="lap">---</dd></div>
-      <div class="rolling"><dt>DRV200</dt><dd><span id="drv200_v">---</span> <span class="unit">V</span></dd></div>
-      <div class="scatter"><dt>SD · 60-SEC</dt><dd><span id="lap_sd_60s_ps">---</span> <span class="unit">ps</span></dd></div>
+      <div><dt>1-HOUR</dt><dd id="lap_1h">---</dd></div>
+      <div class="rolling"><dt>SD · 60-SEC</dt><dd><span id="lap_sd_60s_ps">---</span> <span class="unit">ps</span></dd></div>
       <div><dt id="lap-delta-label">LAP DELTA</dt><dd id="lap_delta">---</dd></div>
     </dl>
     <footer class="campaign-alt">
@@ -121,9 +121,8 @@
   <p id="status" role="status">CONNECTING TO ZPNET</p>
 </main>
 <script>
-  const fields = ["system_time", "altitude", "bme_pd", "max31865", "bme_out", "drv200_v",
-                  "lap_1s", "lap_raw_1s", "lap_model", "lap_adj_1s",
-                  "lap_60s", "lap", "lap_sd_60s_ps"];
+  const fields = ["system_time", "altitude", "bme_pd", "max31865", "bme_out",
+                  "lap_1s", "lap_60s", "lap", "lap_1h", "lap_sd_60s_ps"];
   function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
 
   function campaignTitle(label, run) {
@@ -133,11 +132,8 @@
 
   function render(stats, message) {
     for (const name of fields) setText(name, stats[name]);
-    const pi = stats.clocks_temperature?.current_c;
-    setText("bme_pi", Number.isFinite(pi) ? pi.toFixed(3) : stats.bme_pi);
     const lantern = stats.lantern;
     setText("lantern-title", campaignTitle("LANTERN", lantern));
-    setText("recovery", stats.photons_recoverable);
     setText("norm-light", "NORM: ● " + (stats.norm_advisory ?? "NO DATA"));
     document.getElementById("norm-light").style.color =
       ({green:"#85ff85", amber:"#ffd35c", red:"#ff716d"})[stats.norm_tone] ?? "#ccc";
