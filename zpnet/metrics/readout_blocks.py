@@ -1943,7 +1943,8 @@ def _photons_producer_lap_buckets(payload: dict | None, *, historical: bool = Fa
     stats = (root.get("photons") or {}).get("stats") or {}
     semantics = stats.get("lap_semantics")
     if semantics == "MEAN_LAP_NS_V1":
-        buckets = stats.get("lap_buckets")
+        # NOR12R owns the displayed means. Never fill gaps from the RAW windows.
+        buckets = (root.get("nor12r") or stats).get("lap_buckets")
         if not isinstance(buckets, dict):
             raise ValueError("PHOTONS lap_buckets are missing")
         field = "mean_lap_ns"
@@ -2059,13 +2060,18 @@ def _get_lantern_campaign_summaries() -> list[dict]:
                    CASE WHEN master.active THEN master.payload ->> 'latest_altitude_m'
                         ELSE master.payload ->> 'end_altitude_m' END AS end_altitude_m,
                    master.payload ->> 'start_lap_ns' AS start_lap_ns,
-                   COALESCE(
-                       CASE WHEN COALESCE(master.payload ->> 'lap_bookend_window', '60_sec') = '60_sec'
-                            THEN master.payload ->> (CASE WHEN master.active THEN 'latest_lap_ns'
-                                                          ELSE 'end_lap_ns' END) END,
-                       CASE WHEN master.active OR master.payload #>> '{report,campaign_final}' = 'true'
-                            THEN master.payload #>> '{report,instrument_stats,lap_buckets,60_sec,mean_lap_ns}' END
-                   ) AS end_lap_ns,
+                   CASE
+                       WHEN master.payload #> '{report,nor12r}' IS NOT NULL
+                           THEN master.payload ->> (CASE WHEN master.active THEN 'latest_lap_ns'
+                                                         ELSE 'end_lap_ns' END)
+                       ELSE COALESCE(
+                           CASE WHEN COALESCE(master.payload ->> 'lap_bookend_window', '60_sec') = '60_sec'
+                                THEN master.payload ->> (CASE WHEN master.active THEN 'latest_lap_ns'
+                                                              ELSE 'end_lap_ns' END) END,
+                           CASE WHEN master.active OR master.payload #>> '{report,campaign_final}' = 'true'
+                                THEN master.payload #>> '{report,instrument_stats,lap_buckets,60_sec,mean_lap_ns}' END
+                       )
+                   END AS end_lap_ns,
                    COALESCE(master.payload ->> 'lap_bookend_window', '60_sec')
                        AS lap_bookend_window,
                    master.payload @> '{"stop_boundary_pending":true}'::jsonb AS stop_pending,
@@ -2166,13 +2172,15 @@ def _nor12_observe(samples, previous, payload, high, low):
 
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     """Pair each published LAP with its optical levels and recorded DAC command."""
-    # NOR11 OBSERVE and NOR12 share a RAW witness but use different columns.
+    # NOR11 OBSERVE, NOR12 and NOR12R share a RAW witness but use different columns.
     # Never label a hypothetical move as a verified DAC decision or vice versa.
     start = len(payloads)
     if payloads:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
         controlled = bool(nor12_control(payloads[-1]))
+        residual = bool(payloads[-1].get("nor12r"))
         while (start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model
+               and bool(payloads[start - 1].get("nor12r")) == residual
                and bool(nor12_control(payloads[start - 1])) == controlled):
             start -= 1
     rows = []
@@ -2225,10 +2233,14 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             }
         else:
             cells = _nor12_observe(samples, previous, current, high1_mv, pd_out.get("low1_mv"))
+        # The Pi correction is a separate layer, not a firmware adjustment.
+        result = current.get("nor12r")
+        lap = result["lap_ns"] if result else stats["mean"]
         rows.append({
             "second": seconds,
             "health": _photons_race_health(stats, current["photons"]["race"]),
-            "normalized_mean": stats["mean"] if n > 0 else None,
+            "normalized_mean": lap if n else None,
+            "adjustment_ns": result["adjustment_ns"] if result and n else None,
             "raw_mean": raw_mean if n > 0 else None,
             **cells,
         })
@@ -2316,7 +2328,7 @@ def _stability_cell(value, decimals=2, width=11) -> str:
 def _photons_stability_lines(payload: dict) -> list[str]:
     """Compact uppercase block table; meaning and checkpoint authority unchanged.
 
-    ROLL_NS is the Teensy trailing instrument mean; OPEN_NS is the campaign's
+    ROLL_NS is the displayed trailing instrument mean; OPEN_NS is the campaign's
     unfinished block. The SD columns describe completed disjoint block means,
     not uncertainty on the campaign mean. Operational context is displayed on
     the CAMPAIGN line, never in extra caption rows.
@@ -2380,7 +2392,10 @@ def photons_detail_readout() -> list[str]:
     witness = live["photons"]["voltage_normalization"]
     model_id = witness["model_id"]
     servo = nor12_control(live)
-    if model_id == NOR11_MODEL:
+    residual = live.get("nor12r")
+    if residual:
+        normalization = "NOR12R"
+    elif model_id == NOR11_MODEL:
         normalization = "NOR12 (RAW)" if servo else "NOR11 (RAW)"
     elif model_id == NOR10_MODEL:
         if not witness["temperature_sequence"]:
@@ -2408,17 +2423,23 @@ def photons_detail_readout() -> list[str]:
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
     gap = "    "
     dac_heading = "NEXT DAC V" if servo else "EST DAC V"
+    lap_headings = ("ADJ (ns)".rjust(10), "LAP (ns)".rjust(PHOTONS_MEAN_WIDTH)) if residual else ()
     lines.append(gap.join((
-        "SEC".ljust(8), "RAW LAP (ns)".rjust(PHOTONS_MEAN_WIDTH),
+        "SEC".ljust(8), "RAW LAP (ns)".rjust(PHOTONS_MEAN_WIDTH), *lap_headings,
         "LOW5".rjust(7), "HIGH5".rjust(7), "MID".rjust(7), "ERR".rjust(8),
         "H5 TGT".rjust(7), "dDAC V".rjust(9), "DAC V".rjust(8), dac_heading, "HEALTH",
     )))
     for row in rolling_rows:
         next_cell = (_fmt(row["next_dac_v"], ">10.6f", 10) if servo
                      else row["estimate"].rjust(9))
+        lap_cells = (
+            _fmt(row["adjustment_ns"], ">+10.6f", 10),
+            _fmt(row["normalized_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
+        ) if residual else ()
         lines.append(gap.join((
             _fmt(row["second"], 'd', 0).ljust(8),
             _fmt(row["raw_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
+            *lap_cells,
             _fmt(row.get("low5"), ">7.3f", 7),
             _fmt(row.get("high5"), ">7.3f", 7),
             _fmt(row.get("midpoint"), ">7.3f", 7),

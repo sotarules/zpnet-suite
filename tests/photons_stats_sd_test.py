@@ -5,9 +5,15 @@ Run with: zt photons_stats_sd_test
 import ast
 import math
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+from zpnet.shared import display_format as display
+from zpnet.shared.photons_advisory import advisory, nor12_control
 
 
 def main():
@@ -15,6 +21,10 @@ def main():
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name != "main"]
     ns = {"math": math, "FEED_MAX_AGE_S": 4.0,
+          "advisory": advisory, "nor12_control": nor12_control,
+          "_recovery": (1., "NOMINAL"), "time": SimpleNamespace(monotonic=lambda: 2.),
+          "optical_summary": display.optical_summary, "optical_fan_text": display.optical_fan_text,
+          "optical_heater_text": display.optical_heater_text, "photons_model_label": display.photons_model_label,
           "altitude_text": lambda value, **kwargs: "---",
           "last_lantern": SimpleNamespace(get=lambda: None),
           "last_tempest": SimpleNamespace(get=lambda: None)}
@@ -27,6 +37,13 @@ def main():
     snapshot = ns["snapshot"]
     assert snapshot(cache)["lap_sd_60s_ps"] == "80.307"
     assert snapshot(cache)["drv200_v"] == "1.780"
+    raw = {"mean": 5150., "n": 800}
+    photons["photons"] = {"race": {"flight_ns": raw}, "voltage_normalization": {"raw_flight_ns": raw}}
+    photons["nor12r"] = dict(lap_ns=5150.3125, adjustment_ns=.3125, lap_buckets={})
+    frame = snapshot(cache)
+    assert frame["lap_model"] == "NOR12R" and frame["lap_sd_60s_ps"] == "80.307"
+    assert (frame["lap_raw_1s"], frame["lap_adj_1s"], frame["lap_1s"]) == (
+        "5,150.000000", "+0.312500", "5,150.312500")
     photons["lap_scatter"]["windows"]["60_sec"]["sd_ps"] = 0.0
     assert snapshot(cache)["lap_sd_60s_ps"] == "0.000"
     photons["lap_scatter"]["windows"]["60_sec"]["sd_ps"] = None

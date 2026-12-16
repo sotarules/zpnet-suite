@@ -95,6 +95,11 @@ def tempest_snapshot(clocks):
     return result
 
 
+def lap_buckets(photons):
+    residual = field(photons, "nor12r")
+    return residual["lap_buckets"] if residual else field(photons, "photons", "stats", "lap_buckets")
+
+
 def lantern_snapshot(photons):
     campaign = field(photons, "campaign")
     active = bool(campaign) and not campaign.get("final")
@@ -103,7 +108,7 @@ def lantern_snapshot(photons):
     if not campaign:
         return None
     window = campaign.get("lap_bookend_window") or "60_sec"
-    end = (field(photons, "photons", "stats", "lap_buckets", window, "mean_lap_ns")
+    end = (field(lap_buckets(photons), window, "mean_lap_ns")
            if active else campaign.get("end_lap_ns"))
     return {"name": campaign["campaign"], "active": active,
             "delta_alt": campaign_alt_delta(campaign, photons, active),
@@ -142,7 +147,10 @@ def snapshot(cache):
     flight = field(photons, "photons", "race", "flight_ns") or {}
     normalization = field(photons, "photons", "voltage_normalization") or {}
     raw = normalization.get("raw_flight_ns") or field(photons, "measurement", "raw_flight_ns") or {}
-    buckets = field(photons, "photons", "stats", "lap_buckets")
+    buckets = lap_buckets(photons)
+    residual = field(photons, "nor12r")
+    lap = residual["lap_ns"] if residual else flight.get("mean")
+    adjustment = residual["adjustment_ns"] if residual else normalization.get("adjustment_ns")
     optical = optical_summary(photons, field(clocks, "rtd"),
                               fallback_pd=field(clocks, "environment", "pd"))
     pd_heater = field(photons, "environment", "pd", "heater")
@@ -165,11 +173,11 @@ def snapshot(cache):
         "lap_sd_60s_ps": number(field(photons, "lap_scatter", "windows", "60_sec", "sd_ps"), ",.3f"),
         "photons_recoverable": recovery if time.monotonic()-stamp < 6 else "UNAVAILABLE",
         "norm_advisory": note, "norm_tone": tone,
-        "lap_model": ("NOR12 (RAW)" if nor12_control(photons)
+        "lap_model": ("NOR12R" if residual else "NOR12 (RAW)" if nor12_control(photons)
                       else photons_model_label(normalization.get("model_id"))),
-        "lap_1s": number(flight.get("mean"), ",.6f") if flight.get("n", 0) > 0 else None,
+        "lap_1s": number(lap, ",.6f") if flight.get("n", 0) > 0 else None,
         "lap_raw_1s": number(raw.get("mean"), ",.6f") if raw.get("n", 0) > 0 else None,
-        "lap_adj_1s": number(normalization.get("adjustment_ns"), "+.6f") if flight.get("n", 0) > 0 else None,
+        "lap_adj_1s": number(adjustment, "+.6f") if flight.get("n", 0) > 0 else None,
         "lap_60s": number(field(buckets, "60_sec", "mean_lap_ns"), ",.6f"),
         "lap": number(field(buckets, "10_min", "mean_lap_ns"), ",.6f"),
         "lantern": lantern_snapshot(photons),

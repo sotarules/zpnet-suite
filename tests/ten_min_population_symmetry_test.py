@@ -130,7 +130,7 @@ def test_stats():
     last_lantern = {"campaign": "Previous", "start_lap_ns": 5100.0, "end_lap_ns": 5110.0,
                     "lap_bookend_window": "60_sec", "start_altitude_m": 9, "end_altitude_m": -1}
     ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference", "ocxo_window_snapshot",
-                        "campaign_alt_delta", "tempest_snapshot", "lantern_snapshot", "snapshot"], {
+                        "campaign_alt_delta", "tempest_snapshot", "lap_buckets", "lantern_snapshot", "snapshot"], {
         "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display.altitude_text,
         "advisory": advisory, "nor12_control": nor12_control,
         "_recovery": (1., "NOMINAL"), "time": SimpleNamespace(monotonic=lambda: 2.),
@@ -219,6 +219,25 @@ def test_stats():
     assert lock["lap_raw_1s"] == lock["lap_1s"] and lock["lap_adj_1s"] == "+0.000000"
     assert lock["lap_model"] == "NOR12 (RAW)"
     assert (lock["norm_advisory"], lock["norm_tone"]) == ("NOMINAL", "green")
+    corrected = copy.deepcopy(controlled)
+    corrected["nor12"].update(status="LIMIT LOW")
+    corrected["nor12r"] = dict(schema="PI_PHOTONS_NOR12R_V1", raw_ns=5149.125,
+                               adjustment_ns=1.125, lap_ns=5150.25, weight=1.0,
+                               lap_buckets={"60_sec": {"mean_lap_ns": 5149.5},
+                                            "10_min": {"mean_lap_ns": 5148.0}})
+    result = ns["snapshot"](Cache(clocks, corrected))
+    assert (result["lap_model"], result["lap_raw_1s"], result["lap_adj_1s"], result["lap_1s"]) == (
+        "NOR12R", "5,149.125000", "+1.125000", "5,150.250000")
+    assert (result["lap_60s"], result["lap"], result["lantern"]["delta"]) == (
+        "5,149.500000", "5,148.000000", "+0.900000")
+    assert (result["norm_advisory"], result["norm_tone"]) == ("NOMINAL", "green")
+    corrected["campaign"].update(final=True, end_lap_ns=5147.25)
+    assert ns["snapshot"](Cache(clocks, corrected))["lantern"]["delta"] == "+0.150000"
+    corrected["photons"]["race"]["flight_ns"].update(n=0)
+    corrected["nor12r"].update(raw_ns=None, lap_ns=None, adjustment_ns=0.0, weight=0.0)
+    result = ns["snapshot"](Cache(clocks, corrected))
+    assert all(result[k] is None for k in ("lap_1s", "lap_raw_1s", "lap_adj_1s"))
+    assert result["lap_60s"] == "5,149.500000"
     for status in ("TRACKING", "LIMIT LOW", "LIMIT HIGH", "SETTLING", "WARMUP"):
         controlled["nor12"].update(status=status)
         frame = ns["snapshot"](active)
@@ -583,6 +602,36 @@ def test_photons_detail_lap_source():
     assert "NORMALIZATION: NOR11 (RAW)" in lines[0] and lines[-3] == ""
     assert "EST DAC V" in lines[-2] and "WAIT 1/5" in lines[-1]
 
+    # The new Pi publication starts a fresh table, retaining the RAW witness
+    # and the DAC decision while the masthead and DELTA use corrected means.
+    isolate(tree, ["_photons_producer_lap_buckets", "_photons_summary"], ns)
+    frame = cadence(26, 317, 0, model=voltage.NOR11_MODEL)
+    frame["photons"]["stats"].update(lap_semantics="MEAN_LAP_NS_V1",
+        lap_buckets={"60_sec": {"sample_count": 60, "mean_lap_ns": 5100.0}})
+    frame["nor12"] = dict(servo, status="LIMIT LOW", enabled=True, reason="", sequence=26,
+                          samples=5, low5_mv=226, high5_mv=317, midpoint_mv=271.5,
+                          error_mv=-1.5, target_high5_mv=314, delta_v=0, next_dac_v=1.05)
+    frame["laser_dac"]["commanded_dac_v"] = 1.05
+    frame["nor12r"] = dict(schema="PI_PHOTONS_NOR12R_V1", raw_ns=5100.0,
+                           adjustment_ns=1.5, lap_ns=5101.5, weight=1.0,
+                           lap_buckets={k: {"sample_count": 60, "mean_lap_ns": 5101.25} for k in buckets})
+    frame["campaign"] = dict(campaign="Trial", public_count=26, start_lap_ns=5101.0, mean_lap_ns=5101.125)
+    tail[:] = [live, frame]
+    lines = ns["photons_detail_readout"]()
+    assert "NORMALIZATION: NOR12R" in lines[0] and lines[0].endswith("NOMINAL")
+    assert lines[3].split() == ["26", "5,101.500000", *(["5,101.250000"] * 5)]
+    assert re.split(r" {4,}", lines[-5])[:4] == ["SEC", "RAW LAP (ns)", "ADJ (ns)", "LAP (ns)"]
+    assert lines[-4].split() == ["26", "5,100.000000", "+1.500000", "5,101.500000", "226.000",
+                                 "317.000", "271.500", "-1.500", "314.000", "+0.000000",
+                                 "1.050000", "1.050000", "NOMINAL"]
+    assert lines[-4].index("NOMINAL") == lines[-5].index("HEALTH")
+    assert lines[-1].split()[3:5] == ["5,101.250000", "+0.250000"]
+    assert "5,101.125000" in lines[-1]
+    frame["nor12r"].update(weight=0.0, adjustment_ns=0.0, lap_ns=5100.0)
+    frame["nor12"].update(status="PAUSED", enabled=False, reason="MANUAL")
+    lines = ns["photons_detail_readout"]()
+    assert lines[0].endswith("MANUAL") and lines[-4].split()[2:4] == ["+0.000000", "5,100.000000"]
+
 
 def test_photons_temperature_windows():
     tree = ast.parse(source("zpnet/metrics/readout_blocks.py"))
@@ -768,6 +817,10 @@ def test_photons_campaign_metrics_decoder():
                       "+7.723456", "0.2", "5,150.200000"], active
     assert closed == ["Previous60", "61", "60-SEC", "5,146.500000", "5.0", "5,147.900000",
                       "5.3", "+1.400000", "0.3", "5,147.000000"], closed
+    live["nor12r"] = {"lap_buckets": {"60_sec": {"sample_count": 4500, "mean_lap_ns": 5155.25}}}
+    assert listed_rows()[0][5:8] == ["5,155.250000", "5.4", "+7.850000"]
+    assert namespace["_photons_summary"](live)["buckets"]["10_min"] is None
+    del live["nor12r"]
 
     expected_durable = ["Drive", "11", "60-SEC", "5,147.400000", "5.2", "5,151.000000",
                         "5.3", "+3.600000", "0.1", "5,150.100000"]
@@ -801,9 +854,11 @@ def test_photons_campaign_metrics_decoder():
 
 def main(argv):
     if argv[1:] == ["--nor12"]:
+        test_stats()
         test_photons_detail_lap_source()
         test_photons_temperature_windows()
-        print("PHOTONS NOR12: OBSERVE estimates, RAW servo decisions and live readout PASS")
+        test_photons_campaign_metrics_decoder()
+        print("PHOTONS NOR12: OBSERVE, RAW servo and NOR12R Metrics/Stats PASS")
         return 0
     assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test [--nor12]"
     test_photons_bookends()

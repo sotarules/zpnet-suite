@@ -68,7 +68,7 @@ def campaign_rows(campaign, projection, args, *, descending=False, limit=None,
 
     extra_columns = (", laser_dac jsonb" if include_laser_dac else "")
     if include_nor12:
-        extra_columns += ", nor12 jsonb"
+        extra_columns += ", nor12 jsonb, nor12r jsonb"
     if include_gnss:
         extra_columns += ", gnss jsonb"
     scan_started = time.monotonic()

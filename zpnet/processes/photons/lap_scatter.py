@@ -6,14 +6,18 @@ minute grid (1, 61, 121, ...) as the firmware LAP mean buckets.
 """
 import math
 
+from zpnet.processes.photons.nor12r import race_adjustment_fs
+
 
 WINDOWS = (("1_sec", 1), ("60_sec", 60), ("10_min", 600),
            ("60_min", 3600), ("8_hour", 28800), ("24_hour", 86400))
 SECOND_RING_SPAN = 600
 MINUTE_RING_SPAN = 86400
 SCHEMA = "PI_PHOTONS_LAP_SCATTER_V1"
-CHECKPOINT_SCHEMA = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V1"
-ZERO = (0, 0, 0)
+LEGACY_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V1"
+CHECKPOINT_SCHEMA = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V2"
+# Equal-second N/sum/squares, then a *race-weighted* additive correction.
+ZERO = (0, 0, 0, 0)
 
 
 def _minute_at_or_after(update):
@@ -75,9 +79,11 @@ class LapScatter:
         self.identity = identity
         flight = canonical["photons"]["race"]["flight_ns"]
         if flight["n"]:
-            value = round(flight["mean"] * 1_000_000)
-            n, total, squares = self.current
-            self.current = (n + 1, total + value, squares + value * value)
+            mean = canonical["nor12r"]["lap_ns"] if "nor12r" in canonical else flight["mean"]
+            value = round(mean * 1_000_000)
+            n, total, squares, delta = self.current
+            self.current = (n + 1, total + value, squares + value * value,
+                            delta + race_adjustment_fs(canonical))
         self.seconds[update] = self.current
         if update % 60 == 1:
             self.minutes[update] = self.current
@@ -98,7 +104,7 @@ class LapScatter:
             # selects the first endpoint at or after its requested start.
             start = _minute_at_or_after(target)
             before = self.minutes[start]
-        n, total, squares = (a - b for a, b in zip(self.current, before))
+        n, total, squares = (a - b for a, b in zip(self.current[:3], before))
         sd = math.sqrt((n * squares - total * total) / (n * (n - 1))) / 1000 if n > 1 else None
         return {"n": n, "start_after_update_count": start, "end_update_count": update,
                 "span_seconds": update - start,
@@ -108,6 +114,38 @@ class LapScatter:
     def _surface(self):
         return {"schema": SCHEMA, "population": "PUBLISHED_ONE_SECOND_LAP_MEANS",
                 "windows": {key: self._window(span) for key, span in WINDOWS}}
+
+    def correction_between(self, start, end):
+        """Short-window correction at a missed START boundary, before ingest."""
+        def prefix(cut):
+            if cut <= self.origin:
+                return 0
+            if cut >= self.identity["update_count"]:
+                return self.current[3]
+            return self.seconds[cut][3]
+        return prefix(end) - prefix(start)
+
+    def corrected_buckets(self, canonical):
+        """Use the producer's exact anchors and denominators, not scatter N.
+
+        Prior RAW history and gaps contribute no invented correction. Keep
+        unobserved races in the producer's population at their RAW values.
+        """
+        stats = canonical["photons"]["stats"]
+        result = {}
+        for key, bucket in stats["lap_buckets"].items():
+            if not bucket:
+                result[key] = bucket
+                continue
+            delta = self.current[3]
+            if key != "total":
+                anchor = stats["rolling_ppb_checkpoint"][key]["anchor"]["sequence"]
+                if anchor > self.origin:
+                    ring = self.seconds if key in ("60_sec", "10_min") else self.minutes
+                    delta -= ring[anchor][3]
+            result[key] = {**bucket, "mean_lap_ns": bucket["mean_lap_ns"] +
+                           delta / (1_000_000 * bucket["sample_count"])}
+        return result
 
     def checkpoint(self):
         # Only the recovery singleton gets the bounded prefix rings. Every
@@ -123,13 +161,17 @@ class LapScatter:
             if image is not None:
                 raise ValueError("LAP scatter checkpoint has no owning publication")
             return  # Earlier software has no observed scatter history to restore.
-        if (image is None or image["schema"] != CHECKPOINT_SCHEMA
+        legacy = image is not None and image["schema"] == LEGACY_CHECKPOINT and "nor12r" not in canonical
+        if (image is None or not (legacy or image["schema"] == CHECKPOINT_SCHEMA)
                 or image["identity"] != lap_scatter_identity(canonical)):
             raise ValueError("LAP scatter recovery identity mismatch")
         self.identity = dict(image["identity"])
         self.origin = image["origin"]
-        self.current = tuple(image["current"])
-        self.seconds = {row[0]: tuple(row[1:]) for row in image["seconds"]}
-        self.minutes = {row[0]: tuple(row[1:]) for row in image["minutes"]}
+        suffix = (0,) if legacy else ()
+        self.current = tuple(image["current"]) + suffix
+        self.seconds = {row[0]: tuple(row[1:]) + suffix for row in image["seconds"]}
+        self.minutes = {row[0]: tuple(row[1:]) + suffix for row in image["minutes"]}
         if self._surface() != canonical["lap_scatter"]:
             raise ValueError("LAP scatter recovery population mismatch")
+        if "nor12r" in canonical and self.corrected_buckets(canonical) != canonical["nor12r"]["lap_buckets"]:
+            raise ValueError("NOR12R rolling LAP recovery mismatch")
