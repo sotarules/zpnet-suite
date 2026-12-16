@@ -3,7 +3,7 @@ import json
 import math
 
 from zpnet.shared.photons_voltage import (
-    H10T_MODEL, NOR11_MODEL, Q355_MODEL, NOR12_SECONDS, photons_race_health as _photons_race_health,
+    H10T_MODEL, NOR11_MODEL, Q355_MODEL, photons_race_health as _photons_race_health,
 )
 
 CLOCKS_RECOVERY_CONFIG_KEY = "CLOCKS_RECOVERY"
@@ -102,20 +102,22 @@ def advisory(payload):
     w = data.get("voltage_normalization") or {}
     if not w:
         return "idle", "NO DATA"
+    # Do not mask a disarming NOT RAW fault behind the other model's light.
+    decision = payload.get("nor12") or {}
+    if decision.get("status") == "FAULT":
+        return "red", f"FAULT: {decision['reason']}" if decision["reason"] else "FAULT"
     servo = nor12_control(payload)
     if servo:
+        # The lamp describes measurement health, not lock or compensation.
+        # LOW HEADROOM inhibits motion but still has a measured crossing.
+        # Keep the actual status and reason in the decision and NOR12_INFO.
         status = servo["status"]
-        if status == "WARMUP":
-            return "idle", f"WARMUP {servo['samples']}/{NOR12_SECONDS}"
-        if status == "SETTLING":
-            return "idle", status
-        if status == "LOCKED":
-            return "green", status
-        if status in ("HOLD", "FAULT") and servo["reason"]:
-            note = f"{status}: {servo['reason']}"
-        else:
-            note = status
-        return ("red" if status == "FAULT" else "amber"), note
+        if (status in ("WARMUP", "SETTLING", "LOCKED", "TRACKING", "LIMIT LOW", "LIMIT HIGH")
+                or (status == "HOLD" and servo["reason"] == "LOW HEADROOM")):
+            return "green", "NOMINAL"
+        if status == "HOLD" and servo["reason"]:
+            return "amber", f"HOLD: {servo['reason']}"
+        return "amber", status
     thermal = w.get("model_id") == H10T_MODEL
     if not thermal and w.get("model_id") != Q355_MODEL:
         return "idle", "N/A"

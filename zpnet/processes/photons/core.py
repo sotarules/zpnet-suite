@@ -12998,10 +12998,11 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
 
 
 def cmd_nor12_start(args: Optional[dict]) -> Dict[str, Any]:
-    if args:
-        return {"success": False, "message": "NOR12_START takes no arguments"}
+    if args and set(args) != {"mode"}:
+        return {"success": False, "message": "NOR12_START accepts only mode=rolling or mode=settled"}
     try:
-        return {"success": True, "message": "NOR12 armed on RAW", "payload": _nor12.start()}
+        payload = _nor12.start(**(args or {}))
+        return {"success": True, "message": "NOR12 armed on RAW", "payload": payload}
     except Exception as exc:
         return {"success": False, "message": str(exc), "payload": _nor12.info()}
 

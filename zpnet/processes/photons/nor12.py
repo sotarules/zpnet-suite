@@ -2,6 +2,9 @@
 
 The physical comparator stays at 270 mV. Changing DRV200 amplitude moves
 the pulse midpoint, not the threshold. A digital DAC readback is not VOUT.
+
+pc photons nor12_start               Rolling five-second control, one decision per cut.
+pc photons nor12_start mode=settled  Original fixed-setting five-second measurements.
 """
 import logging
 import math
@@ -36,14 +39,26 @@ class Nor12Servo:
         self.lock = threading.RLock()
         self.pairs = deque(maxlen=NOR12_SECONDS)
         self.enabled = False
+        self.mode = "rolling"
         self.writes = 0
         self.last = {"status": "OFF", "reason": "", "sequence": None}
+
+    @property
+    def _spread(self):
+        # A settled move costs one transition cut plus five fresh cuts. Spread
+        # both the response and the code budget over those six rolling decisions.
+        return 1 + NOR12_SECONDS if self.mode == "rolling" else 1
+
+    @property
+    def _step_in_window(self):
+        return any(transition for _, _, transition in self.pairs)
 
     def info(self):
         with self.lock:
             out = dict(self.last, enabled=self.enabled, writes=self.writes,
                        threshold_mv=NOR12_THRESHOLD_MV, deadband_mv=DEADBAND_MV,
-                       min_code=MIN_CODE, max_code=MAX_CODE, max_step_codes=STEP_CODES,
+                       min_code=MIN_CODE, max_code=MAX_CODE, max_step_codes=STEP_CODES // self._spread,
+                       response_fraction=0.5 / self._spread,
                        gain_mv_per_v=NOR12_GAIN_MV_PER_V)
             if self.enabled:
                 out["age_s"] = self.clock() - self.last_received
@@ -51,17 +66,22 @@ class Nor12Servo:
                     out.update(status="HOLD", reason="STALE")
             return out
 
-    def start(self):
+    def start(self, *, mode="rolling"):
         with self.lock:
+            if mode not in ("rolling", "settled"):
+                raise ValueError("NOR12 mode must be rolling or settled")
             if not self.ready():
                 raise RuntimeError("NOR12 requires running PHOTONS on matching NOR11 RAW builds")
             if self.enabled:
+                if mode != self.mode:
+                    raise RuntimeError("NOR12_STOP before changing mode")
                 return self.info()
             state = self.dac.readback()
             if state["state"] != "CONFIGURED":
                 raise RuntimeError("DAC not configured; check DAC_INFO and use SET_DAC")
             if not MIN_CODE <= state["commanded_code"] <= MAX_CODE:
                 raise ValueError("NOR12 requires an initial DAC setting in 1.05..1.80 V")
+            self.mode = mode
             self.pairs.clear()
             self.previous = None
             self.writes = 0
@@ -71,7 +91,7 @@ class Nor12Servo:
             self.enabled = True
             self.dac.set_automatic(True)
             self.last = self._decision(None, "WARMUP", state)
-            logging.info("[photons/nor12] armed on RAW at code=%d", state["commanded_code"])
+            logging.info("[photons/nor12] armed on RAW mode=%s code=%d", mode, state["commanded_code"])
             return self.info()
 
     def stop(self, reason="OPERATOR"):
@@ -89,6 +109,7 @@ class Nor12Servo:
         return {
             "schema": "PI_PHOTONS_NOR12_V1", "sequence": seq, "enabled": self.enabled,
             "status": status, "reason": reason, "samples": len(self.pairs),
+            "mode": self.mode, "step_in_window": self._step_in_window,
             "threshold_mv": NOR12_THRESHOLD_MV, "deadband_mv": DEADBAND_MV,
             "gain_mv_per_v": NOR12_GAIN_MV_PER_V,
             "low5_mv": None, "high5_mv": None, "midpoint_mv": None,
@@ -156,9 +177,8 @@ class Nor12Servo:
                     or stats["reset_count"] != reset or not 0.5 <= received - when <= 1.5):
                 self.pairs.clear()
         self.previous = seq, stats["update_count"], stats["reset_count"], received
-        if self.settling:
-            self.settling = False
-            return self._decision(seq, "SETTLING", state)
+        transition = self.settling
+        self.settling = False
 
         health = photons_race_health({
             "n": race["flight_ns"]["n"], "missed": race["missed_this_fragment"],
@@ -176,7 +196,12 @@ class Nor12Servo:
             return hold("NO CROSS")
         if min(NOR12_THRESHOLD_MV - lo, hi - NOR12_THRESHOLD_MV) < MIN_MARGIN_MV:
             return hold("LOW HEADROOM")
-        self.pairs.append((lo, hi))
+        # Always discard the first cut after arming. Only rolling mode keeps
+        # the window across our own writes. The next cut may span two codes;
+        # retain its observed levels, not an estimate at the receipt code.
+        if transition and not self.pairs:
+            return self._decision(seq, "SETTLING", state)
+        self.pairs.append((lo, hi, transition))
         if len(self.pairs) < NOR12_SECONDS:
             return self._decision(seq, "WARMUP", state)
 
@@ -187,12 +212,20 @@ class Nor12Servo:
         target = 2 * NOR12_THRESHOLD_MV - low5
         fields = dict(low5_mv=low5, high5_mv=high5, midpoint_mv=mid,
                       error_mv=error, target_high5_mv=target)
-        # Half of the predicted HIGH5 change, quantized in actual DAC codes.
         code = state["commanded_code"]
-        change = round(0.5 * (target - high5) / NOR12_GAIN_MV_PER_V * CODE_SCALE / REFERENCE_V)
-        step = max(-STEP_CODES, min(STEP_CODES, change))
+        change = round(0.5 / self._spread * (target - high5) / NOR12_GAIN_MV_PER_V
+                       * CODE_SCALE / REFERENCE_V)
+        cap = STEP_CODES // self._spread
+        step = max(-cap, min(cap, change))
         locked = abs(error) <= DEADBAND_MV
         goal = code if locked else min(MAX_CODE, max(MIN_CODE, code + step))
+        # An overlapping mean can lag a reversal. The newest second can veto
+        # a move but can never order a move on its own.
+        newest = NOR12_THRESHOLD_MV - (lo + hi) / 2
+        wait = self.mode == "rolling" and goal != code and (
+            abs(newest) <= DEADBAND_MV or newest * error < 0)
+        if wait:
+            goal = code
 
         # Verify the input register before AND after every move. Never run
         # the DAC's commissioning / zero sequence from the feedback path.
@@ -203,6 +236,9 @@ class Nor12Servo:
             if not self._fresh(received):
                 return hold("STALE")
         if goal == code:
+            # Only declare lock or saturation after a fixed-setting window.
+            if wait or self._step_in_window:
+                return self._decision(seq, "SETTLING", state, **fields)
             status = "LOCKED" if locked else ("LIMIT LOW" if change < 0 else "LIMIT HIGH")
             return self._decision(seq, status, state, **fields)
 
@@ -211,6 +247,7 @@ class Nor12Servo:
         decision = self._decision(seq, "TRACKING", after,
                                   delta_v=after["commanded_dac_v"] - state["commanded_dac_v"],
                                   **fields)
-        self.pairs.clear()
+        if self.mode == "settled":
+            self.pairs.clear()
         self.settling = True
         return decision

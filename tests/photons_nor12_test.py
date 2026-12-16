@@ -12,10 +12,11 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests.photons_high1_restore_test import current_row
-from tests.photons_voltage_witness import parse_row, print_report
+from tests.photons_voltage_witness import parse_row, print_report, split_epochs
 from zpnet.processes.photons import core
 from zpnet.processes.photons.laser_dac import LaserDac, WRITE_DAC_AND_INPUT, requested_code
 from zpnet.processes.photons.nor12 import Nor12Servo, MIN_CODE, MAX_CODE, STEP_CODES
+from zpnet.shared.photons_advisory import advisory
 from zpnet.shared.photons_voltage import NOR11_MODEL, NOR11_ACQUISITION_ID, H10T_MODEL
 
 
@@ -52,9 +53,12 @@ class Loop(unittest.TestCase):
         self.assertEqual(reply["success"], ok, reply)
         return reply.get("payload")
 
-    def arm(self):
-        self.assertTrue(self.command("NOR12_START")["enabled"])
-        self.assertEqual(self.tick()["status"], "SETTLING")
+    def arm(self, **args):
+        state = self.command("NOR12_START", **args)
+        self.assertTrue(state["enabled"])
+        # Use a healthy first pair even for the simulated rail positions.
+        self.assertEqual(self.tick(hi=330.)["status"], "SETTLING")
+        return state
 
     def tick(self, lo=210., hi=None, age=0., change=None):
         self.seq += 1
@@ -94,9 +98,101 @@ class Loop(unittest.TestCase):
             self.assertEqual(obs.raw_ns, obs.published_ns)
         return result
 
-    def test_raw_closed_loop(self):
-        self.assertIsNone(self.tick())
+    def test_first_cut_and_motion_interlocks(self):
+        def light(decision):
+            return advisory({"photons": {"voltage_normalization": {"model_id": NOR11_MODEL}},
+                             "nor12": decision})
+
+        self.command("NOR12_START")
+        self.assertEqual(light(self.tick(hi=260.)), ("amber", "HOLD: NO CROSS"))
+        for _ in range(6):
+            blocked = self.tick(lo=245., hi=335.)
+            self.assertEqual((blocked["status"], blocked["reason"]), ("HOLD", "LOW HEADROOM"))
+            self.assertEqual(light(blocked), ("green", "NOMINAL"))
+        for _ in range(4):
+            self.assertEqual(self.tick()["status"], "WARMUP")
+        self.assertFalse(self.log)
+        self.assertEqual(self.tick()["status"], "TRACKING")
+        self.assertEqual(light(self.tick(hi=250.)), ("amber", "HOLD: NO CROSS"))
+        self.assertEqual(len(self.log), 1)
+
+    def test_rolling_pairs_and_newest_veto(self):
+        self.command("NOR12_START", ok=False, mode="unknown")
+        self.assertEqual(self.arm()["mode"], "rolling")
+        self.command("NOR12_START", ok=False, mode="settled")
+        info = self.command("NOR12_INFO")
+        self.assertEqual((info["mode"], info["max_step_codes"]), ("rolling", 87))
+        # Both levels move; MID stays at 271. Two successive -2 mV HIGH
+        # errors each call for -50 codes at 1/12 response, below the cap.
+        for i in range(6):
+            result = self.tick(lo=210. + i, hi=332. - i)
+            self.assertEqual(result["mode"], "rolling")
+            self.assertEqual(result["step_in_window"], i == 5)
+        self.assertEqual([(seq, code - old) for seq, old, code in self.log], [(6, -50), (7, -50)])
+        self.assertAlmostEqual(result["low5_mv"], 213., places=3)
+        self.assertAlmostEqual(result["high5_mv"], 329., places=3)
+        for hi in (330.2, 329.):  # first in band, then on the opposite side
+            result = self.tick(hi=hi)
+            self.assertLess(result["error_mv"], -0.25)
+            self.assertEqual(result["delta_v"], 0)
+        self.assertEqual(self.tick(age=0.9)["reason"], "STALE")
+        for _ in range(4):
+            self.tick()
+        self.assertEqual(len(self.log), 2)
+
+    def test_witness_keeps_control_modes_separate(self):
         self.arm()
+        # Two full windows with -5 and -4 mV midpoint errors.
+        for hi in [330.] * 5 + [320.]:
+            self.tick(lo=220., hi=hi)
+        self.command("NOR12_STOP")
+        self.arm(mode="settled")
+        # No sequence gap, but don't pool these results. Older rows predate mode.
+        self.observations[-1].nor12.pop("mode")
+        self.tick()
+        self.assertEqual([len(g) for g in split_epochs(self.observations)], [7, 2])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            print_report(SimpleNamespace(rows=9, campaign="NOR12", show=9),
+                         self.observations, 0, [])
+        # Newest MID=270 vetoes the second move despite the -4 mV mean error.
+        self.assertIn("mode=rolling writes=1", buf.getvalue())
+        self.assertIn("mode=settled writes=0", buf.getvalue())
+        self.assertIn("mean=-4.5000 RMS=4.5277", buf.getvalue())
+        self.assertIn("STEP IN WINDOW", buf.getvalue())
+
+    def test_rolling_delayed_response(self):
+        self.arm()
+        # Worst case for a split cut: the next second still sees the old DAC.
+        previous = self.dac.snapshot()["commanded_dac_v"]
+        for lo in (210., 206., 213.):
+            for _ in range(150):
+                hi = lo + 145. + 87.35 * (previous - 1.80)
+                previous = self.dac.snapshot()["commanded_dac_v"]
+                result = self.tick(lo, hi)
+            self.assertEqual(result["status"], "LOCKED")
+            self.assertFalse(result["step_in_window"])
+            self.assertLessEqual(abs((hi + lo) / 2 - 270), 0.25)
+        self.assertTrue(any(code > old for _, old, code in self.log))
+        self.assertTrue(all(MIN_CODE <= code <= MAX_CODE and 0 < abs(code-old) <= 87
+                            for _, old, code in self.log))
+
+    def test_rolling_reaches_limits_without_rewriting(self):
+        for rail, offset, hi, status in ((MIN_CODE, 10, 351., "LIMIT LOW"),
+                                          (MAX_CODE, -10, 315., "LIMIT HIGH")):
+            self.command("SET_DAC", code=rail + offset)
+            self.arm()
+            before = len(self.log)
+            for _ in range(12):
+                result = self.tick(hi=hi)
+            self.assertEqual(result["status"], status)
+            self.assertFalse(result["step_in_window"])
+            self.assertEqual((self.register, len(self.log) - before), (rail, 1))
+            self.command("NOR12_STOP")
+
+    def test_settled_raw_closed_loop(self):
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.arm(mode="settled")["max_step_codes"], STEP_CODES)
         for n in range(1, 5):
             self.assertEqual(self.tick()["samples"], n)
         self.assertFalse(self.log)

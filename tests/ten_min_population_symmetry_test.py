@@ -218,7 +218,17 @@ def test_stats():
     lock = ns["snapshot"](active)
     assert lock["lap_raw_1s"] == lock["lap_1s"] and lock["lap_adj_1s"] == "+0.000000"
     assert lock["lap_model"] == "NOR12 (RAW)"
-    assert (lock["norm_advisory"], lock["norm_tone"]) == ("LOCKED", "green")
+    assert (lock["norm_advisory"], lock["norm_tone"]) == ("NOMINAL", "green")
+    for status in ("TRACKING", "LIMIT LOW", "LIMIT HIGH", "SETTLING", "WARMUP"):
+        controlled["nor12"].update(status=status)
+        frame = ns["snapshot"](active)
+        assert (frame["norm_advisory"], frame["norm_tone"]) == ("NOMINAL", "green")
+        assert controlled["nor12"]["status"] == status
+    controlled["nor12"].update(status="HOLD", reason="NO CROSS")
+    assert ns["snapshot"](active)["norm_advisory"] == "HOLD: NO CROSS"
+    controlled["nor12"].update(enabled=False, status="FAULT", reason="NOT RAW")
+    controlled["photons"]["voltage_normalization"]["model_id"] = voltage.H10T_MODEL
+    assert ns["snapshot"](active)["norm_advisory"] == "FAULT: NOT RAW"
     active.ages["PHOTONS"] = 10
     assert ns["snapshot"](active)["norm_tone"] == "idle"
     photons["photons"]["race"]["flight_ns"] = {"n": 0}
@@ -531,26 +541,30 @@ def test_photons_detail_lap_source():
     original = copy.deepcopy(tail)
     lines = ns["photons_detail_readout"]()
     assert tail == original
-    assert "NORMALIZATION: NOR12 (RAW)" in lines[0] and lines[0].endswith("TRACKING")
+    assert "NORMALIZATION: NOR12 (RAW)" in lines[0] and lines[0].endswith("NOMINAL")
     assert lines[3].split()[1] == "5,100.000000"
     assert lines[-3] == "" and "NEXT DAC V" in lines[-2] and "EST DAC V" not in lines[-2]
     assert lines[-1].split() == ["25", "5,100.000000", "210.000", "350.000", "280.000", "-10.000",
                                  "330.000", "-0.020000", "1.649000", "1.629000", "NOMINAL"]
     assert lines[-1].index("NOMINAL") == lines[-2].index("HEALTH")
-    for status, tone in (("LOCKED", "green"), ("SETTLING", "idle"), ("LIMIT LOW", "amber"),
-                         ("LIMIT HIGH", "amber"), ("TRACKING", "amber")):
+    for status in ("LOCKED", "SETTLING", "LIMIT LOW", "LIMIT HIGH", "TRACKING"):
         servo.update(status=status)
-        assert advisory(live) == (tone, status)
+        assert advisory(live) == ("green", "NOMINAL")
+        assert ns["photons_detail_readout"]()[0].endswith("NOMINAL")
+        assert servo["status"] == status
     ns["_PHOTONS_LIVE_TAP"].stale = lambda: True
     assert ns["photons_detail_readout"]()[0].endswith("STALE")
     ns["_PHOTONS_LIVE_TAP"].stale = lambda: False
     servo.update(status="WARMUP", samples=1, low5_mv=None, high5_mv=None, midpoint_mv=None,
                  error_mv=None, target_high5_mv=None, delta_v=0, next_dac_v=1.649)
-    assert advisory(live) == ("idle", "WARMUP 1/5")
+    assert advisory(live) == ("green", "NOMINAL")
     assert ns["photons_detail_readout"]()[-1].split()[2:10] == [
         *(["---"] * 5), "+0.000000", "1.649000", "1.649000"]
-    servo.update(status="HOLD", reason="NO PAIR")
-    assert advisory(live) == ("amber", "HOLD: NO PAIR")
+    servo.update(status="HOLD", reason="LOW HEADROOM")
+    assert advisory(live) == ("green", "NOMINAL")
+    for reason in ("NO PAIR", "NO CROSS", "STALE", "DAC CHANGED", "MISSED RETURNS"):
+        servo.update(reason=reason)
+        assert advisory(live) == ("amber", f"HOLD: {reason}")
     servo.update(status="FAULT", enabled=False, reason="DAC", delta_v=None, next_dac_v=None)
     assert advisory(live) == ("red", "FAULT: DAC")
     assert ns["photons_detail_readout"]()[-1].split()[7:10] == ["---", "1.649000", "---"]

@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-12-15.1'
+VERSION = '2026-12-15.2'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
@@ -115,6 +115,11 @@ class Observation:
     voltage_term_ns: float | None = None
     thermal_term_ns: float | None = None
     nor12: dict | None = None
+
+    @property
+    def servo_mode(self):
+        # Every NOR12 decision before the rolling release was fixed-setting.
+        return self.nor12.get("mode", "settled") if self.nor12 else None
 
 
 def arguments(argv):
@@ -398,7 +403,7 @@ def split_epochs(rows):
     for row in rows:
         if (not groups or row.sequence != groups[-1][-1].sequence + 1
                 or row.reset != groups[-1][-1].reset
-                or bool(row.nor12) != bool(groups[-1][-1].nor12)
+                or row.servo_mode != groups[-1][-1].servo_mode
                 or row.model != groups[-1][-1].model
                 or row.voltage_source != groups[-1][-1].voltage_source):
             groups.append([])
@@ -436,8 +441,14 @@ def print_report(args, rows, older, failures, no_pd=0):
         print(f'  Voltage source:   {info["voltage_source"]}  model={group[0].model}')
         if group[0].nor12:
             states = [r.nor12['status'] for r in group]
-            print('  NOR12 (RAW) servo: ' + ' '.join(
+            moves = sum(bool(r.nor12['delta_v']) for r in group)
+            print(f'  NOR12 (RAW) servo: mode={group[0].servo_mode} writes={moves} ' + ' '.join(
                 f'{s}={states.count(s)}' for s in sorted(set(states))))
+            errors = [r.nor12['error_mv'] for r in group if r.nor12['error_mv'] is not None]
+            if errors:
+                rms = math.sqrt(statistics.fmean(e * e for e in errors))
+                print(f'  MID error mV: mean={statistics.fmean(errors):+.4f} RMS={rms:.4f} '
+                      f'over {len(errors)} complete windows (may overlap)')
         if group[0].model in ROLLING_H:
             print(f'  {nor_h_label(group[0].model)} maturity:  {info["window_full_rows"]}/{info["fragments"]} full; '
                   'HIGH = applied mean, N_WINDOW = seconds, N_ADC = current ADC count')
@@ -504,6 +515,8 @@ def print_report(args, rows, older, failures, no_pd=0):
                 fit_label += f" MID={d['midpoint_mv']:.3f} ERR={d['error_mv']:+.3f}mV"
             if d['next_dac_v'] is not None:
                 fit_label += f" dDAC={d['delta_v']:+.6f} NEXT={d['next_dac_v']:.6f}V"
+            if d.get('step_in_window'):
+                fit_label += " STEP IN WINDOW"
         elif r.model == H10T_MODEL:
             fit_label = (f'H10T PD={r.applied_temperature_c:.6f}C age<={r.temperature_age_ms}ms '
                          f'seq={r.temperature_sequence} V={r.voltage_term_ns:+.6f}ns T={r.thermal_term_ns:+.6f}ns')
