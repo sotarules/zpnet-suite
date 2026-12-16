@@ -276,11 +276,7 @@ class Nor12Servo:
         lo, hi = low["mean"], high["mean"]
         if not 0 <= lo < NOR12_THRESHOLD_MV < hi <= 3300:
             return hold("NO CROSS")
-        if min(NOR12_THRESHOLD_MV - lo, hi - NOR12_THRESHOLD_MV) < MIN_MARGIN_MV:
-            return hold("LOW HEADROOM")
-        # Discard the first cut after arming. Keep the rolling window across
-        # our own writes. A cut may span two codes: retain its observed levels,
-        # not an estimate at the receipt code.
+        # The first cut after arming may include the previous DAC setting.
         if transition and not self.pairs:
             return self._decision(seq, "SETTLING", state)
         self.pairs.append((lo, hi, transition))
@@ -300,4 +296,9 @@ class Nor12Servo:
             self.verified_at = received
             if not self._fresh(received):
                 return hold("STALE")
-        return self._decision(seq, "FIXED", state, "NOR13", **fields)
+        # The 30 mV margin guarded servo motion. With fixed drive, report
+        # a narrow crossing for as long as it contributes to the window.
+        margin = min(min(NOR12_THRESHOLD_MV - low_mv, high_mv - NOR12_THRESHOLD_MV)
+                     for low_mv, high_mv, _ in self.pairs)
+        reason = "LOW HEADROOM" if margin < MIN_MARGIN_MV else "NOR13"
+        return self._decision(seq, "FIXED", state, reason, **fields)

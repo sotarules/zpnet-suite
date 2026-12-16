@@ -265,23 +265,30 @@ class Loop(unittest.TestCase):
         self.assertFalse(self.log)
         self.assertEqual(self.register, MAX_CODE + 1)
 
-    def test_first_cut_and_motion_interlocks(self):
+    def test_fixed_headroom_and_crossing(self):
         def light(decision):
             return advisory({"photons": {"voltage_normalization": {"model_id": NOR11_MODEL}},
                              "nor12": decision})
 
         self.command("NOR12_START")
+        writes = len(self.log)
         self.assertEqual(light(self.tick(hi=260.)), ("amber", "HOLD: NO CROSS"))
-        for _ in range(6):
-            blocked = self.tick(lo=245., hi=335.)
-            self.assertEqual((blocked["status"], blocked["reason"]), ("HOLD", "LOW HEADROOM"))
-            self.assertEqual(light(blocked), ("green", "NOMINAL"))
+        for _ in range(5):
+            self.tick(lo=239., hi=381.)
+        # Two isolated excursions six seconds apart used to blank ten rows.
+        for i in range(12):
+            d = self.tick(lo=241. if i % 6 == 0 else 239., hi=381.)
+            narrow = i % 6 < 5
+            self.assertEqual((d["status"], d["samples"]), ("FIXED", 5))
+            self.assertEqual(d["reason"], "LOW HEADROOM" if narrow else "NOR13")
+            self.assertAlmostEqual(d["low5_mv"], 239.4 if narrow else 239., delta=.001)
+            self.assertAlmostEqual(d["midpoint_mv"], 310.2 if narrow else 310., delta=.001)
+        self.assertEqual(self.tick(hi=299.)["reason"], "LOW HEADROOM")
+        self.assertEqual(light(self.tick(lo=271., hi=381.)), ("amber", "HOLD: NO CROSS"))
         for _ in range(4):
             self.assertEqual(self.tick()["status"], "WARMUP")
-        self.assertFalse(self.log)
-        self.assertEqual(self.tick()["status"], "TRACKING")
-        self.assertEqual(light(self.tick(hi=250.)), ("amber", "HOLD: NO CROSS"))
-        self.assertEqual(len(self.log), 1)
+        self.assertEqual(self.tick()["status"], "FIXED")
+        self.assertEqual(len(self.log), writes)
 
     def test_rolling_pairs_and_newest_veto(self):
         self.command("NOR12_START", ok=False, mode="unknown")
@@ -409,12 +416,13 @@ class Loop(unittest.TestCase):
 
     def test_hold_reset_and_no_replay(self):
         self.arm()
+        writes = len(self.log)
         for _ in range(4):
             self.tick()
         self.seq += 1
         self.assertEqual(self.tick()["samples"], 1)
         self.assertEqual(self.tick(age=0.9)["reason"], "STALE")
-        self.assertEqual(self.tick(lo=250.)["reason"], "LOW HEADROOM")
+        self.assertEqual(self.tick(lo=250.)["samples"], 1)
         self.assertEqual(self.tick(hi=260.)["reason"], "NO CROSS")
         self.assertEqual(self.tick(change=lambda r: r["pd_out_statistics"].update(low=None))["reason"], "NO PAIR")
         self.assertEqual(self.tick(change=lambda r: r["laser_dac"].update(write_count=3))["reason"], "DAC CHANGED")
@@ -423,7 +431,7 @@ class Loop(unittest.TestCase):
         for _ in range(4):
             self.tick()
         self.assertEqual(self.tick(change=lambda r: r["photons"]["stats"].update(reset_count=9))["samples"], 1)
-        self.assertFalse(self.log)
+        self.assertEqual(len(self.log), writes)
 
     def test_mode_manual_stop_and_limits(self):
         self.command("NOR12_START", ok=False, mode="rolling")
@@ -507,7 +515,8 @@ class Loop(unittest.TestCase):
 
 
 def main(argv):
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Loop)
+    names = argv[1:] or ["Loop"]
+    suite = unittest.defaultTestLoader.loadTestsFromNames(names, sys.modules[__name__])
     return int(not unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite).wasSuccessful())
 
 
