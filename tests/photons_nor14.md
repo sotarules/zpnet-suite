@@ -75,6 +75,32 @@ Repeat `zt photons_nor14 --live 10` near both extremes. Save scope captures
 at the same scales for cool, hot and returned cool, including the rising and
 falling crossings. Note any changes to the setup and their times.
 
+### Baseline noise on the terminal
+
+During the initial hold, run the first command after 600 seconds and the
+second after 1,800 seconds. Both read the campaign directly and print to
+stdout. The campaign can stay active.
+
+```sh
+zt photons_nor14 NOR14Heat1 --noise --seconds 600 --fast
+zt photons_nor14 NOR14Heat1 --noise --fast
+```
+
+`--noise` always starts at campaign second one. Later heating or cooling
+cannot change the selected interval. A short recording, excluded second,
+gap, reset or change of acquisition settings stops the report. Use a
+stationary hold because the calculation includes any drift in that interval.
+
+Each row reports sample SD in ps across nonoverlapping block means for
+1, 2, 5, 10, 30, 60 or 120 seconds. Seconds have equal weight. Incomplete
+trailing blocks are dropped. Fewer than two blocks give `n/a` for measured
+scatter. If either polling group is missing in a used second, only the
+phase-gap statistic is unavailable. Compare `mid_ps` with `iid_mid_ps`,
+the one-second midpoint SD divided by the square root of the block length.
+That prediction assumes independent seconds. It does not establish accuracy.
+
+### Finish the campaign
+
 At the end run `pc photons stop`. Wait for the final campaign fragment to
 persist before disabling capture and reading the results.
 

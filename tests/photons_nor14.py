@@ -3,7 +3,9 @@
     zt photons_nor14 --self-test
     zt photons_nor14 --live 10
     zt photons_nor14 NOR14Heat1 --fast
-    zt photons_nor14 NOR14Heat1 --sensor pd --csv > nor14.csv
+    zt photons_nor14 NOR14Heat1 --noise --fast
+    zt photons_nor14 NOR14Heat1 --noise --seconds 600 --fast
+    zt photons_nor14 NOR14Heat1 --sensor pd --csv
 
 Use the same threshold, optical path and fixed DAC throughout the cycle.
 The Pi stores photons.nor14 in campaign_detail alongside both thermal sensors.
@@ -15,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import csv
+from itertools import islice
 import json
 import math
 import socket
@@ -45,7 +49,7 @@ WITH page AS MATERIALIZED (
         rtd jsonb, environment jsonb, context_timing jsonb, gnss jsonb)
 )
 SELECT id, ts, name, sequence, schema #>> '{}' AS report_schema,
-       campaign->>'campaign_id' AS campaign_id,
+       campaign->>'campaign_id' AS campaign_id, campaign->>'public_count' AS public_count,
        photons->'nor14' AS edge, photons->>'fragment_period_ns' AS period,
        photons->>'snapshot_ok' AS snapshot, photons->>'fragment_elapsed_ms' AS elapsed_ms,
        photons #>> '{stats,update_count}' AS upd, photons #>> '{stats,reset_count}' AS reset,
@@ -378,6 +382,56 @@ def summary(rows, args):
     return complete
 
 
+def noise_rows(source, seconds):
+    """Anchor at campaign second one. Never replace lost seconds with later data."""
+    rows = []
+    for i, row in enumerate(islice(source, seconds), 1):
+        reason = exclusion(row)
+        if reason:
+            raise ValueError(f'campaign second {i} excluded ({reason})')
+        if row['public_count'] is None or int(row['public_count']) != i:
+            raise ValueError(f"expected campaign second {i}, got {row['public_count']}")
+        x = decode(row, None)
+        if rows:
+            previous = rows[-1]
+            if regime(x) != regime(previous):
+                raise ValueError(f'campaign, reset or settings changed at second {i}')
+            if x['sequence'] != previous['sequence']+1 or x['update'] != previous['update']+1:
+                raise ValueError(f'sequence or update gap at campaign second {i}')
+        rows.append(x)
+    if len(rows) < seconds:
+        raise ValueError(f'only {len(rows)} of {seconds} campaign seconds available')
+    return rows
+
+
+def noise_scatter(rows, key, width):
+    """Sample SD in ps across complete, disjoint means. Each second gets one vote."""
+    blocks = len(rows) // width
+    if blocks < 2:
+        return None
+    values = [r[key] for r in rows[:blocks*width]]
+    if None in values:
+        return None
+    means = (st.fmean(values[i:i+width]) for i in range(0, len(values), width))
+    return 1000 * st.stdev(means)
+
+
+def noise_report(rows):
+    first, last = rows[0], rows[-1]
+    print(f"NOR14 noise  {first['campaign']} #{first['campaign_id']}  first {len(rows)} s"
+          f"  seq {first['sequence']}..{last['sequence']}"
+          f"  {sum(column(rows,'pairs')):,}/{sum(column(rows,'inputs')):,} pairs")
+    print('SD of nonoverlapping block means in ps, including drift. Complete blocks only.')
+    print('iid_mid_ps assumes independent seconds. Phase gap requires both polling groups.')
+    print('sec blocks   rise_ps   fall_ps    mid_ps  iid_mid_ps   phase_gap_ps')
+    base = noise_scatter(rows, 'mid_ns', 1)
+    for width in (1, 2, 5, 10, 30, 60, 120):
+        r, f, m, gap = (noise_scatter(rows, k, width) for k in
+                       ('rise_ns', 'fall_ns', 'mid_ns', 'phase_gap_ns'))
+        print(f'{width:3} {len(rows)//width:6} {fmt(r,2):>9} {fmt(f,2):>9} {fmt(m,2):>9}'
+              f' {base/math.sqrt(width):11.2f} {fmt(gap,2):>14}')
+
+
 def analyze(source, args):
     groups, excluded, all_counts = [], Counter(), Counter()
     previous = None
@@ -485,6 +539,36 @@ def self_test():
     from io import BytesIO, StringIO
     from unittest.mock import patch
 
+    # The baseline is independent of campaign number and absolute sequence.
+    sample = [dict(row, public_count=str(i+1), sequence=901+i, upd=str(70+i))
+              for i in range(5)]
+    rows = noise_rows(sample + [dict(row, edge=None)], 5)
+    for x, value in zip(rows, [1, 3, 5, 7, 9999]):
+        x['mid_ns'] = value
+    assert math.isclose(noise_scatter(rows, 'mid_ns', 2), 1000*st.stdev([2, 6]))
+    assert noise_scatter(rows, 'mid_ns', 3) is None
+    rows[1]['phase_gap_ns'] = None
+    assert noise_scatter(rows, 'phase_gap_ns', 2) is None
+    with redirect_stdout(StringIO()) as report:
+        noise_report(rows[:4])
+    table = [line.split() for line in report.getvalue().splitlines() if line.strip()[0].isdigit()]
+    assert [int(line[0]) for line in table] == [1, 2, 5, 10, 30, 60, 120]
+    assert table[1][4:7] == ['2828.43', '1825.74', 'n/a']
+    for changes in (dict(public_count='4'), dict(sequence=905), dict(upd='90'),
+                    dict(campaign_id='2'), dict(reset='2'), dict(target='4800'),
+                    dict(writes='1'), dict(edge=None), dict(edge=dict(b,n=0))):
+        try:
+            noise_rows([sample[0], dict(sample[1], **changes)], 2)
+        except ValueError:
+            continue
+        raise AssertionError(f'noise analysis accepted {changes}')
+    try:
+        noise_rows(sample, 6)
+    except ValueError as ex:
+        assert '5 of 6' in str(ex)
+    else:
+        raise AssertionError('short noise baseline accepted')
+
     def message(seq, **changes):
         ph = dict(race=dict(pulse_ns=500,pulse_changes_this_fragment=0), nor14=dict(b,**changes))
         payload = dict(sequence=seq, photons=ph)
@@ -504,7 +588,7 @@ def self_test():
         else:
             raise AssertionError('live fragment gap admitted')
         assert live(1) == 1
-    print('PASS: NOR14 paired moments, covariance, settings, gaps, sensor age, thermal legs and live tap')
+    print('PASS: NOR14 paired moments, covariance, settings, gaps, sensor age, thermal legs, noise and live tap')
 
 
 def main(argv):
@@ -513,18 +597,30 @@ def main(argv):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--live',type=int,metavar='N',help='observe N fragments on the Pi tap')
     mode.add_argument('--self-test',action='store_true')
-    parser.add_argument('--csv',action='store_true',help='emit unblocked one-second rows to stdout')
-    parser.add_argument('--block',type=int,default=60,metavar='SECONDS')
-    parser.add_argument('--sensor',choices=('rtd','pd'),default='rtd')
-    parser.add_argument('--deadband',type=float,default=.03,help='direction deadband in C/min')
+    mode.add_argument('--csv',action='store_true',help='emit unblocked one-second rows to stdout')
+    mode.add_argument('--noise',action='store_true',help='print a seven-row timing noise table to stdout')
+    parser.add_argument('--seconds',type=int,metavar='N',help='first N campaign seconds for --noise (default 1800)')
+    parser.add_argument('--block',type=int,metavar='SECONDS')
+    parser.add_argument('--sensor',choices=('rtd','pd'))
+    parser.add_argument('--deadband',type=float,help='direction deadband in C/min')
     parser.add_argument('--fall-weight',type=float,help='optional fixed F weight, offline comparison only')
-    if '--self-test' in argv[1:]:
-        parser.parse_args(argv[1:])
+    if '--self-test' not in argv[1:]:
+        from zpnet.shared.report_db import add_read_arguments, validate_read_arguments
+        add_read_arguments(parser)
+    args = parser.parse_args(argv[1:])
+    if args.seconds is not None and (not args.noise or args.seconds < 2):
+        parser.error('use --seconds N with --noise and N >= 2')
+    if args.self_test:
         self_test()
         return 0
-    from zpnet.shared.report_db import add_read_arguments, validate_read_arguments
-    add_read_arguments(parser)
-    args = parser.parse_args(argv[1:])
+    if args.noise and any(x is not None for x in (args.block, args.sensor, args.deadband, args.fall_weight)):
+        parser.error('--noise uses fixed intervals and equal weights, omit thermal and weight options')
+    if args.block is None:
+        args.block = 60
+    if args.sensor is None:
+        args.sensor = 'rtd'
+    if args.deadband is None:
+        args.deadband = .03
     if args.block < 3 or not math.isfinite(args.deadband) or args.deadband < 0:
         parser.error('use blocks of at least three seconds and a nonnegative finite deadband')
     if args.fall_weight is not None and not 0 <= args.fall_weight <= 1:
@@ -537,7 +633,11 @@ def main(argv):
         if not args.campaign:
             parser.error('supply an exact campaign name or use --live N')
         validate_read_arguments(parser,args)
-        return analyze(sd.scan([args.campaign],args,projection=PROJECTION), args)
+        with closing(sd.scan([args.campaign],args,projection=PROJECTION)) as source:
+            if args.noise:
+                noise_report(noise_rows(source, args.seconds or 1800))
+                return 0
+            return analyze(source, args)
     except (ValueError, OSError, KeyError) as e:
         print(f'ERROR: {e}',file=sys.stderr)
         return 1
