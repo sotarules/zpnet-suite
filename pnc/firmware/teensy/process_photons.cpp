@@ -125,6 +125,12 @@ static_assert((uint64_t)PHOTONS_RECEIVE_MAX_NS + PHOTONS_PD_OUT_ISR_BUDGET_NS <
               "PHOTONS cadence must fit the full receive and ADC horizon");
 static constexpr uint32_t PHOTONS_RACE_HOLDOFF_NS = 0U; // retired wire field
 static bool g_photons_cadence_running = false;
+// Optional dual-edge characterization, off at boot. Only foreground edge
+// delivery updates these moments. Fragment custody freezes them once per cut.
+static_assert(DWT_EXPECTED_PER_PPS == 600000000U && PHOTONS_RACE_PULSE_NS == 500ULL,
+              "NOR14 requires the R500 / 600 MHz timing profile");
+static photons_nor14_t g_nor14{};
+static uint32_t g_nor14_enabled = 0;
 static uint32_t g_high_delay_ns = PHOTONS_PD_OUT_HIGH_DELAY_NS;
 static uint32_t g_requested_high_delay_ns = PHOTONS_PD_OUT_HIGH_DELAY_NS;
 // A live request takes effect after the old shot is settled at its ordinary
@@ -218,6 +224,7 @@ struct photons_race_runtime_t {
 // Foreground publishes one complete launch; edge service publishes one complete
 // result. Neither producer reuses its slot until the reverse handoff completes.
 struct photons_race_launch_t {
+  uint32_t tx_cycles = 0U;
   uint32_t dwt = 0U;
   uint32_t launch_bracket_cycles = 0U;
   uint32_t window_cycles = 0U;
@@ -609,8 +616,10 @@ static void photons_arm_receive_window(uint32_t launch_dwt,
   // A configured cadence shorter than the acquisition interval cannot admit a return.
   // Leave this shot's permit closed; ordinary closure will account it as MISSED.
   if (lower <= upper) {
+    const bool observe_tail = launch_kind == interrupt_photodiode_launch_kind_t::CADENCE &&
+        g_nor14_enabled && g_photons_applied_pulse_ns == 500ULL;
     interrupt_photodiode_arm_window(launch_dwt, lower, upper,
-                                    before_mod_high_dwt, launch_kind);
+                                    before_mod_high_dwt, launch_kind, observe_tail);
   }
 }
 
@@ -2397,17 +2406,19 @@ static uint32_t g_photons_histogram_snapshot_requested = 1U; // consumer writer
 //
 // This scratch is foreground-only, not a DMA or transport-owned buffer. The
 // transport copies serialized Payload bytes into its separate wire allocation.
-// Place these 26 KiB in DTCM (RAM1) to leave RAM2 available for persistent
+// Place these 27 KiB in DTCM (RAM1) to leave RAM2 available for persistent
 // histories and transport wire allocations.
 // Recheck RAM1 stack margin and RAM2 heap after every firmware build.
 struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) photons_serialization_store_t {
   // COMMAND reports and the canonical instrument serializer take turns borrowing root.
-  alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t root[20480];
+  // One additional KiB for the bounded NOR14 child. The guarded 25 KiB
+  // publication root still has room for the campaign and fragment headers.
+  alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t root[21504];
   alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t population[2048];
   alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t bins[4096];
 };
 static photons_serialization_store_t g_photons_serialization_store;
-static_assert(sizeof(photons_serialization_store_t) == 26624U,
+static_assert(sizeof(photons_serialization_store_t) == 27648U,
               "Review the shared serialization RAM1 budget after layout changes");
 
 static void photons_histogram_initialize_handoffs(void) {
@@ -2694,7 +2705,8 @@ static void photons_race_seed_observe(uint32_t raw_cycles) {
 // Physical first-edge capture opens before MOD HIGH. The ISR queues the DWT
 // timestamp; only foreground delivery needs the shot and window metadata.
 // Keep bookkeeping out of the short pulse. Priority 0 can still preempt it.
-static uint32_t photons_race_launch_pulse(uint32_t& before_mod_high_dwt) {
+static uint32_t photons_race_launch_pulse(uint32_t& before_mod_high_dwt,
+                                          uint32_t& tx_cycles) {
   if (digitalRead(LASER_MOD_PIN) != LOW) __builtin_trap();
   // One additional DWT read; keep MOD HIGH and the science timestamp adjacent.
   interrupt_photodiode_boundary_capture_begin();
@@ -2705,6 +2717,7 @@ static uint32_t photons_race_launch_pulse(uint32_t& before_mod_high_dwt) {
   __asm__ volatile ("" ::: "memory");
   while ((uint32_t)(ARM_DWT_CYCCNT - launch_dwt) < g_photons_race_pulse_cycles) {}
   digitalWriteFast(LASER_MOD_PIN, LOW);
+  tx_cycles = ARM_DWT_CYCCNT - launch_dwt;
   before_mod_high_dwt = before_high;
   return launch_dwt;
 }
@@ -2783,7 +2796,11 @@ static void photons_race_observe_edge(
         photons_lap_science_abs_delta(raw_cycles, g_photons_race.reference_cycles) <=
         (uint64_t)g_photons_race.reference_gate_cycles;
     photons_race_batch_note(accepted, raw_cycles);
-    if (!accepted) {
+    // Post-reference only. Seed replay has no companion edge. Never change
+    // the leading population based on trailing-edge or ADC availability.
+    if (accepted) {
+      g_nor14.observe(raw_cycles, shot.tx_cycles, edge.tail);
+    } else {
       g_photons_race.rejected_excursion_count++;
       g_photons_race_batch.rejected_excursion++;
     }
@@ -2916,8 +2933,8 @@ static void photons_cadence_service(void*) {
     interrupt_photodiode_boundary_end();
     return;
   }
-  uint32_t before_mod_high_dwt;
-  const uint32_t launch_dwt = photons_race_launch_pulse(before_mod_high_dwt);
+  uint32_t before_mod_high_dwt, tx_cycles;
+  const uint32_t launch_dwt = photons_race_launch_pulse(before_mod_high_dwt, tx_cycles);
   photons_arm_receive_window(launch_dwt, g_photons_cadence_cycles - 1U,
       before_mod_high_dwt, interrupt_photodiode_launch_kind_t::CADENCE);
   interrupt_photons_launch_guard_allow_qtimer1(prior_basepri);
@@ -2941,6 +2958,7 @@ static void photons_cadence_service(void*) {
     auto& shot = g_photons_race_launch;
     shot = photons_race_launch_t{};
     shot.dwt = launch_dwt;
+    shot.tx_cycles = tx_cycles;
     shot.launch_bracket_cycles = launch_dwt - before_mod_high_dwt;
     shot.window_cycles = g_photons_cadence_cycles;
     shot.sequence = race.sequence;
@@ -3002,6 +3020,7 @@ static void photons_race_prepare(void) {
   g_photons_foreground_batch = photons_race_batch_t{};
   photons_envelope_reset();
   photons_core_reset();
+  g_nor14 = photons_nor14_t{};
 }
 
 static void photons_race_start_autonomous(void) {
@@ -4261,6 +4280,44 @@ static FLASHMEM Payload cmd_report_envelope(const Payload& /*args*/) {
 }
 
 
+// Use the existing scratch arena. add_object copies before scratch reuse.
+// No subobject in ordinary R500 operation, including on historical rows.
+static FLASHMEM void photons_payload_add_nor14(Payload& parent,
+                                              const photons_fragment_snapshot_t& f) {
+  const auto& b = f.nor14;
+  if (!b.enabled && !b.changes && !b.n && !b.low_first && !b.timeout &&
+      !b.tx_outlier && !b.wide) return;
+  auto& store = g_photons_serialization_store;
+  Payload p(Payload::StorageMode::FIXED, store.population, sizeof(store.population));
+  p.add("schema", "NOR14_GPIO_BRACKET_V1");
+  p.add("population", "POST_SEED_PRE_CORE");
+  p.add("enabled", b.enabled);
+  p.add("changes", b.changes);
+  p.add("cps", f.core.dwt_cycles_per_second);
+  p.add("input", f.core.input_count);
+  p.add("n", b.n);
+  p.add("low_first", b.low_first);
+  p.add("timeout", b.timeout);
+  p.add("wide", b.wide);
+  p.add("tx_outlier", b.tx_outlier);
+  p.add("r", b.r);
+  p.add("f2", b.f2);
+  p.add("rr", b.rr);
+  p.add("ff4", b.ff4);
+  p.add("rf2", b.rf2);
+  p.add("tx", b.tx);
+  p.add("tx_sq", b.tx_sq);
+  p.add("rx2_sq", b.rx2_sq);
+  p.add("short_n", b.short_n);
+  p.add("short_rx2", b.short_rx2);
+  p.add("short_tx", b.short_tx);
+  p.add("span", b.span);
+  p.add("span_max", b.span_max);
+  p.add("rx2_min", b.rx2_min);
+  p.add("rx2_max", b.rx2_max);
+  parent.add_object("nor14", p);
+}
+
 static Payload& photons_fragment_payload(
     const photons_fragment_snapshot_t& f) {
   photons_foreground_owner_assert(photons_foreground_owner_t::FRAGMENT);
@@ -4360,6 +4417,7 @@ static Payload& photons_fragment_payload(
   instrument.add("source", "PD200T_REAL_RACE");
   instrument.add_object("pd_out", pd_out);
   pd_out.clear();
+  photons_payload_add_nor14(instrument, f);
   instrument.add("edge_count_total", f.edge_count_total);
   instrument.add("edges_this_fragment", f.edges_this_fragment);
   // Legacy wire fields remain zero while downstream callers migrate naming.
@@ -5025,6 +5083,9 @@ static FLASHMEM void photons_fragment_tick(
   fragment.race_flight_this_fragment = drain.flight;
 
   fragment.pd_out = pd_out_batch;
+  fragment.nor14 = g_nor14;
+  fragment.nor14.enabled = g_nor14_enabled;
+  g_nor14 = photons_nor14_t{};
   fragment.envelope = g_photons_envelope.latest;
   fragment.core = g_photons_core.latest;
 
@@ -7258,6 +7319,36 @@ static void photons_cadence_report(Payload& p) {
   p.add("laser_timing", "TIMEPOP_FOREGROUND_ACTUAL_DWT_AT_MOD_HIGH");
 }
 
+// Change only the next cadence launch. A pending raw packet carries its
+// original observation. Mark transition fragments for exclusion in replay.
+static FLASHMEM Payload cmd_nor14(const Payload& args) {
+  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
+  Payload out;
+  if (args.has("enable")) {
+    uint32_t enable;
+    if (!args.tryGetUInt("enable", enable) || enable > 1U) {
+      out.add("error", "use enable=0 or enable=1");
+      return out;
+    }
+    if (enable && F_CPU_ACTUAL != DWT_EXPECTED_PER_PPS) {
+      out.add("error", "NOR14 requires a 600 MHz CPU");
+      return out;
+    }
+    if (enable != g_nor14_enabled) {
+      g_nor14_enabled = enable;
+      ++g_nor14.changes;
+    }
+  }
+  out.add("enabled", g_nor14_enabled);
+  out.add("scope", "VOLATILE_CADENCE_500NS_ONLY");
+  out.add("pulse_ns", g_photons_applied_pulse_ns);
+  out.add("high_delay_ns", g_high_delay_ns);
+  const auto& last = photons_report_fragment_snapshot();
+  out.add("last_sequence", last.sequence);
+  photons_payload_add_nor14(out, last);
+  return out;
+}
+
 // Volatile ADC timing only. Cannot fire the laser or change a race window.
 static FLASHMEM Payload cmd_high_delay(const Payload& args) {
   const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
@@ -7789,6 +7880,7 @@ static const process_command_entry_t PHOTONS_COMMANDS[] = {
   { "ENABLE",              cmd_enable              },
   { "LAPS",                cmd_laps                },
   { "HIGH_DELAY",          cmd_high_delay          },
+  { "NOR14",               cmd_nor14               },
   { "PULSE_WIDTH",         cmd_pulse_width         },
   { "DISABLE",             cmd_disable             },
   { "START",               cmd_start               },

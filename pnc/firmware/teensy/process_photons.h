@@ -2,6 +2,7 @@
 
 #include "double.h"
 #include "photons_pd_out.h"
+#include "photons_nor14.h"
 #include <stdint.h>
 
 // ============================================================================
@@ -105,6 +106,7 @@
 //                           with no statistics/campaign reset or catch-up pulse burst.
 //                           Disabled/stopped instruments stay stopped. Accepted throughput
 //                           can be lower because of foreground work, quiet guards and rejects.
+//   • NOR14 [enable=0|1]   — volatile 500 ns cadence trailing-edge observation.
 //   • HIGH_DELAY [ns=N]   — inspect/set volatile CH1 request delay from MOD HIGH.
 //                           4000..6000 GNSS ns, step 100. Takes effect at a fragment
 //                           boundary; never changes the pulse or a LAP.
@@ -706,6 +708,7 @@ struct photons_fragment_snapshot_t {
   Double high1_mv = 0_D;
   photons_fragment_welford_snapshot_t race_flight_this_fragment{};
   photons_pd_out_batch_t pd_out{};
+  photons_nor14_t nor14{};
   photons_envelope_snapshot_t envelope{};
   photons_core_snapshot_t core{};
 

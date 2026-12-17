@@ -17,6 +17,7 @@
 #pragma once
 
 #include "timepop.h"
+#include "photons_nor14.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -1224,6 +1225,7 @@ interrupt_pps_edge_heartbeat_t interrupt_pps_edge_heartbeat(void);
 // zero; isr_entry_dwt_raw is always preserved so later calibration cannot erase
 // the original observation.
 struct interrupt_photodiode_edge_t {
+  nor14_tail_t tail{};
   uint32_t sequence = 0;
   uint32_t dwt_at_edge = 0;
   uint32_t isr_entry_dwt_raw = 0;
@@ -1399,7 +1401,8 @@ void interrupt_photodiode_arm_window(uint32_t launch_dwt,
                                      uint32_t minimum_cycles,
                                      uint32_t maximum_cycles,
                                      uint32_t before_mod_high_dwt,
-                                     interrupt_photodiode_launch_kind_t launch_kind);
+                                     interrupt_photodiode_launch_kind_t launch_kind,
+                                     bool observe_tail = false);
 
 static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_GUARD_NS = 5000U;
 static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_LAUNCH_BUDGET_NS = 1000U;
