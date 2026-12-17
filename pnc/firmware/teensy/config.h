@@ -67,7 +67,7 @@ static constexpr uint32_t PHOTONS_MAX_LAPS_PER_SECOND = (uint32_t)(
 //   GNSS VCLOCK on QTimer1 CH0, pin 10 (count + compare)
 //   OCXO1      on QTimer2 CH0, pin 13 (count + compare)
 //   OCXO2      on QTimer3 CH3, pin 15 (count + compare)
-//   TimePop    on QTimer1 CH2 as scheduler only
+//   TimePop    on QTimer1 CH1 precise actions and CH2 ordinary scheduling
 //
 
 // Expected ticks per PPS second at 10 MHz
@@ -156,7 +156,7 @@ static const int LASER_MOD_PIN      = 35;
 //
 // PHOTODIODE_ANALOG_PIN:
 //   PD200T PD OUT analog diagnostic input: Teensy 40 / A16 (0..3.3 V).
-//   Dedicated ADC2 channel 9 captures one HIGH sample per physical edge.
+//   Dedicated ADC2 channel 9 attempts one HIGH per cadence launch.
 //   Original PD OUT pin 38 remains MAX31865 CS.
 // Receiver timing uses only TTL OUT on pin 34.
 //
@@ -166,9 +166,10 @@ static const int LASER_MOD_PIN      = 35;
 
 static const int PHOTODIODE_EDGE_PIN = 34;
 static const int PHOTODIODE_ANALOG_PIN = 40; // A16; PD200T PD OUT
-// Minimum HIGH software-trigger delay from immutable photodiode ISR entry.
-// This does not measure the physical edge-to-entry latency or ADC aperture.
-static constexpr uint32_t PHOTONS_PD_OUT_HIGH_DELAY_NS = 200U;
+// GNSS delay from MOD HIGH to the CH1 request. The ADC samples later.
+// The 1 km spool sweep with a 500 ns MOD pulse placed the HIGH1 plateau
+// between 4600 and 4800 ns. Repeat the sweep if the optical path changes.
+static constexpr uint32_t PHOTONS_PD_OUT_HIGH_DELAY_NS = 4700U;
 // A timed-out ADC conversion loses only that voltage witness, never a LAP.
 // Retain the conservative Priority-0 reservation until new residence is measured.
 // This reservation extends clock avoidance, never the accepted flight window.

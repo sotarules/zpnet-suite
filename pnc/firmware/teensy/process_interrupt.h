@@ -8,9 +8,9 @@
 //
 // Execution tiers:
 //   Priority 0  — PPS, OCXO1, OCXO2 and guarded PHOTODIODE capture
-//   Priority 16 — QTimer1 capture + opt-in CH1 action
+//   Priority 16 — QTimer1 capture + opt-in CH1 callback
 //   Priority 32 — CLOCKS continuation/handoff and compare rearm
-//   Priority 48 — software ADC HIGH completion
+//   Priority 48 — reserved (ADC2 IRQ disabled; foreground collects HIGH)
 //   Foreground  — TimePop policy and all application callbacks, including PHOTONS
 // ============================================================================
 
@@ -25,8 +25,9 @@ static constexpr uint32_t INTERRUPT_PRIORITY_ADC_HIGH = 48U;
 // Foreground loop service.  Call once per loop() pass before timepop_dispatch().
 // It drains immutable CH2 fire facts and complete subscriber SPSC values, executes
 // application callbacks while foreground owns the read slots, and flushes scalar
-// feature state. The separate opt-in CH1 action runs at Priority 16; it may not
+// feature state. The opt-in CH1 callback runs at Priority 16; it may not
 // mutate the TimePop scheduler or run ordinary application processing.
+// A CH1 DMA action has no interrupt or application callback.
 void process_interrupt_foreground_service(void);
 
 // Optional TimePop pressure marker.  The recorder itself remains owned by
@@ -1563,10 +1564,14 @@ void     interrupt_qtimer1_ch2_arm_compare(uint32_t target_counter32);
 
 // TimePop's separate short-deadline action. Hardware and ISR custody stay here.
 // Foreground API contracts and result types are declared in timepop.h.
+bool interrupt_timepop_action_sample(uint32_t& counter, uint32_t& midpoint_dwt);
+bool interrupt_timepop_action_arm_write(uint32_t counter, int64_t target_gnss_ns,
+                                        uint32_t rounding, volatile uint32_t& dest,
+                                        uint32_t value);
 bool interrupt_timepop_action_arm_dwt(uint32_t target_dwt,
                                      uint32_t max_lateness_cycles,
                                      timepop_action_callback_t callback,
-                                     void* user_data);
+                                     void* user_data, int64_t target_gnss_ns);
 bool interrupt_timepop_action_cancel(void);
 bool interrupt_timepop_action_take(timepop_action_result_t* out);
 void interrupt_timepop_action_snapshot(timepop_action_snapshot_t* out);

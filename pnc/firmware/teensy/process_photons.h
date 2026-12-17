@@ -17,8 +17,8 @@
 //   • process_interrupt owns PD200T comparator edge capture and immutable
 //     DWT-at-edge custody.
 //   • PHOTONS consumes those edge facts and publishes PHOTONS_FRAGMENT.
-//   • Each captured rising edge triggers one ADC2 HIGH conversion. Priority 48
-//     collects it; each 1 Hz fragment reports available HIGH1 and prelaunch LOW1.
+//   • TimePop CH1 schedules a single ADC2 HIGH from each cadence launch.
+//     Foreground collects it on return and reports HIGH1 and prelaunch LOW1.
 //     Both are witnesses only. A missing ADC reading cannot veto a RAW LAP.
 //     process_interrupt retains each edge timestamp for foreground race processing.
 //     Scheduling/statistics transactions have one foreground owner at a time:
@@ -105,6 +105,9 @@
 //                           with no statistics/campaign reset or catch-up pulse burst.
 //                           Disabled/stopped instruments stay stopped. Accepted throughput
 //                           can be lower because of foreground work, quiet guards and rejects.
+//   • HIGH_DELAY [ns=N]   — inspect/set volatile CH1 request delay from MOD HIGH.
+//                           4000..6000 GNSS ns, step 100. Takes effect at a fragment
+//                           boundary; never changes the pulse or a LAP.
 //   • DISABLE             — quiesce detector, laser, races and fragment publication;
 //                           preserve established campaign/statistical history
 //   • START               — start a LANTERN campaign, or hot-cut an active campaign to a new name

@@ -1,3 +1,4 @@
+#include <DMAChannel.h>
 #include "integer_only.h"
 #include "photons_pd_out.h"
 #include "photons_vclock_quiet.h"
@@ -8,7 +9,7 @@
 //
 // process_interrupt owns only executable custody and observed edge facts.
 //
-// Four interrupt tiers are deliberate and runtime-reportable:
+// Three active tiers and a reserved ADC2 priority are runtime-reportable:
 //
 // Priority 0 is the sovereign science-capture tier:
 //   * PPS GPIO, OCXO1, and OCXO2 capture ARM_DWT_CYCCNT before handler work;
@@ -20,14 +21,14 @@
 //   * its dedicated vector shares science priority without sharing PPS dispatch;
 //   * foreground protects the one-second PPS, OCXO and selected VCLOCK edges;
 //   * unexpected equal-priority collisions remain attributed in both directions;
-//   * the ISR triggers one ADC conversion and queues raw evidence;
+//   * the ISR only queues raw evidence. CH1 starts HIGH separately;
 //     foreground owns flight admission and report serialization.
 //
 // Priority 16 owns the shared QTimer1 capture vector:
 //   * native VCLOCK CH0 and TimePop CH2 necessarily share one NVIC priority;
 //   * Priority 0 science captures may preempt this vector;
 //   * CH0/CH2 capture/defuse and pend Priority 32 continuation;
-//   * opt-in CH1 performs a bounded DWT landing and one tiny hardware action.
+//   * opt-in CH1 callbacks use bounded DWT landing; DMA writes need no ISR.
 //
 // Priority 32 owns continuation:
 //   * the native VCLOCK heartbeat extends all three 16-bit timer domains;
@@ -40,8 +41,7 @@
 //   * PHOTODIODE raw capture bypasses this tier entirely; its subscriber runs
 //     from a bounded foreground service or an acquisition-boundary drain.
 //
-// Priority 48 collects the held HIGH1 result via a software-pended ADC2 vector.
-// All clock capture and continuation work can preempt the read and accounting.
+// ADC2 IRQ stays disabled. Foreground collects HIGH after a physical return.
 //
 // Foreground owns TimePop scheduling policy, optical processing/launch, and ordinary
 // application callbacks.
@@ -165,7 +165,7 @@ static_assert(INTERRUPT_FORENSIC_GAP_THRESHOLD_CYCLES != 0U,
               "foreground forensic gap threshold must be nonzero");
 
 static constexpr uint8_t QTIMER1_VCLOCK_CH = 0U;
-static constexpr uint8_t QTIMER1_RETIRED_AUX_CH = 1U;
+static constexpr uint8_t QTIMER1_ACTION_CH = 1U;
 static constexpr uint8_t QTIMER1_TIMEPOP_CH = 2U;
 static constexpr uint8_t QTIMER1_VCLOCK_PCS = 0U;
 static constexpr uint8_t QTIMER1_TIMEPOP_PCS = 0U;
@@ -2874,7 +2874,7 @@ static volatile uint32_t g_qtimer1_ch2_target_mismatch_count = 0U;
 static volatile uint32_t g_qtimer1_ch2_unexpected_capture_count = 0U;
 static volatile interrupt_qtimer1_ch1_handler_fn g_qtimer1_ch1_handler = nullptr;
 
-// Separate short-deadline action custody. CH1 remains stopped until first use;
+// Separate short-deadline action custody. CH1 counts with CH0; its outputs stay off;
 // ordinary TimePop slots, CH2 fact custody, and science priorities are untouched.
 // A 1 ms horizon fits comfortably inside half a 16-bit 10 MHz counter turn.
 static constexpr uint32_t ACTION_CYCLES_PER_TICK =
@@ -2888,7 +2888,6 @@ static_assert(DWT_EXPECTED_PER_PPS % VCLOCK_COUNTS_PER_SECOND == 0U,
 static_assert(ACTION_MAX_LEAD_CYCLES / ACTION_CYCLES_PER_TICK < 0x8000U,
               "action wake must fit signed hardware counter distance");
 
-static bool g_timepop_action_initialized = false;
 static volatile timepop_action_state_t g_timepop_action_state =
     timepop_action_state_t::IDLE;
 static timepop_action_callback_t g_timepop_action_callback = nullptr;
@@ -2903,45 +2902,184 @@ static void timepop_action_require_foreground(void) {
 }
 
 static void timepop_action_stop_locked(void) {
-  qtimer_disable_compare(IMXRT_TMR1, QTIMER1_RETIRED_AUX_CH);
+  qtimer_disable_compare(IMXRT_TMR1, QTIMER1_ACTION_CH);
   // Never clear IRQ_QTIMER1 pending: CH0/CH2 share that vector.
+}
+
+// CH1 hardware action. Source 53 is the OR of CH1 CMPLD1 and CH0 CMPLD2;
+// CH0 never enables DMA. This is a *preload refill* request, not a generic
+// timer IRQ. Acknowledge it with a 16-bit refill, major-link one 32-bit write.
+// DREQ drops the request enable after ONE transfer, including across wrap.
+// No DMA interrupt, ADC polling, or application callback in the QTimer1 ISR.
+static DMAChannel action_refill(false), action_write(false);
+struct alignas(32) action_source_t {
+  uint32_t word;
+  uint16_t refill;
+};
+DMAMEM static action_source_t action_source;
+static bool action_dma_quarantined = false;
+
+static FLASHMEM void action_dma_init() {
+  auto& ch = IMXRT_TMR1.CH[QTIMER1_ACTION_CH];
+  ch.DMA = 0;
+  // The Teensy allocator manipulates PRIMASK. Allocate only at boot.
+  action_refill.begin();
+  action_write.begin();
+  if (!action_refill.TCD || !action_write.TCD) {
+    action_dma_quarantined = true;
+    return;
+  }
+  action_source.word = 0;
+  action_source.refill = 0xFFFFU;
+  arm_dcache_flush(&action_source, sizeof(action_source));
+  action_refill.source(action_source.refill);
+  action_refill.destination(ch.CMPLD1);
+  action_refill.transferCount(1);
+  action_refill.disableOnCompletion();
+  action_refill.triggerAtHardwareEvent(DMAMUX_SOURCE_QTIMER1_WRITE1_CMPLD1);
+  action_write.source(action_source.word);
+  action_write.transferCount(1);
+  action_write.triggerAtCompletionOf(action_refill);
+  // No hardware request enabled on action_write. Only the link can start it.
+}
+
+bool interrupt_timepop_action_sample(uint32_t& counter, uint32_t& midpoint_dwt) {
+  timepop_action_require_foreground();
+  if (!g_interrupt_hw_ready) return false;
+  const uint32_t prior = interrupt_priority0_guard_enter();
+  const uint32_t first = ARM_DWT_CYCCNT;
+  const uint16_t low = qtimer1_ch0_counter_now();
+  const uint32_t span = ARM_DWT_CYCCNT - first;
+  counter = vclock_synthetic_from_hardware_low16(low);
+  interrupt_priority0_guard_exit(prior);
+  midpoint_dwt = first + span / 2U;
+  return span <= ACTION_CYCLES_PER_TICK;
+}
+
+// Foreground only. A WRITE_ARMED result cannot be taken by the CH1 ISR.
+// Stop the peripheral first (RT1060 RM 6.4.8); never reuse an in-flight TCD.
+static void action_dma_retire(bool cancel) {
+  auto& ch = IMXRT_TMR1.CH[QTIMER1_ACTION_CH];
+  ch.DMA = 0;
+  (void)ch.DMA;
+  const uint32_t started = ARM_DWT_CYCCNT;
+  const uint32_t budget = DWT_EXPECTED_PER_PPS / 100000U;
+  const uint32_t bit = 1UL << action_refill.channel;
+  while ((DMA_HRS & bit) && (uint32_t)(ARM_DWT_CYCCNT - started) < budget) {}
+  action_refill.disable();
+  const uint16_t busy = DMA_TCD_CSR_ACTIVE | DMA_TCD_CSR_START;
+  // Allow the handoff between the two TCDs even if neither looks ACTIVE.
+  while ((((action_refill.TCD->CSR | action_write.TCD->CSR) & busy) ||
+          (action_refill.complete() && !action_write.complete() && !action_write.error())) &&
+         (uint32_t)(ARM_DWT_CYCCNT - started) < budget) {}
+  const bool match = (ch.CSCTRL & TMR_CSCTRL_TCF1) != 0;
+  ch.CSCTRL = 0; // restore callback mode, including CL1 and TCF1
+  ch.CMPLD1 = 0xFFFFU;
+  (void)ch.CSCTRL;
+  const bool linked = action_refill.complete();
+  const bool written = action_write.complete();
+  const bool error = action_refill.error() || action_write.error();
+  // A completed refill cannot leave a linked write in limbo at release.
+  if ((DMA_HRS & bit) || ((action_refill.TCD->CSR | action_write.TCD->CSR) & busy) ||
+      (linked && !written && !error)) action_dma_quarantined = true;
+
+  auto& last = g_timepop_action_diag.last;
+  if (action_dma_quarantined) {
+    last.outcome = timepop_action_outcome_t::DMA_STALLED;
+    ++g_timepop_action_diag.write_error_count;
+  } else if (!error && match && linked && written) {
+    last.outcome = timepop_action_outcome_t::WRITTEN;
+    ++g_timepop_action_diag.written_count;
+  } else if (cancel && !error && !match && !written) {
+    last.outcome = timepop_action_outcome_t::CANCELLED;
+    ++g_timepop_action_diag.cancelled_count;
+  } else {
+    last.outcome = timepop_action_outcome_t::MISSED;
+    ++g_timepop_action_diag.missed_count;
+    ++g_timepop_action_diag.write_error_count;
+  }
+  // This timestamps observation of completion, NOT the bus transaction.
+  last.finished_dwt = ARM_DWT_CYCCNT;
+  g_timepop_action_state = timepop_action_state_t::COMPLETE;
+}
+
+bool interrupt_timepop_action_arm_write(uint32_t counter, int64_t target_gnss_ns,
+                                        uint32_t rounding, volatile uint32_t& dest,
+                                        uint32_t value) {
+  timepop_action_require_foreground();
+  if (!g_interrupt_hw_ready || action_dma_quarantined || g_qtimer1_ch1_handler ||
+      g_timepop_action_state != timepop_action_state_t::IDLE) return false;
+  if (action_source.word != value) {
+    action_source.word = value;
+    arm_dcache_flush(&action_source, sizeof(action_source));
+  }
+  action_write.clearComplete();
+  action_refill.clearComplete();
+  action_write.clearError();
+  action_refill.clearError();
+  action_write.destination(dest);
+
+  // CH1 and CH0 are started together on the same physical input. Convert
+  // synthetic VCLOCK to physical low16, not just the low word of GNSS ticks.
+  auto& ch = IMXRT_TMR1.CH[QTIMER1_ACTION_CH];
+  const uint32_t prior = interrupt_priority0_guard_enter();
+  const uint32_t now = vclock_synthetic_from_hardware_low16(ch.CNTR);
+  const uint16_t compare = vclock_hardware_low16_from_synthetic(counter);
+  interrupt_priority0_guard_exit(prior);
+  if (counter - now < 10U || counter - now > 10000U) {
+    ++g_timepop_action_diag.arm_too_late_count;
+    return false;
+  }
+  ch.CSCTRL = 0;
+  ch.COMP1 = compare;
+  ch.CMPLD1 = compare;
+  ch.CSCTRL = TMR_CSCTRL_CL1(1); // reload on COMP1; TCF1EN stays off
+  (void)ch.CSCTRL;
+  if ((int32_t)(counter - interrupt_qtimer1_counter32_now()) <= 3) {
+    ch.CSCTRL = 0;
+    ++g_timepop_action_diag.arm_too_late_count;
+    return false;
+  }
+  action_refill.enable();
+  ch.DMA = TMR_DMA_CMPLD1DE;
+  (void)ch.DMA;
+  const bool raced = (int32_t)(counter - interrupt_qtimer1_counter32_now()) <= 0;
+  ++g_timepop_action_diag.arm_count;
+  ++g_timepop_action_diag.write_arm_count;
+  auto& last = g_timepop_action_diag.last;
+  last = timepop_action_result_t{};
+  last.context.target_gnss_ns = target_gnss_ns;
+  last.context.compare_counter32 = counter;
+  last.context.rounding_ns = rounding;
+  last.context.write = true;
+  g_timepop_action_state = timepop_action_state_t::WRITE_ARMED;
+  // A P0 preemption can straddle the gate write. Keep ownership of a raced
+  // transfer but never leave a missed match armed for the next revolution.
+  if (raced) action_dma_retire(false);
+  return true;
 }
 
 bool interrupt_timepop_action_arm_dwt(uint32_t target_dwt,
                                      uint32_t max_lateness_cycles,
                                      timepop_action_callback_t callback,
-                                     void* user_data) {
+                                     void* user_data, int64_t target_gnss_ns) {
   timepop_action_require_foreground();
-  if (!g_interrupt_hw_ready || !callback ||
-      max_lateness_cycles > ACTION_WAKE_ADVANCE_CYCLES) __builtin_trap();
+  if (!g_interrupt_hw_ready || !callback || action_dma_quarantined) return false;
 
   const uint32_t prior = interrupt_priority0_guard_enter();
   if (g_timepop_action_state != timepop_action_state_t::IDLE ||
-      g_qtimer1_ch1_handler != nullptr) __builtin_trap();
+      g_qtimer1_ch1_handler != nullptr) {
+    interrupt_priority0_guard_exit(prior);
+    return false;
+  }
   const int32_t lead = (int32_t)(target_dwt - ARM_DWT_CYCCNT);
-  if (lead > (int32_t)ACTION_MAX_LEAD_CYCLES) __builtin_trap();
-  if (lead < (int32_t)ACTION_MIN_LEAD_CYCLES) {
+  if (lead > (int32_t)ACTION_MAX_LEAD_CYCLES || lead < (int32_t)ACTION_MIN_LEAD_CYCLES) {
     g_timepop_action_diag.arm_too_late_count++;
     interrupt_priority0_guard_exit(prior);
     return false;
   }
 
-  auto& ch = IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH];
-  if (!g_timepop_action_initialized) {
-    // Only CH1 is touched. No module reset, shared vector change, or rephase of
-    // CH0/CH2. Its local counter is used solely to wake the DWT landing early.
-    ch.CTRL = 0;
-    ch.SCTRL = 0;
-    ch.CSCTRL = 0;
-    ch.LOAD = 0;
-    ch.CNTR = 0;
-    ch.COMP1 = 0xFFFF;
-    ch.CMPLD1 = 0xFFFF;
-    ch.CMPLD2 = 0;
-    ch.CTRL = TMR_CTRL_CM(1) | TMR_CTRL_PCS(QTIMER1_VCLOCK_PCS);
-    IMXRT_TMR1.ENBL |= (uint16_t)(1U << QTIMER1_RETIRED_AUX_CH);
-    g_timepop_action_initialized = true;
-  }
+  auto& ch = IMXRT_TMR1.CH[QTIMER1_ACTION_CH];
   timepop_action_stop_locked();
 
   const uint32_t sample_dwt = ARM_DWT_CYCCNT;
@@ -2961,12 +3099,13 @@ bool interrupt_timepop_action_arm_dwt(uint32_t target_dwt,
       (uint32_t)wake_lead / ACTION_CYCLES_PER_TICK);
   ch.COMP1 = compare;
   ch.CMPLD1 = compare;
-  qtimer_clear_compare_flag(IMXRT_TMR1, QTIMER1_RETIRED_AUX_CH);
+  qtimer_clear_compare_flag(IMXRT_TMR1, QTIMER1_ACTION_CH);
 
   g_timepop_action_callback = callback;
   g_timepop_action_user_data = user_data;
   g_timepop_action_compare = compare;
   g_timepop_action_diag.last = timepop_action_result_t{};
+  g_timepop_action_diag.last.context.target_gnss_ns = target_gnss_ns;
   g_timepop_action_diag.last.context.target_dwt = target_dwt;
   g_timepop_action_diag.last.context.latest_dwt = target_dwt + max_lateness_cycles;
   g_timepop_action_state = timepop_action_state_t::ARMED;
@@ -2993,6 +3132,10 @@ bool interrupt_timepop_action_arm_dwt(uint32_t target_dwt,
 
 bool interrupt_timepop_action_cancel(void) {
   timepop_action_require_foreground();
+  if (g_timepop_action_state == timepop_action_state_t::WRITE_ARMED) {
+    action_dma_retire(true);
+    return g_timepop_action_diag.last.outcome == timepop_action_outcome_t::CANCELLED;
+  }
   const uint32_t prior = interrupt_priority0_guard_enter();
   if (g_timepop_action_state != timepop_action_state_t::ARMED) {
     interrupt_priority0_guard_exit(prior);
@@ -3010,6 +3153,11 @@ bool interrupt_timepop_action_cancel(void) {
 
 bool interrupt_timepop_action_take(timepop_action_result_t* out) {
   timepop_action_require_foreground();
+  if (g_timepop_action_state == timepop_action_state_t::WRITE_ARMED) {
+    if (!action_write.complete() && !action_write.error() && !action_refill.error())
+      return false;
+    action_dma_retire(false);
+  }
   if (!out) __builtin_trap();
   const uint32_t prior = interrupt_priority0_guard_enter();
   if (g_timepop_action_state != timepop_action_state_t::COMPLETE) {
@@ -3041,7 +3189,7 @@ void interrupt_timepop_action_snapshot(timepop_action_snapshot_t* out) {
 
 // Keep this opt-in body out of the ordinary CH0/CH2 ISR's register/stack frame.
 static __attribute__((noinline)) void timepop_action_service_priority16(uint32_t isr_entry_dwt) {
-  auto& ch = IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH];
+  auto& ch = IMXRT_TMR1.CH[QTIMER1_ACTION_CH];
   const uint16_t csctrl = ch.CSCTRL;
   if ((csctrl & TMR_CSCTRL_TCF1) == 0U) return;
   if ((csctrl & TMR_CSCTRL_TCF1EN) == 0U ||
@@ -3109,20 +3257,20 @@ bool interrupt_qtimer1_ch1_arm_compare(uint32_t) {
 }
 
 void interrupt_qtimer1_ch1_disable_compare(void) {
-  if (g_timepop_action_initialized) __builtin_trap();
-  qtimer_disable_compare(IMXRT_TMR1, QTIMER1_RETIRED_AUX_CH);
+  if (g_timepop_action_state != timepop_action_state_t::IDLE) __builtin_trap();
+  qtimer_disable_compare(IMXRT_TMR1, QTIMER1_ACTION_CH);
 }
 
 uint16_t interrupt_qtimer1_ch1_counter_now(void) {
-  return IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].CNTR;
+  return IMXRT_TMR1.CH[QTIMER1_ACTION_CH].CNTR;
 }
 
 uint16_t interrupt_qtimer1_ch1_comp1_now(void) {
-  return IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].COMP1;
+  return IMXRT_TMR1.CH[QTIMER1_ACTION_CH].COMP1;
 }
 
 uint16_t interrupt_qtimer1_ch1_csctrl_now(void) {
-  return IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].CSCTRL;
+  return IMXRT_TMR1.CH[QTIMER1_ACTION_CH].CSCTRL;
 }
 
 uint32_t interrupt_vclock_counter32_observe_ambient(void) {
@@ -6212,29 +6360,11 @@ static void photodiode_raw_push(uint32_t entry_dwt,
   __atomic_store_n(&g_photodiode_raw_head, head + 1U, __ATOMIC_RELEASE);
 }
 
-// Reuse the owned ADC2 vector only as a software handoff. ADC2_HC0.AIEN
-// remains clear, so the peripheral never requests this interrupt itself.
-static void adc_high_handoff_isr(void) {
-  const uint32_t entry = ARM_DWT_CYCCNT;
-  interrupt_isr_diag_enter(g_interrupt_priority_runtime.adc_high, entry);
-  photons_pd_out_complete_isr();
-  interrupt_isr_diag_exit(g_interrupt_priority_runtime.adc_high, entry);
-}
-
-void interrupt_adc_high_configure() {
-  NVIC_DISABLE_IRQ(IRQ_ADC2);
-  attachInterruptVector(IRQ_ADC2, adc_high_handoff_isr);
-  NVIC_SET_PRIORITY(IRQ_ADC2, INTERRUPT_PRIORITY_ADC_HIGH);
-  NVIC_CLEAR_PENDING(IRQ_ADC2);
-  interrupt_handoff_barrier();
-  NVIC_ENABLE_IRQ(IRQ_ADC2);
-}
-
 static void photodiode_gpio2_isr(void) {
   const uint32_t isr_entry_dwt_raw = ARM_DWT_CYCCNT;
   const uint32_t status =
       GPIO2_ISR & GPIO2_IMR & PHOTODIODE_GPIO2_HIGH_HALF_MASK;
-  // Preserve pending-at-entry evidence before triggering the ADC.
+  // Capture delay evidence without touching ADC2 or waiting for HIGH.
   const interrupt_arrival_capture_t arrival_capture =
       interrupt_delay_capture_entry_fast(interrupt_execution_source_t::PHOTODIODE);
   interrupt_isr_diag_enter(
@@ -6247,14 +6377,10 @@ static void photodiode_gpio2_isr(void) {
   // An empty entry carries no edge: leave GPIO untouched and complete the ISR
   // bookkeeping below. A later edge remains pending for its own capture.
   if ((status & PHOTODIODE_GPIO2_MASK) != 0U) {
-    photons_pd_out_high_isr(isr_entry_dwt_raw);
     GPIO2_ISR = PHOTODIODE_GPIO2_MASK;
     dmb_barrier();
     photodiode_raw_push(isr_entry_dwt_raw, arrival_capture,
                         photodiode_capture_kind_t::PHYSICAL);
-    dmb_barrier(); // publish conversion custody before the software handoff
-    interrupt_nvic_ispr_word((uint32_t)IRQ_ADC2) =
-        interrupt_nvic_irq_mask((uint32_t)IRQ_ADC2);
   }
   const bool preempted_after_entry =
       g_interrupt_priority_runtime.photodiode.preempted_during_current_entry;
@@ -6271,7 +6397,7 @@ static void photodiode_gpio2_isr(void) {
     diag.max_isr_wall_cycles = diag.last_isr_wall_cycles;
   if (preempted_after_entry) diag.preempted_after_entry_count++;
   // Quiet admission reserves this complete physical ISR residence. Enforce its
-  // premise at the tail: trigger, raw handoff and diagnostics, never conversion wait.
+  // premise at the tail: raw handoff and diagnostics only.
   if ((status & PHOTODIODE_GPIO2_MASK) != 0U &&
       (uint32_t)(ARM_DWT_CYCCNT - isr_entry_dwt_raw) >=
           photons_pd_out_isr_budget_cycles()) __builtin_trap();
@@ -6710,7 +6836,13 @@ void interrupt_photodiode_service_pending(void) {
     const photodiode_raw_packet_t packet =
         g_photodiode_raw[tail & (PHOTODIODE_RAW_CAPACITY - 1U)];
     __atomic_store_n(&g_photodiode_raw_tail, ++tail, __ATOMIC_RELEASE);
-    if (photodiode_admit_raw(packet)) photodiode_deliver_raw(packet);
+    if (photodiode_admit_raw(packet)) {
+      photodiode_deliver_raw(packet);
+      // Foreground only, after delivery of the immutable timing observation.
+      // Synthetic injections cannot stand in for a physical return.
+      if (packet.kind == photodiode_capture_kind_t::PHYSICAL)
+        photons_pd_out_finish_high(true);
+    }
   }
   g_photodiode_service_running = false;
 }
@@ -7465,14 +7597,9 @@ FLASHMEM static void qtimer1_init_ch2_scheduler(void) {
                                     QTIMER1_TIMEPOP_CH,
                                     QTIMER1_TIMEPOP_PCS);
   qtimer_disable_compare(IMXRT_TMR1, QTIMER1_TIMEPOP_CH);
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].CTRL = 0;
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].SCTRL = 0;
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].CSCTRL = 0;
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].LOAD = 0;
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].CNTR = 0;
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].COMP1 = 0xFFFF;
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].CMPLD1 = 0xFFFF;
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].CMPLD2 = 0;
+  qtimer_init_count_compare_channel(IMXRT_TMR1, QTIMER1_ACTION_CH,
+                                    QTIMER1_VCLOCK_PCS);
+  action_dma_init();
 }
 
 // Establish electrically safe output levels before TimePop, interrupt hardware,
@@ -7552,8 +7679,9 @@ FLASHMEM void process_interrupt_init_hardware(void) {
   qtimer1_init_ch2_scheduler();
   IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].CNTR = 0;
   IMXRT_TMR1.CH[QTIMER1_TIMEPOP_CH].CNTR = 0;
-  IMXRT_TMR1.CH[QTIMER1_RETIRED_AUX_CH].CNTR = 0;
+  IMXRT_TMR1.CH[QTIMER1_ACTION_CH].CNTR = 0;
   IMXRT_TMR1.ENBL = (uint16_t)((1U << QTIMER1_VCLOCK_CH) |
+                               (1U << QTIMER1_ACTION_CH) |
                                (1U << QTIMER1_TIMEPOP_CH));
   g_vclock_lane.initialized = true;
   g_interrupt_hw_ready = true;
@@ -7632,7 +7760,10 @@ FLASHMEM void process_interrupt_init(void) {
   g_interrupt_runtime_ready = true;
   interrupt_features_mark_initializing();
   interrupt_handoff_configure();
-  interrupt_adc_high_configure();
+  // Keep the reserved vector's priority visible in the existing tier audit.
+  NVIC_DISABLE_IRQ(IRQ_ADC2);
+  NVIC_SET_PRIORITY(IRQ_ADC2, INTERRUPT_PRIORITY_ADC_HIGH);
+  NVIC_CLEAR_PENDING(IRQ_ADC2);
   (void)vclock_heartbeat_arm();
 }
 
@@ -8221,7 +8352,7 @@ static FLASHMEM Payload cmd_report_priorities(const Payload&) {
   add_irq_priority_report(
       payload, "adc_high", (uint32_t)IRQ_ADC2,
       INTERRUPT_PRIORITY_ADC_HIGH, g_interrupt_priority_runtime.adc_high);
-  payload.add("adc_high_request", "SOFTWARE_PEND_ADC2_VECTOR_AIEN_CLEAR");
+  payload.add("adc_high_request", "NONE_CH1_DMA_FOREGROUND_READ");
   payload.add("adc_high_peripheral_irq_enabled", (ADC2_HC0 & ADC_HC_AIEN) != 0U);
 
   payload.add("qtimer1_preempted_continuation_count",

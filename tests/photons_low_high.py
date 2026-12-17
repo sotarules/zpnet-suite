@@ -29,6 +29,7 @@ else:
 
 LOW_MODEL = 'PRELAUNCH_MEDIAN3_V1'
 HIGH_MODEL = 'HIGH1_P0_TRIGGER_P48_COMPLETION'
+CH1_HIGH = 'HIGH1_QT1_CH1_DMA'
 SCALE = 3300.0 / 4095.0
 VOLTAGES = ('low1', 'high1', 'swing', 'midpoint', 'low_margin', 'high_margin')
 GEOMETRY = VOLTAGES + ('fraction_pct',)
@@ -38,6 +39,7 @@ PROJECTION = sd.PROJECTION.replace(
     "       photons #>> '{pd_out,high1_mv}' AS high1_mv,",
     """       photons #>> '{pd_out,low_acquisition}' AS low_acquisition,
        photons #>> '{pd_out,acquisition}' AS high_acquisition,
+       photons #>> '{pd_out,high_delay_target_ns}' AS high_delay_target_ns,
        photons #>> '{pd_out,low1_mv}' AS low1_mv,
        photons #>> '{pd_out,low_sample_count}' AS low1_n,
        photons #>> '{pd_out,low_sum_counts}' AS low_sum,
@@ -86,7 +88,7 @@ def geometry(low, high, threshold):
 
 def regime(row):
     return (*sd.identity(row), row['low_acquisition'], row['high_acquisition'],
-            sd.num(row['dac_v']), row['dac_mode'])
+            row.get('high_delay_target_ns'), sd.num(row['dac_v']), row['dac_mode'])
 
 
 def series(rows, key):
@@ -160,8 +162,10 @@ def blocks_from(rows, threshold, deadband):
     blocks, losses, pending = [], Counter(), []
     for row in rows:
         # Do not interpret old scheduled LOW or infer a baseline from HIGH.
-        if row['low_acquisition'] != LOW_MODEL or row['high_acquisition'] != HIGH_MODEL:
+        if row['low_acquisition'] != LOW_MODEL or row['high_acquisition'] not in (HIGH_MODEL, CH1_HIGH):
             reason = 'other_or_missing_voltage_acquisition'
+        elif row['high_acquisition'] == CH1_HIGH and row.get('high_delay_target_ns') is None:
+            reason = 'missing_ch1_compare_target'
         else:
             decoded, reason = sd.decode(row)
             low, high = adc_mean(row, 'low'), adc_mean(row, 'high')
@@ -320,16 +324,18 @@ def report(blocks, losses, threshold, deadband, environment=False):
     print('LANTERN LOW/HIGH WAVEFORM REPORT — READ ONLY')
     print(f'Assumed comparator={threshold:.3f} mV; RTD direction deadband={deadband:.4f} C')
     print('Voltage units nominal mV; fraction_pct is mean of per-second relative positions.')
-    print('LOW is the mean of prelaunch median-of-three votes; HIGH is the existing post-edge mean.')
+    print('LOW is the mean of prelaunch median-of-three votes; HIGH is the mean of completed ADC samples.')
     print('Only matched complete nonoverlapping 60-second LAP/LOW/HIGH populations; no per-race pairing.')
     print('Excluded:', ', '.join(f'{k}={v:,}' for k,v in sorted(losses.items()) if v) or 'none')
     groups = defaultdict(list)
     for b in blocks:
         groups[b.regime].append(b)
     for key, group in groups.items():
-        name,cid,reset,acq,model,low,high,dac,mode = key
+        name,cid,reset,acq,model,low,high,target,dac,mode = key
         print(f'\nCAMPAIGN {name}#{cid} reset={reset} acquisition={acq} model={model} DAC={dac:.6f} {mode}')
         print(f'  LOW={low} HIGH={high}')
+        if high == CH1_HIGH:
+            print(f'  CH1 compare target=MOD launch + {target} GNSS ns (not a measured aperture)')
         report_group(group)
         if environment:
             environment_report(group)
@@ -382,6 +388,15 @@ def self_test():
     assert blocks[0].values['fraction_pct'] < blocks[-1].values['fraction_pct']
     old = [dict(r,low_acquisition=None) for r in rows[:60]]
     assert not blocks_from(old,390,.005)[0]
+    scheduled = [dict(r, high_acquisition=CH1_HIGH, high_delay_target_ns='5000') for r in rows[:60]]
+    assert 'AS high_delay_target_ns' in PROJECTION
+    ch1_blocks, _ = blocks_from(scheduled,390,.005)
+    assert len(ch1_blocks) == 1
+    assert not blocks_from(rows[:30]+scheduled[30:],390,.005)[0]
+    scheduled[-1]['high_delay_target_ns'] = '5100'
+    assert not blocks_from(scheduled,390,.005)[0]
+    scheduled[-1]['high_delay_target_ns'] = None
+    assert blocks_from(scheduled,390,.005)[1]['missing_ch1_compare_target'] == 1
     assert not blocks_from(rows[:20]+rows[21:60],390,.005)[0]
     changed = rows[:30]+[dict(r,dac_v=1.79) for r in rows[30:60]]
     assert not blocks_from(changed,390,.005)[0]
@@ -398,7 +413,8 @@ def self_test():
     assert zero[0].nonpositive_swing==60 and zero[0].values['fraction_pct'] is None
     buf=io.StringIO()
     with contextlib.redirect_stdout(buf):
-        report(blocks,losses,390,.005)
+        report(blocks + ch1_blocks,losses,390,.005)
+    assert 'CH1 compare target=MOD launch + 5000 GNSS ns' in buf.getvalue()
     for marker in ('SWING mV/C','WARMING','COOLING','TARGET: sd60_ps','CHRONOLOGICAL WITNESSES'):
         assert marker in buf.getvalue()
     assert 'AS low_acquisition' in PROJECTION and 'AS high_squares' in PROJECTION

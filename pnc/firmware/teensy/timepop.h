@@ -13,7 +13,7 @@
 //   • QTimer1 CH0 is the passive VCLOCK counter at 10 MHz.
 //   • One VCLOCK tick = 100 ns.
 //   • QTimer1 CH2 is the dynamic compare scheduler.
-//   • Ordinary timers use GNSS nanoseconds; the opt-in action lane uses raw DWT.
+//   • QTimer1 CH1 owns short GNSS-ns actions: interrupt OR hardware write.
 //
 // Scheduling modes:
 //
@@ -54,12 +54,9 @@
 //      missed. Overdue periods coalesce into one pending callback, followed by
 //      a future appointment. This API never supplies precision fire facts.
 //
-//   9. Short-deadline interrupt action
-//        timepop_action_arm_dwt(target_dwt, max_lateness_cycles, ...)
-//
-//      Separate one-shot CH1 lane; no ordinary slot, handle or recurrence.
-//      Priority 16 wakes early and lands on a raw DWT deadline. Priority 0
-//      science/photodiode capture remains able to preempt it.
+//   9. Precise one-shot actions on CH1 (GNSS ns)
+//        timepop_action_arm_at(target_gnss_ns, max_lateness_ns, ...)
+//        timepop_action_arm_write_at(target_gnss_ns, destination, value)
 //
 // TimePop owns:
 //   • timed slot scheduling
@@ -228,36 +225,32 @@ uint32_t timepop_active_count(void);
 // Short-deadline action — explicit opt-in, independent of the CH2 scheduler
 // ============================================================================
 //
-// One foreground owner, one outstanding action, one result to consume. All
-// functions below are foreground-only. A second arm before take() is an
-// integrity violation. Ordinary cancel/cancel_by_name/active_count do not own
-// this lane. Hardware stays dormant until its first arm; no boot callback.
+// One foreground owner, one action, one result. An arm that returns false
+// acquired nothing (busy, no fresh anchor, or outside the programming window).
+// Consume each accepted arm with take(), including missed/cancelled actions.
+// This lane is independent of ordinary slots and their cancellation functions.
 //
-// target_dwt is an absolute *raw* ARM_DWT_CYCCNT coordinate, including wrap.
-// For LOW: actual launch DWT + predicted raw flight cycles - LOW lead cycles.
-// PHOTONS owns prediction, ADC ownership and the aperture/arrival margin.
-// This API schedules callback dispatch, not ADC aperture or conversion end.
+// Targets use the TimePop PPS/VCLOCK epoch, not Unix time. Keep at least
+// 2 us of lead for programming; horizon 1 ms. No replay on a later revolution.
+// A callback runs at Priority 16 after a bounded DWT landing. Max lateness
+// (0..1000 ns) applies to dispatch, NOT client execution. Use a bounded
+// integer-only callback, no logging, allocation, scheduler calls or waits.
+// Keep user_data alive until take(). Cancel and take if the clock stops.
+// A write rounds UP to the next 100 ns VCLOCK edge (exact edges stay exact).
+// The edge requests DMA, not an ISR. WRITTEN means transfer completed, not
+// that the peripheral sampled at the compare. Destination must remain owned
+// and DMA accessible through take(); DMA_STALLED reserves it until reset.
+// Callers own cache coherency for RAM. No addresses come from the command bus.
 //
-// arm() returns false if insufficient lead remains (including time spent
-// programming hardware); nothing is queued and no result needs consuming.
-// Null callback, ISR use, occupied lane, excessive future horizon or lateness
-// tolerance trap. Limits are exposed by snapshot() in CPU cycles.
-//
-// The callback runs at Priority 16, without masking Priority 0. It must be a
-// tiny, bounded, integer-only hardware action: trigger acquisition and return.
-// No ADC completion wait, allocation, logging, scheduler calls or floating
-// point. user_data must live until take() consumes the completion/cancellation.
-//
-// Dispatch occurs no earlier than target_dwt; an already-late action is skipped.
-// Priority 0 can still preempt between the dispatch check and the peripheral
-// write. The client must record its actual trigger time and assess the ADC's
-// sampling aperture against arrival. DISPATCHED is not a timing guarantee for
-// a later register write. A hardware ADC trigger would be needed for that.
-//
-enum class timepop_action_state_t : uint8_t { IDLE, ARMED, COMPLETE };
-enum class timepop_action_outcome_t : uint8_t { NONE, DISPATCHED, MISSED, CANCELLED };
+enum class timepop_action_state_t : uint8_t { IDLE, ARMED, COMPLETE, WRITE_ARMED };
+enum class timepop_action_outcome_t : uint8_t { NONE, DISPATCHED, MISSED, CANCELLED, WRITTEN, DMA_STALLED };
 
 struct timepop_action_context_t {
+  int64_t target_gnss_ns = -1;
+  uint32_t compare_counter32 = 0; // DMA only: rounded VCLOCK deadline
+  uint32_t rounding_ns = 0;
+  bool write = false; // distinguishes a DMA match at counter zero from a callback
+  // Execution diagnostics, not scheduling inputs.
   uint32_t target_dwt = 0;
   uint32_t latest_dwt = 0;
   uint32_t isr_entry_dwt = 0;
@@ -285,15 +278,21 @@ struct timepop_action_snapshot_t {
   uint32_t dispatched_count = 0;
   uint32_t missed_count = 0;
   uint32_t cancelled_count = 0;
+  uint32_t write_arm_count = 0;
+  uint32_t written_count = 0;
+  uint32_t write_error_count = 0;
   uint32_t dispatch_lateness_max_cycles = 0;
   uint32_t callback_wall_max_cycles = 0;
   timepop_action_result_t last;
 };
 
-bool timepop_action_arm_dwt(uint32_t target_dwt,
-                           uint32_t max_lateness_cycles,
-                           timepop_action_callback_t callback,
-                           void* user_data);
+// Translate a just-captured event (<=1 ms old) against the live VCLOCK.
+// Returns -1 if the clock is unavailable. Use the result in the same epoch.
+int64_t timepop_action_gnss_at_dwt(uint32_t recent_dwt);
+bool timepop_action_arm_at(int64_t target_gnss_ns, uint32_t max_lateness_ns,
+                           timepop_action_callback_t callback, void* user_data);
+bool timepop_action_arm_write_at(int64_t target_gnss_ns,
+                                 volatile uint32_t& destination, uint32_t value);
 // Returns false if no action is armed; never erases an already completed result.
 bool timepop_action_cancel(void);
 // Returns true exactly once per completion; copies the result and releases lane.

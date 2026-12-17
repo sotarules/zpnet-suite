@@ -10,8 +10,9 @@
 --adc-high reports HIGH ADC mean, sample SD and SE from the next completed
 fragment (normally one second), or --fragments N consecutive fragments. This
 mode only reads PHOTONS_FRAGMENT; it does not request cadence or health reports.
-Reports each completed fragment independently. mV uses a nominal reference;
-SE assumes independent ADC samples.
+Reports each completed fragment independently. CH1 targets are relative to
+MOD launch. Legacy trigger delays are relative to ISR entry. Neither measures
+the ADC aperture. mV uses a nominal reference; SE assumes independent samples.
 
 Prints the complete report to STDOUT; no files or database values are changed.
 Observes PHOTONS_FRAGMENT and PHOTONS through the read-only PUBSUB tap, requests
@@ -42,7 +43,8 @@ import sys
 import threading
 import time
 
-VERSION = '2026-11-27.1'
+VERSION = '2026-12-17.1'
+CH1_HIGH = 'HIGH1_QT1_CH1_DMA'
 TAP = '/tmp/zpnet_pubsub_tap.sock'
 COMMAND = '/tmp/zpnet-photons-command.sock'
 TOPICS = ('PHOTONS_FRAGMENT', 'PHOTONS')
@@ -350,6 +352,7 @@ def observation(payload, reference_mv):
     # Missing instrumentation is an error, even for a fragment with no samples.
     total = pd['high_sum_counts']
     squares = pd['high_sum_squares_counts']
+    acquisition = pd.get('acquisition')
     target = pd['high_delay_target_ns']
     cps = pd['dwt_cycles_per_second']
     mean, sd, se = high_statistics(n, total, squares)
@@ -363,8 +366,9 @@ def observation(payload, reference_mv):
         'high_mean_mv': None if mean is None else mean * scale,
         'high_sd_mv': None if sd is None else sd * scale,
         'high_se_mv': None if se is None else se * scale,
+        'acquisition': acquisition,
         'high_delay_target_ns': target,
-        'high_start_after_entry_mean_ns': None if n == 0 else
+        'high_start_after_entry_mean_ns': None if n == 0 or acquisition == CH1_HIGH else
             float(pd['high_start_after_entry_mean_cycles']) * 1e9 / cps,
         'busy_edges': pd['busy_edges'],
         'high1_mv': pd['high1_mv'] if n else None,
@@ -383,8 +387,11 @@ def print_fragment(row):
         values = [number(row[f'high_{stat}_{unit}']) for stat in ('mean', 'sd', 'se')]
         label = 'HIGH counts' if unit == 'counts' else 'HIGH mV'
         print(f'{label:12s}' + ''.join(f'{value:>13s}' for value in values))
-    print(f"HIGH target={row['high_delay_target_ns']} ns; "
-          f"entry->HIGH trigger mean={number(row['high_start_after_entry_mean_ns'])} ns")
+    if row['acquisition'] == CH1_HIGH:
+        print(f"CH1 compare target=MOD launch + {row['high_delay_target_ns']} GNSS ns")
+    else:
+        print(f"HIGH target={row['high_delay_target_ns']} ns; "
+              f"entry->HIGH trigger mean={number(row['high_start_after_entry_mean_ns'])} ns")
     print(f"Published HIGH1={number(row['high1_mv'])} mV; busy_edges={row['busy_edges']}")
     if row['n'] == 0:
         print('NO COMPLETED ADC HIGH SAMPLES in this fragment.')
@@ -404,8 +411,8 @@ def adc_high_report(args):
           'message': f'PHOTONS ADC HIGH witness {VERSION}\n'
           'Each row covers completed physical ADC HIGH samples in one firmware fragment, not accepted laps.\n'
           'SD is sample SD; SE = SD/sqrt(N), assuming independent samples. Neither establishes accuracy.\n'
-          f'mV uses nominal reference {args.reference_mv:g} mV. Trigger timing is relative to ISR entry,\n'
-          'not the physical edge or ADC aperture. n/a means the statistic is undefined.'})
+          f'mV uses nominal reference {args.reference_mv:g} mV. CH1 targets and legacy ISR delays\n'
+          'do not measure the ADC aperture. n/a means the statistic is undefined.'})
     received = 0
     previous = None
     samples = 0

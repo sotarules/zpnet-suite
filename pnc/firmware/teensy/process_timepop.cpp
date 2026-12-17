@@ -23,8 +23,8 @@
 //   • absolute scheduling        — timepop_arm_at(target_gnss_ns, ...)
 //   • anchor-relative scheduling — timepop_arm_from_anchor(anchor_gnss_ns, offset_gnss_ns, ...)
 //   • caller-owned exact path    — timepop_arm_ns(target_gnss_ns, target_dwt, ...)
-//   • short DWT action           — timepop_action_arm_dwt(...)
-//     Independent, opt-in CH1 action at Priority 16. Ordinary CH2 callbacks
+//   • precise GNSS actions       — timepop_action_arm_at / arm_write_at
+//     CH1 interrupt landing or DMA write. Ordinary CH2 callbacks
 //     retain their foreground execution and exact event-fact semantics.
 //   • timed slot priority       — lower numeric priority runs first when
 //     multiple timed slots share one captured CH2 fire fact. ASAP/ALAP are
@@ -5242,8 +5242,9 @@ void timepop_dispatch(void) {
 // cancelled because their old-epoch target cannot be interpreted safely.
 
 void timepop_epoch_changed(uint32_t epoch_sequence) {
+  // Release hardware, not the owner's result. Old-epoch actions cannot replay.
+  (void)timepop_action_cancel();
   const uint32_t saved = critical_enter();
-
   const time_anchor_snapshot_t epoch_anchor =
       timepop_anchor_snapshot("epoch_changed");
   diag_epoch_last_anchor_ok = epoch_anchor.ok;
@@ -5431,13 +5432,83 @@ bool timepop_idle_witness_snapshot(timepop_idle_witness_snapshot_t* out) {
 // Short-deadline action API and diagnostics
 // ============================================================================
 
-bool timepop_action_arm_dwt(uint32_t target_dwt,
-                           uint32_t max_lateness_cycles,
-                           timepop_action_callback_t callback,
-                           void* user_data) {
-  return interrupt_timepop_action_arm_dwt(
-      target_dwt, max_lateness_cycles, callback, user_data);
+// BEGIN CH1 GNSS
+// Separate losses before hardware programming from the backend's counters.
+static uint32_t action_pair_misses, action_anchor_misses, action_lead_misses;
+
+// The same epoch as ordinary TimePop, but no CH2 slots or foreground dispatch.
+// Anchor writers and callers are serialized in foreground. Never truncate a
+// far-away GNSS deadline into a plausible 16-bit match or a DWT revolution.
+static bool action_anchor_fresh(const time_anchor_snapshot_t& a, uint32_t now) {
+  return a.ok && a.valid && a.pps_count &&
+      a.dwt_cycles_per_s >= DWT_INTERVAL_MIN_CYCLES &&
+      a.dwt_cycles_per_s <= DWT_INTERVAL_MAX_CYCLES &&
+      now - a.qtimer_at_pps <= PREDICT_MAX_QTIMER_ELAPSED;
 }
+
+int64_t timepop_action_gnss_at_dwt(uint32_t recent_dwt) {
+  const auto a = time_anchor_snapshot();
+  uint32_t now, dwt;
+  if (!interrupt_timepop_action_sample(now, dwt)) {
+    ++action_pair_misses;
+    return -1;
+  }
+  if (!action_anchor_fresh(a, now)) {
+    ++action_anchor_misses;
+    return -1;
+  }
+  // Estimate the phase inside the observed 100 ns cell by its centre. Project
+  // back only the short interval to the actual MOD write, not ~1 s of DWT
+  // oscillator error since the last anchor. Never wait for a VCLOCK edge.
+  const uint32_t elapsed = dwt - recent_dwt;
+  if (elapsed > a.dwt_cycles_per_s / 1000U) return -1;
+  const uint32_t back_ns = (uint32_t)(
+      ((uint64_t)elapsed * NS_PER_SECOND + a.dwt_cycles_per_s / 2U) /
+      a.dwt_cycles_per_s);
+  const int64_t stamp = time_anchor_latest_pps_gnss_ns(a) +
+      (int64_t)(now - a.qtimer_at_pps) * 100 + 50 - back_ns;
+  return stamp < 0 ? -1 : stamp;
+}
+
+static bool action_deadline(const time_anchor_snapshot_t& a, int64_t target,
+                            uint32_t& offset_ns) {
+  const uint32_t now = interrupt_qtimer1_counter32_now();
+  if (target < 0 || !action_anchor_fresh(a, now)) return false;
+  const int64_t offset = target - time_anchor_latest_pps_gnss_ns(a);
+  const int64_t lead = offset - (int64_t)(now - a.qtimer_at_pps) * 100;
+  if (lead < 2000 || lead > 1000000) {
+    ++action_lead_misses;
+    return false;
+  }
+  offset_ns = (uint32_t)offset;
+  return true;
+}
+
+bool timepop_action_arm_at(int64_t target_gnss_ns, uint32_t max_lateness_ns,
+                           timepop_action_callback_t callback, void* user_data) {
+  const auto a = time_anchor_snapshot();
+  uint32_t offset;
+  if (!callback || max_lateness_ns > 1000U ||
+      !action_deadline(a, target_gnss_ns, offset)) return false;
+  // Preserve sub-tick callback deadlines on the anchored DWT projection.
+  const uint32_t cycles = (uint32_t)(
+      ((uint64_t)offset * a.dwt_cycles_per_s + NS_PER_SECOND - 1) / NS_PER_SECOND);
+  const uint32_t tolerance = (uint32_t)(
+      (uint64_t)max_lateness_ns * a.dwt_cycles_per_s / NS_PER_SECOND);
+  return interrupt_timepop_action_arm_dwt(a.dwt_at_pps + cycles, tolerance,
+                                         callback, user_data, target_gnss_ns);
+}
+
+bool timepop_action_arm_write_at(int64_t target_gnss_ns,
+                                 volatile uint32_t& destination, uint32_t value) {
+  const auto a = time_anchor_snapshot();
+  uint32_t offset;
+  if (!action_deadline(a, target_gnss_ns, offset)) return false;
+  const uint32_t ticks = (offset + 99U) / 100U;
+  return interrupt_timepop_action_arm_write(a.qtimer_at_pps + ticks,
+      target_gnss_ns, ticks * 100U - offset, destination, value);
+}
+// END CH1 GNSS
 
 bool timepop_action_cancel(void) {
   return interrupt_timepop_action_cancel();
@@ -5457,6 +5528,8 @@ static const char* timepop_action_outcome_name(timepop_action_outcome_t outcome)
     case timepop_action_outcome_t::DISPATCHED: return "DISPATCHED";
     case timepop_action_outcome_t::MISSED: return "MISSED";
     case timepop_action_outcome_t::CANCELLED: return "CANCELLED";
+    case timepop_action_outcome_t::WRITTEN: return "WRITTEN";
+    case timepop_action_outcome_t::DMA_STALLED: return "DMA_STALLED";
   }
   __builtin_trap();
 }
@@ -5464,6 +5537,13 @@ static const char* timepop_action_outcome_name(timepop_action_outcome_t outcome)
 static FLASHMEM void timepop_action_add_result(
     Payload& out, const timepop_action_result_t& result) {
   out.add("outcome", timepop_action_outcome_name(result.outcome));
+  out.add("target_gnss_ns", result.context.target_gnss_ns);
+  if (result.context.write) {
+    out.add("compare_counter32", result.context.compare_counter32);
+    out.add("rounding_ns", result.context.rounding_ns);
+    out.add("observed_dwt", result.finished_dwt);
+    return;
+  }
   out.add("target_dwt", result.context.target_dwt);
   out.add("latest_dwt", result.context.latest_dwt);
   out.add("isr_entry_dwt", result.context.isr_entry_dwt);
@@ -5481,9 +5561,19 @@ static FLASHMEM Payload timepop_action_report(void) {
   timepop_action_snapshot_t s;
   timepop_action_snapshot(&s);
   Payload out;
-  out.add("context", "QTIMER1_CH1_PRIORITY16_DWT_LANDING");
+  out.add("context", "QTIMER1_CH1_GNSS_CALLBACK_OR_DMA");
   out.add("state", s.state == timepop_action_state_t::IDLE ? "IDLE" :
-                   s.state == timepop_action_state_t::ARMED ? "ARMED" : "COMPLETE");
+                   s.state == timepop_action_state_t::ARMED ? "ARMED" :
+                   s.state == timepop_action_state_t::WRITE_ARMED ? "WRITE_ARMED" : "COMPLETE");
+  out.add("write_tick_ns", 100U);
+  out.add("min_lead_ns", 2000U);
+  out.add("max_lead_ns", 1000000U);
+  out.add("pair_read_misses", action_pair_misses);
+  out.add("anchor_misses", action_anchor_misses);
+  out.add("lead_misses", action_lead_misses);
+  out.add("write_arm_count", s.write_arm_count);
+  out.add("written_count", s.written_count);
+  out.add("write_error_count", s.write_error_count);
   out.add("dwt_cycles_per_second", DWT_EXPECTED_PER_PPS);
   out.add("min_lead_cycles", s.min_lead_cycles);
   out.add("max_lead_cycles", s.max_lead_cycles);
@@ -5501,9 +5591,60 @@ static FLASHMEM Payload timepop_action_report(void) {
   return out;
 }
 
+// Only this private, cache-line-isolated marker can be targeted over RPC.
+// This proves CH1 compare -> refill -> link -> write, not the ADC aperture.
+struct alignas(32) timepop_write_marker_t { volatile uint32_t word; };
+DMAMEM static timepop_write_marker_t g_action_marker;
+
+static FLASHMEM Payload cmd_write_witness(const Payload& args) {
+  Payload out;
+  uint32_t delay_ns = 20000U;
+  if ((args.has("delay_ns") && !args.tryGetUInt("delay_ns", delay_ns)) ||
+      delay_ns < 4000U || delay_ns > 500000U) {
+    out.add("error", "delay_ns must be 4000..500000");
+    return out;
+  }
+  timepop_action_snapshot_t snapshot;
+  timepop_action_snapshot(&snapshot);
+  if (snapshot.state != timepop_action_state_t::IDLE ||
+      snapshot.last.outcome == timepop_action_outcome_t::DMA_STALLED) {
+    out.add("error", "CH1 occupied or DMA stalled");
+    return out;
+  }
+  constexpr uint32_t marker = 0x43483121U;
+  g_action_marker.word = 0;
+  arm_dcache_flush_delete(&g_action_marker, sizeof(g_action_marker));
+  const uint32_t start = ARM_DWT_CYCCNT;
+  const int64_t base = timepop_action_gnss_at_dwt(start);
+  if (base < 0 || !timepop_action_arm_write_at(base + delay_ns, g_action_marker.word, marker)) {
+    out.add("error", "cannot arm CH1; check GNSS anchor and lead");
+    return out;
+  }
+  const uint32_t budget = (uint32_t)(
+      (uint64_t)(delay_ns + 20000U) * DWT_EXPECTED_PER_PPS / NS_PER_SECOND);
+  // Deliberate foreground probe only. Interrupts remain enabled.
+  while (ARM_DWT_CYCCNT - start < budget) __asm__ volatile ("nop");
+  timepop_action_result_t result;
+  if (!timepop_action_take(&result)) {
+    (void)timepop_action_cancel();
+    if (!timepop_action_take(&result)) __builtin_trap();
+  }
+  timepop_action_add_result(out, result);
+  out.add("delay_ns", delay_ns);
+  if (result.outcome != timepop_action_outcome_t::DMA_STALLED) {
+    arm_dcache_delete(&g_action_marker, sizeof(g_action_marker));
+    out.add("marker_match", g_action_marker.word == marker);
+  }
+  return out;
+}
+
+static FLASHMEM Payload cmd_action_report(const Payload&) {
+  return timepop_action_report();
+}
+
 // Explicit hardware witness: no ADC, GPIO, launch, or flight-statistics changes.
 // Capture the real callback entry, independently of the scheduler's dispatch
-// timestamp. The command holds foreground for delay_us + 20 us (<= 1.02 ms),
+// timestamp. The command holds foreground for the delay + 20 us (<= 1.02 ms),
 // with interrupts enabled; it is never invoked automatically by REPORT/boot.
 struct timepop_action_witness_t {
   volatile uint32_t entry_dwt = 0;
@@ -5525,6 +5666,13 @@ static FLASHMEM Payload cmd_action_witness(const Payload& args) {
     out.add("error", "delay_us must be 3..1000; max_lateness_ns must be 0..1000");
     return out;
   }
+  const bool gnss = args.has("delay_ns");
+  uint32_t delay_ns = delay_us * 1000U;
+  if (gnss && (args.has("delay_us") || !args.tryGetUInt("delay_ns", delay_ns) ||
+               delay_ns < 3000U || delay_ns > 1000000U)) {
+    out.add("error", "use delay_ns=3000..1000000 without delay_us");
+    return out;
+  }
   timepop_action_snapshot_t snapshot;
   timepop_action_snapshot(&snapshot);
   if (snapshot.state != timepop_action_state_t::IDLE) {
@@ -5532,14 +5680,20 @@ static FLASHMEM Payload cmd_action_witness(const Payload& args) {
     return out;
   }
   timepop_action_witness_t witness;
-  const uint32_t delay_cycles = delay_us * (DWT_EXPECTED_PER_PPS / 1000000U);
+  const uint32_t delay_cycles = (uint32_t)(
+      (uint64_t)delay_ns * DWT_EXPECTED_PER_PPS / NS_PER_SECOND);
   const uint32_t lateness_cycles =
       (uint32_t)((uint64_t)max_lateness_ns * DWT_NS_DEN / DWT_NS_NUM);
   const uint32_t target = ARM_DWT_CYCCNT + delay_cycles;
-  const bool armed = timepop_action_arm_dwt(
-      target, lateness_cycles, timepop_action_witness_callback, &witness);
+  // Legacy delay_us remains a local unanchored diagnostic.
+  const int64_t base = gnss ? time_gnss_ns_now() : -1;
+  const bool armed = gnss
+      ? base >= 0 && timepop_action_arm_at(base + delay_ns, max_lateness_ns,
+                                           timepop_action_witness_callback, &witness)
+      : interrupt_timepop_action_arm_dwt(target, lateness_cycles,
+                                         timepop_action_witness_callback, &witness, -1);
   if (!armed) {
-    out.add("status", "TOO_LATE_TO_ARM");
+    out.add("status", gnss ? "GNSS_ARM_REJECTED" : "TOO_LATE_TO_ARM");
   } else {
     const uint32_t finish = target + 20U * (DWT_EXPECTED_PER_PPS / 1000000U);
     // No repeated take()/snapshot() masks while measuring the action path.
@@ -5553,10 +5707,11 @@ static FLASHMEM Payload cmd_action_witness(const Payload& args) {
     timepop_action_add_result(out, result);
     if (result.outcome == timepop_action_outcome_t::DISPATCHED) {
       out.add("callback_entry_dwt", (uint32_t)witness.entry_dwt);
-      out.add("callback_entry_lateness_cycles", (uint32_t)witness.entry_dwt - target);
+      out.add("callback_entry_lateness_cycles", (uint32_t)witness.entry_dwt - result.context.target_dwt);
     }
   }
-  out.add("delay_us", delay_us);
+  if (gnss) out.add("delay_ns", delay_ns);
+  else out.add("delay_us", delay_us);
   out.add("max_lateness_ns", max_lateness_ns);
   out.add("dwt_cycles_per_second", DWT_EXPECTED_PER_PPS);
   return out;
@@ -6148,6 +6303,8 @@ static FLASHMEM Payload cmd_rollover(const Payload&) {
 }
 
 static const process_command_entry_t TIMEPOP_COMMANDS[] = {
+  { "ACTION_REPORT",          cmd_action_report          },
+  { "WRITE_WITNESS",          cmd_write_witness          },
   { "ACTION_WITNESS",         cmd_action_witness         },
   { "ROLLOVER",               cmd_rollover               },
   { "REPORT",                 cmd_report                 },

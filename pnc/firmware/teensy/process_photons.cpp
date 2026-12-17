@@ -125,6 +125,8 @@ static_assert((uint64_t)PHOTONS_RECEIVE_MAX_NS + PHOTONS_PD_OUT_ISR_BUDGET_NS <
               "PHOTONS cadence must fit the full receive and ADC horizon");
 static constexpr uint32_t PHOTONS_RACE_HOLDOFF_NS = 0U; // retired wire field
 static bool g_photons_cadence_running = false;
+static uint32_t g_high_delay_ns = PHOTONS_PD_OUT_HIGH_DELAY_NS;
+static uint32_t g_requested_high_delay_ns = PHOTONS_PD_OUT_HIGH_DELAY_NS;
 // A live request takes effect after the old shot is settled at its ordinary
 // cadence boundary. Both rates are always defined; inequality means pending work.
 static uint32_t g_photons_requested_laps_per_second = PHOTONS_DEFAULT_LAPS_PER_SECOND;
@@ -2800,6 +2802,8 @@ static void photons_race_observe_edge(
 // against this shot. Consume its completion before recording a miss. All race
 // processing runs in foreground; CLOCKS and Priority 32 stay enabled.
 static void photons_race_close_window(void) {
+  // Drain an orphaned DMA write even if no optical edge arrived.
+  photons_pd_out_finish_high(false);
   photons_race_batch_consume();
   auto& race = g_photons_race_foreground;
   const uint32_t published =
@@ -2917,6 +2921,9 @@ static void photons_cadence_service(void*) {
   photons_arm_receive_window(launch_dwt, g_photons_cadence_cycles - 1U,
       before_mod_high_dwt, interrupt_photodiode_launch_kind_t::CADENCE);
   interrupt_photons_launch_guard_allow_qtimer1(prior_basepri);
+  // MOD already LOW; GPIO capture is open. Never wait for HIGH or condition
+  // the shot on arming. A preemption here can cost the ADC witness only.
+  photons_pd_out_arm_high(launch_dwt, g_high_delay_ns);
   g_photons_cadence_anchor_dwt = launch_dwt;
   g_photons_cadence_launches_since_start++;
   g_photons_laser_launch_count++;
@@ -3519,8 +3526,8 @@ PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_core, 2048U);
 // Explicit acquisition bounds and four uint64 rejection reasons (total/delta).
 // Include live-width provenance without reducing the existing numeric headroom.
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_race, 4608U);
-// The 24 scalar HIGH1 fields occupy at most 1,043 bytes including the
-// entry directory, keys, value terminators and maximum-width numeric tokens.
+// Allow for the CH1 target, origin and loss counters as well as the two
+// ADC populations. The directory and values share this fixed allocation.
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_pd_out, 1536U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_voltage_normalization, 2048U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_raw_cycles, 1024U);
@@ -4300,12 +4307,16 @@ static Payload& photons_fragment_payload(
   pd_out.clear();
   pd_out.add("pin", PHOTODIODE_ANALOG_PIN);
   pd_out.add("adc_bits", 12U);
-  pd_out.add("acquisition", "HIGH1_P0_TRIGGER_P48_COMPLETION");
+  pd_out.add("acquisition", "HIGH1_QT1_CH1_DMA");
   pd_out.add("samples_per_capture", 1U);
   pd_out.add("published_high_sample", 1U);
-  pd_out.add("completion_priority", INTERRUPT_PRIORITY_ADC_HIGH);
-  pd_out.add("completion_request", "SOFTWARE_PEND_ADC2_VECTOR_AIEN_CLEAR");
-  pd_out.add("high_delay_target_ns", PHOTONS_PD_OUT_HIGH_DELAY_NS);
+  pd_out.add("completion_request", "PHYSICAL_RETURN_FOREGROUND");
+  pd_out.add("high_delay_origin", "MOD_HIGH_TO_CH1_REQUEST_NOT_APERTURE");
+  pd_out.add("high_delay_target_ns", f.pd_out.high_delay_target_ns);
+  pd_out.add("high_arm_miss_total", f.pd_out.high_arm_miss_total);
+  pd_out.add("high_no_return_total", f.pd_out.high_no_return_total);
+  pd_out.add("high_dma_miss_total", f.pd_out.high_dma_miss_total);
+  pd_out.add("high_timeout_total", f.pd_out.high_timeout_total);
   pd_out.add("dwt_cycles_per_second", (uint32_t)F_CPU_ACTUAL);
   pd_out.add("sample_count", f.pd_out.sample_count);
   // Exact per-fragment moments; Python computes sample SD/SE off the MCU.
@@ -4334,8 +4345,6 @@ static Payload& photons_fragment_payload(
     const Double high_mean_counts = Double(f.pd_out.high_sum) / count;
     pd_out.add("high_mean_counts", toFixedDecimal(high_mean_counts, 6));
     pd_out.add("high1_mv", toFixedDecimal(f.high1_mv, 6));
-    pd_out.add("high_start_after_entry_mean_cycles",
-               toFixedDecimal(Double(f.pd_out.high_delay_cycles_sum) / count, 3));
   }
   auto& store = g_photons_serialization_store;
   Payload instrument(Payload::StorageMode::FIXED, store.root, sizeof(store.root));
@@ -4837,7 +4846,13 @@ static FLASHMEM void photons_fragment_tick(
   // This is a foreground batch boundary, not the scheduled CH2 event time.
   // Unsigned subtraction handles millis() rollover for ordinary batch spans.
   const uint32_t fragment_cut_ms = millis();
-  const auto pd_out_batch = photons_pd_out_take_batch();
+  // Keep every HIGH in a fragment at one requested delay. A phase change
+  // discards only an outstanding old-phase witness, never the associated LAP.
+  if (g_high_delay_ns != g_requested_high_delay_ns)
+    photons_pd_out_finish_high(false);
+  auto pd_out_batch = photons_pd_out_take_batch();
+  pd_out_batch.high_delay_target_ns = g_high_delay_ns;
+  g_high_delay_ns = g_requested_high_delay_ns;
   const uint32_t fragment_elapsed_ms = fragment_cut_ms - g_last_fragment_cut_ms;
   g_last_fragment_cut_ms = fragment_cut_ms;
   const photons_fragment_drain_result_t drain =
@@ -7243,6 +7258,26 @@ static void photons_cadence_report(Payload& p) {
   p.add("laser_timing", "TIMEPOP_FOREGROUND_ACTUAL_DWT_AT_MOD_HIGH");
 }
 
+// Volatile ADC timing only. Cannot fire the laser or change a race window.
+static FLASHMEM Payload cmd_high_delay(const Payload& args) {
+  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
+  Payload out;
+  uint32_t ns = g_requested_high_delay_ns;
+  if (args.has("ns") && (!args.tryGetUInt("ns", ns) ||
+                        ns < 4000U || ns > 6000U || ns % 100U != 0U)) {
+    out.add("error", "use ns=4000..6000 in 100 ns steps");
+  } else {
+    g_requested_high_delay_ns = ns;
+    if (!g_photons_cadence_running) g_high_delay_ns = ns;
+    out.add("status", ns == g_high_delay_ns ? "APPLIED" : "NEXT_FRAGMENT");
+  }
+  out.add("requested_ns", g_requested_high_delay_ns);
+  out.add("applied_ns", g_high_delay_ns);
+  out.add("default_ns", PHOTONS_PD_OUT_HIGH_DELAY_NS);
+  out.add("scope", "MOD_HIGH_TO_CH1_REQUEST_VOLATILE");
+  return out;
+}
+
 static FLASHMEM void photons_pulse_width_report(Payload& p) {
   p.add("schema", "PHOTONS_RACE_PULSE_WIDTH_V1");
   p.add("requested_ns", g_photons_requested_pulse_ns);
@@ -7753,6 +7788,7 @@ static const process_command_entry_t PHOTONS_COMMANDS[] = {
   { "DETECTOR_ACTIVATE",   cmd_detector_activate   },
   { "ENABLE",              cmd_enable              },
   { "LAPS",                cmd_laps                },
+  { "HIGH_DELAY",          cmd_high_delay          },
   { "PULSE_WIDTH",         cmd_pulse_width         },
   { "DISABLE",             cmd_disable             },
   { "START",               cmd_start               },
