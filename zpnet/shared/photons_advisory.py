@@ -110,6 +110,12 @@ def advisory(payload):
     if servo:
         status = servo["status"]
         result = payload.get("nor12r") or {}
+        if result.get("model") == "RAW" and (
+                status in ("FIXED", "WARMUP", "SETTLING") or
+                (status == "HOLD" and servo["reason"] in ("NO PAIR", "NO CROSS", "LOW HEADROOM"))):
+            # ADC availability is independent of timing. Keep real DAC,
+            # race-health, stale-feed and manual messages visible.
+            return ("green", "RAW") if result["lap_ns"] is not None else ("amber", "NO LAP")
         if result.get("model") == "NOR13-B":
             # LOW HEADROOM is diagnostic at fixed drive. Only a published
             # LAP (including an exact zero correction) earns the green lamp.

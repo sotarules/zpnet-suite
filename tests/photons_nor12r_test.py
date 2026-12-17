@@ -17,16 +17,20 @@ from tests import photons_voltage_witness as witness
 from tests.photons_high1_restore_test import current_row
 from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core, nor12r
+from zpnet.shared.photons_voltage import NOR11_ACQUISITION_ID
 from zpnet.processes.photons.lap_scatter import LapScatter, LEGACY_CHECKPOINT, WINDOWS
 
 
 def sample(seq, n=800, err=-.625, status="LIMIT LOW"):
     row = current_row(seq, n, race_cycles=3090)  # RAW = 5150 ns
+    row["photons"]["race"]["pulse_ns"] = 5000
+    row["photons"]["stats"]["acquisition_id"] = NOR11_ACQUISITION_ID
     del row["campaign"]
     stamp = (datetime(2026, 12, 15, tzinfo=timezone.utc) + timedelta(seconds=seq)).isoformat()
     row["published_at_utc"] = stamp
     row["context_timing"].update(context_at_utc=stamp, fragment_received_at_utc=stamp)
-    row["measurement"] = core.Normalizer().measure(row)
+    with patch.object(core, "ACQUISITION_ID", NOR11_ACQUISITION_ID):
+        row["measurement"] = core.Normalizer().measure(row)
     row["nor12"] = dict(schema="PI_PHOTONS_NOR12_V1", sequence=seq, enabled=True,
                         mode="rolling", status=status, samples=5, threshold_mv=270.,
                         error_mv=err, midpoint_mv=270-err, low5_mv=225., high5_mv=315-2*err)
@@ -86,7 +90,12 @@ class Residual(unittest.TestCase):
         seen = []
 
         def inspect(seq, name, row):
-            row["photons"]["stats"].update(lap_buckets={}, rolling_ppb_checkpoint={})
+            # Replay these decision values under the archived long-pulse identity.
+            row["photons"]["stats"].update(lap_buckets={}, rolling_ppb_checkpoint={},
+                                            acquisition_id=NOR11_ACQUISITION_ID)
+            row["photons"]["race"]["pulse_ns"] = 5000
+            row["measurement"]["acquisition_id"] = NOR11_ACQUISITION_ID
+            row["measurement"]["acquisition_signature"] = core.acquisition_signature(row)
             raw = copy.deepcopy(row["photons"])
             row["nor12r"] = nor12r.result(row)
             row["nor12r"]["lap_buckets"] = {}
@@ -178,7 +187,8 @@ class Residual(unittest.TestCase):
                 row["gnss"] = {}
                 decision = row.pop("nor12")
                 saved = analysis.memory()
-                row["measurement"] = analysis.normalizer.measure(row)
+                with patch.object(core, "ACQUISITION_ID", NOR11_ACQUISITION_ID):
+                    row["measurement"] = analysis.normalizer.measure(row)
                 if seq == 1:
                     # The preceding (final) cut is also a legacy campaign, not
                     # a new private B observation. Preserve the old boundary.

@@ -28,7 +28,7 @@ class ManualDacTest(TestCase):
     def test_warm_restart_and_reads_leave_code_untouched(self):
         code = requested_code({"volts": "1.7"})
         dac = fixture(code, code, code + 1)
-        state = dac.startup()
+        state = dac.startup(commission=False)  # retained manual setting
         self.assertEqual(state["mode"], "MANUAL")
         self.assertEqual(state["state"], "CONFIGURED")
         self.assertEqual(state["commanded_code"], code)
@@ -45,7 +45,8 @@ class ManualDacTest(TestCase):
         dac._write.assert_called_once_with(WRITE_DAC_AND_INPUT, code + 1)
 
     def test_cold_zero_commissions_once(self):
-        code = requested_code({"volts": 1.78})
+        code = requested_code({"volts": 1.75})
+        self.assertEqual(code, 45875)
         dac = fixture(0, code, code)
         state = dac.startup()
         self.assertEqual(state["startup_policy"], "CONFIGURED_STARTUP_VOLTAGE")
@@ -77,7 +78,7 @@ class ManualDacTest(TestCase):
 
     def test_failed_verification_never_replays_or_reports_new_setting(self):
         dac = fixture(35000, 35001)
-        dac.startup()
+        dac.startup(commission=False)
         with self.assertRaisesRegex(RuntimeError, "readback"):
             dac.set_code(35002)
         self.assertEqual(dac.startup()["state"], "FAULT")
@@ -86,7 +87,7 @@ class ManualDacTest(TestCase):
 
     def test_readback_mismatch_faults_without_correction(self):
         dac = fixture(MAX_CODE, 0)
-        dac.startup()
+        dac.startup(commission=False)
         with self.assertRaisesRegex(RuntimeError, "differs"):
             dac.readback()
         self.assertEqual(dac.startup()["state"], "FAULT")

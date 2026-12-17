@@ -1,4 +1,4 @@
-"""zt photons_nor12_test — real Pi feedback, command and RAW paths, in-memory DAC only."""
+"""zt photons_nor12_test — fixed drive, command and RAW paths, in-memory DAC only."""
 from pathlib import Path
 import copy
 import io
@@ -18,9 +18,11 @@ from zpnet.processes.photons import core
 from zpnet.processes.photons.laser_dac import (
     LaserDac, STARTUP_DAC_V, WRITE_CONTROL, WRITE_DAC_AND_INPUT, requested_code,
 )
-from zpnet.processes.photons.nor12 import Nor12Servo, MIN_CODE, MAX_CODE, STEP_CODES
+from zpnet.processes.photons.nor12 import Nor12Servo, MIN_CODE, MAX_CODE
 from zpnet.shared.photons_advisory import advisory
 from zpnet.shared.photons_voltage import NOR11_MODEL
+
+FIXED_CODE = requested_code({"volts": STARTUP_DAC_V})
 
 
 class Loop(unittest.TestCase):
@@ -28,7 +30,7 @@ class Loop(unittest.TestCase):
         self.now = self.received = 0.
         self.seq = 0
         self.observations = []
-        self.register = MAX_CODE
+        self.register = FIXED_CODE
         self.log = []
         storage = tempfile.TemporaryDirectory()
         self.addCleanup(storage.cleanup)
@@ -71,11 +73,11 @@ class Loop(unittest.TestCase):
     def arm(self):
         state = self.command("NOR12_START")
         self.assertTrue(state["enabled"])
-        # Use a healthy first pair even for the simulated rail positions.
+        self.assertEqual(self.register, FIXED_CODE)
         self.assertEqual(self.tick(hi=330.)["status"], "SETTLING")
         return state
 
-    def tick(self, lo=210., hi=None, age=0., change=None):
+    def tick(self, lo=210., hi=None, age=0., change=None, missing_high=False):
         self.seq += 1
         self.received += 1.
         self.now = self.received + age
@@ -97,6 +99,11 @@ class Loop(unittest.TestCase):
             pd[key + "_sum_squares_counts"] = (840-r)*val**2 + r*(val+1)**2
             pd[key + "1_mv"] = total / 840 * 3300 / 4095
         data["voltage_normalization"]["high_mv"] = pd["high1_mv"]
+        if missing_high:
+            pd.update(sample_count=0, high_sum_counts=0, high_sum_squares_counts=0)
+            del pd["high1_mv"]
+            data["voltage_normalization"]["adc_sample_count"] = 0
+            del data["voltage_normalization"]["high_mv"]
         row["pd_out_statistics"] = core._pd_out_statistics(data)
         row["measurement"] = core.Normalizer().measure(row)
         if change:
@@ -196,7 +203,7 @@ class Loop(unittest.TestCase):
         self.assertFalse(self.tick()["enabled"])
         self.assertFalse(self.log)
 
-    def test_cold_commission_once_then_automatic_feedback(self):
+    def test_cold_commission_once_then_fixed_drive(self):
         self.register = 0
         transactions = []
         def write(command, value):
@@ -257,22 +264,21 @@ class Loop(unittest.TestCase):
         self.arm()
 
     def test_no_automatic_clamp(self):
-        self.register = MAX_CODE + 1
-        self.restart()
-        with self.assertLogs(level="ERROR"):
-            self.assertEqual(self.tick()["reason"], "DAC RANGE")
-        self.assertEqual(self.tick()["status"], "FAULT")
-        self.assertFalse(self.log)
+        # An explicit resume must not pull an out-of-band manual code into range.
+        self.command("SET_DAC", code=MAX_CODE + 1)
+        self.command("NOR12_START", ok=False)
+        self.assertEqual(self.tick()["reason"], "DAC RANGE")
+        self.assertEqual(len(self.log), 1)
         self.assertEqual(self.register, MAX_CODE + 1)
 
     def test_fixed_headroom_and_crossing(self):
         def light(decision):
             return advisory({"photons": {"voltage_normalization": {"model_id": NOR11_MODEL}},
-                             "nor12": decision})
+                             "nor12": decision, "nor12r": {"model": "RAW", "lap_ns": 5145.}})
 
         self.command("NOR12_START")
         writes = len(self.log)
-        self.assertEqual(light(self.tick(hi=260.)), ("amber", "HOLD: NO CROSS"))
+        self.assertEqual(light(self.tick(hi=260.)), ("green", "RAW"))
         for _ in range(5):
             self.tick(lo=239., hi=381.)
         # Two isolated excursions six seconds apart used to blank ten rows.
@@ -280,29 +286,29 @@ class Loop(unittest.TestCase):
             d = self.tick(lo=241. if i % 6 == 0 else 239., hi=381.)
             narrow = i % 6 < 5
             self.assertEqual((d["status"], d["samples"]), ("FIXED", 5))
-            self.assertEqual(d["reason"], "LOW HEADROOM" if narrow else "NOR13")
+            self.assertEqual(d["reason"], "RAW")
             self.assertAlmostEqual(d["low5_mv"], 239.4 if narrow else 239., delta=.001)
             self.assertAlmostEqual(d["midpoint_mv"], 310.2 if narrow else 310., delta=.001)
-        self.assertEqual(self.tick(hi=299.)["reason"], "LOW HEADROOM")
-        self.assertEqual(light(self.tick(lo=271., hi=381.)), ("amber", "HOLD: NO CROSS"))
-        for _ in range(4):
-            self.assertEqual(self.tick()["status"], "WARMUP")
-        self.assertEqual(self.tick()["status"], "FIXED")
+        # Both levels on the same side of threshold, even at ADC rails.
+        for lo, hi in ((210., 260.), (271., 381.), (0., 0.), (3300., 3300.)):
+            for _ in range(5):
+                d = self.tick(lo=lo, hi=hi)
+                self.assertEqual((d["status"], d["samples"], light(d)), ("FIXED", 5, ("green", "RAW")))
+            self.assertAlmostEqual(d["high5_mv"], hi, delta=.001)
         self.assertEqual(len(self.log), writes)
 
-    def test_rolling_pairs_and_newest_veto(self):
+    def test_rolling_pairs_are_witness_only(self):
         self.command("NOR12_START", ok=False, mode="unknown")
         self.assertEqual(self.arm()["mode"], "rolling")
         self.command("NOR12_START", ok=False, mode="settled")
         info = self.command("NOR12_INFO")
         self.assertEqual((info["mode"], info["max_step_codes"]), ("rolling", 87))
-        # Both levels move; MID stays at 271. Two successive -2 mV HIGH
-        # errors each call for -50 codes at 1/12 response, below the cap.
+        # Both levels move; MID stays at 271 without changing drive.
         for i in range(6):
             result = self.tick(lo=210. + i, hi=332. - i)
             self.assertEqual(result["mode"], "rolling")
-            self.assertEqual(result["step_in_window"], i == 5)
-        self.assertEqual([(seq, code - old) for seq, old, code in self.log], [(6, -50), (7, -50)])
+            self.assertFalse(result["step_in_window"])
+        self.assertFalse(self.log)
         self.assertAlmostEqual(result["low5_mv"], 213., places=3)
         self.assertAlmostEqual(result["high5_mv"], 329., places=3)
         for hi in (330.2, 329.):  # first in band, then on the opposite side
@@ -312,7 +318,7 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.tick(age=0.9)["reason"], "STALE")
         for _ in range(4):
             self.tick()
-        self.assertEqual(len(self.log), 2)
+        self.assertFalse(self.log)
 
     def test_witness_keeps_control_modes_separate(self):
         self.arm()
@@ -330,11 +336,10 @@ class Loop(unittest.TestCase):
         with redirect_stdout(buf):
             print_report(SimpleNamespace(rows=9, campaign="NOR12", show=9),
                          self.observations, 0, [])
-        # Newest MID=270 vetoes the second move despite the -4 mV mean error.
-        self.assertIn("mode=rolling writes=1", buf.getvalue())
+        self.assertIn("mode=rolling writes=0", buf.getvalue())
         self.assertIn("mode=settled writes=0", buf.getvalue())
         self.assertIn("mean=-4.5000 RMS=4.5277", buf.getvalue())
-        self.assertIn("STEP IN WINDOW", buf.getvalue())
+        self.assertNotIn("STEP IN WINDOW", buf.getvalue())
 
     def test_witness_separates_manual_from_feedback(self):
         self.tick()
@@ -346,7 +351,7 @@ class Loop(unittest.TestCase):
         self.assertEqual([g[0].servo_mode for g in groups], ["rolling", "paused", "rolling"])
         self.assertEqual([len(g) for g in groups], [1, 2, 1])
 
-    def test_rolling_delayed_response(self):
+    def test_fixed_drive_during_thermal_changes(self):
         self.arm()
         # Worst case for a split cut: the next second still sees the old DAC.
         previous = self.dac.snapshot()["commanded_dac_v"]
@@ -355,27 +360,25 @@ class Loop(unittest.TestCase):
                 hi = lo + 145. + 87.35 * (previous - 1.80)
                 previous = self.dac.snapshot()["commanded_dac_v"]
                 result = self.tick(lo, hi)
-            self.assertEqual(result["status"], "LOCKED")
+            self.assertEqual(result["status"], "FIXED")
             self.assertFalse(result["step_in_window"])
-            self.assertLessEqual(abs((hi + lo) / 2 - 270), 0.25)
-        self.assertTrue(any(code > old for _, old, code in self.log))
-        self.assertTrue(all(MIN_CODE <= code <= MAX_CODE and 0 < abs(code-old) <= 87
-                            for _, old, code in self.log))
+            self.assertAlmostEqual(result["midpoint_mv"], (hi + lo) / 2, delta=.001)
+            self.assertEqual((result["next_code"], result["writes"]), (FIXED_CODE, 0))
+        self.assertFalse(self.log)
 
-    def test_rolling_reaches_limits_without_rewriting(self):
-        for rail, offset, hi, status in ((MIN_CODE, 10, 351., "LIMIT LOW"),
-                                          (MAX_CODE, -10, 315., "LIMIT HIGH")):
+    def test_resume_from_near_rails_writes_fixed_code_once(self):
+        for rail, offset, hi in ((MIN_CODE, 10, 351.), (MAX_CODE, -10, 315.)):
             self.command("SET_DAC", code=rail + offset)
-            self.arm()
             before = len(self.log)
+            self.arm()
             for _ in range(12):
                 result = self.tick(hi=hi)
-            self.assertEqual(result["status"], status)
+            self.assertEqual(result["status"], "FIXED")
             self.assertFalse(result["step_in_window"])
-            self.assertEqual((self.register, len(self.log) - before), (rail, 1))
+            self.assertEqual((self.register, len(self.log) - before), (FIXED_CODE, 1))
             self.command("NOR12_STOP")
 
-    def test_automatic_raw_closed_loop(self):
+    def test_automatic_raw_fixed_drive(self):
         self.assertEqual(self.command("NOR12_INFO")["status"], "WAITING")
         self.assertEqual(self.tick()["status"], "WARMUP")
         self.assertTrue(self.loop.enabled)
@@ -384,33 +387,19 @@ class Loop(unittest.TestCase):
         for n in range(1, 5):
             self.assertEqual(self.tick()["samples"], n)
         self.assertFalse(self.log)
-        first = self.tick()
-        self.assertEqual(first["status"], "TRACKING")
-        self.assertAlmostEqual(first["midpoint_mv"], 282.5, places=3)
+        first = self.tick(hi=355.)
+        self.assertEqual(first["status"], "FIXED")
+        self.assertAlmostEqual(first["midpoint_mv"], (first["high5_mv"] + 210.) / 2, delta=.001)
         self.assertAlmostEqual(first["target_high5_mv"], 330., places=3)
-        self.assertTrue(-0.00332 <= first["delta_v"] < 0)
-        self.assertEqual(self.tick()["status"], "TRACKING")
-        for lo in (210., 206., 213.):
-            for _ in range(150):
-                result = self.tick(lo)
-                if result["status"] == "LOCKED":
-                    break
-            self.assertEqual(result["status"], "LOCKED")
-            self.assertLessEqual(abs(result["error_mv"]), 0.25)
-            count = len(self.log)
-            for _ in range(10):
-                self.assertEqual(self.tick(lo)["status"], "LOCKED")
-            self.assertEqual(len(self.log), count)
-        self.assertTrue(any(code > old for _, old, code in self.log))
-        self.assertTrue(all(MIN_CODE <= code <= MAX_CODE and 0 < abs(old-code) <= STEP_CODES
-                            for _, old, code in self.log))
+        self.assertEqual((first["delta_v"], first["writes"]), (0, 0))
+        self.assertFalse(self.log)
         self.assertFalse(self.hold.exists())
         buf = io.StringIO()
         with redirect_stdout(buf):
             print_report(SimpleNamespace(rows=300, campaign="NOR12", show=5),
                          self.observations, 0, [])
         self.assertIn("NOR12 (RAW) servo:", buf.getvalue())
-        self.assertIn("NOR12 LOCKED MID=", buf.getvalue())
+        self.assertIn("NOR12 FIXED RAW MID=", buf.getvalue())
         self.now += 3
         self.assertEqual(self.command("NOR12_INFO")["reason"], "STALE")
 
@@ -423,8 +412,9 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.tick()["samples"], 1)
         self.assertEqual(self.tick(age=0.9)["reason"], "STALE")
         self.assertEqual(self.tick(lo=250.)["samples"], 1)
-        self.assertEqual(self.tick(hi=260.)["reason"], "NO CROSS")
-        self.assertEqual(self.tick(change=lambda r: r["pd_out_statistics"].update(low=None))["reason"], "NO PAIR")
+        self.assertEqual(self.tick(hi=260.)["samples"], 2)
+        gap = self.tick(change=lambda r: r["pd_out_statistics"].update(low=None))
+        self.assertEqual((gap["status"], gap["samples"]), ("FIXED", 0))
         self.assertEqual(self.tick(change=lambda r: r["laser_dac"].update(write_count=3))["reason"], "DAC CHANGED")
         self.assertEqual(self.tick(change=lambda r: r["photons"]["race"].update(
             missed_this_fragment=100))["reason"], "MISSED RETURNS")
@@ -439,7 +429,7 @@ class Loop(unittest.TestCase):
         self.arm()
         for _ in range(5):
             result = self.tick(hi=315.)
-        self.assertEqual(result["status"], "LIMIT HIGH")
+        self.assertEqual(result["status"], "FIXED")
         self.assertFalse(self.log)
         self.command("SET_DAC", ok=False, volts=5)
         self.assertTrue(self.loop.enabled)
@@ -449,18 +439,18 @@ class Loop(unittest.TestCase):
         self.arm()
         for _ in range(5):
             result = self.tick(hi=351.)
-        self.assertEqual(result["status"], "LIMIT LOW")
+        self.assertEqual(result["status"], "FIXED")
         self.command("NOR12_STOP")
         self.assertEqual(self.tick()["status"], "PAUSED")
-        self.assertEqual(len(self.log), 1)
-        self.assertEqual(self.register, MIN_CODE)
+        self.assertEqual([code for _, _, code in self.log], [MIN_CODE, FIXED_CODE])
+        self.assertEqual(self.register, FIXED_CODE)
         self.command("SET_DAC", volts=1.0)
         self.command("NOR12_START", ok=False)
         self.assertEqual(self.register, requested_code({"volts": 1.0}))
 
     def test_readback_fault_and_restart(self):
         self.arm()
-        for _ in range(4):
+        for _ in range(3):
             self.tick()
         self.register = 0
         with self.assertLogs(level="ERROR"):
@@ -476,9 +466,23 @@ class Loop(unittest.TestCase):
         self.assertFalse(self.loop.enabled)
         self.assertFalse(self.log)
 
-    def test_prewrite_freshness_and_readback(self):
+    def test_periodic_readback_without_high_adc(self):
         self.arm()
-        for _ in range(4):
+        with patch.object(self.dac, "_read", wraps=self.dac._read) as read:
+            for _ in range(9):
+                result = self.tick(missing_high=True)
+                self.assertEqual((result["status"], result["samples"]), ("FIXED", 0))
+                self.assertIsNone(result["high5_mv"])
+                self.assertEqual(self.observations[-1].adc_n, 0)
+                self.assertEqual(self.observations[-1].races, 840)
+            self.assertEqual(read.call_count, 2)
+        for n in range(1, 6):
+            self.assertEqual(self.tick()["samples"], n)
+        self.assertFalse(self.log)
+
+    def test_periodic_readback_freshness_and_fault(self):
+        self.arm()
+        for _ in range(3):
             self.tick()
         def slow_read():
             self.now += 1.
@@ -488,21 +492,18 @@ class Loop(unittest.TestCase):
         self.assertFalse(self.log)
         for _ in range(4):
             self.tick()
-        with patch.object(self.dac, "_read", side_effect=[self.register, 1234]):
+        with patch.object(self.dac, "_read", return_value=1234):
             with self.assertLogs(level="ERROR"):
                 self.assertEqual(self.tick()["status"], "FAULT")
         self.assertFalse(self.loop.enabled)
-        self.assertEqual(len(self.log), 1)
-        self.assertNotEqual(self.log[-1][-1], 0)
+        self.assertFalse(self.log)
 
     def test_write_failure_does_not_retry(self):
-        self.arm()
-        for _ in range(4):
-            self.tick()
+        self.command("SET_DAC", volts=1.5)
         with patch.object(self.dac, "_write", side_effect=OSError("I2C")) as write:
-            with self.assertLogs(level="ERROR"):
-                self.assertEqual(self.tick()["status"], "FAULT")
-            self.tick()
+            self.command("NOR12_START", ok=False)
+            self.assertEqual(self.tick()["status"], "FAULT")
+            self.assertEqual(self.tick()["reason"], "DAC")
             write.assert_called_once()
         self.assertEqual(self.dac.snapshot()["state"], "FAULT")
 

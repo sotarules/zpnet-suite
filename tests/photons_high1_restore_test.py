@@ -12,17 +12,22 @@ if __name__ == "__main__":
 from tests.photons_voltage_witness import parse_row
 from zpnet.processes.photons import core
 from zpnet.shared.photons_voltage import (
-    FROZEN_QUADRATICS, H10T_MODEL, H10T_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL,
+    FROZEN_QUADRATICS, H10T_MODEL, H10T_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL, RAW500_ACQUISITION_ID,
     NOR_H_MODEL, NOR_H5_MODEL, NOR_H_WINDOWS, Q355_MODEL, ROLLING_H, VOLTAGE_MODELS,
     q355_adjustment, voltage_adjustment, voltage_application,
 )
 
 
-PREVIOUS_ID = VOLTAGE_MODELS[Q355_MODEL][0]
+PREVIOUS_ID = NOR11_ACQUISITION_ID
 
 
 def current_row(sequence, count, adc_code=475, race_cycles=3086, cps=600_000_000):
-    return _fragment(NOR11_MODEL, sequence, count, adc_code, race_cycles, cps)
+    row = _fragment(NOR11_MODEL, sequence, count, adc_code, race_cycles, cps)
+    row["photons"]["stats"]["acquisition_id"] = core.ACQUISITION_ID
+    row["photons"]["race"].update(pulse_ns=500, pulse_changes_this_fragment=0)
+    if not count:
+        del row["photons"]["voltage_normalization"]["high_mv"]
+    return row
 
 
 def _archived_row(model, sequence, count, *args, **kwargs):
@@ -113,7 +118,7 @@ def test_matching_builds():
     fw = Path(__file__).resolve().parents[1] / "pnc/firmware/teensy/process_photons.cpp"
     source = fw.read_text()
     assert core.ACTIVE_LAP_MODEL == NOR11_MODEL
-    assert core.ACQUISITION_ID == NOR11_ACQUISITION_ID
+    assert core.ACQUISITION_ID == RAW500_ACQUISITION_ID != NOR11_ACQUISITION_ID
     assert core.ADJUSTMENT_SOURCE.endswith("." + NOR11_MODEL)
     assert f"PHOTONS_ACQUISITION_ID = 0x{core.ACQUISITION_ID:08X}UL;" in source
     assert f'PHOTONS_LAP_MODEL = "{NOR11_MODEL}";' in source

@@ -1406,7 +1406,7 @@ static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_LAUNCH_BUDGET_NS = 1000U;
 // Foreground cadence transaction. Enter holds P32 continuation so the selected
 // CH0 target and hardware-counter mapping stay coherent; P0/P16 capture can run.
 // The quiet check tightens to BASEPRI 16 before admitting a physical launch.
-// After receive arming, allow_qtimer1 restores P16 for the remaining pulse.
+// After receive arming, allow_qtimer1 restores P16 during shot bookkeeping.
 // Exit restores the original mask on every admission or rejection path.
 uint32_t interrupt_photons_launch_guard_enter(void);
 void interrupt_photons_launch_guard_allow_qtimer1(uint32_t prior_basepri);

@@ -264,6 +264,19 @@ def test_stats():
     snapshot = ns["snapshot"](Cache(clocks, fixed))
     assert (snapshot["lap_model"], snapshot["norm_tone"], snapshot["lap_adj_1s"]) == ("NOR13-B", "green", "+0.000000")
     assert snapshot["lantern"]["delta"] == "+0.900000" and snapshot["lap_60s"] is None
+    # Short-pulse RAW remains published even before the first ADC pair.
+    raw = copy.deepcopy(fixed)
+    raw["nor12r"].update(schema="PI_PHOTONS_RAW_V1", model="RAW")
+    del raw["photons"]["pd_out"]["high1_mv"]
+    for status, reason in (("WARMUP", ""), ("HOLD", "NO PAIR"), ("HOLD", "NO CROSS"), ("FIXED", "")):
+        raw["nor12"].update(status=status, reason=reason)
+        snapshot = ns["snapshot"](Cache(clocks, raw))
+        assert (snapshot["lap_model"], snapshot["norm_tone"], snapshot["norm_advisory"]) == ("RAW", "green", "RAW")
+        assert snapshot["lap_1s"] == snapshot["lap_raw_1s"] == "5,149.125000"
+        assert snapshot["lap_adj_1s"] == "+0.000000" and snapshot["lantern"]["delta"] == "+0.900000"
+        assert snapshot["high1_mv"] is None and snapshot["low1_mv"] == "288.750"
+    raw["nor12"].update(status="FAULT", reason="DAC")
+    assert advisory(raw) == ("red", "FAULT: DAC")
     fixed["nor12r"].update(adjustment_ns=None, lap_ns=None, lap_buckets={})
     for status, reason, label in (("WARMUP", "", "WARMUP"), ("HOLD", "NO CROSS", "HOLD: NO CROSS")):
         fixed["nor12"].update(status=status, reason=reason)
@@ -683,6 +696,18 @@ def test_photons_detail_lap_source():
     assert lines[-4].split()[1:4] == [f"{5100+adj:,.6f}", f"{adj:+.6f}", "5,100.000000"]
     assert lines[-4].split()[9] == f"{5100+.280719*41:,.6f}"
     assert lines[3].split()[1:3] == [f"{5100+adj:,.6f}", "---"]
+    raw = copy.deepcopy(fixed)
+    raw["nor12r"].update(schema="PI_PHOTONS_RAW_V1", model="RAW", adjustment_ns=0., lap_ns=5100.)
+    raw["nor12"].update(status="WARMUP", reason="", low5_mv=None, high5_mv=None, midpoint_mv=None)
+    raw["photons"]["pd_out"] = {"sample_count": 0, "low1_mv": 241.}
+    raw["photons"]["voltage_normalization"].update(adc_sample_count=0, high_mv=None)
+    tail.append(raw)
+    lines = ns["photons_detail_readout"]()
+    assert "NORMALIZATION: RAW" in lines[0] and lines[0].endswith("RAW")
+    assert lines[-6] == "" and "B ADJ" not in lines[-5]
+    assert lines[3].split()[1] == "5,100.000000"
+    assert lines[-4].split()[1:10] == ["5,100.000000", "+0.000000", "5,100.000000", *(["---"] * 6)]
+    tail.pop()
     tail.pop()
     frame["nor12"].update(status="PAUSED", enabled=False, reason="MANUAL")
     lines = ns["photons_detail_readout"]()
@@ -927,7 +952,7 @@ def main(argv):
         test_photons_detail_lap_source()
         test_photons_temperature_windows()
         test_photons_campaign_metrics_decoder()
-        print("PHOTONS: hour bookends, NOR12R, NOR13-B and NOR13-A preview Metrics/Stats PASS")
+        print("PHOTONS: hour bookends, RAW, NOR12R, NOR13-B and NOR13-A preview Metrics/Stats PASS")
         return 0
     assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test [--nor12]"
     test_photons_bookends()

@@ -2179,9 +2179,14 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         if seconds is None or seconds < 0:
             raise ValueError("PHOTONS cadence-cell seconds are missing")
         n = stats["n"]
-        pd_out = current["photons"]["pd_out"]
+        result = current.get("nor12r")
+        witness_only = (result or {}).get("model") == "RAW"
+        pd_out = current["photons"].get("pd_out") or {}
         normalization = current["photons"]["voltage_normalization"]
-        if normalization["voltage_source"] == HIGH1_VOLTAGE_SOURCE:
+        if witness_only:
+            # Short pulse: the ADC can miss the plateau without losing a LAP.
+            high1_mv = pd_out.get("high1_mv")
+        elif normalization["voltage_source"] == HIGH1_VOLTAGE_SOURCE:
             high1_mv = fragment_high1(normalization, pd_out)
         else:
             # An older model's correction can use a different predictor.
@@ -2196,12 +2201,17 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             raise ValueError("PHOTONS normalization coefficients/adjustment must be finite")
         if n > 0:
             raw_mean = float(raw["mean"])
-            recorded_mv = float(normalization["high_mv"])
-            if not all(math.isfinite(v) for v in (raw_mean, stats["mean"], recorded_mv)):
-                raise ValueError("PHOTONS populated second requires finite means and voltage")
-            if not math.isclose(adjustment, voltage_adjustment(normalization, recorded_mv),
-                                rel_tol=0.0, abs_tol=1e-6):
-                raise ValueError("PHOTONS voltage formula does not close")
+            if witness_only:
+                if (not math.isfinite(raw_mean) or published != raw or adjustment != 0
+                        or result["adjustment_ns"] != 0 or result["lap_ns"] != raw_mean):
+                    raise ValueError("PHOTONS RAW timing must be unadjusted")
+            else:
+                recorded_mv = float(normalization["high_mv"])
+                if not all(math.isfinite(v) for v in (raw_mean, stats["mean"], recorded_mv)):
+                    raise ValueError("PHOTONS populated second requires finite means and voltage")
+                if not math.isclose(adjustment, voltage_adjustment(normalization, recorded_mv),
+                                    rel_tol=0.0, abs_tol=1e-6):
+                    raise ValueError("PHOTONS voltage formula does not close")
             if not math.isclose(raw_mean + adjustment, stats["mean"],
                                 rel_tol=0.0, abs_tol=1e-6):
                 raise ValueError("PHOTONS RAW + ADJ does not equal NORM")
@@ -2223,7 +2233,6 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             preview_lap = raw_mean + preview_adj
 
         # The Pi correction is a separate layer, not a firmware adjustment.
-        result = current.get("nor12r")
         lap = result["lap_ns"] if result else stats["mean"]
         rows.append({
             "second": seconds,

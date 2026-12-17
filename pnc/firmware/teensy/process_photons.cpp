@@ -33,15 +33,15 @@
 //
 // Once per second a foreground TimePop callback drains completed physical race
 // records and converts accepted DWT intervals to ns using the fragment's DWT
-// cycles per GNSS second. NOR12 acts on the Pi DAC, never on measured LAPs.
+// cycles per GNSS second. HIGH1 and LOW1 are independent voltage witnesses.
 // Fragment, cumulative, bucket and campaign statistics all use RAW timing.
 // ============================================================================
 
 static constexpr uint64_t PHOTONS_FRAGMENT_PERIOD_NS = 1000000000ULL;
 static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 
-// Retain the RAW acquisition epoch and wire contract across Pi servo changes.
-static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x4E4F3131UL;
+// New physical epoch: do not restore long-pulse flight history into this run.
+static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x52353030UL; // R500
 static constexpr const char* PHOTONS_LAP_MODEL = "RAW_FLIGHT_V1";
 static constexpr const char* PHOTONS_LAP_APPLICATION = "RAW_PASSTHROUGH";
 
@@ -2148,14 +2148,14 @@ static FLASHMEM photons_fragment_drain_result_t photons_drain_race_batch(
   photons_core_finish(race_batch, race_cps, g_fragment_sequence + 1U);
   photons_envelope_finish(race_batch, race_cps, g_fragment_sequence + 1U);
 
-  // Take the exact ADC mean from this same cut, even if no races survived.
+  // No plateau assumption: report every completed HIGH sample, independently
+  // of whether any races survived, and publish races even without a sample.
   if (pd_out_batch.sample_count != 0ULL) {
     result.high1_mv = Double(pd_out_batch.high_sum) / Double(pd_out_batch.sample_count)
                       * 3300_D / 4095_D;
   }
 
   if (race_batch.accepted_count != 0ULL) {
-    if (pd_out_batch.sample_count == 0ULL) __builtin_trap();
     const uint32_t cps = race_cps;
     if (cps == 0U) __builtin_trap();
     const Double n = (Double)race_batch.accepted_count;
@@ -2689,9 +2689,9 @@ static void photons_race_seed_observe(uint32_t raw_cycles) {
   (void)photons_race_try_lock_reference();
 }
 
-// Cadence service holds the launch guard until the return receiver is armed.
-// Once armed, admit QTimer1 during the rest of the pulse. ADC2 converts
-// independently and holds HIGH1 until its handoff can run after MOD LOW.
+// Physical first-edge capture opens before MOD HIGH. The ISR queues the DWT
+// timestamp; only foreground delivery needs the shot and window metadata.
+// Keep bookkeeping out of the short pulse. Priority 0 can still preempt it.
 static uint32_t photons_race_launch_pulse(uint32_t& before_mod_high_dwt) {
   if (digitalRead(LASER_MOD_PIN) != LOW) __builtin_trap();
   // One additional DWT read; keep MOD HIGH and the science timestamp adjacent.
@@ -2699,6 +2699,10 @@ static uint32_t photons_race_launch_pulse(uint32_t& before_mod_high_dwt) {
   const uint32_t before_high = ARM_DWT_CYCCNT;
   digitalWriteFast(LASER_MOD_PIN, HIGH);
   const uint32_t launch_dwt = ARM_DWT_CYCCNT;
+  // Keep the pulse-width load out of the measured GPIO write bracket.
+  __asm__ volatile ("" ::: "memory");
+  while ((uint32_t)(ARM_DWT_CYCCNT - launch_dwt) < g_photons_race_pulse_cycles) {}
+  digitalWriteFast(LASER_MOD_PIN, LOW);
   before_mod_high_dwt = before_high;
   return launch_dwt;
 }
@@ -2910,6 +2914,9 @@ static void photons_cadence_service(void*) {
   }
   uint32_t before_mod_high_dwt;
   const uint32_t launch_dwt = photons_race_launch_pulse(before_mod_high_dwt);
+  photons_arm_receive_window(launch_dwt, g_photons_cadence_cycles - 1U,
+      before_mod_high_dwt, interrupt_photodiode_launch_kind_t::CADENCE);
+  interrupt_photons_launch_guard_allow_qtimer1(prior_basepri);
   g_photons_cadence_anchor_dwt = launch_dwt;
   g_photons_cadence_launches_since_start++;
   g_photons_laser_launch_count++;
@@ -2936,17 +2943,9 @@ static void photons_cadence_service(void*) {
     __atomic_store_n(&g_photons_race_launch_published, published + 1U,
                      __ATOMIC_RELEASE);
   }
-  photons_arm_receive_window(launch_dwt, g_photons_cadence_cycles - 1U,
-      before_mod_high_dwt, interrupt_photodiode_launch_kind_t::CADENCE);
   interrupt_photodiode_boundary_end();
-  interrupt_photons_launch_guard_allow_qtimer1(prior_basepri);
-  // Pulse duration still uses the adjacent MOD-high timestamp. Interrupts can
-  // extend the requested width; they never move the recorded launch or return.
-  while ((uint32_t)(ARM_DWT_CYCCNT - launch_dwt) < g_photons_race_pulse_cycles) {}
-  digitalWriteFast(LASER_MOD_PIN, LOW);
   interrupt_photons_launch_guard_exit(prior_basepri);
-  // The quiet-blocked branch never reaches here. A real launch contributes
-  // one LOW vote even if its optical return is absent or later excluded.
+  // A real launch can contribute a LOW vote even without an optical return.
   photons_pd_out_record_low(low_vote);
 }
 
@@ -4441,7 +4440,8 @@ static Payload& photons_fragment_payload(
   voltage_normalization.add("application", PHOTONS_LAP_APPLICATION);
   voltage_normalization.add("voltage_source", "PD_OUT_HIGH1_MV");
   voltage_normalization.add("adc_sample_count", f.pd_out.sample_count);
-  voltage_normalization.add("high_mv", toScientificDecimal(f.high1_mv));
+  if (f.pd_out.sample_count != 0ULL)
+    voltage_normalization.add("high_mv", toScientificDecimal(f.high1_mv));
   // Historical RAW reference metadata, not the comparator threshold.
   voltage_normalization.add("reference_mv", toScientificDecimal(440_D));
   voltage_normalization.add("slope_ns_per_mv", toScientificDecimal(0_D));

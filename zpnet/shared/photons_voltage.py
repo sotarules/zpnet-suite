@@ -39,6 +39,7 @@ NOR9_ACQUISITION_ID = 0x4E4F5239
 NOR9_1_ACQUISITION_ID = 0x4E392E31  # ASCII N9.1
 NOR10_ACQUISITION_ID = 0x4E4F3130  # ASCII NO10
 NOR11_ACQUISITION_ID = 0x4E4F3131  # ASCII NO11
+RAW500_ACQUISITION_ID = 0x52353030  # R500: same RAW timing contract, new physical epoch
 NOR_H_ACQUISITION_ID = 0x4E4F5248  # ASCII NORH
 NOR_H5_ACQUISITION_ID = 0x4E4F4835  # ASCII NOH5
 # Historical interpretation must never depend on the current build selection.
@@ -213,6 +214,11 @@ def fragment_high1(witness, pd_out):
             or squares > 4095 * total or n * squares < total * total):
         raise ValueError("PHOTONS HIGH1 ADC moments/custody mismatch")
     if not n:
+        # R500 omits both voltage fields when no conversion completed.
+        # The RAW flight population is independent of the ADC population.
+        if (witness["model_id"] == NOR11_MODEL and "high_mv" not in witness
+                and "high1_mv" not in pd_out and witness["adjustment_ns"] == 0):
+            return None
         if ("high1_mv" in pd_out or witness["raw_flight_ns"]["n"]
                 or float(witness["high_mv"]) != 0.0 or float(witness["adjustment_ns"]) != 0.0):
             raise ValueError("PHOTONS empty HIGH1 fragment carries a voltage or correction")

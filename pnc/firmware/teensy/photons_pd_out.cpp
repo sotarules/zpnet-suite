@@ -29,28 +29,43 @@ static photons_pd_out_batch_t g_pd_previous;
 // LOW has no ISR writer and never participates in the HIGH seqlock.
 static uint64_t g_pd_low_count, g_pd_low_sum, g_pd_low_squares;
 
+// Every 12-bit result, including both rails, is a witness. Only a missing
+// conversion is omitted; abort and drain it before ADC2 changes owners.
+static constexpr uint32_t PD_NO_SAMPLE = UINT32_MAX;
+static uint32_t pd_result(uint32_t start) {
+  while (!(ADC2_HS & ADC_HS_COCO0)) {
+    // CLOCKS may preempt either poll. Recheck before discarding a late result.
+    if ((uint32_t)(ARM_DWT_CYCCNT - start) >= g_pd_conversion_timeout_cycles &&
+        !(ADC2_HS & ADC_HS_COCO0)) {
+      ADC2_HC0 = ADC_HC_ADCH(31);
+      (void)ADC2_R0;
+      return PD_NO_SAMPLE;
+    }
+  }
+  return ADC2_R0;
+}
+
 static uint32_t pd_low_conversion() {
   const uint32_t start = ARM_DWT_CYCCNT;
   ADC2_HC0 = ADC_HC_ADCH(PD_CHANNEL);
-  while (!(ADC2_HS & ADC_HS_COCO0)) {
-    // CLOCKS may preempt foreground; recheck completion before trapping.
-    if ((uint32_t)(ARM_DWT_CYCCNT - start) >= g_pd_conversion_timeout_cycles &&
-        !(ADC2_HS & ADC_HS_COCO0)) __builtin_trap();
-  }
-  return ADC2_R0;
+  return pd_result(start);
 }
 
 uint32_t photons_pd_out_low_vote() {
   if (g_pd_phase != pd_phase_t::IDLE) __builtin_trap();
   uint32_t a = pd_low_conversion();
+  if (a == PD_NO_SAMPLE) return PD_NO_SAMPLE;
   uint32_t b = pd_low_conversion();
+  if (b == PD_NO_SAMPLE) return PD_NO_SAMPLE;
   uint32_t c = pd_low_conversion();
+  if (c == PD_NO_SAMPLE) return PD_NO_SAMPLE;
   if (a > b) { const uint32_t t = a; a = b; b = t; }
   if (b > c) { const uint32_t t = b; b = c; c = t; }
   return a > b ? a : b;
 }
 
 void photons_pd_out_record_low(uint32_t vote) {
+  if (vote == PD_NO_SAMPLE) return;
   ++g_pd_low_count;
   g_pd_low_sum += vote;
   g_pd_low_squares += (uint64_t)vote * vote;
@@ -79,12 +94,14 @@ void photons_pd_out_complete_isr() {
   if (g_pd_phase != pd_phase_t::SAMPLING_HIGH) __builtin_trap();
   const uint32_t entry = g_pd_pending_entry_dwt;
   const uint32_t start = g_pd_pending_start_dwt;
-  while (!(ADC2_HS & ADC_HS_COCO0)) {
-    // A clock interrupt can preempt this wait. The ADC keeps the result until read.
-    if ((uint32_t)(ARM_DWT_CYCCNT - start) >= g_pd_conversion_timeout_cycles &&
-        !(ADC2_HS & ADC_HS_COCO0)) __builtin_trap();
+  const uint32_t high = pd_result(start);
+  if (high == PD_NO_SAMPLE) {
+    // The queued TTL timestamp is independent. Starts minus completions
+    // continues to expose a lost conversion after returning to IDLE.
+    g_pd_phase = pd_phase_t::IDLE;
+    __asm__ volatile ("dsb" ::: "memory");
+    return;
   }
-  const uint32_t high = ADC2_R0;
   const uint32_t delay = start - entry;
   g_pd_generation++;
   __asm__ volatile ("dmb" ::: "memory");

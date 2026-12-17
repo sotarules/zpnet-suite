@@ -1,9 +1,7 @@
-"""ZPNet PHOTONS: RAW Teensy acquisition and Pi-owned NOR13-B timing.
+"""PHOTONS R500: rising-edge timing at fixed drive, without normalization.
 
-The Teensy owns physical races, admission, GNSS projection, HIGH1/LOW1,
-campaign boundaries and recovery. The RAW_FLIGHT_V1 witness and acquisition
-identity are unchanged. The Pi translates a separate LAP population using
-the fixed-drive crossing measured on each admitted live cut.
+The Teensy owns physical races, admission, GNSS projection, campaign boundaries
+and RAW means. HIGH1/LOW1 and their derivatives are only observations.
 """
 
 from __future__ import annotations
@@ -46,8 +44,8 @@ from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR11_ACQUISITION_ID, NOR11_MODEL,
-    fragment_high1, voltage_coefficients, voltage_coefficient_fields,
+    NOR11_ACQUISITION_ID, NOR11_MODEL, RAW500_ACQUISITION_ID,
+    voltage_coefficients, voltage_coefficient_fields,
 )
 
 
@@ -59,7 +57,7 @@ _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
 
 # Wire identities, not a model selector. The producer stays RAW.
 ACTIVE_LAP_MODEL = NOR11_MODEL
-ACQUISITION_ID = NOR11_ACQUISITION_ID
+ACQUISITION_ID = RAW500_ACQUISITION_ID
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {
     "pi": (("environment", "pi"), "PI.I2C1.BME280.0x76"),
@@ -235,8 +233,6 @@ def _flight_witness(state):
     firmware = photons["voltage_normalization"]
     if firmware["model_id"] != ACTIVE_LAP_MODEL:
         raise ValueError(f"PHOTONS requires the {ACTIVE_LAP_MODEL} flight model")
-    pd = photons["pd_out"]
-    fragment_high1(firmware, pd)
     voltage_coefficients(firmware)  # Includes frozen RAW metadata and application.
     raw, published = firmware["raw_flight_ns"], firmware["published_flight_ns"]
     if firmware["adjustment_ns"] != 0 or published != raw:
@@ -1161,8 +1157,6 @@ class TemperatureAccumulator:
                 rolling_checkpoint = embedded
             sources = state.get("sensor_sources")
             if stats["acquisition_id"] == ACQUISITION_ID:
-                if canonical["photons"]["voltage_normalization"]["voltage_source"] != HIGH1_VOLTAGE_SOURCE:
-                    raise ValueError("PHOTONS requires a HIGH1 checkpoint")
                 allowed = (ADJUSTMENT_SOURCE, LEGACY_ADJUSTMENT_SOURCE)
                 if "nor12r" not in canonical:
                     allowed += (RAW_ADJUSTMENT_SOURCE,)
@@ -1224,9 +1218,15 @@ class TemperatureAccumulator:
             reading = environment.get(key) or {}
             values[lane] = reading.get("pressure_hpa") if reading.get("status") == "OK" else None
         normalization = canonical["photons"]["voltage_normalization"]
-        pd = canonical["photons"]["pd_out"]
-        values["high1"] = fragment_high1(normalization, pd)
-        low = _pd_low_statistics(pd)
+        pd = canonical["photons"].get("pd_out") or {}
+        # Never make timing admission depend on the analog plateau. Keep the
+        # independent LOW observation even when this cut has no HIGH.
+        if "pd_out_statistics" in canonical:
+            high, low = (canonical["pd_out_statistics"][key] for key in ("high", "low"))
+            values["high1"] = round(high["mean"], 6) if high and high["count"] else None
+        else:
+            values["high1"] = pd.get("high1_mv")
+            low = _pd_low_statistics(pd)
         values["low1"] = low["mean"] if low is not None else None
         adjustment = canonical.get("nor12r", normalization)["adjustment_ns"]
         if adjustment is not None and not math.isfinite(adjustment):
@@ -1790,10 +1790,13 @@ class AnalysisState:
     def populations(self, row, timing):
         """Admit all populations before allowing any live actuator operation."""
         phase = "nor12r_" if "nor12" in row else ""
-        # Only an existing campaign may still own the legacy bookends.
-        campaign = row.get("campaign")
-        legacy = campaign and campaign.get("lap_model") != nor12r.B_MODEL
-        row["nor12r"] = nor12r.result(row) if legacy else nor12r.fixed_result(row)
+        if row["photons"]["stats"]["acquisition_id"] == NOR11_ACQUISITION_ID:
+            # Historical long-pulse replay only, never a live R500 fallback.
+            campaign = row.get("campaign")
+            legacy = campaign and campaign.get("lap_model") != nor12r.B_MODEL
+            row["nor12r"] = nor12r.result(row) if legacy else nor12r.fixed_result(row)
+        else:
+            row["nor12r"] = nor12r.raw_result(row)
         prepared = self.temperature.preflight(row)
         _cadence_mark(timing, phase + "temperature_preflight")
         row["stability"] = self.stability.ingest(row)
@@ -1808,8 +1811,9 @@ class AnalysisState:
         # Admission precedes the one live controller call. Replace the provisional
         # observation from its savepoint even when the true B correction is zero.
         # No replay of the normalizer, firmware proofs, campaign cursor or DAC.
-        is_b = row["nor12r"]["schema"] == nor12r.B_SCHEMA
-        if row["nor12"]["status"] == ("FIXED" if is_b else "LIMIT LOW"):
+        schema = row["nor12r"]["schema"]
+        if (schema, row["nor12"]["status"]) in (
+                (nor12r.B_SCHEMA, "FIXED"), (nor12r.SCHEMA, "LIMIT LOW")):
             self._restore_populations(saved)
             self.populations(row, timing)
         if row.get("campaign"):
@@ -5484,16 +5488,27 @@ def _pd_low_statistics(pd):
 
 def _pd_out_statistics(instrument):
     """Interpret each fragment independently; never alter recovery or correction."""
-    pd = instrument["pd_out"]
+    pd = instrument.get("pd_out") or {}
     scale = 3300.0 / 4095.0  # nominal reference, not an ADC calibration
+    # A diagnostic problem belongs to that channel alone. Preserve the wire
+    # evidence for the independent voltage witness, not a fabricated 0 mV.
+    try:
+        high = (_pd_sample_moments(pd["sample_count"], pd["high_sum_counts"],
+                                   pd["high_sum_squares_counts"], scale) if pd else None)
+    except (KeyError, ValueError) as exc:
+        logging.warning("[photons/adc] HIGH moments unavailable: %s", exc)
+        high = None
+    try:
+        low = _pd_low_statistics(pd)
+    except (KeyError, ValueError, TypeError) as exc:
+        logging.warning("[photons/adc] LOW moments unavailable: %s", exc)
+        low = None
     return {
         "schema": "PI_PD_OUT_STATISTICS_V1",
         "fragment_elapsed_ms": instrument["fragment_elapsed_ms"],
         "voltage_units": "mV", "reference": "NOMINAL_3300_MV",
         "se_policy": "SD_DIV_SQRT_N_IID_ONLY_NOT_CALIBRATION_OR_DRIFT_UNCERTAINTY",
-        "high": _pd_sample_moments(pd["sample_count"], pd["high_sum_counts"],
-                                   pd["high_sum_squares_counts"], scale),
-        "low": _pd_low_statistics(pd),
+        "high": high, "low": low,
     }
 
 
@@ -9369,7 +9384,8 @@ def _campaign_decoration_from_firmware(
                     checkpoint, boundary_update, bookend_window
                 )
                 window["start_lap_ns"] = window["raw_start_lap_ns"]
-                if ("nor12r" in predecessor and predecessor["photons"]["stats"]["reset_count"]
+                if (window.get("lap_model") != nor12r.RAW_MODEL and "nor12r" in predecessor
+                        and predecessor["photons"]["stats"]["reset_count"]
                         == photons["photons"]["stats"]["reset_count"]):
                     window["start_lap_ns"] = _missed_start_lap(
                         checkpoint, boundary_update, bookend_window, _analysis.lap_scatter
@@ -9419,6 +9435,12 @@ def _finish_nor12r_campaign(row):
     campaign = row["campaign"]
     raw = campaign["stats"]
     campaign.setdefault("raw_start_lap_ns", campaign.get("start_lap_ns"))
+    if row["nor12r"]["schema"] == nor12r.RAW_SCHEMA:
+        # The producer already supplied the race-weighted mean and bookends.
+        # Do not reconstruct missed observations or accumulate a Pi offset.
+        if campaign["final"]:
+            campaign["raw_end_lap_ns"] = campaign["end_lap_ns"]
+        return
     if row["nor12r"]["schema"] == nor12r.B_SCHEMA:
         # Missing crossings and missed Pi seconds stay in the firmware record
         # only. Use the same femtosecond quantization as B's rolling means.
@@ -11057,13 +11079,13 @@ def cmd_start(args: Optional[dict]) -> dict:
     except Exception as exc:
         return {"success": False, "message": str(exc)}
 
-    # No hot cut from a legacy model. A partial B hour is permitted while
-    # warming, but a RAW or NOR12R predecessor cannot anchor a B campaign.
+    # Never start an R500 campaign from a corrected predecessor. An optical
+    # window is not required, only a real race and the current RAW bookend.
     latest_lap = latest_photons.get("nor12r", {})
-    if latest_lap.get("schema") != nor12r.B_SCHEMA:
-        return {"success": False, "message": "STOP any legacy campaign and wait for NOR13-B before START"}
+    if latest_lap.get("schema") != nor12r.RAW_SCHEMA:
+        return {"success": False, "message": "Wait for the new RAW acquisition before START"}
     if latest_lap["lap_ns"] is None or _lap_bookend(latest_photons, LANTERN_LAP_BOOKEND_WINDOW) is None:
-        return {"success": False, "message": "Wait for a current NOR13-B LAP before START"}
+        return {"success": False, "message": "Wait for a current RAW LAP before START"}
 
     with _campaign_lock:
         if _closing_campaigns:
@@ -11165,7 +11187,7 @@ def cmd_start(args: Optional[dict]) -> dict:
                     "boundary_contract": "TEENSY_AUTHORED_PUBLISHED_FRAGMENT_BOUNDARY",
                     "start_boundary_pending": True,
                     "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
-                    "lap_model": nor12r.B_MODEL,
+                    "lap_model": nor12r.RAW_MODEL,
                     "instrument_always_on": True,
                     "starts_physical_measurement": False,
                     "location": start_location,
@@ -11219,7 +11241,7 @@ def cmd_start(args: Optional[dict]) -> dict:
             "start_after_sequence": None,
             "firmware_public_count": 0,
             "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
-            "lap_model": nor12r.B_MODEL,
+            "lap_model": nor12r.RAW_MODEL,
             "temperature_monitor": temperature_monitor,
             **({"flash_cut_from": previous["campaign"]} if flash_cut else {}),
         }

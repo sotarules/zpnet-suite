@@ -30,6 +30,7 @@ struct photons_pd_out_batch_t {
 void photons_pd_out_init();
 // Foreground only: previous receive window withdrawn, ADC2 idle, laser LOW.
 // Capture before launch admission, then record only if that launch takes place.
+// Pass the vote through unchanged; record_low omits an incomplete median.
 uint32_t photons_pd_out_low_vote();
 void photons_pd_out_record_low(uint32_t vote);
 // Physical GPIO ISR only, after its immutable timestamp and entry diagnostics.

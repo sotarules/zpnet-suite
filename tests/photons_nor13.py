@@ -121,6 +121,8 @@ def low1(pd):
 def point(row):
     """Return a witnessed observation or a reason for a break. Never impute ERR."""
     d = row["nor12"]
+    if (row["nor12r"] or {}).get("schema") == witness.RAW_SCHEMA:
+        return "R500: HIGH1 is witness only"
     # Check B even on a hold: those seconds must have no Pi LAP.
     is_b = (row["nor12r"] or {}).get("schema") == witness.NOR13B_SCHEMA
     if is_b:

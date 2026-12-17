@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the production PD OUT acquisition against simulated ADC/DWT registers.
 
-Run: python3 tests/photons_pd_out_host_test.py
+Run: zt photons_pd_out_host_test
 Needs a C++17 host compiler (CXX, default g++), no hardware or database.
 ARM barrier instructions are replaced for the host; production
 single-conversion acquisition and fragment accounting run unchanged.
@@ -40,7 +40,7 @@ static uint32_t input_code, sampled_code, starts, reads, conversion_start;
 static const uint32_t* pending_inputs = nullptr;
 static uint32_t preempt_after_busy_cycles;
 static constexpr uint32_t conversion_cycles = 1020;
-static bool converting;
+static bool converting, stuck;
 struct Control {
   uint32_t value = 31U;
   void operator=(uint32_t v) {
@@ -56,7 +56,7 @@ struct Control {
 } ADC2_HC0;
 struct Status {
   operator uint32_t() const {
-    const bool ready = converting &&
+    const bool ready = converting && !stuck &&
         uint32_t(ARM_DWT_CYCCNT.value - conversion_start) >= conversion_cycles;
     if (converting && !ready && preempt_after_busy_cycles) {
       // A clock ISR runs after this status read but before the elapsed-time check.
@@ -91,6 +91,7 @@ void interrupt_adc_high_configure() { adc_irq_enabled = true; }
 static constexpr uint32_t cycles_for_ns(uint32_t ns) {
   return (uint64_t(F_CPU_ACTUAL) * ns + 999999999ULL) / 1000000000ULL;
 }
+static_assert(PHOTONS_RACE_PULSE_NS == 500 && cycles_for_ns(PHOTONS_RACE_PULSE_NS) == 300);
 static constexpr uint32_t minimum_delay = cycles_for_ns(PHOTONS_PD_OUT_HIGH_DELAY_NS);
 static constexpr uint32_t late_service = cycles_for_ns(PHOTONS_PD_OUT_CONVERSION_TIMEOUT_NS)
                                          + conversion_cycles;
@@ -197,7 +198,26 @@ int main() {
   assert(b.high_start_count_total == 1005 && b.high_complete_count_total == 1005);
   photons_pd_out_stop();
   assert(ADC2_HC0 == 31 && starts == reads && reads == 1005);
-  std::cout << "PASS: one ADC conversion per edge, late and preempted handoff, rollover, "
+  // A hung conversion contributes no fake zero, never owns the next shot,
+  // and does not poison a subsequent HIGH or prelaunch median.
+  stuck = true;
+  begin(4000, 0xfffffe00U);
+  photons_pd_out_complete_isr();
+  b = photons_pd_out_take_batch();
+  assert(!converting && b.phase == 0 && b.sample_count == 0);
+  assert(b.high_start_count_total == b.high_complete_count_total + 1);
+  photons_pd_out_record_low(photons_pd_out_low_vote());
+  assert(!converting && photons_pd_out_take_batch().low_sample_count == 0);
+  stuck = false;
+  input_code = 321;
+  photons_pd_out_record_low(photons_pd_out_low_vote());
+  begin(211, 70000);
+  photons_pd_out_complete_isr();
+  b = photons_pd_out_take_batch();
+  assert(b.sample_count == 1 && b.high_sum == 211);
+  assert(b.low_sample_count == 1 && b.low_sum == 321);
+  photons_pd_out_stop();
+  std::cout << "PASS: ADC timeout recovery, one conversion per edge, late and preempted handoff, rollover, "
                "fragment ownership, zero/full scale, 64-bit moments, and rebase\n";
 }
 '''

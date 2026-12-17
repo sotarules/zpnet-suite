@@ -17,9 +17,9 @@
 //   • process_interrupt owns PD200T comparator edge capture and immutable
 //     DWT-at-edge custody.
 //   • PHOTONS consumes those edge facts and publishes PHOTONS_FRAGMENT.
-//   • Each optical edge triggers one ADC2 HIGH conversion. Priority 48
-//     completes it; each 1 Hz fragment reports HIGH1 and the prelaunch LOW1.
-//     The Pi runs NOR12 on those observations. Firmware always reports RAW.
+//   • Each captured rising edge triggers one ADC2 HIGH conversion. Priority 48
+//     collects it; each 1 Hz fragment reports available HIGH1 and prelaunch LOW1.
+//     Both are witnesses only. A missing ADC reading cannot veto a RAW LAP.
 //     process_interrupt retains each edge timestamp for foreground race processing.
 //     Scheduling/statistics transactions have one foreground owner at a time:
 //     the cadence callback, 1 Hz fragment transaction,
@@ -79,8 +79,9 @@
 //     the old shot, and clears uncaptured pending GPIO state. Capture resumes
 //     BEFORE MOD HIGH; foreground delivery waits until the new launch record
 //     and receive window are complete, without clearing a new return.
-//     CLOCKS and Priority 32 remain live throughout. Raw queue overflow traps.
-//     The timestamp is sampled after MOD HIGH;
+//     Priority 0 remains live. QTimer1 resumes after MOD LOW and receive arming,
+//     then Priority 32 after launch bookkeeping. Raw queue overflow traps.
+//     The timestamp is sampled immediately after MOD HIGH;
 //   • readiness is polled by TimePop, including while idle; no recurring grid
 //     or cancellable one-shot appointment owns the next launch. Actual GPIO
 //     timing still includes foreground service and interrupt latency. No catch-up
@@ -129,7 +130,7 @@
 //                           Reply reports interval_ns, width_ns and output_level=LOW.
 //   • WAVEOFF             — cancel the commissioning wave and force pin 35 LOW/idle.
 //   • PULSE [ns=N]        — one active-high DRV200 MOD pulse. MOD must be LOW before
-//                           the shot and returns LOW afterward. Default: 1000 ns.
+//                           the shot and returns LOW afterward. Default: PHOTONS_RACE_PULSE_NS.
 //                           N is any positive uint64 integer; no policy duration cap.
 //                           Uses F_CPU_ACTUAL and DWT polling with interrupts enabled;
 //                           foreground remains occupied until MOD returns LOW. Long waits

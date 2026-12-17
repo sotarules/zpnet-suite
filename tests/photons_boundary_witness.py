@@ -36,6 +36,7 @@ DETAIL_SQL = """
                 ELSE payload #>> '{{photons,race,flight_ns,mean}}' END AS lap1,
            payload #>> '{{measurement,raw_flight_ns,mean}}' AS raw1,
            payload #>> '{{photons,voltage_normalization,model_id}}' AS model_id,
+           payload #>> '{{nor12r,model}}' AS lap_model,
            CASE WHEN payload ? 'nor12r' THEN payload #>> '{{nor12r,adjustment_ns}}'
                 ELSE payload #>> '{{photons,voltage_normalization,adjustment_ns}}' END AS adj1,
            payload #>> '{{photons,pd_out,high1_mv}}' AS high1,
@@ -134,7 +135,8 @@ def run(campaign, before, after):
         # The historical 435 mV trigger would flag the entire NOR-H fit interval.
         show = (rel % 10 == 0 or -5 <= rel <= 5
                 or (lap1 is not None and lap1 > 5155.0)
-                or (row['model_id'] not in NOR_H_WINDOWS and high1 is not None and high1 < 435.0))
+                or (row['lap_model'] != 'RAW' and row['model_id'] not in NOR_H_WINDOWS
+                    and high1 is not None and high1 < 435.0))
         if not show:
             continue
         span = (int(row['rolling_sequence']) - int(row['anchor_sequence'])
@@ -146,7 +148,9 @@ def run(campaign, before, after):
               f' {display(row["dac"], 4):>7s}'
               f' {str(span) if span is not None else "---":>9s}')
     print(f'\nREADOUT: Boundary {label} should match stored START LAP.')
-    if any(row['model_id'] in NOR_H_WINDOWS for row in rows):
+    if any(row['lap_model'] == 'RAW' for row in rows):
+        print('R500 publishes RAW. HIGH1 is a short-pulse observation, not a plateau or timing test.')
+    elif any(row['model_id'] in NOR_H_WINDOWS for row in rows):
         print('NOR-H family publishes LAP1 = RAW1 + ADJ1. Compare RAW1 and HIGH1 near REL 0 for acquisition transients.')
     else:
         print('A high LAP1 and low HIGH1 near REL 0 indicate an acquisition or DAC transient rather than a bookend-copy error.')

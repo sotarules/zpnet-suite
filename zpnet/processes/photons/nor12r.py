@@ -1,12 +1,24 @@
 """Pi-only LAP translations. The existing nor12r JSON slot is versioned by schema.
 
-NOR13-B uses the measured crossing fraction, never a commanded voltage as a
-predictor. Keep NOR12R/D for campaigns already open at deployment. Neither
-changes the producer's RAW proof, writes the DAC or carries a prior offset.
+R500 passes through measured LAPs. NOR13-B and NOR12R/D are historical;
+neither is a fallback when a voltage sample is missing.
 """
 import math
 
 from zpnet.shared.photons_voltage import NOR12_SECONDS, NOR12_THRESHOLD_MV
+
+RAW_SCHEMA = "PI_PHOTONS_RAW_V1"
+RAW_MODEL = "RAW"
+
+
+def raw_result(row):
+    """No optical admission, correction or carry. No races still means no LAP."""
+    raw = row["measurement"]["raw_flight_ns"]
+    mean = raw["mean"] if raw["n"] else None
+    return {"schema": RAW_SCHEMA, "sequence": row["sequence"], "model": RAW_MODEL,
+            "raw_ns": mean, "adjustment_ns": 0.0, "lap_ns": mean,
+            "normalized_flight_ns": raw.copy() if raw["n"] else None}
+
 
 B_SCHEMA = "PI_PHOTONS_NOR13B_V1"
 B_MODEL = "NOR13-B"

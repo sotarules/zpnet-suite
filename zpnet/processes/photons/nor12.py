@@ -1,4 +1,4 @@
-"""NOR13 fixed drive. Keep NOR12 rolling diagnostics and wire schema."""
+"""R500 fixed drive. NOR12 rolling optics are diagnostic only."""
 import logging
 import math
 import os
@@ -8,7 +8,7 @@ from collections import deque
 
 from zpnet.processes.photons.laser_dac import CODE_SCALE, REFERENCE_V, STARTUP_DAC_V, requested_code
 from zpnet.shared.photons_voltage import (
-    NOR11_ACQUISITION_ID, NOR11_MODEL, NOR12_GAIN_MV_PER_V, NOR12_SECONDS, NOR12_THRESHOLD_MV,
+    RAW500_ACQUISITION_ID, NOR11_MODEL, NOR12_GAIN_MV_PER_V, NOR12_SECONDS, NOR12_THRESHOLD_MV,
     photons_race_health,
 )
 
@@ -21,7 +21,6 @@ MAX_CODE = requested_code({"volts": 1.80})
 STEP_CODES = int(0.020 * CODE_SCALE / REFERENCE_V) // (1 + NOR12_SECONDS)
 RESPONSE = 0.5 / (1 + NOR12_SECONDS)
 DEADBAND_MV = 0.25
-MIN_MARGIN_MV = 30.0
 MAX_AGE_S = 0.75
 
 
@@ -224,7 +223,7 @@ class Nor12Servo:
         data = row["photons"]
         stats, race = data["stats"], data["race"]
         w = data["voltage_normalization"]
-        if (stats["acquisition_id"] != NOR11_ACQUISITION_ID or w["model_id"] != NOR11_MODEL
+        if (stats["acquisition_id"] != RAW500_ACQUISITION_ID or w["model_id"] != NOR11_MODEL
                 or w["adjustment_ns"] != 0
                 or not w["raw_flight_ns"] == w["published_flight_ns"] == race["flight_ns"]):
             self.fault("NOT RAW", seq)
@@ -269,19 +268,25 @@ class Nor12Servo:
         }, race)
         if health != "NOMINAL":
             return hold(health)
-        levels = row["pd_out_statistics"]
-        low, high = levels["low"], levels["high"]
-        if not low or not high or not low["count"] or not high["count"]:
-            return hold("NO PAIR")
-        lo, hi = low["mean"], high["mean"]
-        if not 0 <= lo < NOR12_THRESHOLD_MV < hi <= 3300:
-            return hold("NO CROSS")
+        # Readback belongs to drive supervision, not to the optical window.
+        if received - self.verified_at >= NOR12_SECONDS:
+            self.dac.readback()
+            self.verified_at = received
+            if not self._fresh(received):
+                return hold("STALE")
         # The first cut after arming may include the previous DAC setting.
         if transition and not self.pairs:
             return self._decision(seq, "SETTLING", state)
-        self.pairs.append((lo, hi, transition))
+        # Even a sampled falling edge or a railed ADC is useful testimony.
+        # A gap breaks the paired mean, not the drive state or flight data.
+        levels = row["pd_out_statistics"]
+        low, high = levels["low"], levels["high"]
+        if low and high and low["count"] and high["count"]:
+            self.pairs.append((low["mean"], high["mean"], transition))
+        else:
+            self.pairs.clear()
         if len(self.pairs) < NOR12_SECONDS:
-            return self._decision(seq, "WARMUP", state)
+            return self._decision(seq, "FIXED", state, "RAW")
 
         low5 = math.fsum(p[0] for p in self.pairs) / NOR12_SECONDS
         high5 = math.fsum(p[1] for p in self.pairs) / NOR12_SECONDS
@@ -290,15 +295,4 @@ class Nor12Servo:
         target = 2 * NOR12_THRESHOLD_MV - low5
         fields = dict(low5_mv=low5, high5_mv=high5, midpoint_mv=mid,
                       error_mv=error, target_high5_mv=target)
-        # NOR13 observes the midpoint without driving it.
-        if received - self.verified_at >= NOR12_SECONDS:
-            self.dac.readback()
-            self.verified_at = received
-            if not self._fresh(received):
-                return hold("STALE")
-        # The 30 mV margin guarded servo motion. With fixed drive, report
-        # a narrow crossing for as long as it contributes to the window.
-        margin = min(min(NOR12_THRESHOLD_MV - low_mv, high_mv - NOR12_THRESHOLD_MV)
-                     for low_mv, high_mv, _ in self.pairs)
-        reason = "LOW HEADROOM" if margin < MIN_MARGIN_MV else "NOR13"
-        return self._decision(seq, "FIXED", state, reason, **fields)
+        return self._decision(seq, "FIXED", state, "RAW", **fields)

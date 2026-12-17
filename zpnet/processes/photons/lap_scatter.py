@@ -6,7 +6,7 @@ minute grid (1, 61, 121, ...) as the firmware LAP mean buckets.
 """
 import math
 
-from zpnet.processes.photons.nor12r import B_SCHEMA, race_adjustment_fs
+from zpnet.processes.photons.nor12r import B_SCHEMA, RAW_SCHEMA, race_adjustment_fs
 
 
 WINDOWS = (("1_sec", 1), ("60_sec", 60), ("10_min", 600),
@@ -158,6 +158,9 @@ class LapScatter:
         races in its population at their RAW values.
         """
         stats = canonical["photons"]["stats"]
+        if canonical.get("nor12r", {}).get("schema") == RAW_SCHEMA:
+            # Do not reconstruct or re-round firmware means after a Pi gap.
+            return {k: v.copy() if v else v for k, v in stats["lap_buckets"].items()}
         result = {}
         for key, bucket in stats["lap_buckets"].items():
             if not bucket:

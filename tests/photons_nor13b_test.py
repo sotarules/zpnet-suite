@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tests import photons_nor12_test as servo, photons_voltage_witness as witness
+from tests import photons_voltage_witness as witness
 from tests.photons_nor12r_test import buckets, sample
 from zpnet.processes.photons import core, nor12r
 
@@ -61,29 +61,25 @@ class Fixed(unittest.TestCase):
         self.assertIsNone(nor12r.fixed_result(row)["lap_ns"])
         self.assertIsNone(nor12r.fixed_result(fixed(3, n=0))["lap_ns"])
 
-    def test_real_fixed_window_and_strict_witness(self):
-        rig = servo.Loop()
-        self.addCleanup(rig.doCleanups)
-        rig.setUp()
-        rig.arm()
-        writes = len(rig.log)
+    def test_archived_fixed_window_and_strict_witness(self):
+        # R500 no longer emits NOR13-B holds. Replay the old decision history,
+        # including a missed crossing and the four subsequent warm-up seconds.
         analysis = core.AnalysisState()
         records, counts = [], {}
-
-        def inspect(seq, name, row):
-            del row["campaign"]
-            counts[seq] = row["photons"]["race"]["flight_ns"]["n"]
-            buckets(row, counts)
-            before = copy.deepcopy(row["photons"])
-            publish(analysis, row)
-            self.assertEqual(before, row["photons"])
-            records.append((seq, name, row))
-            return witness.parse_row(seq, name, row)
-
-        with patch.object(servo, "parse_row", inspect), patch.object(core, "_cadence_mark"):
+        with patch.object(core, "_cadence_mark"):
             for i in range(65):
-                rig.tick(lo=271. if i == 12 else 241., hi=381.)
-        self.assertEqual(len(rig.log), writes)
+                seq = i+1
+                row = fixed(seq, 241., 381.)
+                d = row["nor12"]
+                d["reason"] = "LOW HEADROOM"
+                if i < 4 or 12 <= i < 17:
+                    d.update(status="HOLD" if i == 12 else "WARMUP", reason="NO CROSS" if i == 12 else "",
+                             samples=i if i < 4 else i-12, low5_mv=None, high5_mv=None,
+                             midpoint_mv=None, target_high5_mv=None, error_mv=None)
+                counts[seq] = 800
+                buckets(row, counts)
+                publish(analysis, row)
+                records.append((seq, "B", row))
         self.assertEqual(records[4][2]["nor12"]["reason"], "LOW HEADROOM")
         self.assertGreater(records[4][2]["nor12r"]["adjustment_ns"], 11)
         self.assertTrue(all(r["nor12r"]["lap_ns"] is None for _, _, r in records[12:17]))
@@ -130,11 +126,11 @@ class Fixed(unittest.TestCase):
         self.assertAlmostEqual(core._missed_start_lap(proof, 4, "60_min", analysis.lap_scatter),
                                5150 + 39.89854 * 10/120, places=6)
 
-    def test_start_requires_current_b_and_freezes_model(self):
+    def test_start_requires_current_raw_and_freezes_model(self):
         db, command = MagicMock(), MagicMock(return_value={"payload": {"status": "START_PENDING"}})
         cur = db.return_value.__enter__.return_value.cursor.return_value
         cur.fetchone.side_effect = [None, None, {"id": 7}]
-        args, latest = {"campaign": "B"}, {"nor12r": {"schema": nor12r.SCHEMA}}
+        args, latest = {"campaign": "R500"}, {"nor12r": {"schema": nor12r.SCHEMA}}
         with patch.multiple(core, _active_campaign=None, _closing_campaigns=[],
                             _last_campaign_transition=None, _campaign_start_count=0,
                             _campaign_control_gate=lambda *_: None, open_db=db,
@@ -142,7 +138,9 @@ class Fixed(unittest.TestCase):
                             _request_teensy_campaign_command=command,
                             _latest_canonical_photons_snapshot=lambda: latest):
             self.assertFalse(core.cmd_start(args)["success"])
-            b = latest["nor12r"] = nor12r.fixed_result(fixed(1, 200., 340.))
+            latest["nor12r"] = nor12r.fixed_result(fixed(1, 200., 340.))
+            self.assertFalse(core.cmd_start(args)["success"])
+            b = latest["nor12r"] = nor12r.raw_result(fixed(1))
             b["lap_buckets"] = {"60_min": None}
             self.assertFalse(core.cmd_start(args)["success"])
             b["lap_buckets"]["60_min"] = {"mean_lap_ns": 5150.}
@@ -151,9 +149,9 @@ class Fixed(unittest.TestCase):
             db.assert_not_called()
             command.assert_not_called()
             self.assertTrue(core.cmd_start(args)["success"])  # zero addition, not a missing LAP
-            self.assertEqual(core._active_campaign["lap_model"], "NOR13-B")
+            self.assertEqual(core._active_campaign["lap_model"], "RAW")
             master = json.loads(cur.execute.call_args.args[1][2])
-            self.assertEqual((master["lap_model"], master["lap_bookend_window"]), ("NOR13-B", "60_min"))
+            self.assertEqual((master["lap_model"], master["lap_bookend_window"]), ("RAW", "60_min"))
 
     def test_campaign_unequal_races_mid_run_restart_and_missing_pair(self):
         analysis, counts = core.AnalysisState(), {}

@@ -34,7 +34,9 @@ static constexpr uint64_t NS_PER_MICROSECOND = 1000ULL;
 // Every allowed cadence leaves the complete receive horizon and HIGH capture
 // residence before the next launch. A late return must never become evidence
 // for a later shot. Keep the default 1000/s cadence for either fiber spool.
-static constexpr uint64_t PHOTONS_RACE_PULSE_NS = 5000ULL;
+// Short-pulse scope run: 300 nominal MOD HIGH cycles at 600 MHz. This is
+// neither the returned pulse width nor the receive window.
+static constexpr uint64_t PHOTONS_RACE_PULSE_NS = 500ULL;
 static constexpr uint32_t PHOTONS_RECEIVE_MIN_NS = 4000U;
 static constexpr uint32_t PHOTONS_RECEIVE_MAX_NS = 200000U;
 // Conservative HIGH capture residence, also reserved by CLOCKS quiet admission.
@@ -167,7 +169,7 @@ static const int PHOTODIODE_ANALOG_PIN = 40; // A16; PD200T PD OUT
 // Minimum HIGH software-trigger delay from immutable photodiode ISR entry.
 // This does not measure the physical edge-to-entry latency or ADC aperture.
 static constexpr uint32_t PHOTONS_PD_OUT_HIGH_DELAY_NS = 200U;
-// Completion fails hard if the ADC remains unready at its deadline.
+// A timed-out ADC conversion loses only that voltage witness, never a LAP.
 // Retain the conservative Priority-0 reservation until new residence is measured.
 // This reservation extends clock avoidance, never the accepted flight window.
 static constexpr uint32_t PHOTONS_PD_OUT_CONVERSION_TIMEOUT_NS = 10000U;
