@@ -3,6 +3,8 @@
     zt photons_nor14 --self-test
     zt photons_nor14 --live 10
     zt photons_nor14 NOR14Heat1 --fast
+    zt photons_nor14 NOR14Heat1 --compare --seq-end 22229 --fast
+    zt photons_nor14 NOR14Heat1 --compare --seq-start 22230 --fast
     zt photons_nor14 NOR14Heat1 --noise --fast
     zt photons_nor14 NOR14Heat1 --noise --seconds 600 --fast
     zt photons_nor14 NOR14Heat1 --sensor pd --csv
@@ -35,14 +37,28 @@ else:
 
 SCHEMA = 'NOR14_GPIO_BRACKET_V1'
 LOSS = ('low_first', 'timeout', 'wide', 'tx_outlier')
-# Same paged, read-only scan and fixed campaign ID ceiling as photons_sd_analyzer.
-# Keep the wire moments as JSON integers so covariance survives subtraction.
-PROJECTION = """
+MODELS = {'RAW': 'raw_ns', 'NOR14-A': 'nor14_a_ns',
+          'NOR14-B': 'nor14_b_ns', 'NOR14-C': 'nor14_c_ns'}
+
+
+def projection(start, end):
+    # sd.scan binds the campaign, ID bounds and page size. Only decimal integers
+    # go into the extra predicates. Select before LIMIT and JSON expansion.
+    bounds = ''
+    if start is not None:
+        bounds += f' AND sequence >= {start:d}'
+    if end is not None:
+        bounds += f' AND sequence <= {end:d}'
+    return f"""
 WITH page AS MATERIALIZED (
     SELECT id, ts, campaign, sequence, payload FROM campaign_detail
-     WHERE campaign_type='LANTERN' AND campaign=%s AND id>%s AND id<=%s
+     WHERE campaign_type='LANTERN' AND campaign=%s AND id>%s AND id<=%s{bounds}
      ORDER BY id LIMIT %s
-), unpacked AS MATERIALIZED (
+)""" + UNPACK
+
+
+# Keep the wire moments as JSON integers so covariance survives subtraction.
+UNPACK = """, unpacked AS MATERIALIZED (
     SELECT page.id, page.ts, page.campaign AS name, page.sequence, d.*
     FROM page CROSS JOIN LATERAL jsonb_to_record(page.payload) AS d(
         schema jsonb, campaign jsonb, photons jsonb, nor12r jsonb, laser_dac jsonb,
@@ -214,7 +230,8 @@ def decode(row, weight):
                   reset=row['reset'], cadence=row['cadence'], high_delay_ns=row['target'],
                   dac_code=row['dac'], dac_mode=row['dac_mode'], dac_writes=row['writes'],
                   elapsed_ms=row['elapsed_ms'], cps=b['cps'], pairs=b['n'], inputs=b['input'],
-                  yield_pct=100*b['n']/b['input'], raw_n=int(row['raw_n']), raw_ns=raw,
+                  yield_pct=100*b['n']/b['input'],
+                  raw_n=int(row['raw_n']) if row['raw_n'] is not None else None, raw_ns=raw,
                   pairing_shift_ns=p['rise_ns']-input_mean if input_mean is not None else None,
                   paired_minus_raw_ns=p['rise_ns']-raw if raw is not None else None,
                   **{x:b[x] for x in LOSS}, **p,
@@ -225,6 +242,26 @@ def decode(row, weight):
     if weight is not None:
         result.update(fall_weight=weight, candidate_ns=p['rise_ns'] + weight*p['diff_ns'])
     return result
+
+
+def comparison_exclusion(row, x, sensor):
+    if x['raw_ns'] is None or x['raw_n'] is None or x['raw_n'] <= 0:
+        return 'no_published_raw'
+    if x['rtd_c'] is None or row['rtd'].get('source') != 'TEENSY.SPI1.MAX31865':
+        return 'no_fresh_max31865'
+    if sensor == 'pd' and x['pd_c'] is None:
+        return 'no_fresh_pd'
+    return None
+
+
+def add_models(x, args):
+    # The reporting axis can be PD. The signed correction always uses the
+    # same raw MAX31865 temperature and reference, even on a new segment.
+    b = x['candidate_ns']
+    adjustment = -args.rtd_ps_per_c * (x['rtd_c'] - args.rtd_ref_c)
+    x.update(nor14_a_ns=x['mid_ns'], nor14_b_ns=b, nor14_c_ns=b+adjustment/1000,
+             rtd_ps_per_c=args.rtd_ps_per_c, rtd_ref_c=args.rtd_ref_c,
+             rtd_adjustment_ps=adjustment)
 
 
 def regime(x):
@@ -249,7 +286,8 @@ def block(rows, sensor, deadband, metrics):
     xs = column(rows, sensor)
     change = slope(range(len(rows)), xs) * 60
     direction = 'warming' if change > deadband else 'cooling' if change < -deadband else 'steady'
-    out = dict(temp=st.fmean(xs), direction=direction, first=rows[0]['sequence'], last=rows[-1]['sequence'])
+    out = dict(temp=st.fmean(xs), direction=direction, first=rows[0]['sequence'], last=rows[-1]['sequence'],
+               first_update=rows[0]['update'], last_update=rows[-1]['update'])
     for key in metrics:
         ys = column(rows, key)
         complete = len(ys) == len(rows)
@@ -284,7 +322,7 @@ def matched(blocks, key):
     for a,b in zip(blocks, blocks[1:]):
         leg = a['direction']
         if (leg == 'steady' or leg != b['direction'] or a['last']+1 != b['first']
-                or a[key] is None or b[key] is None):
+                or a['last_update']+1 != b['first_update'] or a[key] is None or b[key] is None):
             continue
         lo, hi = sorted((a,b), key=lambda item:item['temp'])
         delta = hi['temp'] - lo['temp']
@@ -302,6 +340,35 @@ def fit(blocks, key, direction, axis='temp'):
     group = [b for b in blocks if b['direction'] == direction
              and b[key] is not None and b[axis] is not None]
     return slope(column(group, axis), column(group, key))
+
+
+def comparison_table(blocks):
+    """Compare movement on exactly the same complete blocks, in time order."""
+    quiet = [b for b in blocks if b['direction'] == 'steady']
+    print(f"\n{len(blocks)} common blocks, seq {blocks[0]['first']}..{blocks[-1]['last']}."
+          " Change is last minus first. Absolute offsets differ by model.")
+    print(f"{'Metric':22}" + ''.join(f'{name:>14}' for name in MODELS))
+
+    def line(label, values, digits=2):
+        print(f'{label:22}' + ''.join(f'{fmt(v,digits):>14}' for v in values))
+
+    series = [column(blocks, key) for key in MODELS.values()]
+    line('Mean (ns)', (st.fmean(v) for v in series), 6)
+    line('First block (ns)', (v[0] for v in series), 6)
+    line('Last block (ns)', (v[-1] for v in series), 6)
+    line('Change (ps)', (1000*(v[-1]-v[0]) if len(v)>1 else None for v in series))
+    line('Range (ps)', (1000*(max(v)-min(v)) if len(v)>1 else None for v in series))
+    line('Block SD (ps)', (1000*st.stdev(v) if len(v)>1 else None for v in series))
+    line('Quiet SD (ps)', (1000*st.median(column(quiet, k+'_sd')) if quiet else None
+                           for k in MODELS.values()))
+    for leg in ('warming', 'cooling'):
+        slopes = [fit(blocks, k, leg) for k in MODELS.values()]
+        line(leg.capitalize()+' (ps/C)', (1000*s if s is not None else None for s in slopes))
+    gaps = [matched(blocks, k) for k in MODELS.values()]
+    line('Matched gap (ps)', (1000*g if g is not None else None for _,g in gaps))
+    if len(quiet) >= 2:
+        line('Steady change (ps)', (1000*(quiet[-1][k]-quiet[0][k]) for k in MODELS.values()))
+    print(f'Block SD includes drift. Matched temperatures: {gaps[0][0]}.\n')
 
 
 def summary(rows, args):
@@ -332,17 +399,20 @@ def summary(rows, args):
         if (v := column(rows,k+'_sd_ns'))])
     metrics = ['rise_ns','fall_ns','mid_ns','diff_ns','raw_ns','pairing_shift_ns','paired_minus_raw_ns',
                'tx_ns','rx_ns','bracket_ns','phase_gap_ns']
-    if args.fall_weight is not None:
+    if not args.compare and args.fall_weight is not None:
         print(f'Fixed offline comparison: F weight {args.fall_weight:g}, R weight {1-args.fall_weight:g}')
         metrics.insert(3, 'candidate_ns')
     lost = Counter()
     optical = ['yield_pct','high_mv','low_mv','swing_mv']
-    blocks = list(make_blocks(rows, args.sensor+'_c', args.block, args.deadband, metrics+optical, lost))
+    keys = metrics + optical
+    if args.compare:
+        keys.extend(k for k in MODELS.values() if k not in metrics)
+    blocks = list(make_blocks(rows, args.sensor+'_c', args.block, args.deadband, keys, lost))
     print(f"Complete {args.block} s blocks by {args.sensor.upper()} (deadband ±{args.deadband:g} C/min):",
           dict(Counter(b['direction'] for b in blocks)), 'omitted seconds:', dict(+lost))
     if not blocks:
         print('Insufficient contiguous data for thermal comparison.')
-        return False
+        return 0
     for direction in ('warming', 'cooling', 'steady'):
         ts = [b['temp'] for b in blocks if b['direction'] == direction]
         if ts:
@@ -350,6 +420,9 @@ def summary(rows, args):
     print('Times in ps. Slopes use block means. Quiet SD is the median within steady blocks.')
     print('Gap is mean |warming - cooling| on a shared 0.25 C grid, interpolated within legs.')
     print('Range uses all complete blocks. Grid points are not independent observations.')
+    if args.compare:
+        comparison_table(blocks)
+        print('Edge and acquisition diagnostics (ps)')
     print('                             ps/C      ps/C         ps          ps       ps')
     print('                       warming    cooling    quiet SD       range      gap   pts')
     for key in metrics:
@@ -379,7 +452,7 @@ def summary(rows, args):
         print('Insufficient two-way coverage: need at least three blocks at varying temperature per leg.')
     if len(quiet) < 2:
         print('No quiet comparison. Include settled holds at both ends.')
-    return complete
+    return len(blocks)
 
 
 def noise_rows(source, seconds):
@@ -435,6 +508,11 @@ def noise_report(rows):
 def analyze(source, args):
     groups, excluded, all_counts = [], Counter(), Counter()
     previous = None
+    out = sys.stderr if args.csv else sys.stdout
+    if args.seq_start is not None or args.seq_end is not None:
+        lo = args.seq_start if args.seq_start is not None else 'first'
+        hi = args.seq_end if args.seq_end is not None else 'latest'
+        print(f'Requested sequence {lo}..{hi} inclusive. Counts cover this selection only.', file=out)
     for row in source:
         b = row['edge']
         if b and b.get('schema') == SCHEMA:
@@ -451,14 +529,22 @@ def analyze(source, args):
         if (previous is None or regime(x) != regime(previous)
                 or x['sequence'] <= previous['sequence'] or x['update'] <= previous['update']):
             groups.append([])
-        groups[-1].append(x)
         previous = x
+        # Observe settings even on an omitted second. A missing sensor breaks
+        # the current block but does not start a new instrument regime.
+        if args.compare:
+            reason = comparison_exclusion(row, x, args.sensor)
+            if reason:
+                excluded[reason] += 1
+                continue
+            add_models(x, args)
+        groups[-1].append(x)
 
-    out = sys.stderr if args.csv else sys.stdout
+    groups = [g for g in groups if g]
     print('NOR14 read-only. All recorded NOR14 seconds including transitions:', dict(all_counts), file=out)
     print('Excluded rows:', dict(excluded), file=out)
     if not groups:
-        print('No usable pairs. Check tc photons nor14 and --live 10 before collecting data.', file=sys.stderr)
+        print('No usable rows in this selection. Check the campaign, sequence bounds and exclusions.', file=sys.stderr)
         return 1
     if args.csv:
         writer = csv.DictWriter(sys.stdout, fieldnames=['segment', *groups[0][0].keys()])
@@ -471,9 +557,64 @@ def analyze(source, args):
     print('Different capture paths can add offsets. Inspect phase gap, yield and bracket drift.')
     print('Pairing shift compares R to all pre-CORE inputs. Paired minus RAW includes any CORE cut.')
     print('No edge weight fitted. A common thermal delay in both edges survives averaging.')
-    for group in groups:
-        summary(group, args)
+    if args.compare:
+        print(f'Offline only. RAW = published LAP. NOR14-A = M. NOR14-B = R + {args.fall_weight}*(F-R).')
+        print(f'NOR14-C = B minus {args.rtd_ps_per_c} ps/C * (MAX31865 - {args.rtd_ref_c} C).'
+              f' Fixed coefficients. Thermal axis = {args.sensor.upper()}.')
+    count = sum(summary(group, args) for group in groups)
+    if args.compare and not count:
+        print(f'No complete {args.block} s comparison blocks in this selection.', file=sys.stderr)
+        return 1
     return 0
+
+
+def comparison_test(row):
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+
+    assert 'sequence >=' not in projection(None, 907)
+    assert 'sequence <=' not in projection(901, None)
+    assert 'sequence >= 901 AND sequence <= 907' in projection(901, 907).split('LIMIT')[0]
+    args = argparse.Namespace(compare=True, csv=False, seq_start=901, seq_end=907,
+                              block=3, deadband=.003, sensor='pd', fall_weight=.42,
+                              rtd_ps_per_c=260.14, rtd_ref_c=31.)
+    # The PD axis cools while the RTD warms. Drop a stale RTD in the middle.
+    data = [dict(row, sequence=901+i, upd=str(10+i),
+                 pd=dict(status='OK', source='PI.I2C1.BME280.0x77',
+                         age_ms=15, raw_temperature_c=33-i/4),
+                 rtd=dict(status='OK', source='TEENSY.SPI1.MAX31865',
+                          age_ms=3000 if i==3 else 100, raw_temperature_c=30+i/4))
+            for i in range(7)]
+    x = decode(data[0], args.fall_weight)
+    assert comparison_exclusion(data[0], x, 'pd') is None
+    assert comparison_exclusion(data[0], dict(x, raw_n=0), 'pd') == 'no_published_raw'
+    assert comparison_exclusion(data[0], dict(x, pd_c=None), 'pd') == 'no_fresh_pd'
+    assert comparison_exclusion(dict(data[0], rtd=data[0]['pd']), x, 'pd') == 'no_fresh_max31865'
+    add_models(x, args)
+    assert x['raw_ns'] == 5083 and x['nor14_a_ns'] == 5000
+    assert math.isclose(x['nor14_b_ns'], .58*x['rise_ns']+.42*x['fall_ns'])
+    assert math.isclose(x['nor14_c_ns']-x['nor14_b_ns'], .26014)
+    with redirect_stdout(StringIO()) as report:
+        assert analyze(data, args) == 0
+    output = report.getvalue()
+    assert '2 common blocks, seq 901..907' in output and "'no_fresh_max31865': 1" in output
+    delta = next(s.split()[2:] for s in output.splitlines() if s.startswith('Change (ps)'))
+    assert [float(v) for v in delta] == [0,0,0,-260.14]
+    with redirect_stdout(StringIO()) as report, redirect_stderr(StringIO()):
+        args.csv = True
+        assert analyze(data, args) == 0
+    rows = list(csv.DictReader(StringIO(report.getvalue())))
+    assert [int(r['sequence']) for r in rows] == [901,902,903,905,906,907]
+    assert float(rows[-1]['rtd_adjustment_ps']) == -130.07
+    assert all(r['segment'] == '1' for r in rows)
+    # Never interpolate across an update gap, even with adjacent sequence IDs.
+    points = [dict(first=i, last=i, first_update=i, last_update=i,
+                   direction=leg, temp=t, v=t)
+              for i,(leg,t) in enumerate([('warming',30),('warming',31),
+                                         ('cooling',31),('cooling',30)])]
+    assert matched(points, 'v') == (5, 0)
+    points[3]['first_update'] += 1
+    assert matched(points, 'v') == (0, None)
 
 
 def self_test():
@@ -513,6 +654,7 @@ def self_test():
     assert regime(decode(row,None)) != regime(decode(dict(row,target='4800'),None))
     assert regime(decode(row,None)) != regime(decode(dict(row,reset='2'),None))
     assert decode(row,.25)['candidate_ns'] == p['rise_ns']+.25*p['diff_ns']
+    comparison_test(row)
     for gain in (1, .5):
         series = []
         for j in range(8):
@@ -588,7 +730,8 @@ def self_test():
         else:
             raise AssertionError('live fragment gap admitted')
         assert live(1) == 1
-    print('PASS: NOR14 paired moments, covariance, settings, gaps, sensor age, thermal legs, noise and live tap')
+    print('PASS: NOR14 paired moments, covariance, settings, gaps, sensor age, thermal legs, '
+          'RAW/A/B/C, RTD correction, sequence bounds, CSV, noise and live tap')
 
 
 def main(argv):
@@ -604,10 +747,37 @@ def main(argv):
     parser.add_argument('--sensor',choices=('rtd','pd'))
     parser.add_argument('--deadband',type=float,help='direction deadband in C/min')
     parser.add_argument('--fall-weight',type=float,help='optional fixed F weight, offline comparison only')
+    parser.add_argument('--compare', action='store_true',
+                        help='compare RAW and NOR14-A/B/C on common seconds (defaults: 300 s, 0.003 C/min, F=0.42)')
+    parser.add_argument('--rtd-ps-per-c', type=float, metavar='K',
+                        help='signed MAX31865 slope to subtract in --compare (default 260.14 ps/C)')
+    parser.add_argument('--rtd-ref-c', type=float, metavar='C',
+                        help='fixed MAX31865 reference in --compare (default 31.0 C)')
+    parser.add_argument('--seq-start', type=int, metavar='N', help='first included PHOTONS sequence')
+    parser.add_argument('--seq-end', type=int, metavar='N', help='last included PHOTONS sequence')
     if '--self-test' not in argv[1:]:
         from zpnet.shared.report_db import add_read_arguments, validate_read_arguments
         add_read_arguments(parser)
     args = parser.parse_args(argv[1:])
+    start, end = args.seq_start, args.seq_end
+    if args.compare or start is not None or end is not None:
+        if args.noise or args.live is not None or args.self_test:
+            parser.error('use comparison and sequence bounds with a campaign report or --csv')
+    if any(n is not None and n < 0 for n in (start, end)):
+        parser.error('sequence bounds must be nonnegative')
+    if start is not None and end is not None and start > end:
+        parser.error('--seq-start must be less than or equal to --seq-end')
+    if args.compare:
+        if args.fall_weight is None:
+            args.fall_weight = .42
+        if args.rtd_ps_per_c is None:
+            args.rtd_ps_per_c = 260.14
+        if args.rtd_ref_c is None:
+            args.rtd_ref_c = 31.0
+        if not (math.isfinite(args.rtd_ps_per_c) and math.isfinite(args.rtd_ref_c)):
+            parser.error('RTD slope and reference must be finite')
+    elif args.rtd_ps_per_c is not None or args.rtd_ref_c is not None:
+        parser.error('--rtd-ps-per-c and --rtd-ref-c require --compare')
     if args.seconds is not None and (not args.noise or args.seconds < 2):
         parser.error('use --seconds N with --noise and N >= 2')
     if args.self_test:
@@ -616,11 +786,11 @@ def main(argv):
     if args.noise and any(x is not None for x in (args.block, args.sensor, args.deadband, args.fall_weight)):
         parser.error('--noise uses fixed intervals and equal weights, omit thermal and weight options')
     if args.block is None:
-        args.block = 60
+        args.block = 300 if args.compare else 60
     if args.sensor is None:
         args.sensor = 'rtd'
     if args.deadband is None:
-        args.deadband = .03
+        args.deadband = .003 if args.compare else .03
     if args.block < 3 or not math.isfinite(args.deadband) or args.deadband < 0:
         parser.error('use blocks of at least three seconds and a nonnegative finite deadband')
     if args.fall_weight is not None and not 0 <= args.fall_weight <= 1:
@@ -633,7 +803,7 @@ def main(argv):
         if not args.campaign:
             parser.error('supply an exact campaign name or use --live N')
         validate_read_arguments(parser,args)
-        with closing(sd.scan([args.campaign],args,projection=PROJECTION)) as source:
+        with closing(sd.scan([args.campaign],args,projection=projection(start,end))) as source:
             if args.noise:
                 noise_report(noise_rows(source, args.seconds or 1800))
                 return 0

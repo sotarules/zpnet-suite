@@ -503,9 +503,11 @@ with psycopg.connect(
             FROM pg_stat_user_tables WHERE relname IN
               ('config', 'campaign_detail', 'campaign_master')"""),
         ('checkpoint_sizes', """SELECT config_key,
+            payload -> 'checkpoint_span' AS checkpoint_span,
             pg_column_size(payload) AS stored_bytes,
             octet_length(payload::text) AS json_text_bytes
-            FROM config WHERE config_key IN ('PHOTONS_RECOVERY', 'CLOCKS_RECOVERY')"""),
+            FROM config WHERE config_key IN
+                ('PHOTONS_RECOVERY', 'PHOTONS_RECOVERY_BASE', 'CLOCKS_RECOVERY')"""),
     )
     for name, sql in queries:
         emit({'stage': name+'_started'})

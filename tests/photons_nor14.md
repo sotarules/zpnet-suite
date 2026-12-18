@@ -4,7 +4,67 @@ The question is whether a 50/50 average of the two edge times rejects the
 temperature-dependent movement seen in the leading LAP. Start with no fitted
 weight. Keep RAW R500 as the published measurement for the whole experiment.
 
-## Check the installation
+## Compare RAW, NOR14-A, NOR14-B and NOR14-C
+
+On afc2e267 this is a report-only update. Deploy the updated test script to
+the Pi as usual. The campaign can stay active. No flash, restart, database
+change or normalization command is needed.
+
+```sh
+zt photons_nor14 --self-test
+zt photons_nor14 NOR14Heat1 --compare --seq-end 22229 --fast
+zt photons_nor14 NOR14Heat1 --compare --seq-start 22230 --fast
+```
+
+The first report covers the data used to choose the coefficients. The second
+uses later observations. Both bounds are inclusive PHOTONS sequence numbers.
+Omitting either bound leaves that side open. Supply both to repeat a fixed
+interval. The reader selects the interval before loading the payloads,
+counting exclusions or starting new blocks. Check the printed campaign ID,
+reset, settings and actual sequence coverage, especially after a restart.
+Separate segments have separate reports.
+
+| Column | One-second value in ns |
+| --- | --- |
+| RAW | Published leading LAP from the recorded race population |
+| NOR14-A | (R + F) / 2 on paired returns |
+| NOR14-B | R + w (F − R) on those same pairs |
+| NOR14-C | B − k (RTD − Tref) / 1000 |
+
+The fixed defaults use w = 0.42, k = +260.14 ps/°C and Tref = 31.0 °C.
+Changing the reference shifts C by a constant. Use one reference throughout.
+The comparison uses 300-second blocks, a ±0.003 °C/min deadband and the RTD
+axis by default. For a repeatable bounded check with the PD axis, for example:
+
+```sh
+zt photons_nor14 NOR14Heat1 --compare --seq-start 14263 --seq-end 22229 --sensor pd --block 300 --deadband 0.003 --fall-weight 0.42 --rtd-ps-per-c 260.14 --rtd-ref-c 31 --fast
+```
+
+`--sensor pd` selects the temperature for direction, slope and matched gap.
+C always uses the fresh, raw MAX31865 reading. All four columns require a
+published RAW sample, paired returns and a fresh RTD in the same second.
+PD analysis also requires a fresh PD reading. Omitted seconds break blocks.
+The first and last values come from complete blocks. Change is last minus
+first. Steady change uses only the first and last steady blocks. Block SD
+measures scatter across block means, including drift. Quiet SD measures
+typical within-block scatter of one-second values. With only one block,
+change, range and block SD are unavailable.
+
+Compare movement across the columns. Their absolute timing offsets differ.
+The initial k came from the RTD cooling slope of B in NOR14Heat1. A nearly
+flat C cooling slope there follows from that choice. Judge C on the later
+interval with both coefficients frozen. At matched RTD temperatures the
+linear correction cancels in the warming/cooling difference, so B and C
+have the same RTD gap. Check for drift and repeatability on both legs.
+
+Sequence bounds also work with the original summary and `--csv`.
+`--compare --csv` emits the common seconds and includes `raw_ns`,
+`nor14_a_ns`, `nor14_b_ns`, `nor14_c_ns`, the fixed parameters and the signed
+`rtd_adjustment_ps` added to B. Counts and exclusions go to stderr.
+The special `--noise` baseline remains anchored to campaign second one.
+It and `--live` do not accept comparison or interval options.
+
+## Original acquisition installation
 
 Apply the unified patch at the zpnet-suite root on 02436fbf. Deploy the new
 tests to the Pi and build and flash the Teensy 4.1 at 600 MHz as usual. The

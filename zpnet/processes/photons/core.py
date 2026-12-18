@@ -30,7 +30,7 @@ from zpnet.processes.processes import (
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.nor12 import Nor12Servo
-from zpnet.processes.photons import nor12r
+from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
 from zpnet.processes.photons.optical_heater import OpticalHeater
@@ -1320,7 +1320,7 @@ class TemperatureAccumulator:
 # PHOTONS: Checkpoint store and recovery operations
 # ======================================================================
 
-PHOTONS_SINGLETON_KEY = "PHOTONS_RECOVERY"
+PHOTONS_SINGLETON_KEY = checkpoint_io.HEAD
 PHOTONS_CHECKPOINT_CAMPAIGN_TYPE = "LANTERN"
 
 
@@ -1372,24 +1372,13 @@ def _identity(canonical):
 class CheckpointStore:
     def __init__(self, open_db):
         self.open_db = open_db
+        self._writer = checkpoint_io.Writer()
 
-    @staticmethod
-    def _read(cur, *, lock=False):
-        cur.execute(
-            "SELECT payload FROM config WHERE config_key = %s" +
-            (" FOR UPDATE" if lock else ""), (PHOTONS_SINGLETON_KEY,),
-        )
-        row = cur.fetchone()
-        return None if row is None else _payload(row["payload"])
+    _read = staticmethod(checkpoint_io.read)
 
-    @staticmethod
-    def _put(cur, saved):
-        text = json.dumps(saved, separators=(",", ":"), allow_nan=False)
-        cur.execute("UPDATE config SET payload = %s::jsonb WHERE config_key = %s",
-                    (text, PHOTONS_SINGLETON_KEY))
-        if cur.rowcount == 0:
-            cur.execute("INSERT INTO config (config_key, payload) VALUES (%s, %s::jsonb)",
-                        (PHOTONS_SINGLETON_KEY, text))
+    def _put(self, cur, saved):
+        # Control transitions are always full checkpoints.
+        self._writer.put(cur, saved)
 
     def read(self):
         with self.open_db(row_dict=True) as conn:
@@ -1458,36 +1447,27 @@ class CheckpointStore:
         The operation journal is current control state, merged under the same
         row lock, rather than a stale queued copy of an earlier control phase.
         """
-        # Only the two live journal fields survive from the prior singleton.
-        # Keep the same row lock, without transferring/decoding/copying its full
-        # photon and temperature rings back into Python on every observation.
-        # CASE preserves absent keys versus explicit JSON null exactly.
-        cur.execute(
-            """
-            SELECT
-                (CASE WHEN payload ? 'restore_operation' THEN
-                    jsonb_build_object('restore_operation', payload -> 'restore_operation')
-                 ELSE '{}'::jsonb END) ||
-                (CASE WHEN payload ? 'last_restore' THEN
-                    jsonb_build_object('last_restore', payload -> 'last_restore')
-                 ELSE '{}'::jsonb END) AS payload
-            FROM config WHERE config_key = %s FOR UPDATE
-            """, (PHOTONS_SINGLETON_KEY,),
-        )
-        row = cur.fetchone()
-        prior = None if row is None else _payload(row["payload"])
-        saved = _literal(checkpoint)
+        prior = checkpoint_io.lock_head(cur)
+        # The persistence worker owns these detached images. Only copy what
+        # the writer mutates. Keep the unmodified item intact across retries.
+        saved = (_literal(checkpoint) if isinstance(checkpoint.get("last_delta_signature"), str)
+                 or "image" in (checkpoint.get("temperature_rolling") or {})
+                 else dict(checkpoint))
         if canonical is not None:
-            saved["canonical"] = copy.deepcopy(canonical)
+            saved["canonical"] = canonical
             saved["durable_source_detail_id"] = source_detail_id
-            saved["normalization_state"] = copy.deepcopy(normalization_state)
+            saved["normalization_state"] = normalization_state
             if lap_scatter is not None:
-                saved["lap_scatter"] = copy.deepcopy(lap_scatter)
+                saved["lap_scatter"] = lap_scatter
             else:
                 saved.pop("lap_scatter", None)
         if temperature_rolling is not None:
-            saved["temperature_rolling"] = copy.deepcopy(temperature_rolling)
-            _store_minute_edges(cur, saved["temperature_rolling"])
+            # The minute sidecar must be written even on an incremental second.
+            image = dict(temperature_rolling)
+            if "minutes" in image:
+                image["minutes"] = [dict(m) if "detail" in m else m for m in image["minutes"]]
+            saved["temperature_rolling"] = image
+            _store_minute_edges(cur, image)
         if prior is not None:
             for key in ("restore_operation", "last_restore"):
                 saved.pop(key, None)
@@ -1509,7 +1489,7 @@ class CheckpointStore:
                     "generation": operation["generation"],
                     "published_at_utc": canonical["published_at_utc"],
                 }
-        self._put(cur, saved)
+        self._writer.put(cur, saved, prior)
 
     def begin_restore(self, source, generation):
         """Commit source ownership BEFORE any mutating Teensy recovery command."""
@@ -1889,7 +1869,7 @@ PHOTONS_WELFORD_GRAND_RATIO_DIAGNOSTIC_NS = 0.1
 # but PostgreSQL history is never replayed and unseen endpoints are never invented.
 PHOTONS_PPB_FIRMWARE_DELTA_SCHEMA = "PHOTONS_PPB_CHECKPOINT_DELTA_V1"
 PHOTONS_PPB_PI_CHECKPOINT_SCHEMA = "PI_PHOTONS_PPB_RESTORE_CHECKPOINT_V1"
-PHOTONS_RECOVERY_CONFIG_KEY = "PHOTONS_RECOVERY"
+PHOTONS_RECOVERY_CONFIG_KEY = PHOTONS_SINGLETON_KEY
 PHOTONS_RECOVERY_SNAPSHOT_SCHEMA = "PI_PHOTONS_RECOVERY_SNAPSHOT_V1"
 PHOTONS_RECOVERY_DESIRED_STATE_SCHEMA = "PI_PHOTONS_RECOVERY_DESIRED_STATE_V1"
 PHOTONS_RECOVERY_RECEIPT_SCHEMA = "PI_PHOTONS_RECOVERY_RECEIPT_V1"
@@ -4616,6 +4596,7 @@ def _retire_orphaned_photons_recovery_config_if_domain_empty() -> Dict[str, Any]
             (PHOTONS_RECOVERY_CONFIG_KEY,),
         )
         deleted = int(cur.rowcount or 0)
+        cur.execute("DELETE FROM config WHERE config_key = %s", (checkpoint_io.BASE,))
         if deleted > 1:
             raise RuntimeError(
                 f"config.{PHOTONS_RECOVERY_CONFIG_KEY} is not a singleton: rows={deleted}"
@@ -4967,7 +4948,7 @@ def _recovery_checkpoint_for_selected_row(
             raise RuntimeError(
                 "legacy PHOTONS checkpoint does not match selected durable source"
             )
-        with open_db() as conn:
+        with open_db(row_dict=True) as conn:
             _write_photons_recovery_config(conn.cursor(), checkpoint)
         logging.warning(
             "📦 [photons/ppb] migrated legacy embedded Better-Buckets checkpoint "
@@ -6588,6 +6569,7 @@ def _retire_legacy_recovery_for_real_race_epoch(
             (PHOTONS_RECOVERY_CONFIG_KEY,),
         )
         deleted = int(cur.rowcount or 0)
+        cur.execute("DELETE FROM config WHERE config_key = %s", (checkpoint_io.BASE,))
         if deleted > 1:
             raise RuntimeError(
                 f"config.{PHOTONS_RECOVERY_CONFIG_KEY} is not a singleton: rows={deleted}"
@@ -9734,9 +9716,8 @@ def _persist_photons(
                         "final LANTERN firmware row did not close exactly one campaign_master"
                     )
 
-        # The exact rolling continuation is stored in the same singleton
-        # as the existing PHOTONS firmware restore image, inside the SAME
-        # transaction as the canonical measurement and cumulative Welfords.
+        # Commit the recovery head, any new base and sealed minute detail
+        # in the same transaction as the canonical measurement and Welfords.
         _write_photons_recovery_config(
             cur, checkpoint, temperature_rolling,
             canonical=photons_for_storage, source_detail_id=detail_id,
@@ -11547,8 +11528,8 @@ def cmd_clear(_: Optional[dict]) -> Dict[str, Any]:
                         )
                         master_count = int(cur.rowcount or 0)
                         cur.execute(
-                            "DELETE FROM config WHERE config_key = %s",
-                            (PHOTONS_RECOVERY_CONFIG_KEY,),
+                            "DELETE FROM config WHERE config_key IN (%s, %s)",
+                            (PHOTONS_RECOVERY_CONFIG_KEY, checkpoint_io.BASE),
                         )
                     ingress_drained = _retire_fragment_queue_via_owner(
                         "CLEAR_POST_DB_CUTOVER"
@@ -11695,8 +11676,8 @@ def cmd_truncate(args: Optional[dict]) -> Dict[str, Any]:
                         cur = conn.cursor()
                         tables = truncate_campaign_tables(cur, (args or {}).get("lock_timeout", "30s"))
                         cur.execute(
-                            "DELETE FROM config WHERE config_key IN (%s, %s)",
-                            ("CLOCKS_RECOVERY", PHOTONS_RECOVERY_CONFIG_KEY),
+                            "DELETE FROM config WHERE config_key IN (%s, %s, %s)",
+                            ("CLOCKS_RECOVERY", PHOTONS_RECOVERY_CONFIG_KEY, checkpoint_io.BASE),
                         )
                     ingress_drained = _retire_fragment_queue_via_owner(
                         "TRUNCATE_POST_DB_CUTOVER"
