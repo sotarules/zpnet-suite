@@ -974,6 +974,18 @@ class TemperatureAccumulator:
         self.last_rolling_update_count = None
         self.last_rolling_reset_count = None
 
+    def rollback_image(self):
+        """Save one admission, including evictions and a possible minute seal."""
+        # Published seconds and sealed minutes are read-only during admission.
+        # Copy their deques so appending, expiry and gaps cannot change the
+        # saved membership. The open minute and running moments change in place.
+        short = copy.copy(self.short)
+        short.entries = self.short.entries.copy()
+        short.populations = copy.deepcopy(self.short.populations)
+        return dict(vars(self), short=short, state=copy.deepcopy(self.state),
+                    second_tail=self.second_tail.copy(), minutes=self.minutes.copy(),
+                    open_minute=copy.deepcopy(self.open_minute))
+
     def _seal_minute(self, update_count):
         minute = self.open_minute
         index = minute["index"]
@@ -1752,9 +1764,12 @@ class AnalysisState:
         self.lap_scatter.restore(canonical, (checkpoint or {}).get("lap_scatter"))
 
     def memory(self):
-        """Private transaction savepoint; not another persistence representation."""
-        return copy.deepcopy((self.normalizer.__dict__, self.stability.__dict__,
-                              self.temperature.__dict__, self.lap_scatter.__dict__))
+        """Single-use savepoint for rejected input or provisional LAP replacement."""
+        # StabilityAccumulator.ingest already detaches _state before changing
+        # it. ThermalHistory updates its sensor map in place. Keep the original
+        # component objects on rollback so the state worker's aliases survive.
+        return (copy.deepcopy(vars(self.normalizer)), vars(self.stability).copy(),
+                self.temperature.rollback_image(), self.lap_scatter.rollback_image())
 
     def rollback(self, saved):
         # Keep the object identities used by the core's single-owner aliases.

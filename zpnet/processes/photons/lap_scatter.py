@@ -51,6 +51,11 @@ class LapScatter:
         self.seconds = {}
         self.minutes = {}
 
+    def rollback_image(self):
+        # Each update replaces identity and current. Gap filling and expiry
+        # change the maps, whose prefix values are immutable integer tuples.
+        return dict(vars(self), seconds=self.seconds.copy(), minutes=self.minutes.copy())
+
     @property
     def is_b(self):
         return self.identity is not None and self.identity.get("pi_model") == B_SCHEMA
