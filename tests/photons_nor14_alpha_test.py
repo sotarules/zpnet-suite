@@ -1,0 +1,171 @@
+"""zt photons_nor14_alpha_test — offline paired timing, ingress and live tap."""
+import copy
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import queue
+import sys
+import unittest
+from unittest.mock import patch
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests import photons_nor14, photons_nor14_alpha as tap
+from tests.photons_high1_restore_test import current_row
+from zpnet.processes.photons import core, nor14_alpha as alpha
+
+
+def observation(seq=1):
+    row = current_row(seq, 2, race_cycles=3090)
+    ph = row["photons"]
+    # Two pairs, one timeout and one seed. The paired rise differs from RAW.
+    ph["core"]["input_count"] = 4
+    ph.update(snapshot_ok=True, fragment_period_ns=1_000_000_000)
+    ph["nor14"] = dict(
+        schema="NOR14_GPIO_BRACKET_V1", population="POST_SEED_PRE_CORE",
+        enabled=1, changes=0, input=4, n=2, cps=600_000_000,
+        low_first=0, timeout=1, wide=0, tx_outlier=0,
+        r=6100, f2=11800, rr=3000**2 + 3100**2, ff4=6000**2 + 5800**2,
+        rf2=3000*6000 + 3100*5800, tx=601, tx_sq=300**2 + 301**2,
+        rx2_sq=600**2 + 202**2, rx2_min=202, rx2_max=600,
+        span=24, span_max=12, short_n=1, short_rx2=600, short_tx=300)
+    row["nor12r"] = dict(raw_ns=5150., model="RAW", lap_ns=5150.)
+    return row
+
+
+class Alpha(unittest.TestCase):
+    def test_exact_paired_mean_and_weights(self):
+        ph = observation()["photons"]
+        original = copy.deepcopy(ph)
+        ref = photons_nor14.moments(ph["nor14"])
+        self.assertEqual(alpha.preview(ph)["lap_ns"], 5000.)
+        for w in (0., .33, .5, 1.):
+            p = alpha.preview(ph, w)
+            self.assertEqual((p["status"], p["n"], p["input"]), ("OK", 2, 4))
+            for k in ("rise_ns", "fall_ns", "mid_ns"):
+                self.assertEqual(p[k], ref[k])
+            self.assertAlmostEqual(p["lap_ns"], ref["rise_ns"] + w * ref["diff_ns"], places=10)
+        self.assertEqual(ph, original)
+        del ph["pd_out"]
+        self.assertEqual(alpha.preview(ph)["lap_ns"], 5000.)
+
+    def test_half_cycle_and_measured_clock(self):
+        ph = observation()["photons"]
+        cps = 599_997_259
+        ph["core"].update(dwt_cycles_per_second=cps, input_count=1)
+        ph["nor14"].update(n=1, input=1, timeout=0, r=3084, f2=6129, cps=cps)
+        p = alpha.preview(ph)
+        self.assertAlmostEqual(p["lap_ns"], (3084 + 3064.5) * .5e9 / cps, places=10)
+        self.assertEqual(p["lap_ns"], p["mid_ns"])
+
+    def test_no_carry_or_substitution(self):
+        cases = [
+            ("OFF", None), ("OFF", dict(enabled=0)), ("TRANSITION", dict(changes=1)),
+            ("NO_PAIRS", dict(n=0, r=0, f2=0, timeout=4)),
+            ("UNSUPPORTED", dict(schema="OLD")), ("UNSUPPORTED", dict(population="CORE")),
+            ("INCONSISTENT", dict(input=3)), ("INCONSISTENT", dict(cps=1)),
+            ("INCONSISTENT", dict(n=4)), ("INCONSISTENT", dict(f2=None)),
+            ("INCONSISTENT", dict(r=-1)),
+        ]
+        for status, fields in cases:
+            with self.subTest(fields=fields):
+                ph = observation()["photons"]
+                if fields is None:
+                    del ph["nor14"]
+                else:
+                    ph["nor14"].update(fields)
+                p = alpha.preview(ph)
+                self.assertEqual(p["status"], status)
+                for k in ("lap_ns", "mid_ns", "rise_ns", "fall_ns"):
+                    self.assertIsNone(p[k])
+        ph = observation()["photons"]
+        ph["race"]["pulse_ns"] = 400
+        self.assertEqual(alpha.preview(ph)["status"], "UNSUPPORTED")
+        ph["race"]["pulse_changes_this_fragment"] = 1
+        self.assertEqual(alpha.preview(ph)["status"], "TRANSITION")
+
+    def test_commands(self):
+        info, change = core.COMMANDS["NOR14_ALPHA_INFO"], core.COMMANDS["NOR14_ALPHA_SET"]
+        with patch.multiple(core, _alpha_fall_weight=.5, _latest_photons=None):
+            self.assertIsNone(info(None)["payload"]["latest"])
+            self.assertFalse(info({"x": 1})["success"])
+            for w in (0, 1, "0.33"):
+                result = change(dict(fall_weight=w))["payload"]
+                self.assertEqual(result["requested_fall_weight"], float(w))
+                self.assertEqual(result["requested_rise_weight"], 1 - float(w))
+            for bad in (None, True, -1, 1.01, "NaN", "inf", "bad", [], {}):
+                self.assertFalse(change({"fall_weight": bad})["success"])
+            for args in (None, {}, {"fall_weight": .7, "offset": 1}):
+                self.assertFalse(change(args)["success"])
+            self.assertEqual(info({})["payload"]["requested_fall_weight"], .33)
+
+    def test_ingress_and_publication(self):
+        # Exercise real queueing and row creation. Bypass only unrelated
+        # firmware recovery fields and checkpoint/cadence bookkeeping.
+        pending = queue.Queue()
+        with patch.multiple(
+                core, _fragment_queue=pending, _alpha_fall_weight=.5, _latest_photons=None,
+                _latest_fragment=None, _fragments_received=0, _fragments_queued=0,
+                _latest_fragment_received_monotonic=None, _latest_fragment_received_utc=None,
+                _fan_snapshot=lambda: {}, _note_ingress_queue_depth=lambda: None,
+                _cadence_mark=lambda *args: None, _normalizer=core.Normalizer(),
+                _validate_photons_fragment=lambda f: (f["sequence"], f["sequence"], None, f["photons"]),
+                _ppb_checkpoint_runtime=None, _ppb_checkpoint_ingest=lambda stats: {}), \
+                patch.object(core._laser_dac, "snapshot", return_value={}):
+            first, second, third = (observation(i) for i in (1, 2, 3))
+            del third["photons"]["nor14"]["f2"]
+            core.on_photons_fragment(first)
+            self.assertNotIn("_pi_alpha_fall_weight", first)
+            core.COMMANDS["NOR14_ALPHA_SET"]({"fall_weight": .33})
+            core.on_photons_fragment(second)
+            core.on_photons_fragment(third)
+            for seq, w in enumerate((.5, .33, .33), 1):
+                f = pending.get_nowait()
+                t = f["_pi_ingress"]
+                ctx = dict(environment={"pd": {}}, _pi_context_timing=dict(
+                    context_at_utc=t["utc"], monotonic=t["monotonic"], round_trip_ms=1))
+                row, _ = core._make_photons(f, ctx, {})
+                row.update(campaign=f["campaign"], temperature_stats={}, stability={},
+                           nor12r=core.nor12r.raw_result(row))
+                self.assertEqual(row["nor12r"]["lap_ns"], 5150.)
+                p = row["nor14_alpha"]
+                self.assertEqual(p, alpha.preview(f["photons"], w))
+                self.assertEqual(p["status"], "INCONSISTENT" if seq == 3 else "OK")
+                self.assertEqual(core._lantern_report_from_photons(row)["nor14_alpha"], p)
+                core._latest_photons = row
+                info = core.COMMANDS["NOR14_ALPHA_INFO"](None)["payload"]
+                self.assertEqual(info["latest_sequence"], seq)
+                self.assertEqual(info["latest"], p)
+                self.assertEqual(info["latest_raw_ns"], 5150.)
+                self.assertEqual(info["requested_fall_weight"], .33)
+
+    def test_old_and_new_tap(self):
+        def watch(*rows):
+            messages = [dict(type="hello"), dict(type="subscribed")]
+            messages.extend(dict(type="publish", topic="PHOTONS", payload=r) for r in rows)
+            buf = io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                return tap.watch(buf, len(rows), None), out.getvalue()
+
+        one, two = observation(), observation(2)
+        two["nor14_alpha"] = alpha.preview(two["photons"], .33)
+        code, output = watch(one, two)
+        self.assertEqual(code, 0)
+        self.assertIn("LOCAL", output)
+        self.assertIn("PI", output)
+        self.assertIn("5150.000000", output)
+        self.assertIn("5000.000000", output)
+        self.assertEqual(tap.sample(two, .5), ("LOCAL", alpha.preview(two["photons"])))
+        with self.assertRaisesRegex(ValueError, "sequence gap"):
+            watch(one, observation(3))
+        two["nor14_alpha"]["lap_ns"] += .001
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            watch(two)
+        del one["photons"]["nor14"]
+        self.assertEqual(watch(one)[0], 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

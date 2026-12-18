@@ -54,6 +54,7 @@ import time
 from collections import deque
 from fractions import Fraction
 
+from zpnet.metrics import photons_alpha as alpha_panel
 from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, send_command
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
@@ -66,7 +67,7 @@ from zpnet.shared.photons_advisory import (
 )
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
-    NOR12_SECONDS, NOR12_THRESHOLD_MV,
+    NOR12_SECONDS,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -109,8 +110,6 @@ CAMPAIGN_TYPE_LANTERN = "LANTERN"
 PHOTONS_ROLLING_ROWS = 20
 # 100,000.000000 ns fits without shifting adjacent mean/temperature columns.
 PHOTONS_MEAN_WIDTH = 14
-# Frozen NOR13-A slope for the side-by-side preview only.
-NOR13_A_NS_PER_MV = 0.280719
 
 _LIVE_CACHE = create_pubsub_cache(CLOCKS_TOPIC)
 
@@ -190,6 +189,7 @@ class _RollingPubSubTap:
         self._reconnect_s = float(reconnect_s)
         self._lock = threading.Lock()
         self._payloads = deque(maxlen=int(max_payloads))
+        self._alpha = alpha_panel.AlphaWindows() if self._topic == PHOTONS_TOPIC else None
         self._last_received = 0.0
         self._error = None
         self._thread = None
@@ -224,6 +224,20 @@ class _RollingPubSubTap:
         self.start()
         with self._lock:
             return self._error
+
+    def _receive(self, payload: dict) -> None:
+        # One subscriber owns both the short tail and the long alpha windows.
+        # Only the local shallow copy carries the snapshot for this publication.
+        local = dict(payload)
+        with self._lock:
+            if self._alpha is not None:
+                windows = self._alpha.ingest(payload)
+                if windows is None:
+                    return
+                local["_metrics_alpha_windows"] = windows
+            self._payloads.append(local)
+            self._last_received = time.monotonic()
+            self._error = None
 
     def _listen_loop(self) -> None:
         subscribe = (
@@ -261,10 +275,7 @@ class _RollingPubSubTap:
                             campaign = payload.get("campaign") or {}
                             if self._topic == PHOTONS_TOPIC and campaign.get("final"):
                                 last_lantern.remember_final(campaign)
-                            with self._lock:
-                                self._payloads.append(dict(payload))
-                                self._last_received = time.monotonic()
-                                self._error = None
+                            self._receive(payload)
             except Exception as exc:
                 with self._lock:
                     self._error = str(exc)
@@ -2031,9 +2042,9 @@ def _photons_summary(payload: dict) -> dict:
     }
 
 
-def _photons_summary_header() -> str:
+def _photons_summary_header(label="SEC") -> str:
     headings = ("1-SEC", "60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")
-    return f"{'SEC':<8} " + " ".join(f"{label:>{PHOTONS_MEAN_WIDTH}}" for label in headings)
+    return f"{label:<8} " + " ".join(f"{name:>{PHOTONS_MEAN_WIDTH}}" for name in headings)
 
 
 def _photons_summary_line(summary: dict, lap_1s) -> str:
@@ -2157,7 +2168,7 @@ def _nor12_observe(samples, previous, payload, high, low):
 
 
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
-    """Keep published LAP and its adjustment separate from a preview based on RAW."""
+    """Keep published LAP and race health independent of the paired preview."""
     # Do not mix normalization or optical window sources in the live tail.
     start = len(payloads)
     if payloads:
@@ -2181,16 +2192,14 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         n = stats["n"]
         result = current.get("nor12r")
         witness_only = (result or {}).get("model") == "RAW"
-        pd_out = current["photons"].get("pd_out") or {}
         normalization = current["photons"]["voltage_normalization"]
-        if witness_only:
-            # Short pulse: the ADC can miss the plateau without losing a LAP.
-            high1_mv = pd_out.get("high1_mv")
-        elif normalization["voltage_source"] == HIGH1_VOLTAGE_SOURCE:
-            high1_mv = fragment_high1(normalization, pd_out)
-        else:
-            # An older model's correction can use a different predictor.
-            high1_mv = pd_out.get("high1_mv") if pd_out.get("sample_count", 0) > 0 else None
+        if not witness_only:
+            pd_out = current["photons"].get("pd_out") or {}
+            if normalization["voltage_source"] == HIGH1_VOLTAGE_SOURCE:
+                high1_mv = fragment_high1(normalization, pd_out)
+            else:
+                # An older model's correction can use a different predictor.
+                high1_mv = pd_out.get("high1_mv") if pd_out.get("sample_count", 0) > 0 else None
         raw = normalization["raw_flight_ns"]
         published = normalization["published_flight_ns"]
         if raw["n"] != n or published != current["photons"]["race"]["flight_ns"]:
@@ -2215,22 +2224,17 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             if not math.isclose(raw_mean + adjustment, stats["mean"],
                                 rel_tol=0.0, abs_tol=1e-6):
                 raise ValueError("PHOTONS RAW + ADJ does not equal NORM")
-        # The producer owns the five-second pair, including its warmup gaps.
-        servo = nor12_control(current)
-        if servo:
-            cells = {
-                "low5": servo["low5_mv"], "high5": servo["high5_mv"],
-                "midpoint": servo["midpoint_mv"],
-            }
+        if witness_only:
+            # NOR14 uses the same fragment's paired returns even without ADC.
+            cells = {"alpha": alpha_panel.sample(current)}
         else:
-            cells = _nor12_observe(samples, previous, current, high1_mv, pd_out.get("low1_mv"))
-        # NOR13-A preview starts from RAW, never from an already corrected LAP.
-        offset = preview_adj = preview_lap = None
-        if (n and cells.get("midpoint") is not None
-                and cells["low5"] < NOR12_THRESHOLD_MV < cells["high5"]):
-            offset = cells["midpoint"] - NOR12_THRESHOLD_MV
-            preview_adj = NOR13_A_NS_PER_MV * offset
-            preview_lap = raw_mean + preview_adj
+            # Preserve historical voltage witnesses and published corrections.
+            servo = nor12_control(current)
+            if servo:
+                cells = {"low5": servo["low5_mv"], "high5": servo["high5_mv"],
+                         "midpoint": servo["midpoint_mv"]}
+            else:
+                cells = _nor12_observe(samples, previous, current, high1_mv, pd_out.get("low1_mv"))
 
         # The Pi correction is a separate layer, not a firmware adjustment.
         lap = result["lap_ns"] if result else stats["mean"]
@@ -2240,21 +2244,27 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             "normalized_mean": lap if n else None,
             "adjustment_ns": (result["adjustment_ns"] if result else adjustment) if n else None,
             "raw_mean": raw_mean if n > 0 else None,
-            "offset_mv": offset, "preview_adj_ns": preview_adj, "preview_lap_ns": preview_lap,
             **cells,
         })
         previous = current
     return rows[-PHOTONS_ROLLING_ROWS:]
 
 
-def _photons_lap_scatter_lines(payload: dict) -> list[str]:
-    """Render PHOTONS-owned statistics; older publications have no scatter."""
-    windows = (payload.get("lap_scatter") or {}).get("windows", {})
+def _photons_lap_scatter_lines(payload: dict, *, alpha=False) -> list[str]:
+    """RAW uses published scatter. Alpha uses only this tap's observations."""
     keys = ("1_sec", *PPB_BUCKET_KEYS)
+    fields = [("LAP N", "n", ",d"), ("SD PS", "sd_ps", ",.3f"), ("SE PS", "se_ps", ",.3f")]
     lines = []
-    for label, field, spec in (("LAP N", "n", ",d"),
-                               ("SD PS", "sd_ps", ",.3f"),
-                               ("SE PS", "se_ps", ",.3f")):
+    if alpha:
+        windows = payload.get("_metrics_alpha_windows", {})
+        point = alpha_panel.sample(payload)
+        weight = point.get("fall_weight", "---")
+        status = "STALE" if _PHOTONS_LIVE_TAP.stale() else point["status"]
+        lines.append(f"NOR14-ALPHA    wF={weight}    {status}    N = SECONDS OBSERVED BY METRICS")
+        fields.insert(0, ("MEAN NS", "mean_ns", ",.6f"))
+    else:
+        windows = (payload.get("lap_scatter") or {}).get("windows", {})
+    for label, field, spec in fields:
         cells = [_fmt(windows.get(key, {}).get(field), spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH)
                  for key in keys]
         lines.append(f"{label:<8} " + " ".join(cells))
@@ -2415,32 +2425,35 @@ def photons_detail_readout() -> list[str]:
     line += f"  RECOVERABLE: {str(recoverable).upper()}"
     tone, note = ("idle", "STALE") if _PHOTONS_LIVE_TAP.stale() else advisory(live)
     line = NormalizationLine(line, tone, note)
-    lines = [line, "", _photons_summary_header(),
-             _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"]),
-             "",
-             *_photons_lap_scatter_lines(live)]
+    raw = normalization == "RAW"
+    lines = [line, "", _photons_summary_header("RAW SEC" if raw else "SEC"),
+             _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"])]
+    if not raw:
+        lines.append("")
+    lines.extend(_photons_lap_scatter_lines(live))
+    if raw:
+        lines.extend(["", *_photons_lap_scatter_lines(live, alpha=True)])
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
-    gap = "    "
-    # SEC and LAP share the first two column positions of the mean table above.
-    adjustment = "B ADJ (ns)" if normalization == "NOR13-B" else "ADJ (ns)"
-    lines.append(gap.join((
-        f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}}", adjustment.rjust(10),
-        "RAW LAP".rjust(PHOTONS_MEAN_WIDTH), "LOW5".rjust(7), "HIGH5".rjust(7),
-        "MID".rjust(7), "MID-270".rjust(8), "A ADJ".rjust(10), "NOR13-A PREVIEW", "HEALTH",
-    )))
-    for row in rolling_rows:
+    if raw:
+        lines.extend(alpha_panel.table(rolling_rows, PHOTONS_MEAN_WIDTH))
+    else:
+        gap = "    "
+        adjustment = "B ADJ (ns)" if normalization == "NOR13-B" else "ADJ (ns)"
         lines.append(gap.join((
-            _fmt(row["second"], "d", 0).ljust(8) + " "
-            + _fmt(row["normalized_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
-            _fmt(row["adjustment_ns"], ">+10.6f", 10),
-            _fmt(row["raw_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
-            _fmt(row.get("low5"), ">7.3f", 7),
-            _fmt(row.get("high5"), ">7.3f", 7),
-            _fmt(row.get("midpoint"), ">7.3f", 7),
-            _fmt(row["offset_mv"], ">+8.3f", 8),
-            _fmt(row["preview_adj_ns"], ">+10.6f", 10),
-            _fmt(row["preview_lap_ns"], ">15,.6f", 15), row["health"],
+            f"{'SEC':<8} {'LAP':>{PHOTONS_MEAN_WIDTH}}", adjustment.rjust(10),
+            "RAW LAP".rjust(PHOTONS_MEAN_WIDTH), "LOW5".rjust(7), "HIGH5".rjust(7),
+            "MID mV".rjust(7), "HEALTH",
         )))
+        for row in rolling_rows:
+            lines.append(gap.join((
+                _fmt(row["second"], "d", 0).ljust(8) + " "
+                + _fmt(row["normalized_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
+                _fmt(row["adjustment_ns"], ">+10.6f", 10),
+                _fmt(row["raw_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),
+                _fmt(row.get("low5"), ">7.3f", 7),
+                _fmt(row.get("high5"), ">7.3f", 7),
+                _fmt(row.get("midpoint"), ">7.3f", 7), row["health"],
+            )))
     footer = campaign or last_lantern.get()
     if footer:
         window = footer.get("lap_bookend_window", "60_sec")

@@ -30,7 +30,7 @@ from zpnet.processes.processes import (
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.nor12 import Nor12Servo
-from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r
+from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r, nor14_alpha
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
 from zpnet.processes.photons.optical_heater import OpticalHeater
@@ -1963,6 +1963,7 @@ _thermal_servo = OpticalThermalServo(
 _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
+_alpha_fall_weight = nor14_alpha.DEFAULT_FALL_WEIGHT
 _campaign_lock = threading.Lock()
 _recovery_lock = threading.RLock()
 _subsystem_lifecycle_lock = threading.RLock()
@@ -5584,6 +5585,7 @@ def _make_photons(
         **{key: firmware[key] for key in voltage_coefficient_fields(firmware["model_id"])},
     }
     state["measurement"] = _normalizer.measure(state)
+    state["nor14_alpha"] = nor14_alpha.preview(instrument, fragment["_pi_alpha_fall_weight"])
     _cadence_mark(timing, "normalization")
 
     # Fold the producer-authored Better-Buckets delta before publication. The
@@ -9511,7 +9513,8 @@ def _lantern_report_from_photons(photons: Payload) -> Dict[str, Any]:
         "rtd": copy.deepcopy(photons.get("rtd") or {}),
         "optical_fan": copy.deepcopy(photons.get("optical_fan")),
         "temperature": copy.deepcopy(photons.get("temperature") or {}),
-        **{key: copy.deepcopy(photons[key]) for key in ("nor12", "nor12r") if key in photons},
+        **{key: copy.deepcopy(photons[key]) for key in ("nor12", "nor12r", "nor14_alpha")
+           if key in photons},
         **({"normalization": copy.deepcopy(photons["normalization"])}
            if "normalization" in photons else {}),
         "measurement": copy.deepcopy(photons["measurement"]),
@@ -9913,6 +9916,9 @@ def on_photons_fragment(fragment: Payload) -> None:
     copied["_pi_laser_dac"] = _laser_dac.snapshot()
     copied["_pi_optical_fan"] = _fan_snapshot()
     with _state_lock:
+        # Serialize requested changes with ingress, even when the state worker
+        # is behind. Each queued observation keeps its own coefficient.
+        copied["_pi_alpha_fall_weight"] = _alpha_fall_weight
         _fragments_received += 1
         _latest_fragment = copied
         _latest_fragment_received_monotonic = ingress_monotonic
@@ -13226,6 +13232,39 @@ def cmd_nor12_info(_: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": _nor12.info()}
 
 
+def _alpha_report_locked():
+    row = _latest_photons or {}
+    return {
+        "scope": "PREVIEW_ONLY_UNTIL_PHOTONS_RESTART",
+        "applies_at": "FRAGMENT_INGRESS",
+        "requested_fall_weight": _alpha_fall_weight,
+        "requested_rise_weight": 1 - _alpha_fall_weight,
+        "latest_sequence": row.get("sequence"),
+        "latest_raw_ns": (row.get("nor12r") or {}).get("raw_ns"),
+        "latest": copy.deepcopy(row.get("nor14_alpha")),
+    }
+
+
+def cmd_nor14_alpha_info(args: Optional[dict]) -> Dict[str, Any]:
+    if args:
+        return {"success": False, "message": "NOR14_ALPHA_INFO takes no arguments"}
+    with _state_lock:
+        return {"success": True, "message": "OK", "payload": _alpha_report_locked()}
+
+
+def cmd_nor14_alpha_set(args: Optional[dict]) -> Dict[str, Any]:
+    global _alpha_fall_weight
+    if not isinstance(args, dict) or args.keys() != {"fall_weight"}:
+        return {"success": False, "message": "expected fall_weight in [0, 1]"}
+    try:
+        requested = nor14_alpha.weight(args["fall_weight"])
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
+    with _state_lock:
+        _alpha_fall_weight = requested
+        return {"success": True, "message": "OK", "payload": _alpha_report_locked()}
+
+
 def cmd_dac_info(_: Optional[dict]) -> Dict[str, Any]:
     with _nor12.lock:
         try:
@@ -13386,6 +13425,8 @@ COMMANDS = {
     "NOR12_START": cmd_nor12_start,
     "NOR12_STOP": cmd_nor12_stop,
     "NOR12_INFO": cmd_nor12_info,
+    "NOR14_ALPHA_INFO": cmd_nor14_alpha_info,
+    "NOR14_ALPHA_SET": cmd_nor14_alpha_set,
     "SET_DAC": cmd_set_dac,
     "DAC_INFO": cmd_dac_info,
     "ENABLE": cmd_enable,
@@ -13414,6 +13455,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
     "FAN_INFO",
     "DAC_INFO",
     "NOR12_INFO",
+    "NOR14_ALPHA_INFO",
     "REPORT_HISTOGRAM",
     "REPORT",
     "REPORT_PHOTONS",

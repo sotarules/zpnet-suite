@@ -73,18 +73,31 @@ def _page_step(body_height: int) -> int:
 
 def _photons_visible_lines(lines: list[str], body_height: int) -> list[str]:
     """Keep the fixed headings and newest tail rows on shorter terminals."""
+    if len(lines) <= body_height:
+        return lines
     for index, line in enumerate(lines):
         columns = line.split()
-        if columns[:2] == ["SEC", "LAP"]:
-            header_end = index + 1
-            row_count = body_height - header_end
-            if row_count > 0:
-                tail = lines[header_end:]
-                # Drop the campaign footer if it would hide every live row.
-                if "" in tail and len(tail) - tail.index("") >= row_count:
-                    tail = tail[:tail.index("")]
-                return lines[:header_end] + tail[-row_count:]
-            break
+        if columns[:2] != ["SEC", "LAP"] and columns[:3] != ["SEC", "RAW", "LAP"]:
+            continue
+        head, tail = lines[:index], lines[index + 1:]
+        if columns[1] == "RAW" and len(head) + 2 > body_height:
+            # Shorten the live tail before sacrificing any section. On
+            # very short terminals omit whole lower-priority sections,
+            # retaining one blank line between the remaining sections.
+            for name in ("BARO hPa", "mV ", "TEMP ", "GNSS "):
+                if len(head) + 2 <= body_height:
+                    break
+                start = next((i for i, s in enumerate(head) if s.startswith(name)), None)
+                if start is not None:
+                    end = head.index("", start)
+                    del head[start:end + 1]
+        row_count = body_height - len(head) - 1
+        if row_count <= 0:
+            return head[:body_height]
+        # Drop the campaign footer if it would hide every live row.
+        if "" in tail and len(tail) - tail.index("") >= row_count:
+            tail = tail[:tail.index("")]
+        return head + [line] + tail[-row_count:]
     return lines[:body_height]
 
 
