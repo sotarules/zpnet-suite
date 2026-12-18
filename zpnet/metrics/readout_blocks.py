@@ -2226,7 +2226,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
                 raise ValueError("PHOTONS RAW + ADJ does not equal NORM")
         if witness_only:
             # NOR14 uses the same fragment's paired returns even without ADC.
-            cells = {"alpha": alpha_panel.sample(current)}
+            cells = {"alpha": alpha_panel.sample(current), "calibration": current.get("nor14_calibration")}
         else:
             # Preserve historical voltage witnesses and published corrections.
             servo = nor12_control(current)
@@ -2255,19 +2255,34 @@ def _photons_lap_scatter_lines(payload: dict, *, alpha=False) -> list[str]:
     keys = ("1_sec", *PPB_BUCKET_KEYS)
     fields = [("LAP N", "n", ",d"), ("SD PS", "sd_ps", ",.3f"), ("SE PS", "se_ps", ",.3f")]
     lines = []
+    sidebar = []
     if alpha:
         windows = payload.get("_metrics_alpha_windows", {})
         point = alpha_panel.sample(payload)
         weight = point.get("fall_weight", "---")
         status = "STALE" if _PHOTONS_LIVE_TAP.stale() else point["status"]
-        lines.append(f"NOR14-ALPHA    wF={weight}    {status}    N = SECONDS OBSERVED BY METRICS")
+        cal = payload.get("nor14_calibration")
+        if cal:
+            reading = _fmt(cal["temperature_c"], ".3f", 0)
+            weight = _fmt(point.get("fall_weight"), ".6f", 0)
+            lines.append(f"NOR14-ALPHA  wF={weight}  {status}  {cal['mode']} {cal['profile']} "
+                         f"v{cal['revision']}  {cal['sensor'].upper()}={reading}C {cal['direction']}  "
+                         f"{cal['status']}  N = APPLIED SECONDS")
+            sidebar = [
+                f"NODES={cal['nodes']}  VISITS={cal['visits']}",
+                f"NODE wF SD={_fmt(cal['weight_sd'], '.6f', 0)}",
+                f"SCORED={cal['scored']}/{cal['blocks']} MIN",
+                f"BIAS={_fmt(cal['bias_ps'], '+.1f', 0)} SD={_fmt(cal['sd_ps'], '.1f', 0)} PS",
+            ]
+        else:
+            lines.append(f"NOR14-ALPHA    wF={weight}    {status}    N = SECONDS OBSERVED BY METRICS")
         fields.insert(0, ("MEAN NS", "mean_ns", ",.6f"))
     else:
         windows = (payload.get("lap_scatter") or {}).get("windows", {})
-    for label, field, spec in fields:
+    for i, (label, field, spec) in enumerate(fields):
         cells = [_fmt(windows.get(key, {}).get(field), spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH)
                  for key in keys]
-        lines.append(f"{label:<8} " + " ".join(cells))
+        lines.append(f"{label:<8} " + " ".join(cells) + ("    " + sidebar[i] if sidebar else ""))
     return lines
 
 
@@ -2327,6 +2342,7 @@ class _PhotonsReadModel:
 
 
 _PHOTONS_READ_MODEL = _PhotonsReadModel()
+_PHOTONS_CURVES = alpha_panel.CurveCache(open_db)
 
 def _stability_cell(value, decimals=2, width=11) -> str:
     if value is None:
@@ -2433,6 +2449,9 @@ def photons_detail_readout() -> list[str]:
     lines.extend(_photons_lap_scatter_lines(live))
     if raw:
         lines.extend(["", *_photons_lap_scatter_lines(live, alpha=True)])
+        if live.get("nor14_calibration"):
+            grid = alpha_panel.coefficient_lines(live, _PHOTONS_CURVES, _PHOTONS_LIVE_TAP.stale())
+            lines.extend(["", *grid])
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
     if raw:
         lines.extend(alpha_panel.table(rolling_rows, PHOTONS_MEAN_WIDTH))

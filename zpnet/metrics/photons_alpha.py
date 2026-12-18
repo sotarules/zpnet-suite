@@ -5,8 +5,12 @@ Match LAP's two populations: paired returns for the mean, usable seconds for
 N, sample SD and SE. Prefix moments in integer femtoseconds keep the variance
 stable when two nearby readings expire from a long window.
 """
+import logging
 import math
+import threading
+import time
 
+from zpnet.processes.photons import nor14_calibration as calibration
 from zpnet.processes.photons.lap_scatter import WINDOWS, SECOND_RING_SPAN, MINUTE_RING_SPAN
 
 
@@ -73,9 +77,11 @@ class AlphaWindows:
         if self.last == identity:
             return None
 
-        # Campaigns decorate a continuous instrument. Only the acquisition
-        # epoch, the preview setting and the two producer counters matter.
-        epoch = (identity[2:], inst["voltage_normalization"]["model_id"], point["fall_weight"])
+        # Interpolated weights and learned revisions vary within one session.
+        # Keep adaptive history separate from the manual fixed-weight series.
+        cal = payload.get("nor14_calibration")
+        setting = ("adaptive", cal["session"]) if cal else ("fixed", point["fall_weight"])
+        epoch = (identity[2:], inst["voltage_normalization"]["model_id"], setting)
         if (epoch != self.epoch or update <= self.last[1]
                 or seq - self.last[0] != update - self.last[1]):
             self.seconds.clear()
@@ -93,7 +99,8 @@ class AlphaWindows:
                 self.minutes[cut] = self.current
         self.last = identity
 
-        if point["status"] == "OK":
+        # Fixed fallback seconds age the windows without contributing a LAP.
+        if point["status"] == "OK" and (not cal or cal["status"] == "APPLIED"):
             lap_fs, count = point["lap_ns"] * 1_000_000, point["n"]
             value = round(lap_fs)
             n, total, squares, pairs, weighted = self.current
@@ -118,17 +125,115 @@ class AlphaWindows:
         return windows
 
 
+class CurveCache:
+    """One immutable revision. Only the display thread requests new reads."""
+
+    def __init__(self, database):
+        self.store = calibration.Store(database)
+        self.worker = None
+        self.entry = (None, None, 0.)
+
+    def _load(self, key):
+        profile, revision, sensor = key
+        try:
+            model = self.store.load(profile, revision)
+            if (model["revision"], model["sensor"]) != (revision, sensor):
+                raise ValueError("NOR14 calibration revision or sensor mismatch")
+            self.entry = (key, model["curves"], 0.)
+        except Exception:
+            logging.exception("[metrics] cannot read NOR14 %s v%s", profile, revision)
+            self.entry = (key, None, time.monotonic() + 10.)
+
+    def get(self, cal):
+        if not cal["nodes"]:  # Revision zero has no database row.
+            return {"WARM": {}, "COOL": {}}, None
+        key = cal["profile"], cal["revision"], cal["sensor"]
+        saved, curves, retry = self.entry
+        if saved == key:
+            if curves is not None:
+                return curves, None
+            if time.monotonic() < retry:
+                return None, "UNAVAILABLE"
+        if self.worker is None or not self.worker.is_alive():
+            self.worker = threading.Thread(target=self._load, args=(key,),
+                                           name="metrics-nor14", daemon=True)
+            self.worker.start()
+        return None, "LOADING"
+
+
+class WeightRow(str):
+    """Center headings and values on the same eight-character slots."""
+
+    def __new__(cls, label, cells, selected=()):
+        width, gap = 8, "   "
+        fields = [label.ljust(width), *(v.center(width) for v in cells)]
+        line = super().__new__(cls, gap.join(fields))
+        pitch = width + len(gap)
+        line.spans = [((i + 1) * pitch, width) for i in selected]
+        return line
+
+
+def coefficient_lines(payload, cache, stale):
+    """Display the published lookup coordinate and both directional curves."""
+    cal = payload["nor14_calibration"]
+    sensor = "MAX31865" if cal["sensor"] == "rtd" else "BME PD"
+    t = cal["temperature_c"]
+    if stale or t is None:
+        return [f"wF GRID   {sensor}   {'STALE' if stale else cal['status']}"]
+
+    # Match the producer's exact-node rule, including floating point roundoff.
+    scale = calibration.GRID
+    x = round(t * scale, 10)
+    center = math.floor(x + .5)
+    grid = range(center - 5, center + 6)
+    keys = range(math.floor(x), math.ceil(x) + 1)
+    headings = [f"[{i/scale:.1f}]" if i in keys else f"{i/scale:.1f}" for i in grid]
+    lines = [WeightRow("wF GRID", headings)]
+    curves, state = cache.get(cal)
+    if state:
+        return [*lines, f" ASC      {state}", f" DESC     {state}",
+                f"{sensor}={t:.3f}C   {cal['profile']} v{cal['revision']}"]
+
+    detail = [f"{sensor}={t:.3f}C", "VISITS " + "/".join(f"{i/scale:.1f}" for i in keys)]
+    mix = cal.get("warm_fraction")
+    for leg, label in (("WARM", "ASC"), ("COOL", "DESC")):
+        curve = curves[leg]
+        active = mix is not None and (mix > 0 if leg == "WARM" else mix < 1)
+        used = active and cal["status"] == "APPLIED"
+        cells = [f"{curve[str(i)]['weight']['mean']:.6f}" if str(i) in curve else "---"
+                 for i in grid]
+        lines.append(WeightRow((">" if active else " ") + label, cells,
+                               [i - grid.start for i in keys] if used else []))
+        counts = [str(curve[str(i)]["weight"]["n"]) if str(i) in curve else "0" for i in keys]
+        detail.append(label + "=" + "/".join(counts))
+
+    # Counterfactual on the same pair of edge means. Never replace the Pi's wF.
+    asc = calibration.interpolate(curves["WARM"], t)
+    desc = calibration.interpolate(curves["COOL"], t)
+    point = sample(payload)
+    gap = "---"
+    if asc is not None and desc is not None and point["status"] == "OK":
+        gap = f"{1000 * (asc - desc) * (point['fall_ns'] - point['rise_ns']):+.1f}"
+    detail.append(f"ASC-DESC={gap} ps")
+    if mix is not None and 0 < mix < 1:
+        detail.append(f"BLEND ASC={mix:.1%}")
+    return [*lines, "   ".join(detail)]
+
+
 def table(rows, width):
     """Pair counts belong to one second, independently of RAW race selection."""
     labels = ("RAW LAP", "RISE", "FALL", "MID", "NOR14-ALPHA")
     gap = "  "
     heading = "SEC".ljust(8) + " " + gap.join(label.rjust(width) for label in labels)
-    yield heading + gap + gap.join(("wF".rjust(7), "PAIRS/IN".rjust(9), "PREVIEW".ljust(12), "HEALTH"))
+    yield heading + gap + gap.join(("wF".center(8), "PAIRS/IN".rjust(9), "PREVIEW".ljust(12), "HEALTH"))
     for row in rows:
         point = row["alpha"]
         times = [row["raw_mean"], *(point.get(k) for k in ("rise_ns", "fall_ns", "mid_ns", "lap_ns"))]
         cells = [f"{t:>{width},.6f}" if t is not None else "---".rjust(width) for t in times]
         pairs = f"{point['n']}/{point['input']}" if "n" in point else "---"
-        weight = f"{point['fall_weight']:.5g}" if "fall_weight" in point else "---"
+        weight = f"{point['fall_weight']:.6f}" if point["status"] == "OK" else "---"
+        status = point["status"]
+        if status == "OK" and row.get("calibration"):
+            status = "APPLIED" if row["calibration"]["status"] == "APPLIED" else "FIXED"
         yield f"{row['second']:<8} " + gap.join([
-            *cells, weight.rjust(7), pairs.rjust(9), point["status"].ljust(12), row["health"]])
+            *cells, weight.center(8), pairs.rjust(9), status.ljust(12), row["health"]])

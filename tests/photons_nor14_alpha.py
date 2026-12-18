@@ -1,4 +1,4 @@
-"""Watch RAW and uncorrected NOR14-alpha on the read-only PHOTONS tap.
+"""Watch RAW and published NOR14-alpha on the read-only PHOTONS tap.
 
 zt photons_nor14_alpha --live 10
 zt photons_nor14_alpha --live 10 --fall-weight 0.33
@@ -55,8 +55,11 @@ def watch(stream, count, override):
         source, p = sample(row, override)
         raw = row["nor12r"]["raw_ns"]
         pairs = "-" if p["n"] is None else f"{p['n']}/{p['input']}"
+        cal = row.get("nor14_calibration") if source == "PI" else None
+        suffix = (f" {cal['mode']} {cal['profile']} v{cal['revision']} "
+                  f"{cal['direction']} {cal['status']}") if cal else ""
         print(f"{seq:7} {source:6} {pairs:>11}  {ns(raw)}{ns(p['rise_ns'])}{ns(p['fall_ns'])}"
-              f"{ns(p['mid_ns'])}{ns(p['lap_ns'])} {str(p['fall_weight']):>7}  {p['status']}", flush=True)
+              f"{ns(p['mid_ns'])}{ns(p['lap_ns'])} {p['fall_weight']:>7.5g}  {p['status']}{suffix}", flush=True)
         usable += p["status"] == "OK"
         previous = seq
         count -= 1

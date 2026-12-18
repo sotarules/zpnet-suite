@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from zpnet.shared.logger import setup_logging
+from zpnet.metrics.photons_alpha import WeightRow
 from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, RtdTemperatureWarning, status_header
 
 # ---------------------------------------------------------------------
@@ -84,7 +85,7 @@ def _photons_visible_lines(lines: list[str], body_height: int) -> list[str]:
             # Shorten the live tail before sacrificing any section. On
             # very short terminals omit whole lower-priority sections,
             # retaining one blank line between the remaining sections.
-            for name in ("BARO hPa", "mV ", "TEMP ", "GNSS "):
+            for name in ("BARO hPa", "mV ", "TEMP ", "GNSS ", "wF GRID"):
                 if len(head) + 2 <= body_height:
                     break
                 start = next((i for i, s in enumerate(head) if s.startswith(name)), None)
@@ -262,6 +263,11 @@ def _main(stdscr: curses.window) -> None:
             text = line[:max_x - 1]
             try:
                 stdscr.addstr(row, 0, text, COLOR_NORMAL)
+                if isinstance(line, WeightRow):
+                    for start, size in line.spans:
+                        if start < len(text):
+                            stdscr.chgat(row, start, min(size, len(text) - start),
+                                         COLOR_NORMAL | curses.A_REVERSE)
                 if isinstance(line, NormalizationLine) and line.lamp_start < len(text):
                     color = {"red": curses.color_pair(4), "amber": COLOR_WARNING,
                              "idle": COLOR_HEADER, "green": COLOR_NORMAL}[line.tone]

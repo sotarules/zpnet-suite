@@ -31,6 +31,7 @@ from zpnet.processes.processes import (
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.nor12 import Nor12Servo
 from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r, nor14_alpha
+from zpnet.processes.photons.nor14_calibration import Calibration
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
 from zpnet.processes.photons.optical_heater import OpticalHeater
@@ -1964,6 +1965,21 @@ _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
 _alpha_fall_weight = nor14_alpha.DEFAULT_FALL_WEIGHT
+
+
+def _calibration_temperature(row, sensor):
+    item = (row.get("rtd") if sensor == "rtd" else row["environment"].get("pd")) or {}
+    if item.get("raw_temperature_c") is None or item.get("age_ms") is None:
+        return None
+    if item.get("status") != "OK" or item.get("stale") or item.get("age_ms", -1) < 0:
+        return None
+    if item.get("source", THERMAL_SENSOR_PATHS[sensor][1]) != THERMAL_SENSOR_PATHS[sensor][1]:
+        return None
+    return _instantaneous_rtd(row) if sensor == "rtd" else _instantaneous_pd(row)
+
+
+_calibration = Calibration(open_db, _calibration_temperature)
+
 _campaign_lock = threading.Lock()
 _recovery_lock = threading.RLock()
 _subsystem_lifecycle_lock = threading.RLock()
@@ -9513,7 +9529,7 @@ def _lantern_report_from_photons(photons: Payload) -> Dict[str, Any]:
         "rtd": copy.deepcopy(photons.get("rtd") or {}),
         "optical_fan": copy.deepcopy(photons.get("optical_fan")),
         "temperature": copy.deepcopy(photons.get("temperature") or {}),
-        **{key: copy.deepcopy(photons[key]) for key in ("nor12", "nor12r", "nor14_alpha")
+        **{key: copy.deepcopy(photons[key]) for key in ("nor12", "nor12r", "nor14_alpha", "nor14_calibration")
            if key in photons},
         **({"normalization": copy.deepcopy(photons["normalization"])}
            if "normalization" in photons else {}),
@@ -9919,6 +9935,7 @@ def on_photons_fragment(fragment: Payload) -> None:
         # Serialize requested changes with ingress, even when the state worker
         # is behind. Each queued observation keeps its own coefficient.
         copied["_pi_alpha_fall_weight"] = _alpha_fall_weight
+        copied["_pi_cal_session"] = _calibration.token
         _fragments_received += 1
         _latest_fragment = copied
         _latest_fragment_received_monotonic = ingress_monotonic
@@ -10168,6 +10185,8 @@ def _state_loop() -> None:
                     logging.exception("[photons] Pi LAP publication failed")
                     continue
 
+                # Only admitted live rows. Never train during reconstruction.
+                _calibration.apply(fragment.get("_pi_cal_session"), photons)
                 with _state_lock:
                     _cadence_mark(timing, "latest_state_lock")
                     _latest_photons = copy.deepcopy(photons)
@@ -10357,6 +10376,7 @@ def _persistence_loop_with_session(db_session: DatabaseWorkerSession) -> None:
                     # returned detail_id proves this exact canonical row is already
                     # durable; do not race the writer with a side-channel DB poll.
                     _note_stats_reset_persisted(photons, detail_id)
+                    _calibration.committed(photons, detail_id)
                     break
 
 
@@ -13242,6 +13262,7 @@ def _alpha_report_locked():
         "latest_sequence": row.get("sequence"),
         "latest_raw_ns": (row.get("nor12r") or {}).get("raw_ns"),
         "latest": copy.deepcopy(row.get("nor14_alpha")),
+        "calibration": copy.deepcopy(row.get("nor14_calibration")),
     }
 
 
@@ -13260,9 +13281,29 @@ def cmd_nor14_alpha_set(args: Optional[dict]) -> Dict[str, Any]:
         requested = nor14_alpha.weight(args["fall_weight"])
     except ValueError as exc:
         return {"success": False, "message": str(exc)}
-    with _state_lock:
+    with _calibration.commands, _state_lock:
+        if _calibration.active:
+            return {"success": False, "message": "stop the calibration session before changing its seed"}
         _alpha_fall_weight = requested
         return {"success": True, "message": "OK", "payload": _alpha_report_locked()}
+
+
+def _calibration_command(action, args):
+    try:
+        if action == "start":
+            with _calibration.commands:
+                with _state_lock:
+                    row, seed = _latest_photons or {}, _alpha_fall_weight
+                payload = _calibration.start(args, row, seed)
+        elif action == "stop":
+            if args:
+                raise ValueError("NOR14_CAL_STOP takes no arguments")
+            payload = _calibration.stop()
+        else:
+            payload = _calibration.info(args)
+        return dict(success=True, message="OK", payload=payload)
+    except Exception as exc:
+        return dict(success=False, message=str(exc))
 
 
 def cmd_dac_info(_: Optional[dict]) -> Dict[str, Any]:
@@ -13427,6 +13468,9 @@ COMMANDS = {
     "NOR12_INFO": cmd_nor12_info,
     "NOR14_ALPHA_INFO": cmd_nor14_alpha_info,
     "NOR14_ALPHA_SET": cmd_nor14_alpha_set,
+    "NOR14_CAL_START": lambda args: _calibration_command("start", args),
+    "NOR14_CAL_INFO": lambda args: _calibration_command("info", args),
+    "NOR14_CAL_STOP": lambda args: _calibration_command("stop", args),
     "SET_DAC": cmd_set_dac,
     "DAC_INFO": cmd_dac_info,
     "ENABLE": cmd_enable,
@@ -13456,6 +13500,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
     "DAC_INFO",
     "NOR12_INFO",
     "NOR14_ALPHA_INFO",
+    "NOR14_CAL_INFO",
     "REPORT_HISTOGRAM",
     "REPORT",
     "REPORT_PHOTONS",
@@ -13467,7 +13512,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
 
 
 _STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {
-    "STATS_RESET", "REPAIR", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP", "NOR12_STOP",
+    "NOR14_CAL_STOP", "STATS_RESET", "REPAIR", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP", "NOR12_STOP",
 }
 
 
@@ -13501,7 +13546,7 @@ def _hard_failure_guard_command(
         if (
             _hard_failure_active()
             and command not in _HARD_FAILURE_READ_ONLY_COMMANDS
-            and command not in {"REPAIR", "DISABLE", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP", "NOR12_STOP"}
+            and command not in {"NOR14_CAL_STOP", "REPAIR", "DISABLE", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP", "NOR12_STOP"}
         ):
             return {
                 "success": False,
