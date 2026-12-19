@@ -85,11 +85,18 @@ def _photons_visible_lines(lines: list[str], body_height: int) -> list[str]:
             # Shorten the live tail before sacrificing any section. On
             # very short terminals omit whole lower-priority sections,
             # retaining one blank line between the remaining sections.
-            for name in ("BARO hPa", "mV ", "TEMP ", "GNSS ", "wF GRID"):
+            for name in ("BARO hPa", "mV ", "TEMP ", "GNSS ", "HIGH1 mV", "wF GRID"):
                 if len(head) + 2 <= body_height:
                     break
                 start = next((i for i, s in enumerate(head) if s.startswith(name)), None)
                 if start is not None:
+                    # On a 24-line display keep both predictors and the
+                    # matched scores by shortening both LAP blocks to means.
+                    if name == "HIGH1 mV":
+                        means = [s for s in head if not s.startswith(("LAP N ", "SD PS ", "SE PS "))]
+                        if len(means) + 2 <= body_height:
+                            head = means
+                            break
                     end = head.index("", start)
                     del head[start:end + 1]
         row_count = body_height - len(head) - 1

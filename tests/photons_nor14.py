@@ -8,12 +8,14 @@
     zt photons_nor14 NOR14Heat1 --noise --fast
     zt photons_nor14 NOR14Heat1 --noise --seconds 600 --fast
     zt photons_nor14 NOR14Heat1 --sensor pd --csv
+    zt photons_nor14 NOR14Cal1 --high1 --sensor pd --fast
 
 Use the same threshold, optical path and fixed DAC throughout the cycle.
 The Pi stores photons.nor14 in campaign_detail alongside both thermal sensors.
 R and F are paired edge intervals relative to their respective MOD writes.
 They have different electronic delays. Compare movement, not absolute offsets.
-No fitting, hardware commands, DB writes or changes to the published LAP.
+Only --high1 fits curves, entirely in memory. No hardware commands, DB writes
+or changes to the published LAP.
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ MODELS = {'RAW': 'raw_ns', 'NOR14-A': 'nor14_a_ns',
           'NOR14-B': 'nor14_b_ns', 'NOR14-C': 'nor14_c_ns'}
 
 
-def projection(start, end):
+def projection(start, end, *, high1=False):
     # sd.scan binds the campaign, ID bounds and page size. Only decimal integers
     # go into the extra predicates. Select before LIMIT and JSON expansion.
     bounds = ''
@@ -54,16 +56,37 @@ WITH page AS MATERIALIZED (
     SELECT id, ts, campaign, sequence, payload FROM campaign_detail
      WHERE campaign_type='LANTERN' AND campaign=%s AND id>%s AND id<=%s{bounds}
      ORDER BY id LIMIT %s
-)""" + UNPACK
+)""" + (REPLAY if high1 else UNPACK)
 
 
 # Keep the wire moments as JSON integers so covariance survives subtraction.
-UNPACK = """, unpacked AS MATERIALIZED (
+DETAIL = """, unpacked AS MATERIALIZED (
     SELECT page.id, page.ts, page.campaign AS name, page.sequence, d.*
     FROM page CROSS JOIN LATERAL jsonb_to_record(page.payload) AS d(
         schema jsonb, campaign jsonb, photons jsonb, nor12r jsonb, laser_dac jsonb,
         rtd jsonb, environment jsonb, context_timing jsonb, gnss jsonb)
 )
+"""
+
+# Rebuild only the learner's inputs. Never import a published calibration or
+# its already adjusted alpha into a run started from a fresh reference.
+REPLAY = DETAIL + """
+SELECT id, name, sequence, schema #>> '{}' AS schema, campaign, nor12r, laser_dac,
+       context_timing AS timing, rtd, environment->'pd' AS pd,
+       jsonb_build_object(
+         'stats', photons->'stats', 'recovery', photons->'recovery',
+         'snapshot_ok', photons->'snapshot_ok', 'fragment_period_ns', photons->'fragment_period_ns',
+         'nor14', photons->'nor14', 'race', photons->'race',
+         'core', jsonb_build_object('input_count', photons #> '{core,input_count}',
+                                    'dwt_cycles_per_second', photons #> '{core,dwt_cycles_per_second}'),
+         'science', jsonb_build_object('excluded', photons #> '{science,excluded}'),
+         'voltage_normalization', photons->'voltage_normalization', 'pd_out', photons->'pd_out'
+       ) AS photons
+FROM unpacked ORDER BY id
+"""
+
+
+UNPACK = DETAIL + """
 SELECT id, ts, name, sequence, schema #>> '{}' AS report_schema,
        campaign->>'campaign_id' AS campaign_id, campaign->>'public_count' AS public_count,
        photons->'nor14' AS edge, photons->>'fragment_period_ns' AS period,
@@ -190,6 +213,87 @@ def temperature(row, key):
             or not 0 <= age <= 3000-trip):
         return None
     return sd.num(item.get('raw_temperature_c'))
+
+
+def replay_high1(source, sensor='pd', seed=.33):
+    """One chronological pass with the live filters, crossings and scoring."""
+    from zpnet.processes.photons import nor14_alpha, nor14_calibration as cal
+
+    class MemoryOnly:
+        @staticmethod
+        def record(*args):
+            pass
+
+    def reading(row, key):
+        item = row.get(key) or {}
+        if item.get('stale') or (key == 'rtd' and
+                item.get('source', 'TEENSY.SPI1.MAX31865') != 'TEENSY.SPI1.MAX31865'):
+            return None
+        return temperature(row, key)
+
+    run = previous = None
+    gaps = 0
+    for row in source:
+        seq, ph = row['sequence'], row['photons']
+        identity = cal.campaign_key(row)
+        if row['schema'] != 'PHOTONS_V1' or None in identity or identity[0] != row['name']:
+            raise ValueError(f'incomplete PHOTONS campaign at sequence {seq}')
+        if row['campaign'].get('final'):
+            continue
+        if run is None:
+            model = cal.initial(sensor, row, seed, high1=True)
+            run = cal.Run('LEARN', 'Replay', model, row)
+            first = seq
+        if (run.campaign != identity or run.epoch != cal.epoch(row)
+                or model['settings'] != cal.configuration(row)):
+            raise ValueError(f'campaign, reset or settings changed at {seq}. Select a single sequence range.')
+        update = ph['stats']['update_count']
+        if previous:
+            if seq <= previous[0] or update <= previous[1]:
+                raise ValueError(f'out-of-order sequence or update at {seq}')
+            gaps += (seq, update) != (previous[0]+1, previous[1]+1)
+        previous = seq, update
+        row['nor14_alpha'] = nor14_alpha.preview(ph, seed)
+        run.decorate(row, reading)
+        batch = run.collect(row)
+        if batch:
+            run.process(MemoryOnly, *batch, row['id'])
+            if run.error:
+                raise ValueError(run.error)
+    if not run:
+        raise ValueError('no campaign seconds to replay')
+    info = run.info()
+    print(f"Stationary replay  {run.campaign[0]} #{run.campaign[1]}  seq {first}..{previous[0]}  "
+          f"gaps {gaps}  seed {seed}  revision {info['revision']}")
+    print('Exploratory estimates before each update. No held-out validation or saved changes.')
+    counts = info['received_seconds']
+    print(f"Applied seconds  {sensor.upper()} {counts.get('APPLIED', 0)}  "
+          f"HIGH1 {counts['high1'].get('APPLIED', 0)}  Blocks {info['blocks']}")
+    print(f"Missing seconds  {sensor.upper()} {counts.get('SENSOR', 0)}  "
+          f"HIGH1 {counts['high1'].get('ADC', 0)}  "
+          f"Health {counts.get('HEALTH', 0)}  Pairs {counts.get('PAIRS', 0)}")
+    model = info['model']
+    for name, curves, index, legs in ((sensor.upper()+' C', model['curves'], 'temperature_c', cal.DIRECTIONS),
+                                     ('HIGH1 mV', model['high1']['curves'], 'high1_mv', cal.HIGH1.legs)):
+        by_index = defaultdict(dict)
+        for leg in legs:
+            for node in curves[leg]:
+                by_index[node[index]][leg] = node['weight']
+        print(f'{name:>9}' + ''.join(f' {leg:>6} wF   visits     wF SD' for leg in legs))
+        for value, nodes in sorted(by_index.items()):
+            print(f'{value:9.1f}' + ''.join(
+                f" {nodes[d]['mean']:9.6f} {nodes[d]['n']:8} {fmt(nodes[d]['sd'],6):>9}"
+                if d in nodes else f"{'---':>10} {'0':>8} {'---':>9}" for d in legs))
+    scores, seconds = info['comparison'], info['comparison_seconds']
+    print(f"Matched complete minutes {scores['n']}   Matched seconds {seconds['n']} in complete blocks   "
+          "Errors against initial references in ps")
+    print(f"{'model':16} {'1s bias':>10} {'1s SD':>10} {'60s bias':>10} {'60s SD':>10}")
+    for name in ('raw_ps', 'fixed_ps', 'temperature_ps', 'high1_ps'):
+        print(f"{name:16}" + ''.join(f'{fmt(table[name][k], 2):>11}'
+                                     for table in (seconds, scores) for k in ('mean','sd')))
+    if scores['n'] < 2:
+        print('Need at least two complete minutes with both predictors applied to compare scatter.')
+    return info
 
 
 def exclusion(row):
@@ -741,12 +845,14 @@ def main(argv):
     mode.add_argument('--live',type=int,metavar='N',help='observe N fragments on the Pi tap')
     mode.add_argument('--self-test',action='store_true')
     mode.add_argument('--csv',action='store_true',help='emit unblocked one-second rows to stdout')
+    mode.add_argument('--high1', action='store_true',
+                      help='replay stationary HIGH1 and temperature learning in memory (defaults pd, seed 0.33)')
     mode.add_argument('--noise',action='store_true',help='print a seven-row timing noise table to stdout')
     parser.add_argument('--seconds',type=int,metavar='N',help='first N campaign seconds for --noise (default 1800)')
     parser.add_argument('--block',type=int,metavar='SECONDS')
     parser.add_argument('--sensor',choices=('rtd','pd'))
     parser.add_argument('--deadband',type=float,help='direction deadband in C/min')
-    parser.add_argument('--fall-weight',type=float,help='optional fixed F weight, offline comparison only')
+    parser.add_argument('--fall-weight',type=float,help='offline fixed F weight or initial seed for --high1')
     parser.add_argument('--compare', action='store_true',
                         help='compare RAW and NOR14-A/B/C on common seconds (defaults: 300 s, 0.003 C/min, F=0.42)')
     parser.add_argument('--rtd-ps-per-c', type=float, metavar='K',
@@ -785,6 +891,12 @@ def main(argv):
         return 0
     if args.noise and any(x is not None for x in (args.block, args.sensor, args.deadband, args.fall_weight)):
         parser.error('--noise uses fixed intervals and equal weights, omit thermal and weight options')
+    if args.high1:
+        if args.compare or args.block is not None or args.deadband is not None:
+            parser.error('--high1 uses live calibration settings. Omit --compare, --block and --deadband.')
+        args.sensor = args.sensor or 'pd'
+        if args.fall_weight is None:
+            args.fall_weight = .33
     if args.block is None:
         args.block = 300 if args.compare else 60
     if args.sensor is None:
@@ -803,7 +915,10 @@ def main(argv):
         if not args.campaign:
             parser.error('supply an exact campaign name or use --live N')
         validate_read_arguments(parser,args)
-        with closing(sd.scan([args.campaign],args,projection=projection(start,end))) as source:
+        with closing(sd.scan([args.campaign],args,projection=projection(start,end,high1=args.high1))) as source:
+            if args.high1:
+                replay_high1(source, args.sensor, args.fall_weight)
+                return 0
             if args.noise:
                 noise_report(noise_rows(source, args.seconds or 1800))
                 return 0

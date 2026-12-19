@@ -141,14 +141,45 @@ class Alpha(unittest.TestCase):
                 self.assertEqual(info["latest_raw_ns"], 5150.)
                 self.assertEqual(info["requested_fall_weight"], .33)
 
-    def test_old_and_new_tap(self):
-        def watch(*rows):
-            messages = [dict(type="hello"), dict(type="subscribed")]
-            messages.extend(dict(type="publish", topic="PHOTONS", payload=r) for r in rows)
-            buf = io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
-            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
-                return tap.watch(buf, len(rows), None), out.getvalue()
+    @staticmethod
+    def watch(*rows, override=None):
+        messages = [dict(type="hello"), dict(type="subscribed")]
+        messages.extend(dict(type="publish", topic="PHOTONS", payload=r) for r in rows)
+        buf = io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            return tap.watch(buf, len(rows), override), out.getvalue()
 
+    def test_dual_tap(self):
+        one = observation()
+        one["nor14_alpha"] = alpha.preview(one["photons"], .33)
+        one["nor14_calibration"] = dict(
+            session="A", profile="Trial", revision=9, sensor="pd", mode="LEARN",
+            direction="COOL", temperature_c=31.625, status="NO_COVERAGE",
+            high1=dict(direction="ASC", high1_mv=380.25, status="APPLIED",
+                       fall_weight=.5, lap_ns=5000.))
+        two = copy.deepcopy(one)
+        two["sequence"] = 2
+        two["nor14_calibration"]["status"] = "APPLIED"
+        two["nor14_calibration"]["high1"].update(status="SENSOR", high1_mv=None,
+                                                   fall_weight=None, lap_ns=None)
+        code, out = self.watch(one, two)
+        self.assertEqual(code, 0)
+        _, header, first, second = out.splitlines()
+        self.assertEqual(header.index("|"), first.index("|"))
+        self.assertEqual(header.rindex("|"), second.rindex("|"))
+        self.assertEqual(first.split("|")[1].split(), ["31.625", "COOL", "-", "-", "NO_COVERAGE"])
+        self.assertEqual(first.split("|")[2].split(), ["380.250", "ASC", "0.500000", "5000.000000", "APPLIED"])
+        self.assertIn("0.330000", second)
+        self.assertEqual(second.split("|")[2].split(), ["-", "ASC", "-", "-", "SENSOR"])
+        one["nor14_calibration"]["high1"]["lap_ns"] += .001
+        with self.assertRaisesRegex(ValueError, "HIGH1 disagrees"):
+            self.watch(one)
+        _, local = self.watch(one, override=.31)
+        self.assertIn("LOCAL", local)
+        self.assertNotIn("HIGH1", local)
+
+    def test_old_and_new_tap(self):
+        watch = self.watch
         one, two = observation(), observation(2)
         two["nor14_alpha"] = alpha.preview(two["photons"], .33)
         code, output = watch(one, two)

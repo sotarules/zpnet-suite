@@ -5,6 +5,7 @@ zt photons_nor14_alpha --live 10 --fall-weight 0.33
 
 PI verifies the published preview. LOCAL calculates from the same fragment
 when the service predates alpha or the operator supplies a local weight.
+Dual profiles show the two applied predictions on the same paired returns.
 """
 import argparse
 import json
@@ -27,6 +28,11 @@ def sample(row, override):
     expected = alpha.preview(row["photons"], recorded["fall_weight"])
     if recorded != expected:
         raise ValueError(f"NOR14-alpha disagrees with paired moments at {row['sequence']}")
+    high = (row.get("nor14_calibration") or {}).get("high1")
+    if high and high["status"] == "APPLIED":
+        predicted = alpha.preview(row["photons"], high["fall_weight"])
+        if predicted["status"] != "OK" or high["lap_ns"] != predicted["lap_ns"]:
+            raise ValueError(f"HIGH1 disagrees with paired moments at {row['sequence']}")
     return "PI", recorded
 
 
@@ -34,9 +40,16 @@ def ns(value):
     return f"{value:12.6f}" if value is not None else "           -"
 
 
+def prediction(index, state, result):
+    reading = f"{index:.3f}" if index is not None else "-"
+    applied = state["status"] == "APPLIED"
+    weight = f"{result['fall_weight']:.6f}" if applied else "-"
+    lap = ns(result["lap_ns"] if applied else None)
+    return f"{reading:>8} {state['direction']:6} {weight:>8} {lap} {state['status']:<12}"
+
+
 def watch(stream, count, override):
-    print("All times in ns. MID is always 50/50. Only ALPHA uses the selected F weight.")
-    print("    seq source pairs/input           RAW           R           F         MID       ALPHA      wF  status")
+    heading = None
     previous, usable = None, 0
     deadline = time.monotonic() + 8
     while count:
@@ -56,10 +69,27 @@ def watch(stream, count, override):
         raw = row["nor12r"]["raw_ns"]
         pairs = "-" if p["n"] is None else f"{p['n']}/{p['input']}"
         cal = row.get("nor14_calibration") if source == "PI" else None
-        suffix = (f" {cal['mode']} {cal['profile']} v{cal['revision']} "
-                  f"{cal['direction']} {cal['status']}") if cal else ""
-        print(f"{seq:7} {source:6} {pairs:>11}  {ns(raw)}{ns(p['rise_ns'])}{ns(p['fall_ns'])}"
-              f"{ns(p['mid_ns'])}{ns(p['lap_ns'])} {p['fall_weight']:>7.5g}  {p['status']}{suffix}", flush=True)
+        high = cal.get("high1") if cal else None
+        if high:
+            if heading != cal["session"]:
+                heading = cal["session"]
+                sensor = cal["sensor"].upper() + " C"
+                print(f"PI {cal['mode']} {cal['profile']}   Lookup values and applied predictions only. Laps in ns.")
+                print(f"{'seq':>7} {'rev':>5} {'pairs/input':>11} {'RAW':>12} | "
+                      f"{sensor:>8} dir          wF     TEMP lap status       | "
+                      "HIGH1 mV dir          wF    HIGH1 lap status")
+            temp = prediction(cal["temperature_c"], cal, p)
+            adc = prediction(high["high1_mv"], high, high)
+            print(f"{seq:7} {cal['revision']:5} {pairs:>11} {ns(raw)} | {temp} | {adc}", flush=True)
+        else:
+            if heading != "alpha":
+                heading = "alpha"
+                print("All times in ns. MID is always 50/50. Only ALPHA uses the selected F weight.")
+                print("    seq source pairs/input           RAW           R           F         MID       ALPHA      wF  status")
+            suffix = (f" {cal['mode']} {cal['profile']} v{cal['revision']} "
+                      f"{cal['direction']} {cal['status']}") if cal else ""
+            print(f"{seq:7} {source:6} {pairs:>11}  {ns(raw)}{ns(p['rise_ns'])}{ns(p['fall_ns'])}"
+                  f"{ns(p['mid_ns'])}{ns(p['lap_ns'])} {p['fall_weight']:>7.5g}  {p['status']}{suffix}", flush=True)
         usable += p["status"] == "OK"
         previous = seq
         count -= 1

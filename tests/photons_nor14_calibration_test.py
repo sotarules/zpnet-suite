@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 import sqlite3
+import statistics
 import sys
 import unittest
 from unittest.mock import patch
@@ -38,6 +39,18 @@ def row(seq, temp=30., name="Field", shift=0.):
     return x
 
 
+def set_high1(x, mv):
+    """Build the firmware's recorded mean and integer ADC moments together."""
+    ph = x["photons"]
+    n = 800
+    total = round(mv * n * 4095 / 3300)
+    v, r = divmod(total, n)
+    mean = total / n * 3300 / 4095
+    ph["pd_out"].update(sample_count=n, high_sum_counts=total, busy_edges=0,
+                        high_sum_squares_counts=(n-r)*v*v + r*(v+1)**2, high1_mv=round(mean, 6))
+    ph["voltage_normalization"].update(adc_sample_count=n, high_mv=mean)
+
+
 class CalibrationTest(unittest.TestCase):
     def setUp(self):
         if POSTGRES:
@@ -70,11 +83,13 @@ class CalibrationTest(unittest.TestCase):
         with self.conn:
             yield Adapter()
 
-    def feed(self, temperatures, name="Field", shift=0.):
+    def feed(self, temperatures, name="Field", shift=0., prepare=None):
         results = []
         for temp in temperatures:
             self.seq += 1
             x = row(self.seq, temp, name, shift)
+            if prepare:
+                prepare(x, temp)
             raw = copy.deepcopy(x["nor12r"])
             self.service.apply(self.service.token, x)
             self.assertEqual(raw, x["nor12r"])
@@ -130,6 +145,143 @@ class CalibrationTest(unittest.TestCase):
                 self.assertAlmostEqual(b["nor14_alpha"]["lap_ns"] - a["nor14_alpha"]["lap_ns"], .35)
         self.assertEqual(svc.stop()["previous"]["scored"], 0)
         self.assertEqual(svc.info(dict(profile="Closed")), info["model"])
+
+    def test_dual_revision_and_matched_scores(self):
+        svc = self.service
+        opts = dict(START, high1=1)
+        svc.start(opts, row(0), .33)
+
+        def cooling_voltage(x, t):
+            set_high1(x, 380 - 10 * (t - 30))
+
+        data = self.feed(self.ramp() * 2, prepare=cooling_voltage)
+        info = svc.stop()["previous"]
+        model = info["model"]
+        self.assertEqual(model, svc.info(dict(profile="Closed")))
+        self.assertEqual(model["schema"], cal.DUAL_SCHEMA)
+        with patch.object(cal, "HIGH1", cal.HIGH1._replace(scale=2)):
+            with self.assertRaisesRegex(ValueError, "grid settings"):
+                svc.info(dict(profile="Closed"))
+        self.assertEqual(model["reference"]["sequence"], 60)
+        for d in ("ASC", "DESC"):
+            nodes = model["high1"]["curves"][d]
+            self.assertEqual([n["high1_mv"] for n in nodes], [375, 376, 377, 378, 379])
+            for n in nodes:
+                self.assertEqual(n["weight"]["n"], 2)
+                self.assertEqual(n["prior_error_ps"]["n"], 1)
+
+        def predictions(x):
+            c = x["nor14_calibration"]
+            h = c["high1"]
+            if c["status"] == h["status"] == "APPLIED":
+                return (x["nor14_alpha"]["lap_ns"], h["lap_ns"], c["fixed_ns"], x["nor12r"]["raw_ns"])
+
+        self.assertTrue(any(x["nor14_calibration"]["direction"] == "WARM" and
+                            x["nor14_calibration"]["high1"]["direction"] == "DESC" for x in data))
+        seconds = [predictions(x) for x in data]
+        minutes = []
+        for start in range(0, len(seconds), 60):
+            block = seconds[start:start + 60]
+            if None not in block:
+                minutes.append(tuple(map(statistics.fmean, zip(*block))))
+        self.assertGreater(len(minutes), 2)
+        self.assertLess(len(minutes) * 60, sum(x is not None for x in seconds))
+        for key, values in (("comparison", minutes), ("comparison_seconds", [x for x in seconds if x])):
+            score = info[key]
+            self.assertEqual(score["n"], len(values))
+            for name, series in zip(("temperature_ps", "high1_ps", "fixed_ps", "raw_ps"), zip(*values)):
+                anchor = model["reference"]["raw_ns" if name == "raw_ps" else "lap_ns"]
+                errors = [1000 * (x - anchor) for x in series]
+                self.assertEqual(score[name]["n"], len(errors))
+                self.assertAlmostEqual(score[name]["mean"], statistics.mean(errors))
+                self.assertAlmostEqual(score[name]["sd"], statistics.stdev(errors))
+            self.assertEqual(svc.info(dict(session=info["session"]))[key], score)
+
+        # A new session uses the persisted revision without any online fitting.
+        test = dict(START, mode="validate", revision=info["revision"], campaign="Hold")
+        svc.start(test, row(1, name="Hold"), .33)
+        held = self.feed(self.ramp(), "Hold", prepare=cooling_voltage)
+        checked = svc.stop()["previous"]
+        self.assertGreater(checked["comparison"]["n"], 2)
+        self.assertEqual(checked["model"], model)
+        svc.start(dict(test, mode="frozen"), row(1, name="Hold"), .33)
+        moved = self.feed(self.ramp(), "Hold", .35, prepare=cooling_voltage)
+        for a, b in zip(held, moved):
+            if predictions(a):
+                for before, after in zip(predictions(a), predictions(b)):
+                    self.assertAlmostEqual(after - before, .35)
+        frozen = svc.stop()["previous"]
+        self.assertEqual(frozen["comparison"]["n"], 0)
+        self.assertEqual(frozen["model"], model)
+
+    def test_high1_independent_and_no_substitution(self):
+        svc = self.service
+        svc.start(dict(START, high1="1"), row(0), .33)
+
+        def independent(x, t):
+            # Hold temperature steady through the first voltage reversal.
+            set_high1(x, 380 + 10 * (t - 30))
+            x["environment"]["pd"]["raw_temperature_c"] = 30.
+
+        self.feed(self.ramp(), prepare=independent)
+        model = svc.info(None)["model"]
+        self.assertEqual(model["curves"], {"WARM": [], "COOL": []})
+        self.assertTrue(model["high1"]["curves"]["ASC"])
+        self.assertTrue(model["high1"]["curves"]["DESC"])
+        data = self.feed(self.ramp()[:350], prepare=independent)
+        c = data[-1]["nor14_calibration"]
+        self.assertEqual((c["status"], c["high1"]["status"]), ("NO_DIRECTION", "APPLIED"))
+
+        def change(x, t):
+            set_high1(x, 383.7)
+            del x["environment"]["pd"]
+
+        x = self.feed([30.35], prepare=change)[0]
+        c = x["nor14_calibration"]
+        self.assertEqual((c["status"], c["high1"]["status"]), ("SENSOR", "APPLIED"))
+        self.assertEqual(c["high1"]["high1_mv"], x["photons"]["pd_out"]["high1_mv"])
+        self.assertEqual(x["nor14_alpha"]["fall_weight"], .33)
+        self.assertEqual(c["comparison"]["n"], 0)
+        for bad in (dict(sample_count=0), dict(high1_mv=500.), dict(busy_edges=1),
+                    dict(high_sum_squares_counts=0)):
+            x = self.feed([30.35], prepare=lambda x, t: x["photons"]["pd_out"].update(bad))[0]
+            h = x["nor14_calibration"]["high1"]
+            self.assertEqual(h["status"], "ADC")
+            self.assertIsNone(h["lap_ns"])
+            self.assertIsNone(h["fall_weight"])
+        x = self.feed([30.35], prepare=independent)[0]
+        self.assertEqual(x["nor14_calibration"]["high1"]["status"], "WARMUP")
+        self.assertEqual(svc.info(None)["received_seconds"]["high1"]["ADC"], 4)
+
+    def test_missing_adc_keeps_temperature_and_breaks_crossings(self):
+        svc = self.service
+        svc.start(dict(START, high1=1), row(0), .33)
+
+        def no_adc(x, t):
+            x["photons"]["pd_out"].pop("high1_mv")
+
+        data = self.feed(self.ramp() * 2, prepare=no_adc)
+        info = svc.stop()["previous"]
+        self.assertTrue(any(x["nor14_calibration"]["status"] == "APPLIED" for x in data))
+        self.assertEqual(info["comparison_seconds"]["n"], 0)
+        self.assertEqual(info["high1_blocks"], 0)
+        self.assertEqual(info["model"]["high1"]["curves"], {"ASC": [], "DESC": []})
+        svc.start(START, row(0), .33)
+        for mv in [380., None, 382., 391.]:
+            self.feed([30.] * 60, prepare=no_adc if mv is None else lambda x, t: set_high1(x, mv))
+        self.assertEqual(svc.stop()["previous"]["model"]["high1"]["curves"], {"ASC": [], "DESC": []})
+
+    def test_legacy_profile_is_immutable(self):
+        svc = self.service
+        svc.start(START, row(0), .33)
+        self.feed([30.] * 60)
+        first = svc.stop()["previous"]["model"]
+        with self.assertRaisesRegex(ValueError, "new profile"):
+            svc.start(dict(START, high1=1), row(1), .33)
+        for bad in (0, 2, "HIGH5"):
+            with self.assertRaisesRegex(ValueError, "high1=1"):
+                svc.start(dict(START, high1=bad), row(1), .33)
+        self.assertEqual(svc.info(dict(profile="Closed")), first)
 
     def test_commands_and_ingress(self):
         svc = self.service
@@ -217,7 +369,7 @@ class CalibrationTest(unittest.TestCase):
         self.assertAlmostEqual(warm["error_ps"]["mean"], 500.)
         self.assertAlmostEqual(cool["error_ps"]["mean"], 0.)
         self.assertNotEqual(warm["weight"]["mean"], cool["weight"]["mean"])
-        run = cal.Run("FROZEN", "Closed", model, row(1))
+        run = cal.Lookup(cal.TEMPERATURE)
         for t in [30.1] * 60 + [30.19] * 60:
             status, w = run.select(model, {}, t)
         self.assertEqual(status, "APPLIED")

@@ -118,6 +118,51 @@ class AlphaMetrics(unittest.TestCase):
             cache.worker.join(2)
             self.assertEqual(cache.get(cal), (None, "UNAVAILABLE"))
 
+    def test_high1_grid_and_matched_minutes(self):
+        cache = photons_alpha.CurveCache(None)
+        row = publication(13)
+        high = dict(direction="DESC", status="APPLIED", high1_mv=380.2, asc_fraction=0.,
+                    nodes=4, visits=8, weight_sd=.001, fall_weight=.323, lap_ns=5130.254545)
+        cal = row["nor14_calibration"] = dict(
+            session="S", profile="Closed", revision=3, sensor="pd", nodes=0,
+            temperature_c=31.8, status="NO_COVERAGE", warm_fraction=1., high1=high,
+            matched_seconds=95, comparison=dict(n=1, temperature_ps=dict(mean=54., sd=None), high1_ps=dict(mean=-6., sd=None)))
+        curves = {leg: {str(i): dict(weight=dict(mean=w, n=2)) for i in (380, 381)}
+                  for leg, w in (("ASC", .320), ("DESC", .323))}
+        model = dict(revision=3, sensor="pd", curves=dict(WARM={}, COOL={}), high1=dict(curves=curves))
+
+        def render(stale=False):
+            return photons_alpha.coefficient_lines(row, cache, stale)
+
+        with patch.object(cache.store, "load", return_value=model) as read:
+            self.assertEqual(render(True), ["wF GRID   BME PD   STALE", "", "HIGH1 mV   STALE"])
+            self.assertIsNone(cache.worker)
+            loading = render()
+            self.assertIn("LOADING", loading[1])
+            self.assertIn("LOADING", loading[6])
+            cache.worker.join(2)
+            temp, up, down, _, blank, grid, asc, desc, info, status, score = render()
+            read.assert_called_once_with("Closed", 3)
+        self.assertIn("[31.8]", temp)
+        self.assertEqual(blank, "")
+        self.assertFalse(up.spans or down.spans or asc.spans)
+        self.assertEqual([grid[i:i+n].strip() for i, n in desc.spans], ["[380]", "[381]"])
+        self.assertEqual([desc[i:i+n] for i, n in desc.spans], ["0.323000"] * 2)
+        self.assertIn("HIGH1=380.200mV   VISITS 380/381   ASC=2/2   DESC=2/2", info)
+        self.assertIn("DESC  APPLIED  wF=0.323000  LAP=5,130.254545 ns", status)
+        self.assertIn("MATCHED 95 SEC / 1 FULL MIN    MINUTE ERRORS    BME PD BIAS=+54.0 SD=--- ps    HIGH1 BIAS=-6.0 SD=--- ps", score)
+        rows = metrics._photons_rolling_rows([publication(12), row])
+        heading, old, current = photons_alpha.table(rows, 14)
+        self.assertEqual(old.split()[-2:], ["---", "---"])
+        self.assertEqual(current.split()[-4:], ["FIXED", "NOMINAL", "0.323000", "5,130.254545"])
+        self.assertEqual(len(heading), len(current))
+        cal.update(temperature_c=None, status="SENSOR")
+        self.assertIn("SENSOR", render()[0])
+        self.assertIn("DESC  APPLIED  wF=0.323000", render()[-2])
+        high.update(high1_mv=None, status="ADC", fall_weight=None, lap_ns=None)
+        self.assertIn("ADC  wF=---  LAP=--- ns", render()[-2])
+        self.assertEqual(list(photons_alpha.table(rows, 14))[-1].split()[-2:], ["---", "---"])
+
     def test_adaptive_weight_revision_fallback_and_session_boundaries(self):
         history = photons_alpha.AlphaWindows()
         history.ingest(point(1))
@@ -315,6 +360,25 @@ class AlphaMetrics(unittest.TestCase):
                     self.assertIn(lines[17], visible)
             with patch.object(tap, "stale", return_value=True):
                 self.assertIn("STALE", metrics.photons_detail_readout()[14])
+            dual = publication(73)
+            dual["nor14_calibration"] = dict(fresh["nor14_calibration"],
+                high1=dict(direction="STEADY", status="WARMUP", high1_mv=381.4, nodes=0,
+                           visits=0, weight_sd=None, fall_weight=None, lap_ns=None),
+                matched_seconds=0, comparison=dict(n=0, temperature_ps=dict(mean=None, sd=None),
+                                high1_ps=dict(mean=None, sd=None)))
+            tap._receive(dual)
+            lines = metrics.photons_detail_readout()
+            self.assertEqual(lines[18], "")
+            self.assertTrue(lines[19].startswith("HIGH1 mV"))
+            for height in range(16, len(lines)):
+                visible = core._photons_visible_lines(lines, height)
+                self.assertLessEqual(len(visible), height)
+                self.assertIn(lines[-24], visible)
+                self.assertIn(lines[-4], visible)
+                self.assertEqual(lines[19] in visible, lines[24] in visible)
+                if height >= 22:
+                    self.assertIn(lines[19], visible)
+                    self.assertIn(lines[14], visible)
 
 
 if __name__ == "__main__":
