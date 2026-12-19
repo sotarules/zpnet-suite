@@ -104,9 +104,8 @@ PHOTONS_TOPIC = "PHOTONS"
 CLOCKS_RECOVERY_CONFIG_KEY = "CLOCKS_RECOVERY"
 PHOTONS_RECOVERY_CONFIG_KEY = "PHOTONS_RECOVERY"
 CAMPAIGN_TYPE_LANTERN = "LANTERN"
-# Retain twenty complete one-second cadence cells in the operator view.
-# Four prior seconds plus a predecessor to detect a DAC step at the
-# oldest visible window's first sample. Repainting never advances a window.
+# Legacy voltage windows need four prior seconds and one predecessor
+# to detect a DAC step. RAW can display the entire bounded tap history.
 PHOTONS_ROLLING_ROWS = 20
 # 100,000.000000 ns fits without shifting adjacent mean/temperature columns.
 PHOTONS_MEAN_WIDTH = 14
@@ -189,7 +188,7 @@ class _RollingPubSubTap:
         self._reconnect_s = float(reconnect_s)
         self._lock = threading.Lock()
         self._payloads = deque(maxlen=int(max_payloads))
-        self._alpha = alpha_panel.AlphaWindows() if self._topic == PHOTONS_TOPIC else None
+        self._last_photons_key = None
         self._last_received = 0.0
         self._error = None
         self._thread = None
@@ -226,16 +225,13 @@ class _RollingPubSubTap:
             return self._error
 
     def _receive(self, payload: dict) -> None:
-        # One subscriber owns both the short tail and the long alpha windows.
-        # Only the local shallow copy carries the snapshot for this publication.
-        local = dict(payload)
         with self._lock:
-            if self._alpha is not None:
-                windows = self._alpha.ingest(payload)
-                if windows is None:
+            if self._topic == PHOTONS_TOPIC:
+                key = alpha_panel.publication_key(payload)
+                if key is not None and key == self._last_photons_key:
                     return
-                local["_metrics_alpha_windows"] = windows
-            self._payloads.append(local)
+                self._last_photons_key = key
+            self._payloads.append(dict(payload))
             self._last_received = time.monotonic()
             self._error = None
 
@@ -2247,45 +2243,19 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             **cells,
         })
         previous = current
-    return rows[-PHOTONS_ROLLING_ROWS:]
+    return rows
 
 
-def _photons_lap_scatter_lines(payload: dict, *, alpha=False) -> list[str]:
-    """RAW uses published scatter. Alpha uses only this tap's observations."""
+def _photons_lap_scatter_lines(payload: dict) -> list[str]:
+    """Use the producer's published LAP population and scatter."""
     keys = ("1_sec", *PPB_BUCKET_KEYS)
     fields = [("LAP N", "n", ",d"), ("SD PS", "sd_ps", ",.3f"), ("SE PS", "se_ps", ",.3f")]
     lines = []
-    sidebar = []
-    if alpha:
-        windows = payload.get("_metrics_alpha_windows", {})
-        point = alpha_panel.sample(payload)
-        weight = point.get("fall_weight", "---")
-        status = "STALE" if _PHOTONS_LIVE_TAP.stale() else point["status"]
-        cal = payload.get("nor14_calibration")
-        if cal:
-            if cal["sensor"] == "q":
-                reading = f"q={_fmt(cal['q'], '.6f', 0)}"
-            else:
-                reading = f"{cal['sensor'].upper()}={_fmt(cal['temperature_c'], '.3f', 0)}C"
-            weight = _fmt(point.get("fall_weight"), ".6f", 0)
-            lines.append(f"NOR14-ALPHA  wF={weight}  {status}  {cal['mode']} {cal['profile']} "
-                         f"v{cal['revision']}  {reading} {cal['direction']}  "
-                         f"{cal['status']}  N = APPLIED SECONDS")
-            sidebar = [
-                f"NODES={cal['nodes']}  VISITS={cal['visits']}",
-                alpha_panel.node_statistics(cal),
-                f"SCORED={cal['scored']}/{cal['blocks']} MIN",
-                f"BIAS={_fmt(cal['bias_ps'], '+.1f', 0)} SD={_fmt(cal['sd_ps'], '.1f', 0)} PS",
-            ]
-        else:
-            lines.append(f"NOR14-ALPHA    wF={weight}    {status}    N = SECONDS OBSERVED BY METRICS")
-        fields.insert(0, ("MEAN NS", "mean_ns", ",.6f"))
-    else:
-        windows = (payload.get("lap_scatter") or {}).get("windows", {})
-    for i, (label, field, spec) in enumerate(fields):
+    windows = (payload.get("lap_scatter") or {}).get("windows", {})
+    for label, field, spec in fields:
         cells = [_fmt(windows.get(key, {}).get(field), spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH)
                  for key in keys]
-        lines.append(f"{label:<8} " + " ".join(cells) + ("    " + sidebar[i] if sidebar else ""))
+        lines.append(f"{label:<8} " + " ".join(cells))
     return lines
 
 
@@ -2345,7 +2315,6 @@ class _PhotonsReadModel:
 
 
 _PHOTONS_READ_MODEL = _PhotonsReadModel()
-_PHOTONS_CURVES = alpha_panel.CurveCache(open_db)
 
 def _stability_cell(value, decimals=2, width=11) -> str:
     if value is None:
@@ -2450,11 +2419,6 @@ def photons_detail_readout() -> list[str]:
     if not raw:
         lines.append("")
     lines.extend(_photons_lap_scatter_lines(live))
-    if raw:
-        lines.extend(["", *_photons_lap_scatter_lines(live, alpha=True)])
-        if live.get("nor14_calibration"):
-            grid = alpha_panel.coefficient_lines(live, _PHOTONS_CURVES, _PHOTONS_LIVE_TAP.stale())
-            lines.extend(["", *grid])
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
     if raw:
         lines.extend(alpha_panel.table(rolling_rows, PHOTONS_MEAN_WIDTH))
@@ -2466,7 +2430,7 @@ def photons_detail_readout() -> list[str]:
             "RAW LAP".rjust(PHOTONS_MEAN_WIDTH), "LOW5".rjust(7), "HIGH5".rjust(7),
             "MID mV".rjust(7), "HEALTH",
         )))
-        for row in rolling_rows:
+        for row in rolling_rows[-PHOTONS_ROLLING_ROWS:]:
             lines.append(gap.join((
                 _fmt(row["second"], "d", 0).ljust(8) + " "
                 + _fmt(row["normalized_mean"], f">{PHOTONS_MEAN_WIDTH},.6f", PHOTONS_MEAN_WIDTH),

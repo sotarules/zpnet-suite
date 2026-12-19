@@ -3,8 +3,9 @@
 Pi-only. PHOTONS always publishes the existing RAW LAP, campaign bookends,
 and recovery state. The calibration changes only the separate NOR14-alpha
 preview. No changes to laser drive, heater, firmware, or physical timing.
-Restart PHOTONS and Metrics using the normal deployment procedure. PHOTONS
-always boots with learning OFF and the original manual weight default (0.5).
+For a Metrics-only display update, quit and reopen Metrics. The PHOTONS
+campaign and calibration session can keep running. Restarting PHOTONS
+itself turns learning OFF and restores the manual weight default (0.5).
 The profile remains in PostgreSQL across restarts.
 
 ## Acceptance
@@ -164,9 +165,10 @@ HIGH5, LOW5 and temperature never substitute for a missing input.
 
 At 146 mV swing, a 0.005 step corresponds to a 0.73 mV vertical translation
 of the whole waveform. These settings are starting values for testing.
-Metrics displays 11 columns for each predictor. The signed ASC-DESC value
-in ps uses the current paired edges. Replay prints the signed difference
-in weights at each shared node. Both are diagnostics for direction effects.
+Metrics keeps the effective weights and preview laps in the one-second
+race table. For calibration progress use `pc photons nor14_cal_info`.
+Use `zt photons_nor14 --coefficients ClosedQH1` for the directional grids,
+visit counts and signed ASC-DESC weight differences at shared nodes.
 
 ## Interpretation
 
@@ -201,16 +203,16 @@ in weights at each shared node. Both are diagnostics for direction effects.
   The tap's --fall-weight argument explicitly requests a local fixed
   computation. The older photons_nor14 --compare report fits no adaptive
   table and always reports fixed-weight models.
-* Metrics N counts APPLIED seconds observed by that subscriber. NODES counts
-  populated directional cells. VISITS counts accepted crossings. NODE wF SD
-  is the nearest node's sample SD across visits in the selected direction.
-  MEAN SE is SD / sqrt(node visits), assuming independent visits. Both
-  require at least two visits. Correlated visits can make SE optimistic.
+* In CAL_INFO, `nodes` counts populated directional cells and `visits`
+  counts accepted crossings. `weight_sd` is the nearest node's sample SD
+  across visits in the selected direction. `weight_se` is the SD divided by
+  the square root of the visit count. Both require at least two visits.
+  Correlated visits can make SE optimistic.
   These statistics do not measure the uncertainty of the newest weight,
   an interpolation or a blended LAP. INFO includes current_wf, weight
   (n, mean, sd, se) and prior_error_ps for each node.
-  SCORED counts full minutes of applied predictions over eligible minutes.
-  BIAS and SD are the mean and sample SD of those minute differences from
+  `scored` counts full minutes of applied predictions over eligible minutes.
+  `bias_ps` and `sd_ps` give the mean and sample SD of those differences from
   L0. Compare scores.alpha_ps, fixed_ps and raw_ps on the same minutes.
   A missing SD means fewer than two observations. Review seconds by status,
   both directions and independent validation runs before drawing conclusions.
@@ -218,7 +220,7 @@ in weights at each shared node. Both are diagnostics for direction effects.
 * `comparison_seconds` scores only seconds when both apply in completed
   blocks. `comparison` requires both predictions for all 60 seconds.
   Compare q_ps, high1_ps, fixed_ps and raw_ps on this matched population.
-  The rolling alpha windows and scores.alpha_ps cover q on its own.
+  `scores.alpha_ps` covers q on its own.
   FROZEN produces predictions without stationary scoring.
 * Compare bias, scatter, coverage and direction gaps on an independent
   stationary campaign before ranking predictors. A real delay could shift
