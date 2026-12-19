@@ -11,7 +11,8 @@ in Putty with 3270 font.
 Controls:
   L        — Lock/unlock display on current readout
   SPACE    — Advance to next readout (when locked)
-  PGUP/PGDN — Scroll campaign-list readouts
+  N        — Jump to NOR14 training and lock the display
+  PGUP/PGDN — Scroll campaign lists or training details
   Q        — Quit
 
 Display layout:
@@ -36,6 +37,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from zpnet.shared.logger import setup_logging
+from zpnet.metrics.nor14 import PanelLine
 from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, RtdTemperatureWarning, status_header
 
 # ---------------------------------------------------------------------
@@ -51,7 +53,7 @@ class ReadoutSpec:
     """Core-owned readout registration and body behavior."""
 
     name: str
-    render: Callable[[], list[str]]
+    render: Callable[..., list[str]]
     scrollable: bool = False
 
 
@@ -140,6 +142,12 @@ def _main(stdscr: curses.window) -> None:
     COLOR_WARNING = curses.color_pair(3)
     COLOR_NORMAL = curses.color_pair(1)
     COLOR_HEADER = curses.color_pair(2) | curses.A_BOLD
+    training_colors = {
+        "title": COLOR_HEADER, "dim": curses.color_pair(2) | curses.A_DIM,
+        "once": COLOR_WARNING, "repeat": COLOR_NORMAL, "many": COLOR_NORMAL | curses.A_BOLD,
+        "active": COLOR_HEADER | curses.A_REVERSE, "warning": COLOR_WARNING | curses.A_BOLD,
+        "error": curses.color_pair(4) | curses.A_BOLD,
+    }
 
     # ---------------------------------------------------------
     # State
@@ -175,6 +183,11 @@ def _main(stdscr: curses.window) -> None:
             locked = not locked
             last_cycle_time = time.monotonic()
 
+        elif key in (ord("n"), ord("N")):
+            readout_index = next(i for i, r in enumerate(readouts) if r.name == "NOR14")
+            scroll_offsets["NOR14"] = 0
+            locked = True
+
         elif key == ord(" "):
             if locked:
                 readout_index = (readout_index + 1) % len(readouts)
@@ -209,7 +222,10 @@ def _main(stdscr: curses.window) -> None:
         readout_name = readout.name
 
         try:
-            lines = readout.render()
+            if readout_name == "NOR14":
+                lines = readout.render(max(1, stdscr.getmaxyx()[1] - 1))
+            else:
+                lines = readout.render()
         except Exception as e:
             lines = [f"ERROR: {e}"]
 
@@ -262,6 +278,10 @@ def _main(stdscr: curses.window) -> None:
             text = line[:max_x - 1]
             try:
                 stdscr.addstr(row, 0, text, COLOR_NORMAL)
+                if isinstance(line, PanelLine):
+                    for start, end, role in line.spans:
+                        if start < len(text):
+                            stdscr.chgat(row, start, min(len(text), end) - start, training_colors[role])
                 if isinstance(line, NormalizationLine) and line.lamp_start < len(text):
                     color = {"red": curses.color_pair(4), "amber": COLOR_WARNING,
                              "idle": COLOR_HEADER, "green": COLOR_NORMAL}[line.tone]

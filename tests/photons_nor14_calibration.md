@@ -28,6 +28,31 @@ site, use `pc gnss profile_location location=Peninsula` to create the
 missing location. Verify the saved coordinates and restart PHOTONS.
 Check for an existing entry first, since profiling replaces a named location.
 
+## NOR14 training panel
+
+Press **N** in Metrics to open the read-only NOR14 screen and stay there.
+Use **PgDn** and **PgUp** for the detailed tables. **N** returns to the
+top and **L** resumes rotation. The screen also follows PHOTONS in the
+normal rotation.
+
+Read the first two sections separately. **LEARNING** means PHOTONS is
+collecting parked observations. **LAP NOW** shows how PHOTONS calculated
+this second's travel time. It can still say **FIXED 0.33** when the current direction
+lacks one or both nearby weights. **FROZEN** means a campaign has locked
+its revision. The panel follows that revision even if a newer one exists.
+
+Each map symbol counts visits to one level in one direction. A dot
+means unseen, `o` means one visit, `+` means two to four and `#` means
+five or more. Repeated visits tell you how often a level was sampled.
+Use the matched timing tables to check stability. Compare drift over
+the same time span and look at the number of matches before drawing
+conclusions. HIGH1 is a comparison only.
+
+The detailed tables show nearby Welford means, visit counts, SD, SE
+and the rising minus falling mean. The final rows show how the last
+recorded visit changed each mean, ordered by saved sequence number.
+An older coefficient can have a mean without an individual visit record.
+
 ## What changes a coefficient
 
 PHOTONS learns **between named campaigns**. The stored Peninsula
@@ -160,6 +185,7 @@ The separate `--compare` report evaluates fixed models.
 
 ## Acceptance
 
+    zt photons_nor14_metrics_test
     zt photons_nor14_production_test
     zt photons_nor14_rolling_test
     zt photons_nor14_campaign_test

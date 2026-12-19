@@ -1,0 +1,406 @@
+"""Read-only NOR14 training screen. The live PHOTONS second owns every decision."""
+import math
+import threading
+import time
+from itertools import zip_longest
+
+
+class PanelLine(str):
+    """Keep text (including the map key) readable without terminal colors."""
+
+    def __new__(cls, *parts):
+        line = super().__new__(cls, "".join(s for _, s in parts))
+        line.spans = []
+        start = 0
+        for role, s in parts:
+            if role and s:
+                line.spans.append((start, start + len(s), role))
+            start += len(s)
+        return line
+
+
+def _key(item):
+    return item["profile"], item["session"], item["mode"], item["revision"]
+
+
+class ReportCache:
+    """One lazy, background request on entry or a new committed training minute.
+
+    A command reply may lead or trail the publication. Only matching revisions
+    supply grids. A new block can change scores without changing coefficients.
+    """
+
+    def __init__(self, read):
+        self.read = read
+        self.lock = threading.Lock()
+        self.report = None
+        self.busy = False
+        self.retry_at = 0.
+
+    def get(self, live):
+        with self.lock:
+            info = self.report
+            if info and _key(info) != _key(live):
+                info = None
+            if info and info["blocks"] == live["blocks"]:
+                return info, None
+            if time.monotonic() < self.retry_at:
+                return info, "Training details unavailable. Retrying."
+            if not self.busy:
+                self.busy = True
+                threading.Thread(target=self._load, args=(_key(live),),
+                                 name="metrics-nor14", daemon=True).start()
+            return info, "Loading training details..."
+
+    def _load(self, requested):
+        try:
+            info = self.read()
+            if _key(info) != requested or info["model"]["revision"] != info["revision"]:
+                # A boundary can put the command ahead of the stream.
+                with self.lock:
+                    self.retry_at = time.monotonic() + 1
+                return
+        except Exception:
+            with self.lock:
+                self.retry_at = time.monotonic() + 5
+        else:
+            with self.lock:
+                self.report = info
+                self.retry_at = 0.
+        finally:
+            with self.lock:
+                self.busy = False
+
+
+def _num(value, fmt=".6f"):
+    return "-" if value is None else format(value, fmt)
+
+
+def _title(text):
+    return PanelLine(("title", text))
+
+
+def _columns(left, right, width, gap=5):
+    """Stack the two tables on a smaller screen, retaining full precision."""
+    size = max(map(len, left)) + gap
+    if size + max(map(len, right)) > width:
+        return [*left, "", *right]
+    rows = []
+    for a, b in zip_longest(left, right, fillvalue=""):
+        line = PanelLine((None, a.ljust(size) + b))
+        line.spans = list(getattr(a, "spans", ()))
+        line.spans.extend((i + size, j + size, role) for i, j, role in getattr(b, "spans", ()))
+        rows.append(line)
+    return rows
+
+
+_PAUSES = {
+    "MOVING": "The instrument is moving.",
+    "AWAY": "Outside the Peninsula training area.",
+    "NO_SITE": "The Peninsula location is missing.",
+    "NO_FIX": "Waiting for a position fix.",
+    "STALE_FIX": "Waiting for a fresh position fix.",
+    "NOT_NAV": "The receiver is not navigating.",
+    "GNSS_QUALITY": "Waiting for a reliable position and clock.",
+    "HEALTH": "Waiting for clean measurements.",
+    "PAIRS": "Waiting for complete pulse pairs.",
+    "ADC": "Waiting for voltage readings.",
+    "STORAGE_ERROR": "Could not save training. Check the NOR14 report.",
+}
+_REASONS = {
+    "WARMUP": "Filling the first minute of readings",
+    "NO_DIRECTION": "Waiting for a clear rise or fall",
+    "NO_COVERAGE": "Missing nearby weights",
+    "ADC": "Missing voltage reading",
+    "THRESHOLD": "Threshold outside the pulse",
+    "PAIRS": "Too few usable pairs",
+    "NO_PAIRS": "No pulse pairs",
+    "NO_ACCEPTED_RACES": "No usable timings this second",
+    "HEALTH": "Measurement quality",
+    "FAULT": "Calibration fault",
+}
+
+
+def _status(c, campaign):
+    g = c["gate"]
+    reason = g["reason"]
+    if c["status"] == "FAULT":
+        return PanelLine(("error", "FAULT    "), (None, c.get("error") or "Calibration unavailable"))
+    if c["mode"] == "FROZEN":
+        name = campaign.get("campaign") or "Science campaign"
+        return PanelLine(("title", "FROZEN     "), (None, f"Weights locked for {name}. Learning paused."))
+    if reason == "LEARNING":
+        text = "One minute held until the next is complete." if g["pending"] else "Collecting a minute of readings."
+        return PanelLine(("many", "LEARNING   "), (None, f"Parked at {g['site']}. {text}"))
+    if reason == "DWELL":
+        return PanelLine(("once", "PARKED     "),
+                         (None, f"Checking for movement at {g['site']}   {g['dwell_s']}/{g['required_s']} seconds"))
+    role = "error" if reason == "STORAGE_ERROR" else "warning"
+    return PanelLine((role, "PAUSED     "), (None, _PAUSES.get(reason, reason.replace("_", " ").capitalize())))
+
+
+def _timing(lap, width):
+    if lap.get("model") != "NOR14-Q":
+        return [f"Timing model   {lap.get('model') or 'Unavailable'}   /   No NOR14-Q timing for this observation."]
+    source = lap["source"]
+    if source == "APPLIED":
+        role, label = "many", f"APPLIED  Using learned weight {_num(lap['fall_weight'])}"
+    else:
+        role = "warning" if source == "FIXED" else "error"
+        reason = _REASONS.get(lap["reason"], lap["reason"].replace("_", " "))
+        label = ("FIXED 0.33" if source == "FIXED" else "UNAVAILABLE") + "  " + reason
+    value = "-" if lap["lap_ns"] is None else f"{lap['lap_ns']:,.6f} ns"
+    lines = [PanelLine(("title", f"LAP NOW  {value}   "), (role, label))]
+    hour = lap.get("lap_buckets", {}).get("60_min")
+    if hour:
+        applied, fixed = hour["applied_seconds"], hour["fixed_seconds"]
+        share = (f"   Learned weights used for {applied / (applied + fixed):.1%} of timed seconds"
+                 if width >= 134 and applied + fixed else "")
+        lines.append(f"Last hour (s)   Learned {applied}   Fixed {fixed}"
+                     f"   Unavailable {hour['unavailable_seconds']}   Missing {hour['missing_seconds']}" + share)
+    return lines
+
+
+_LEGS = {"ASC": "Rising", "DESC": "Falling"}
+
+
+class Grid:
+    """Plot exact grid points. Never fill a hole or infer a live weight."""
+
+    def __init__(self, name, observation, model, step):
+        self.name = name
+        self.is_q = name == "q"
+        key = "q" if self.is_q else "high1_mv"
+        self.data = observation
+        self.value = observation[key]
+        self.scale = round(1 / step)
+        self.points = {leg: {round(node[key] * self.scale): node for node in nodes}
+                       for leg, nodes in model["curves"].items()}
+        self.levels = self.points["ASC"].keys() | self.points["DESC"].keys()
+        self.bracket = ()
+        if self.value is not None:
+            pos = round(self.value * self.scale, 10)
+            self.bracket = tuple(sorted({math.floor(pos), math.ceil(pos)}))
+
+    def level(self, k):
+        return format(k / self.scale, ".3f" if self.is_q else ".0f")
+
+    def active(self, leg):
+        mix = self.data.get("asc_fraction")
+        return (mix > 0 if leg == "ASC" else mix < 1) if mix is not None else self.data["direction"] == leg
+
+    def caption(self):
+        value = _num(self.value, ".6f" if self.is_q else ".3f")
+        if not self.is_q:
+            value += " mV"
+        trend = _LEGS.get(self.data["direction"], "Steady")
+        mix = self.data.get("asc_fraction")
+        if mix is not None and 0 < mix < 1:
+            trend += f" (blend {mix:.0%} rising)"
+        detail = self.data["status"]
+        if detail == "APPLIED":
+            detail = f"Weight {_num(self.data['fall_weight'])}"
+        elif detail == "NO_COVERAGE":
+            missing = []
+            for leg, title in _LEGS.items():
+                holes = [self.level(k) for k in self.bracket if k not in self.points[leg]]
+                if holes and self.active(leg):
+                    missing.append((" and ".join(holes) if mix in (0, 1, None)
+                                    else title.lower() + " " + ", ".join(holes)))
+            if missing:
+                detail = "Missing " + " / ".join(missing)
+            else:
+                detail = _REASONS[detail]
+        else:
+            detail = _REASONS.get(detail, detail)
+        return PanelLine(("title", f"{self.name:<5}  {value}  {trend}   "),
+                         ("many" if self.data["status"] == "APPLIED" else "once", detail))
+
+    def coverage(self, width):
+        if not self.levels:
+            return ["No visits yet. A pass through a new level adds a weight."]
+        # Keep the complete measured domain, even when it takes multiple lines.
+        lo, hi = min(self.levels), max(self.levels)
+        summary = width >= 112
+        available = max(1, width - (60 if summary else 26))
+        spacing = min(3, max(1, available // (hi - lo + 1)))
+        stride = available // spacing
+        result = []
+        for start in range(lo, hi + 1, stride):
+            stop = min(start + stride - 1, hi)
+            for leg, title in _LEGS.items():
+                nodes = self.points[leg]
+                label = ("> " if self.active(leg) else "  ") + title
+                parts = [("title" if self.active(leg) else None,
+                          f"{label:<10}{self.level(start):>5}  ")]
+                for k in range(start, stop + 1):
+                    n = nodes[k]["weight"]["n"] if k in nodes else 0
+                    role, char = (("many", "#") if n >= 5 else ("repeat", "+") if n >= 2
+                                  else ("once", "o") if n else ("dim", "."))
+                    parts.append(("active" if k in self.bracket and self.active(leg) else role, char))
+                    if spacing > 1:
+                        parts.append((None, " " * (spacing - 1)))
+                parts.append((None, f"  {self.level(stop):<5}"))
+                if summary and start == lo:
+                    repeats = sum(p["weight"]["n"] > 1 for p in nodes.values())
+                    parts.append((None, f"    {len(nodes):3} learned   {repeats:3} repeated"))
+                result.append(PanelLine(*parts))
+        return result
+
+    def nearby(self, width):
+        if not self.bracket:
+            return [_title(self.name), "No current signal level."]
+        full = width >= 94
+        mean_width, visits, spread = (9, 6, 9) if full else (8, 4, 7)
+
+        def scatter(value):
+            text = _num(value)
+            return text if full else text.removeprefix("0")
+
+        def group(node=None, heading=None):
+            if heading:
+                cells = heading, "Visits" if full else "Seen", "SD", "SE"
+            elif node:
+                s = node["weight"]
+                cells = _num(s["mean"]), s["n"], scatter(s["sd"]), scatter(s["se"])
+            else:
+                cells = "-", 0, "-", "-"
+            return (f"{cells[0]:>{mean_width}} {cells[1]:>{visits}}"
+                    f" {cells[2]:>{spread}} {cells[3]:>{spread}}")
+
+        name = "q" if self.is_q else "mV"
+        level_width, gap_width = (8, 2) if full else (7, 1)
+        space = " " * gap_width
+        lines = [_title(f"{name:>{level_width}} {group(heading='Rising')}"
+                        f"{space}{group(heading='Falling')}{space}{'Up - down':>9}")]
+        center = round(self.value * self.scale)
+        if self.is_q:
+            center = min(self.scale - 3, max(3, center))
+        else:
+            center = max(3, center)
+        for k in range(center - 3, center + 4):
+            a, b = (self.points[d].get(k) for d in _LEGS)
+            gap = f"{a['weight']['mean'] - b['weight']['mean']:+.6f}" if a and b else "-"
+            mark = k in self.bracket
+            def role(leg, node):
+                if mark and self.active(leg):
+                    return "many" if node else "warning"
+                return None if node else "dim"
+            lines.append(PanelLine(("active" if mark else None, f"{'>' if mark else ' '}{self.level(k):>{level_width-1}}"),
+                                   (role("ASC", a), " " + group(a)),
+                                   (role("DESC", b), space + group(b)), (None, f"{space}{gap:>9}")))
+        return lines
+
+
+def _scores(title, scores):
+    n = scores["n"]
+    span = scores.get("span_h")
+    duration = f" over {span * 60:.1f} min" if span is not None else ""
+    lines = [_title(f"{title}   {n:,} matches{duration}")]
+    columns = ("Bias", "Spread", "RMS error", "Drift / h")
+    lines.append(f"{'Method':<12}" + "".join(f"{s:>12}" for s in columns))
+    for label, key in (("NOR14-Q", "q_ps"), ("HIGH1", "high1_ps"), ("Fixed 0.33", "fixed_ps"), ("RAW", "raw_ps")):
+        d = scores[key]
+        mean, sd = d["mean"], d["sd"]
+        rms = math.sqrt(mean**2 + (n-1)/n * (sd or 0.)**2)
+        values = (mean, sd, rms, d.get("slope_ps_hr"))
+        lines.append(f"{label:<12}" + "".join(f"{_num(v, '.2f'):>12}" for v in values))
+    return lines
+
+
+def _comparison(c, info, width):
+    lines = [_title("TIMING STABILITY    Matched parked readings only   /   picoseconds")]
+    if c["mode"] == "FROZEN":
+        return lines + ["Scoring pauses during a campaign. Changes on the road can be real."]
+    minutes = c["comparison"]
+    seconds = info["comparison_seconds"] if info and info["blocks"] == c["blocks"] else None
+    tables = []
+    if minutes["n"]:
+        tables.append(_scores("Full minutes", minutes))
+    if seconds and seconds["n"]:
+        tables.append(_scores("Single seconds", seconds))
+    if not tables and c.get("matched_seconds"):
+        lines.append(f"{c['matched_seconds']} matched seconds. Loading the scores.")
+    elif not tables:
+        lines.append("Waiting for saved readings where both methods used learned weights.")
+    else:
+        lines.extend(_columns(*tables, width) if len(tables) == 2 else tables[0])
+        lines.append("Bias is the average offset. Drift near zero means less change over time.")
+    return lines
+
+
+def _visits(grids):
+    """One latest visit per node, sorted by saved sequence, not wall time."""
+    records = [(node["last_sequence"], grid.name, leg, grid.level(k), node)
+               for grid in grids for leg, curve in grid.points.items()
+               for k, node in curve.items() if node.get("last_wf") is not None and node.get("last_sequence") is not None]
+    if not records:
+        return ["No saved sequence details for individual visits yet."]
+    rows = [_title("LAST VISIT PER LEVEL    Highest saved sequences first"),
+            "Sequence  Signal   Level     Trend      Old mean      Visit   New mean    Count"]
+    for seq, name, leg, level, node in sorted(records, key=lambda r: r[0], reverse=True)[:4]:
+        n, mean = node["weight"]["n"], node["weight"]["mean"]
+        visit = node["last_wf"]
+        previous = (mean * n - visit) / (n - 1) if n > 1 else None
+        rows.append(f"{seq:>8}  {name:<6} {level:>7}     {_LEGS[leg]:<7}  "
+                    f"{_num(previous):>10} {visit:10.6f} {mean:10.6f} {n:8}")
+    return rows
+
+
+def render(row, stale, cache, width=120):
+    if not row or stale:
+        return [_title("NOR14   TRAINING"), "",
+                PanelLine(("warning", "Waiting for live PHOTONS data." if not row
+                           else "PHOTONS feed paused. Waiting for fresh readings."))]
+    c = row.get("nor14_calibration")
+    if not c or c.get("sensor") != "q" or not c.get("gate"):
+        return [_title("NOR14   TRAINING"), "", "No automatic calibration report on this feed."]
+
+    gate, h = c["gate"], c["high1"]
+    frozen = c["mode"] == "FROZEN"
+    banner = (f"NOR14   TRAINING    {c['profile']}   "
+              f"{'Pinned rev' if frozen else 'Rev'} {_num(c['revision'], 'd')}   Seq {row['sequence']}")
+    if len(banner) + 17 <= width:
+        banner += "    PgUp / PgDn"
+    lines = ["\0" + str(c["session"]), _title(banner),
+             "Training goal   Keep measured travel time (LAP) steady as the pulse changes.",
+             _status(c, row.get("campaign") or {})]
+    if c["status"] == "FAULT":
+        return lines + ["", *_timing(row["nor12r"], width)]
+    info, notice = cache.get(c)
+    if not frozen:
+        distance, speed = _num(gate.get("distance_m"), ".1f"), _num(gate.get("speed_mph"), ".2f")
+        current = info if info and info["blocks"] == c["blocks"] else None
+        rejected = current["rejected"] if current else None
+        lines.append(f"Distance   {distance} m   {speed} mph    "
+                     f"Session minutes {c['blocks']}    Rejected fits {_num(rejected, 'd')}")
+    lines.extend(["", *_timing(row["nor12r"], width), ""])
+    if notice:
+        lines.append(PanelLine(("once", notice)))
+    if info:
+        model = info["model"]
+        grids = [Grid("q", c, model, model["q_settings"]["step_q"]),
+                 Grid("HIGH1", h, model["high1"], model["high1"]["step_mv"])]
+        lines.extend([_title("SIGNAL COVERAGE    A visit is one pass through a level during training."),
+                      PanelLine(("dim", ". unseen   "), ("once", "o once   "), ("repeat", "+ 2-4 visits   "),
+                                ("many", "# 5+ visits   "), ("title", "> active direction")), ""])
+        position = ("Threshold position within the pulse" if c["q"] is None
+                    else f"Trigger at {c['q']:.1%} of the pulse height")
+        for grid, description in zip(grids, (position, "Top of the pulse (comparison only)")):
+            d = grid.data
+            lines.extend([grid.caption(), f"{description}    {d['nodes']} weights    {d['visits']} visits",
+                          *grid.coverage(width), ""])
+
+    else:
+        lines.extend([f"q   {_num(c['q'])}    HIGH1   {_num(h['high1_mv'], '.3f')} mV", ""])
+
+    lines.extend(_comparison(c, info, width))
+    if not info:
+        return lines
+
+    lines.extend(["", _title("NEARBY WEIGHTS    > marks the levels around the current reading"),
+                  "Each mean is the share given to the falling edge. SD shows visit spread."])
+    lines.append("SE estimates uncertainty in the mean if visits are independent.")
+    lines.extend(_columns(*(g.nearby(width) for g in grids), width))
+    lines.extend(["", *_visits(grids)])
+    return lines

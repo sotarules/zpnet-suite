@@ -54,7 +54,7 @@ import time
 from collections import deque
 from fractions import Fraction
 
-from zpnet.metrics import photons_alpha as alpha_panel
+from zpnet.metrics import nor14, photons_alpha as alpha_panel
 from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, send_command
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
@@ -2602,9 +2602,27 @@ def photons_campaigns_readout() -> list[str]:
     return lines
 
 
+def _training_details():
+    # No profile argument: PHOTONS returns its in-memory active model, including
+    # a campaign's pinned revision, without reading the latest database profile.
+    reply = send_command(machine="PI", subsystem="PHOTONS", command="NOR14_CAL_INFO",
+                         retries=1, timeout_s=5)
+    if not reply["success"]:
+        raise RuntimeError(reply.get("message"))
+    return reply["payload"]
+
+
+_TRAINING = nor14.ReportCache(_training_details)
+
+
+def nor14_readout(width=120) -> list[str]:
+    return nor14.render(_PHOTONS_LIVE_TAP.latest(), _PHOTONS_LIVE_TAP.stale(), _TRAINING, width)
+
+
 READOUTS = [
     ("CLOCKS", lambda: _safe_lines(clocks_combined_readout), False),
     ("CAMPAIGNS", lambda: _safe_lines(campaigns_readout), True),
     ("PHOTONS", lambda: _safe_lines(photons_detail_readout), False),
+    ("NOR14", nor14_readout, True),
     ("PHOTON CAMPAIGNS", lambda: _safe_lines(photons_campaigns_readout), True),
 ]
