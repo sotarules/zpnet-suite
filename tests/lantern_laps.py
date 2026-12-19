@@ -1,4 +1,4 @@
-"""Dump a LANTERN campaign's recorded 60-SEC lap and GNSS altitude."""
+"""Dump canonical 60-SEC LAP, GNSS altitude and NOR14-Q source counts."""
 
 import argparse
 import sys
@@ -10,13 +10,21 @@ from zpnet.shared.display_format import altitude_text
 QUERY = """
     SELECT (p.campaign ->> 'public_count')::bigint AS sec,
            to_char(p.published_at_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS utc,
-           COALESCE(p.photons #>> '{stats,lap_buckets,60_sec,mean_lap_ns}',
-                    p.lap_60s_ns) AS lap_ns,
+           CASE WHEN p.nor12r IS NOT NULL
+                THEN p.nor12r #>> '{lap_buckets,60_sec,mean_lap_ns}'
+                ELSE COALESCE(p.photons #>> '{stats,lap_buckets,60_sec,mean_lap_ns}',
+                              p.lap_60s_ns) END AS lap_ns,
+           CASE WHEN p.nor12r IS NOT NULL THEN COALESCE(p.nor12r ->> 'model', 'NOR12R')
+                ELSE 'firmware' END AS model,
+           p.nor12r #>> '{lap_buckets,60_sec,applied_seconds}' AS applied,
+           p.nor12r #>> '{lap_buckets,60_sec,fixed_seconds}' AS fixed,
+           p.nor12r #>> '{lap_buckets,60_sec,unavailable_seconds}' AS unavailable,
+           p.nor12r #>> '{lap_buckets,60_sec,missing_seconds}' AS missing,
            p.gnss ->> 'altitude_m' AS altitude_m
     FROM campaign_detail AS d
     CROSS JOIN LATERAL jsonb_to_record(d.payload) AS p(
         schema text, campaign jsonb, published_at_utc timestamptz,
-        photons jsonb, lap_60s_ns text, gnss jsonb
+        photons jsonb, nor12r jsonb, lap_60s_ns text, gnss jsonb
     )
     WHERE d.campaign_type = 'LANTERN' AND d.campaign = %s
       AND p.schema = 'PHOTONS_V1'
@@ -39,14 +47,17 @@ def main(argv):
         with db.cursor(name="lantern_laps") as rows:
             rows.itersize = 64
             rows.execute(QUERY, (args.campaign,))
-            print(f"{'SEC':>7}  {'TIME (UTC)':19}  {'60-SEC LAP (ns)':>15}  {'ALT m (ft)':>16}")
+            print(f"{'SEC':>7}  {'TIME (UTC)':19}  {'60-SEC LAP (ns)':>15}  {'ALT m (ft)':>16}"
+                  "  MODEL      APPLIED  FIXED 0.33  UNAVAIL  MISSING")
             printed = 0
             for row in rows:
                 if (row["sec"] - 1) % args.skip:
                     continue
                 lap = "---" if row["lap_ns"] is None else f"{float(row['lap_ns']):,.6f}"
                 altitude = altitude_text(row["altitude_m"])
-                print(f"{row['sec']:7d}  {row['utc']:19}  {lap:>15}  {altitude:>16}")
+                counts = "  ".join(f"{row[k] if row[k] is not None else '---':>{width}}"
+                                   for k, width in (("applied", 7), ("fixed", 10), ("unavailable", 7), ("missing", 7)))
+                print(f"{row['sec']:7d}  {row['utc']:19}  {lap:>15}  {altitude:>16}  {row['model']:9}  {counts}")
                 printed += 1
 
     if not printed:

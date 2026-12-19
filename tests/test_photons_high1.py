@@ -119,7 +119,7 @@ class High1Test(TestCase):
         args = {"volts": "1.60"}
         code = requested_code(args)
         dac = fixture(30000, code, code)
-        dac.startup()
+        dac.startup(commission=False)  # Retain the manual code in this fixture.
         acc = core.TemperatureAccumulator()
         normalizer = core.Normalizer()
         with patch.object(core, "_laser_dac", dac), patch.object(core, "_nor12") as servo:

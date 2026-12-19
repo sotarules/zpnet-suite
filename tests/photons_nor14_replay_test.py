@@ -52,7 +52,7 @@ class Replay(unittest.TestCase):
                 redirect_stdout(out):
             db = connect.return_value.__enter__.return_value
             db.execute.return_value.fetchone.return_value = (model,)
-            self.assertEqual(report.main(["zt", "--coefficients", "ClosedQH1"]), 0)
+            self.assertEqual(report.main(["zt", "--coefficients"]), 0)
             scan.assert_not_called()
             setup, query = db.execute.call_args_list
             self.assertEqual(setup.args, ("SET TRANSACTION READ ONLY",))
@@ -63,8 +63,8 @@ class Replay(unittest.TestCase):
         rows = [s.split() for s in out.getvalue().splitlines() if s.strip()[:1].isdigit()]
         self.assertEqual(rows, [
             "0.270 0.310000 1 0.310000 n/a n/a --- 0 --- --- --- --- ---".split(),
-            "0.275 0.350000 2 0.340000 0.014142 0.010000 0.320000 1 0.320000 n/a n/a +0.030000 +0.020000".split(),
-            "378.0 0.320000 1 0.320000 n/a n/a 0.360000 3 0.340000 0.020000 0.011547 -0.040000 -0.020000".split()])
+            "0.275 0.340000 2 0.350000 0.014142 0.010000 0.320000 1 0.320000 n/a n/a +0.020000 +0.030000".split(),
+            "378.0 0.320000 1 0.320000 n/a n/a 0.340000 3 0.360000 0.020000 0.011547 -0.020000 -0.040000".split()])
 
     def test_saved_v3_coefficients(self):
         cal = fixtures.cal
@@ -77,7 +77,7 @@ class Replay(unittest.TestCase):
             db.execute.return_value.fetchone.return_value = (model,)
             self.assertEqual(report.main(["zt", "--coefficients", "ClosedQH1"]), 0)
         cells = next(s.split() for s in out.getvalue().splitlines() if s.strip().startswith("0.275"))
-        self.assertEqual(cells, "0.275 --- 0 --- --- --- 0.340000 2 0.340000 0.014142 0.010000 --- ---".split())
+        self.assertEqual(cells, "0.275 --- 0 --- --- --- 0.340000 2 --- 0.014142 0.010000 --- ---".split())
         self.assertIn("No learned nodes yet.", out.getvalue())
 
     def test_coefficient_options(self):
@@ -100,11 +100,26 @@ class Replay(unittest.TestCase):
             self.assertEqual(report.main(["zt", "Field", "--q", "--seq-start", "1",
                                           "--seq-end", "2400", "--fast"]), 0)
         self.assertEqual(scan.call_args.kwargs["projection"], report.projection(1, 2400, high1=True))
-        for label in ("q = (270 mV - LOW1)", "HIGH1 mV", "ASC-DESC wF", "ASC-DESC mean",
+        for label in ("q = (270 mV - LOW1)", "HIGH1 mV", "ASC-DESC last", "ASC-DESC mean",
                       "SE = SD/sqrt(visits)", "q_ps", "high1_ps", "0.275"):
             self.assertIn(label, out.getvalue())
         self.assertNotIn("temperature_ps", out.getvalue())
         self.assertRegex(out.getvalue(), r"Matched complete minutes [1-9]")
+
+    def test_replay_uses_firmware_raw_on_q_rows(self):
+        def canonical():
+            for row in projected():
+                pi = row["nor12r"]
+                row["photons"]["race"]["flight_ns"]["mean"] = pi["raw_ns"]
+                pi.update(model="NOR14-Q", adjustment_ns=-12., lap_ns=pi["raw_ns"]-12.,
+                          source="APPLIED" if row["sequence"] % 2 else "FIXED")
+                yield row
+
+        with redirect_stdout(StringIO()):
+            old = report.replay_q(projected())
+            new = report.replay_q(canonical())
+        for k in ("revision", "scores", "comparison", "comparison_seconds"):
+            self.assertEqual(old[k], new[k])
 
     def test_alias_and_options(self):
         out = StringIO()

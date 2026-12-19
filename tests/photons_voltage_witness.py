@@ -6,6 +6,7 @@
     zt photons_voltage_witness --rows 120 --jsonl
     zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor13b
     zt photons_voltage_witness --rows 120 --show 12 --fast --require-raw
+    zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor14q
 
 Reads latest persisted LANTERN/PHOTONS_V1 campaign_detail rows, including
 campaign-less observations. Does not listen to PUBSUB, invoke firmware RPC,
@@ -18,7 +19,8 @@ NOR10 records its lagged synthetic input and the fraction of warming correction 
 NOR11 publishes the measured LAP and records HIGH1 as telemetry.
 NOR12 records a Pi DAC decision beside that same unchanged RAW witness.
 NOR12R and NOR13-B record their Pi corrections separately from RAW timing.
-R500 publishes RAW unchanged on the Pi, with or without an ADC sample.
+R500 preserves RAW. NOR14-Q combines measured pairs using the recorded
+coefficient. FIXED marks the 0.33 fallback, separate from an applied fit.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
 NOR-H10T adds a second term from the BME PD sample recorded by the producer.
 NOR11 and NOR-H variants verify raw LAP from the retained cycle mean and fragment DWT rate.
@@ -44,17 +46,19 @@ from datetime import datetime, timezone
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-12-17.1'
+VERSION = '2026-12-19.1'
 NOR12R_SCHEMA = 'PI_PHOTONS_NOR12R_V1'
 NOR13B_SCHEMA = 'PI_PHOTONS_NOR13B_V1'
 RAW_SCHEMA = 'PI_PHOTONS_RAW_V1'
+Q_SCHEMA = 'PI_PHOTONS_NOR14Q_V1'
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
     H10T_MODEL, h10t_terms, check_h10t_cut, RAW500_ACQUISITION_ID,
     NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
     Q355_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
-    fragment_high1, voltage_adjustment, voltage_application, voltage_local_slope, voltage_coefficient_fields, voltage_window,
+    fragment_high1, pd_low_statistics, voltage_adjustment, voltage_application, voltage_local_slope,
+    voltage_coefficient_fields, voltage_window,
 )
 
 ADC_SCALE_MV = 3300.0 / 4095.0
@@ -128,7 +132,8 @@ class Observation:
     @property
     def pi_model(self):
         if self.nor12r is not None:
-            return {RAW_SCHEMA: 'RAW', NOR13B_SCHEMA: 'NOR13-B', NOR12R_SCHEMA: 'NOR12R'}[self.nor12r['schema']]
+            return {RAW_SCHEMA: 'RAW', Q_SCHEMA: 'NOR14-Q', NOR13B_SCHEMA: 'NOR13-B',
+                    NOR12R_SCHEMA: 'NOR12R'}[self.nor12r['schema']]
 
     @property
     def servo_mode(self):
@@ -156,6 +161,8 @@ def arguments(argv):
                           help='require NOR13-B evidence on every row and at least one normalized LAP')
     required.add_argument('--require-raw', action='store_true',
                           help='require unchanged Pi RAW and an unmixed 500 ns pulse setting on every row')
+    required.add_argument('--require-nor14q', action='store_true',
+                          help='require NOR14-Q on every row and at least one paired LAP')
     add_read_arguments(p)
     args = p.parse_args(argv[1:])
     validate_read_arguments(p, args)
@@ -179,6 +186,7 @@ def database_rows(args):
                    'photons', jsonb_build_object(
                        'fragment_elapsed_ms', photons #> '{fragment_elapsed_ms}',
                        'core', photons #> '{core}',
+                       'nor14', photons #> '{nor14}',
                        'science', jsonb_build_object(
                            'exclusion_reasons', photons #> '{science,exclusion_reasons}'),
                        'pd_out', photons #> '{pd_out}',
@@ -271,19 +279,54 @@ def check_nor13b(payload, raw, result, d):
         finite(bucket['mean_lap_ns'], 'NOR13-B ' + key)
 
 
+def check_nor14q(photons, raw, result):
+    """Reconstruct LAP with the recorded weight without refitting history."""
+    if result['model'] != 'NOR14-Q' or result['raw_ns'] != (raw['mean'] if raw['n'] else None):
+        raise ValueError('NOR14-Q model or independent RAW mismatch')
+    source = result['source']
+    if source == 'UNAVAILABLE':
+        if result['n'] or any(result[k] is not None
+                              for k in ('lap_ns', 'fall_weight', 'adjustment_ns', 'normalized_flight_ns')):
+            raise ValueError('unavailable NOR14-Q carries a LAP')
+        return
+    w = finite(result['fall_weight'], 'NOR14-Q wF')
+    if source == 'FIXED':
+        if w != .33 or result['reason'] not in ('WARMUP', 'NO_DIRECTION', 'NO_COVERAGE', 'ADC', 'THRESHOLD'):
+            raise ValueError('NOR14-Q fixed fallback must use 0.33 with a recorded reason')
+    elif source != 'APPLIED' or result['reason'] != 'APPLIED' or not 0 <= w <= 1:
+        raise ValueError('unexpected NOR14-Q source or weight')
+    if result['reason'] not in ('ADC', 'THRESHOLD'):
+        pd = photons['pd_out']
+        low, high = pd['low1_mv'], pd['high1_mv']
+        if not (pd_low_statistics(pd)['count'] and low < 270 < high):
+            raise ValueError('NOR14-Q requires an observed threshold crossing')
+        expect_close(result['q'], (270 - low) / (high - low), 'NOR14-Q threshold fraction', 1e-9)
+    edge = photons['nor14']
+    n = edge['n']
+    if (not raw['n'] or not n or result['n'] != n or edge['cps'] != photons['core']['dwt_cycles_per_second']
+            or edge['population'] != 'POST_SEED_PRE_CORE' or result['normalized_flight_ns']['n'] != n):
+        raise ValueError('NOR14-Q pair population disagrees with firmware')
+    lap = ((1 - w) * edge['r'] + w * edge['f2'] / 2) * 1e9 / (n * edge['cps'])
+    expect_close(result['lap_ns'], lap, 'NOR14-Q paired LAP', 1e-9)
+    expect_close(result['normalized_flight_ns']['mean'], lap, 'NOR14-Q paired mean', 1e-9)
+    expect_close(result['adjustment_ns'], lap - raw['mean'], 'NOR14-Q offset from RAW', 1e-9)
+
+
 def check_nor12r(payload, raw):
     """Independent per-second reconstruction. Never substitute a corrected LAP for RAW."""
     result = payload['nor12r']
     d = payload['nor12']
-    if (not isinstance(result, dict) or result['schema'] not in (NOR12R_SCHEMA, NOR13B_SCHEMA, RAW_SCHEMA)
+    if (not isinstance(result, dict) or result['schema'] not in (NOR12R_SCHEMA, NOR13B_SCHEMA, RAW_SCHEMA, Q_SCHEMA)
             or result['sequence'] != payload['sequence']
             or payload['measurement']['normalization_id'] != NOR11_MODEL
             or not isinstance(d, dict) or d['schema'] != 'PI_PHOTONS_NOR12_V1'
             or type(d['enabled']) is not bool or not isinstance(d['status'], str)):
         raise ValueError('Pi result or controller decision identity mismatch')
     stats = payload['photons']['stats']
-    if (result['schema'] == RAW_SCHEMA) != (stats['acquisition_id'] == RAW500_ACQUISITION_ID):
-        raise ValueError('Pi RAW policy and R500 acquisition epoch disagree')
+    if (result['schema'] in (RAW_SCHEMA, Q_SCHEMA)) != (stats['acquisition_id'] == RAW500_ACQUISITION_ID):
+        raise ValueError('Pi policy and R500 acquisition epoch disagree')
+    if result['schema'] == Q_SCHEMA:
+        return check_nor14q(payload['photons'], raw, result)
     if result['schema'] == RAW_SCHEMA:
         mean = raw['mean'] if raw['n'] else None
         if (result['model'] != 'RAW' or result['adjustment_ns'] != 0
@@ -559,6 +602,10 @@ def summary(rows):
             'lap_range_ns': [min(laps), max(laps)] if laps else None,
             'between_fragment_sd_ps': sd(laps) * 1000 if laps else None,
         }
+        if rows[0].pi_model == 'NOR14-Q':
+            info['nor12r']['seconds'] = {
+                source: sum(r.nor12r['source'] == source for r in rows)
+                for source in ('APPLIED', 'FIXED', 'UNAVAILABLE')}
     return info
 
 
@@ -576,9 +623,28 @@ def split_epochs(rows):
     return groups
 
 
+def check_q_minute(minute, bucket):
+    """Recompute both pair-weighted populations from observed single seconds."""
+    if bucket['span_seconds'] != 60 or bucket['missing_seconds']:
+        raise ValueError('NOR14-Q 60-SEC time span mismatch')
+    for label in ('applied', 'fixed', 'unavailable'):
+        if bucket[label + '_seconds'] != sum(r.nor12r['source'] == label.upper() for r in minute):
+            raise ValueError(f'NOR14-Q 60-SEC {label} count mismatch')
+    for prefix in ('', 'applied_'):
+        laps = [r.nor12r for r in minute
+                if r.nor12r['n'] and (not prefix or r.nor12r['source'] == 'APPLIED')]
+        n = sum(p['n'] for p in laps)
+        total = sum(p['n'] * round(p['lap_ns'] * 1_000_000) for p in laps)
+        mean = bucket[prefix + 'mean_lap_ns']
+        if bucket[prefix + 'sample_count'] != n or (not n and mean is not None):
+            raise ValueError(f'NOR14-Q 60-SEC {prefix}pair count mismatch')
+        if n:
+            expect_close(mean, total / (n * 1_000_000), 'NOR14-Q 60-SEC ' + prefix + 'paired LAP', 1e-9)
+
+
 def check_nor12r_windows(rows, failures):
     """Independently sum complete observed minutes, not producer prefix rings."""
-    checked = {'NOR12R': 0, 'NOR13-B': 0, 'RAW': 0}
+    checked = {'NOR12R': 0, 'NOR13-B': 0, 'RAW': 0, 'NOR14-Q': 0}
     for group in split_epochs(rows):
         model = group[0].pi_model
         if not model:
@@ -587,6 +653,14 @@ def check_nor12r_windows(rows, failures):
             minute = group[end-60:end]
             last = minute[-1]
             bucket = last.nor12r['lap_buckets'].get('60_sec')
+            if model == 'NOR14-Q':
+                try:
+                    check_q_minute(minute, bucket)
+                except (KeyError, TypeError, ValueError) as exc:
+                    failures.append((last.id, f'NOR14-Q 60-SEC bucket error: {exc}'))
+                else:
+                    checked[model] += 1
+                continue
             admitted = [r for r in minute if r.nor12r['lap_ns'] is not None]
             n = sum(r.races for r in admitted)
             if not n and bucket is None:
@@ -617,7 +691,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
-    print('R500: Pi LAP = RAW. A completed HIGH conversion is not proof of plateau sampling.')
+    print('R500 preserves firmware RAW. NOR14-Q uses paired edges and labels the FIXED 0.33 fallback.')
     print('Historical NOR13-B: Pi LAP = RAW + 39.89854 * (MID - 270) / (HIGH5 - LOW5) at fixed drive.')
     print('RAW, ADJUSTMENT and PUBLISHED below are firmware values, before any Pi correction.')
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
@@ -660,12 +734,14 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
             tested = '' if r['adjusted'] else ' (nonzero correction not exercised)'
             if r['model'] == 'RAW':
                 print(f'  Pi RAW: unchanged={r["admitted"]}/{len(group)}; HIGH1 is diagnostic only')
+            elif r['model'] == 'NOR14-Q':
+                print('  Pi NOR14-Q seconds  ' + ' '.join(f'{k}={v}' for k, v in r['seconds'].items()))
             elif r['model'] == 'NOR13-B':
                 print(f'  Pi NOR13-B: admitted={r["admitted"]}/{len(group)} adjusted={r["adjusted"]}{tested}')
             else:
                 print(f'  Pi NOR12R: LIMIT LOW={r["limit_low"]} adjusted={r["adjusted"]}/{len(group)}{tested}')
             if r['admitted']:
-                print(f'  Pi addition ns: {r["adjustment_range_ns"][0]:+.6f} .. {r["adjustment_range_ns"][1]:+.6f} '
+                print(f'  Pi LAP minus RAW ns: {r["adjustment_range_ns"][0]:+.6f} .. {r["adjustment_range_ns"][1]:+.6f} '
                       f'LAP ns: {r["lap_range_ns"][0]:.6f} .. {r["lap_range_ns"][1]:.6f} '
                       f'SD={r["between_fragment_sd_ps"]:.2f} ps')
         if group[0].model in ROLLING_H:
@@ -742,6 +818,12 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
                 fit_label += f' {r.pi_model}'
                 if r.pi_model == 'NOR12R':
                     fit_label += f' w={r.nor12r["weight"]:.4f}'
+                if r.pi_model == 'NOR14-Q':
+                    fit_label += ' ' + r.nor12r['source']
+                    if r.nor12r['source'] != 'APPLIED':
+                        fit_label += ' ' + r.nor12r['reason']
+                    if r.nor12r['lap_ns'] is not None:
+                        fit_label += f' wF={r.nor12r["fall_weight"]:.6f}'
                 if r.nor12r['lap_ns'] is None:
                     fit_label += ' NO LAP'
                 else:
@@ -762,6 +844,9 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     if any(r.pi_model == 'RAW' for r in rows):
         print(f'  Pi RAW: zero adjustment, unchanged LAP and buckets; '
               f'complete 60-SEC windows verified={(checked_windows or {}).get("RAW", 0)}.')
+    if any(r.pi_model == 'NOR14-Q' for r in rows):
+        print(f'  Pi NOR14-Q paired windows verified (all and applied-only) '
+              f'{(checked_windows or {}).get("NOR14-Q", 0)}.')
     for model in ('NOR12R', 'NOR13-B'):
         if any(r.pi_model == model for r in rows):
             print(f'  Pi {model}: checked gating and RAW + signed addition = LAP per admitted row; '
@@ -771,7 +856,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print('* Predictor-sample SE assumes independent ADC samples; overlapping voltage windows are correlated.')
     print('  Between-fragment SD is descriptive. NOR-Hn (n > 1) and historical HIGH5/HIGH60 use overlapping windows.')
     print('  Correction SE uses the local derivative (first-order propagation for NOR4/NOR5).')
-    print('  One correction per fragment cannot reduce within-fragment SD. Coefficients are still provisional.')
+    print('  Within-fragment firmware SD describes the original race population.')
     print('  No database records, producer state, or normalization coefficients were modified.')
 
 
@@ -789,6 +874,8 @@ def main(argv):
                     raise ValueError('missing required NOR12R result')
                 if args.require_nor13b and pi.get('schema') != NOR13B_SCHEMA:
                     raise ValueError('missing required NOR13-B result')
+                if args.require_nor14q and pi.get('schema') != Q_SCHEMA:
+                    raise ValueError('missing required NOR14-Q result')
                 if args.require_raw:
                     race = payload['photons']['race']
                     if (pi.get('schema') != RAW_SCHEMA or race['pulse_ns'] != 500
@@ -815,6 +902,8 @@ def main(argv):
     failures.reverse()
     if args.require_nor13b and records and not any(r.nor12r['lap_ns'] is not None for r in records):
         failures.append((records[-1].id, 'no admitted NOR13-B LAP'))
+    if args.require_nor14q and records and not any(r.nor12r['lap_ns'] is not None for r in records):
+        failures.append((records[-1].id, 'no admitted NOR14-Q LAP'))
     checked_windows = check_nor12r_windows(records, failures)
     if args.jsonl:
         for r in records:
@@ -824,6 +913,7 @@ def main(argv):
         print(json.dumps({'kind': 'summary', 'checked': len(records), 'older': older, 'h10t_no_pd': no_pd,
                           'nor12r_60s_checked': checked_windows['NOR12R'],
                           'nor13b_60s_checked': checked_windows['NOR13-B'],
+                          'nor14q_60s_checked': checked_windows['NOR14-Q'],
                           'raw_60s_checked': checked_windows['RAW'],
                           'errors': [{'id': rid, 'reason': reason} for rid, reason in failures]}, separators=(',', ':')))
     else:

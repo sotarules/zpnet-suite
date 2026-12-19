@@ -1,9 +1,9 @@
-"""Watch RAW and published NOR14-alpha on the read-only PHOTONS tap.
+"""Watch NOR14-Q, RAW and HIGH1 on the read-only PHOTONS tap.
 
 zt photons_nor14_alpha --live 10
 zt photons_nor14_alpha --live 10 --fall-weight 0.33
 
-PI verifies the published preview. LOCAL calculates from the same fragment
+PI verifies the published LAP against the paired returns. LOCAL calculates
 when the service predates alpha or the operator supplies a local weight.
 Dual profiles show q and HIGH1 (temperature and HIGH1 on older profiles)
 on the same paired returns. q is the threshold fraction above LOW1.
@@ -18,7 +18,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from zpnet.processes.photons import nor14_alpha as alpha
+from zpnet.processes.photons import nor12r, nor14_alpha as alpha
 
 
 def sample(row, override):
@@ -29,6 +29,11 @@ def sample(row, override):
     expected = alpha.preview(row["photons"], recorded["fall_weight"])
     if recorded != expected:
         raise ValueError(f"NOR14-alpha disagrees with paired moments at {row['sequence']}")
+    lap = row["nor12r"]
+    if lap.get("model") == nor12r.Q_MODEL:
+        canonical = nor12r.q_result(row)
+        if any(lap[key] != value for key, value in canonical.items()):
+            raise ValueError(f"NOR14-Q disagrees with paired moments or source at {row['sequence']}")
     high = (row.get("nor14_calibration") or {}).get("high1")
     if high and high["status"] == "APPLIED":
         predicted = alpha.preview(row["photons"], high["fall_weight"])
@@ -41,12 +46,16 @@ def ns(value):
     return f"{value:12.6f}" if value is not None else "           -"
 
 
-def prediction(index, state, result, digits=3):
+def prediction(index, state, result, digits=3, *, canonical=False):
     reading = f"{index:.{digits}f}" if index is not None else "-"
-    applied = state["status"] == "APPLIED"
-    weight = f"{result['fall_weight']:.6f}" if applied else "-"
-    lap = ns(result["lap_ns"] if applied else None)
-    return f"{reading:>8} {state['direction']:6} {weight:>8} {lap} {state['status']:<12}"
+    status = result["source"] if canonical else state["status"]
+    available = status == "APPLIED" or (canonical and status == "FIXED")
+    if canonical and status != "APPLIED":
+        status += "/" + result["reason"]
+    weight = f"{result['fall_weight']:.6f}" if available else "-"
+    lap = ns(result["lap_ns"] if available else None)
+    width = 29 if canonical else 12
+    return f"{reading:>8} {state['direction']:6} {weight:>8} {lap} {status:<{width}}"
 
 
 def watch(stream, count, override):
@@ -72,18 +81,28 @@ def watch(stream, count, override):
         cal = row.get("nor14_calibration") if source == "PI" else None
         high = cal.get("high1") if cal else None
         is_q = cal and cal.get("sensor") == "q"
+        canonical = is_q and row["nor12r"].get("model") == nor12r.Q_MODEL
         if high or is_q:
-            if heading != cal["session"]:
-                heading = cal["session"]
+            gate = cal.get("gate")
+            if heading != (cal.get("session"), cal["mode"], canonical):
+                heading = (cal.get("session"), cal["mode"], canonical)
                 sensor = "q" if is_q else cal["sensor"].upper() + " C"
-                primary = "q lap" if is_q else "TEMP lap"
-                print(f"PI {cal['mode']} {cal['profile']}   Lookup values and applied predictions only. Laps in ns.")
+                primary = "NOR14-Q LAP" if canonical else "q lap" if is_q else "TEMP lap"
+                status = f"{'source/reason':29}" if canonical else f"{'status':12}"
+                note = "FIXED uses wF 0.33." if canonical else "Lookup values and applied predictions only."
+                print(f"PI {cal['mode']} {cal['profile']}   {note} Laps in ns.")
                 print(f"{'seq':>7} {'rev':>5} {'pairs/input':>11} {'RAW':>12} | "
-                      f"{sensor:>8} dir          wF {primary:>12} status       | "
-                      "HIGH1 mV dir          wF    HIGH1 lap status")
-            first = prediction(cal["q"], cal, p, 6) if is_q else prediction(cal["temperature_c"], cal, p)
+                      f"{sensor:>8} dir          wF {primary:>12} {status} | "
+                      "HIGH1 mV dir          wF    HIGH1 lap status" +
+                      ("       | Learning" if gate else ""))
+            first = prediction(cal["q"] if is_q else cal["temperature_c"], cal,
+                               row["nor12r"] if canonical else p, 6 if is_q else 3, canonical=canonical)
             adc = prediction(high["high1_mv"], high, high) if high else "HIGH1 unavailable"
-            print(f"{seq:7} {cal['revision']:5} {pairs:>11} {ns(raw)} | {first} | {adc}", flush=True)
+            reason = f" | {gate['reason']}" if gate else ""
+            if cal.get("error"):
+                reason += f"  {cal['error']}"
+            revision = cal["revision"] if cal["revision"] is not None else "-"
+            print(f"{seq:7} {revision:>5} {pairs:>11} {ns(raw)} | {first} | {adc}{reason}", flush=True)
         else:
             if heading != "alpha":
                 heading = "alpha"
@@ -93,12 +112,12 @@ def watch(stream, count, override):
                       f"{cal['direction']} {cal['status']}") if cal else ""
             print(f"{seq:7} {source:6} {pairs:>11}  {ns(raw)}{ns(p['rise_ns'])}{ns(p['fall_ns'])}"
                   f"{ns(p['mid_ns'])}{ns(p['lap_ns'])} {p['fall_weight']:>7.5g}  {p['status']}{suffix}", flush=True)
-        usable += p["status"] == "OK"
+        usable += row["nor12r"]["lap_ns"] is not None if canonical else p["status"] == "OK"
         previous = seq
         count -= 1
         deadline = time.monotonic() + 8
     if not usable:
-        print("No paired preview in this window. Check tc photons nor14.", file=sys.stderr)
+        print("No usable paired LAP in this window. Check the reported reasons.", file=sys.stderr)
         return 1
     return 0
 

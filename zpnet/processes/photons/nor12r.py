@@ -1,7 +1,7 @@
 """Pi-only LAP translations. The existing nor12r JSON slot is versioned by schema.
 
-R500 passes through measured LAPs. NOR13-B and NOR12R/D are historical;
-neither is a fallback when a voltage sample is missing.
+The receiver and CORE keep their RAW witness. NOR14-Q owns the Pi LAP on
+R500. Preserve the earlier models for archived data and open campaigns.
 """
 import math
 
@@ -9,6 +9,8 @@ from zpnet.shared.photons_voltage import NOR12_SECONDS, NOR12_THRESHOLD_MV
 
 RAW_SCHEMA = "PI_PHOTONS_RAW_V1"
 RAW_MODEL = "RAW"
+Q_SCHEMA = "PI_PHOTONS_NOR14Q_V1"
+Q_MODEL = "NOR14-Q"
 
 
 def raw_result(row):
@@ -18,6 +20,48 @@ def raw_result(row):
     return {"schema": RAW_SCHEMA, "sequence": row["sequence"], "model": RAW_MODEL,
             "raw_ns": mean, "adjustment_ns": 0.0, "lap_ns": mean,
             "normalized_flight_ns": raw.copy() if raw["n"] else None}
+
+
+# A missing optical index can still leave a sound pair of edges. A failed
+# acquisition, lost pin or model mismatch cannot be repaired by changing wF.
+_FIXED_REASONS = {"WARMUP", "NO_DIRECTION", "NO_COVERAGE", "ADC", "THRESHOLD"}
+
+
+def q_result(row):
+    """Publish exactly the pair mean selected at this fragment's live boundary.
+
+    The calibrated weight can itself equal the seed. Classify by the lookup
+    decision, never by comparing a rounded weight with 0.33. No previous LAP
+    or HIGH1 estimate is eligible to fill a hole in the paired population.
+    """
+    edge, cal = row["nor14_alpha"], row["nor14_calibration"]
+    raw = row["nor12r"]["raw_ns"]
+    reason = cal["status"]
+    source = "UNAVAILABLE"
+    if edge["status"] != "OK":
+        reason = edge["status"]
+    elif raw is None:
+        reason = "NO_ACCEPTED_RACES"
+    elif reason == "APPLIED":
+        source = "APPLIED"
+    elif reason in _FIXED_REASONS:
+        source = "FIXED"
+    lap = weight = flight = None
+    n = 0
+    if source != "UNAVAILABLE":
+        weight = cal["fall_weight"] if source == "APPLIED" else cal["seed"]
+        lap = cal["lap_ns"] if source == "APPLIED" else cal["fixed_ns"]
+        if (lap is None or weight != edge["fall_weight"] or lap != edge["lap_ns"]):
+            raise ValueError("NOR14-Q LAP and paired-edge decision disagree")
+        n = edge["n"]
+        # The retained-CORE extrema and scatter do not describe these pairs.
+        flight = dict(n=n, mean=lap)
+    return dict(schema=Q_SCHEMA, sequence=row["sequence"], model=Q_MODEL,
+                source=source, reason=reason, profile=cal["profile"], revision=cal["revision"],
+                policy=cal["policy"], q=cal["q"], direction=cal["direction"],
+                fall_weight=weight, population=edge["population"], n=n,
+                raw_ns=raw, lap_ns=lap, adjustment_ns=lap - raw if lap is not None else None,
+                normalized_flight_ns=flight)
 
 
 B_SCHEMA = "PI_PHOTONS_NOR13B_V1"

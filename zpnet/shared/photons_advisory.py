@@ -96,6 +96,16 @@ def nor12_control(payload):
     return None
 
 
+def q_revision_note(pin, *applied_revisions):
+    """A rolling window can include older coefficients even with zero FIXED seconds."""
+    revisions = set(applied_revisions) - {None}
+    if "MIXED" in revisions or len(revisions) > 1:
+        return "MIXED REV"
+    if revisions and pin is not None and pin not in revisions:
+        return "REV != PIN"
+    return None
+
+
 def advisory(payload):
     """Return a severity and operator label for this exact publication."""
     data = (payload or {}).get("photons") or {}
@@ -106,10 +116,25 @@ def advisory(payload):
     decision = payload.get("nor12") or {}
     if decision.get("status") == "FAULT":
         return "red", f"FAULT: {decision['reason']}" if decision["reason"] else "FAULT"
+    # The controller's FIXED describes laser drive. Only the Pi LAP
+    # publication says whether q was applied or used the fixed weight.
+    result = payload.get("nor12r") or {}
+    if result.get("model") == "NOR14-Q":
+        source = result["source"]
+        if source == "APPLIED":
+            tone, label = "green", "APPLIED"
+        elif source == "FIXED":
+            tone, label = "amber", f"FIXED {result['fall_weight']:.2f} {result['reason']}"
+        else:
+            tone, label = "red", f"UNAVAILABLE {result['reason']}"
+        if decision.get("status") in ("PAUSED", "WAITING"):
+            label += " / " + (decision.get("reason") or decision["status"])
+            if tone == "green":
+                tone = "amber"
+        return tone, label
     servo = nor12_control(payload)
     if servo:
         status = servo["status"]
-        result = payload.get("nor12r") or {}
         if result.get("model") == "RAW" and (
                 status in ("FIXED", "WARMUP", "SETTLING") or
                 (status == "HOLD" and servo["reason"] in ("NO PAIR", "NO CROSS", "LOW HEADROOM"))):

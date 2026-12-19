@@ -60,6 +60,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Dict, Optional, Set, TextIO
 
 import serial
@@ -205,6 +206,13 @@ class GnssState:
     # Motion
     speed_knots: float = math.nan
     course_deg: float = math.nan
+
+    # Separate custody for navigation. A later TPS1 announcement or GNS
+    # position must never make an earlier RMC speed look new.
+    rmc_fix: Optional[tuple[float, dict]] = None   # monotonic receipt, fix
+    gns_quality: Optional[tuple[float, str, int, float]] = None  # receipt, HHMMSS, SVs, HDOP
+    tps3_rx: Optional[float] = None
+    tps4_rx: Optional[float] = None
 
     # Discipline — basic flag (kept for backward compat)
     has_discipline: bool = False
@@ -424,19 +432,26 @@ def _send_nmea(body: str) -> bool:
 # Sentence parsers — standard NMEA
 # ------------------------------------------------------------------
 
+def _checksum_ok(line: str) -> bool:
+    body, _, checksum = line.partition("*")
+    return body.startswith("$") and nmea_checksum(body[1:]) == checksum.upper()
+
+
 def parse_rmc(line: str) -> None:
+    GNSS.rmc_fix = None
     parts = line.split(",")
 
-    if parts[2] != "A":
+    if len(parts) < 10 or parts[2] != "A":
         return
 
     time_s = parts[1]
-    date_s = parts[9]
+    date_s = strip_checksum(parts[9])
 
     GNSS.latitude_deg  = nmea_latlon_to_deg(parts[3], parts[4])
     GNSS.longitude_deg = nmea_latlon_to_deg(parts[5], parts[6])
-    GNSS.speed_knots   = float(parts[7])
-    GNSS.course_deg    = float(parts[8])
+    # Empty motion fields cannot imply zero speed.
+    GNSS.speed_knots   = float(parts[7] or "nan")
+    GNSS.course_deg    = float(parts[8] or "nan")
 
     GNSS.hour   = int(time_s[0:2])
     GNSS.minute = int(time_s[2:4])
@@ -449,6 +464,15 @@ def parse_rmc(line: str) -> None:
     GNSS.has_date = True
 
     GNSS.has_position = True
+
+    if (_checksum_ok(line) and parts[4] in ("N", "S") and parts[6] in ("E", "W")
+            and len(time_s.split(".")[0]) == 6 and len(date_s) == 6
+            and math.isfinite(GNSS.speed_knots) and GNSS.speed_knots >= 0
+            and abs(GNSS.latitude_deg) <= 90 and abs(GNSS.longitude_deg) <= 180):
+        utc = datetime(GNSS.year, GNSS.month, GNSS.day, GNSS.hour, GNSS.minute, GNSS.second)
+        GNSS.rmc_fix = (time.monotonic(), dict(fix_utc=utc.isoformat() + "Z",
+            latitude_deg=GNSS.latitude_deg, longitude_deg=GNSS.longitude_deg,
+            speed_knots=GNSS.speed_knots))
 
 def parse_gga(line: str) -> None:
     parts = line.split(",")
@@ -464,6 +488,7 @@ def parse_gga(line: str) -> None:
     recompute_ellipsoid_height()
 
 def parse_gns(line: str) -> None:
+    GNSS.gns_quality = None
     parts = line.split(",")
 
     GNSS.latitude_deg  = nmea_latlon_to_deg(parts[2], parts[3])
@@ -489,6 +514,9 @@ def parse_gns(line: str) -> None:
 
     GNSS.has_position = bool(GNSS.position_mode and GNSS.position_mode != "N")
     recompute_ellipsoid_height()
+    if (_checksum_ok(line) and any(mode in "ADFRP" for mode in GNSS.position_mode)
+            and sats is not None and hdop is not None and math.isfinite(hdop)):
+        GNSS.gns_quality = (time.monotonic(), parts[1][:6], sats, hdop)
 
 def parse_gsa(line: str) -> None:
     parts = line.split(",")
@@ -507,6 +535,7 @@ def parse_crz(line: str) -> None:
              <learning_time>,<available_time>,<reserve>*XX
     """
     parts = line.split(",")
+    GNSS.tps4_rx = None
     GNSS.discipline_mode = parts[1]          # "TPS4"
     GNSS.has_discipline = True
 
@@ -521,14 +550,19 @@ def parse_crz(line: str) -> None:
         # parts[8] is reserved
         GNSS.tps4_learning_time_s = int(parts[9])
         GNSS.tps4_holdover_avail_s = int(strip_checksum(parts[10]))
+        if parts[1] == "TPS4" and _checksum_ok(line):
+            GNSS.tps4_rx = time.monotonic()
     except (IndexError, ValueError) as e:
         logging.warning("[parse_crz] failed to parse TPS4: %s — %s", e, line)
 
-def parse_crw(line: str) -> None:
+def parse_crw(line: str) -> Optional[str]:
     """TPS1 — Time and Leap Second.
 
     $PERDCRW,TPS1,<datetime>,<time_status>,<update_date>,<present_ls>,
              <future_ls>,<pps_status>,<drift>,<temperature>*XX
+
+    Return the UTC epoch eligible to carry navigation evidence. Existing
+    receiver telemetry and TPS1 publication retain their original semantics.
     """
     parts = line.split(",")
     try:
@@ -554,8 +588,16 @@ def parse_crw(line: str) -> None:
         GNSS.tps1_clock_drift_ppb  = float(parts[8])
         temp_raw = strip_checksum(parts[9])
         GNSS.tps1_temperature_c    = int(temp_raw) / 100.0
-    except (IndexError, ValueError) as e:
+        # The legacy time_valid field also covers pre-fix and unknown
+        # leap-second states. Require this complete UTC-synchronized record.
+        if (len(parts) == 10 and parts[1] == "TPS1" and _checksum_ok(line)
+                and len(datetime_s) == 14 and datetime_s.isdigit()
+                and parts[4].isdigit() and math.isfinite(GNSS.tps1_clock_drift_ppb)
+                and GNSS.tps1_time_status == 2 and GNSS.tps1_pps_status in (2, 3, 4, 5)):
+            return datetime.strptime(datetime_s, "%Y%m%d%H%M%S").isoformat() + "Z"
+    except (IndexError, ValueError, OverflowError) as e:
         logging.warning("[parse_crw] failed to parse TPS1: %s — %s", e, line)
+    return None
 
 def parse_crx(line: str) -> None:
     """TPS2 — PPS Information.
@@ -580,6 +622,7 @@ def parse_cry(line: str) -> None:
     $PERDCRY,TPS3,<pos_mode>,<pos_diff>,<sigma_thresh>,<time>,<time_thresh>,
              <traim_solution>,<traim_status>,<removed_svs>,<rx_status>,<reserve>*XX
     """
+    GNSS.tps3_rx = None
     parts = line.split(",")
     try:
         GNSS.tps3_pos_mode      = int(parts[2])
@@ -595,6 +638,8 @@ def parse_cry(line: str) -> None:
             GNSS.tps3_receiver_status = int(rx_str, 16)
         else:
             GNSS.tps3_receiver_status = int(rx_str)
+        if parts[1] == "TPS3" and _checksum_ok(line):
+            GNSS.tps3_rx = time.monotonic()
     except (IndexError, ValueError) as e:
         logging.warning("[parse_cry] failed to parse TPS3: %s — %s", e, line)
 
@@ -648,8 +693,8 @@ def ingest_line(line: str) -> None:
 
     if line.startswith("$PERDCRW,"):
         GNSS.last_crw = line
-        parse_crw(line)
-        publish_gnss_announcement()
+        navigation_utc = parse_crw(line)
+        publish_gnss_announcement(navigation_utc)
         return
 
     if line.startswith("$PERDCRX,"):
@@ -668,10 +713,16 @@ def ingest_line(line: str) -> None:
 
     if line.startswith(("$GNRMC,", "$GPRMC,")):
         GNSS.last_rmc = line
-        parse_rmc(line)
+        try:
+            parse_rmc(line)
+        except (ValueError, OverflowError, IndexError):
+            logging.warning("[gnss] incomplete RMC observation")
     elif line.startswith(("$GNGNS,", "$GPGNS,")):
         GNSS.last_gns = line
-        parse_gns(line)
+        try:
+            parse_gns(line)
+        except (ValueError, OverflowError, IndexError):
+            logging.warning("[gnss] incomplete GNS observation")
     elif line.startswith(("$GNGGA,", "$GPGGA,")):
         GNSS.last_gga = line
         parse_gga(line)
@@ -780,6 +831,15 @@ def get_gnss_payload(_: Optional[dict]) -> Dict:
 
     if GNSS.position_mode:
         p["position_mode"] = GNSS.position_mode
+
+    # Bind quality and motion at the same measured fix. Keep TPS1's
+    # next-PPS prediction separate from the RMC measurement epoch.
+    rmc, gns, t3, t4 = GNSS.rmc_fix, GNSS.gns_quality, GNSS.tps3_rx, GNSS.tps4_rx
+    if (rmc and gns and t3 is not None and t4 is not None
+            and GNSS.has_position and gns[1] == rmc[1]["fix_utc"][11:19].replace(":", "")):
+        oldest = min(rmc[0], gns[0], t3, t4)
+        p["navigation"] = dict(rmc[1], satellites=gns[2], hdop=gns[3],
+                               oldest_age_s=round(time.monotonic() - oldest, 3))
 
     # -----------------------------------------------------------
     # Discipline block — full TPS4 state
@@ -890,13 +950,15 @@ def get_gnss_payload(_: Optional[dict]) -> Dict:
     return p
 
 
-def publish_gnss_announcement() -> None:
+def publish_gnss_announcement(navigation_utc: Optional[str] = None) -> None:
     """Publish the fresh TPS1 prediction for the upcoming PPS edge."""
     if not GNSS.next_utc_iso:
         return
 
     receiver = get_gnss_payload(None)
     receiver.pop("raw", None)
+    if navigation_utc != GNSS.next_utc_iso:
+        receiver.pop("navigation", None)
 
     wall_ns = GNSS.next_utc_received_wall_ns
     received_at_utc = None

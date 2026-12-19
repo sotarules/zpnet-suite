@@ -1,0 +1,176 @@
+"""zt photons_nor14_production_test — exercise the canonical Pi path offline."""
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests import photons_nor14_auto_test as automatic
+from tests.photons_nor12r_test import buckets
+from tests.photons_nor14_calibration_test import row, set_low1
+from tests.photons_nor14_site_test import add_navigation
+from zpnet.processes.photons import core, nor12r
+
+
+class Production(unittest.TestCase):
+    def setUp(self):
+        self.rig = automatic.AutomaticTest()
+        self.rig.setUp()
+        self.addCleanup(self.rig.doCleanups)
+        self.rig.save_profile(201, .33, .36)
+        self.rig.boot()
+        self.state = core.AnalysisState()
+        self.counts = {}
+        self.enterContext(patch.multiple(core, _cadence_mark=lambda *args: None,
+            _calibration=self.rig.svc, _analysis=self.state,
+            _active_campaign=None, _closing_campaigns=[], _latest_photons=None))
+
+    def publish(self, count, temp=30., *, off=False, final=False, low_mv=None):
+        for _ in range(count):
+            seq = len(self.counts) + 1
+            x = row(seq, temp)
+            del x["campaign"], x["nor12r"]
+            x["environment"] = x["rtd"] = {}
+            add_navigation(x, seq)
+            x["published_at_utc"] = x["context_timing"]["context_at_utc"]
+            x["context_timing"]["fragment_received_at_utc"] = x["published_at_utc"]
+            if low_mv is not None:
+                set_low1(x, low_mv)
+            if off:
+                del x["photons"]["nor14"]
+                x["nor14_alpha"] = core.nor14_alpha.preview(x["photons"], .33)
+            x["pd_out_statistics"] = core._pd_out_statistics(x["photons"])
+            saved = self.state.memory()
+            x["measurement"] = self.state.normalizer.measure(x)
+            self.counts[seq] = 2
+            buckets(x, self.counts)
+            if core._active_campaign:
+                start = core._active_campaign["start_after_sequence"]
+                fw = dict(campaign="Field", schema=core.LANTERN_FRAGMENT_SCHEMA,
+                    start_after_sequence=start, public_count=seq-start, final=final,
+                    stop_after_sequence=seq, stats=dict(lap_count=2*(seq-start), mean_lap_ns=5150.))
+                x["campaign"] = core._campaign_decoration_from_firmware(fw, {}, x)
+            self.state.populations(x, None)
+            x["nor12"] = dict(status="FIXED")
+            thermal, scatter = self.state.finish_live(x, saved, None, self.rig.svc)
+            self.checkpoint = dict(temperature_rolling=thermal, lap_scatter=scatter,
+                                   normalization_state=self.state.normalizer.checkpoint())
+            core._latest_photons = x
+            self.rig.commit(x)
+        return x
+
+    def start(self, model=nor12r.Q_MODEL):
+        core._active_campaign = dict(campaign="Field", campaign_id=7, started_at="UTC",
+            start_after_sequence=len(self.counts), nor14_pin=self.rig.svc.pin(),
+            lap_bookend_window="60_min", lap_model=model)
+
+    def test_same_weight_distinct_sources_and_unavailable(self):
+        first = self.publish(1)
+        lap = first["nor12r"]
+        self.assertEqual((lap["model"], lap["source"], lap["reason"], lap["fall_weight"]),
+                         ("NOR14-Q", "FIXED", "WARMUP", .33))
+        self.assertAlmostEqual(lap["lap_ns"], 5126.8)
+        self.assertEqual((lap["n"], lap["raw_ns"]), (800, 5150.))
+        self.publish(59)
+        admitted = self.publish(30, 30.165)
+        applied = admitted["nor12r"]
+        self.assertEqual(applied["source"], "APPLIED")
+        self.assertAlmostEqual(applied["fall_weight"], .33)
+        self.assertEqual(applied["lap_ns"], admitted["nor14_calibration"]["lap_ns"])
+        self.assertAlmostEqual(admitted["nor14_calibration"]["high1"]["fall_weight"], .36)
+        self.assertEqual(core.cmd_nor14_cal_info({})["payload"]["lap"], applied)
+        self.assertEqual(admitted["measurement"]["raw_flight_ns"]["mean"], 5150.)
+        empty = self.publish(1, off=True)["nor12r"]
+        self.assertEqual((empty["source"], empty["reason"], empty["lap_ns"], empty["n"]),
+                         ("UNAVAILABLE", "OFF", None, 0))
+        self.assertEqual(empty["raw_ns"], 5150.)
+        self.assertEqual(empty["lap_buckets"]["60_sec"]["unavailable_seconds"], 1)
+
+    def test_high1_prediction_never_substitutes_for_q(self):
+        self.publish(60)
+        self.publish(30, 30.165)
+        x = self.publish(1, 30.165, low_mv=271.)
+        lap, high = x["nor12r"], x["nor14_calibration"]["high1"]
+        self.assertEqual(high["status"], "APPLIED")
+        self.assertEqual((lap["source"], lap["reason"], lap["fall_weight"]), ("FIXED", "THRESHOLD", .33))
+        self.assertNotEqual(high["lap_ns"], lap["lap_ns"])
+        self.assertEqual(lap["lap_ns"], x["nor14_calibration"]["fixed_ns"])
+
+    def test_campaign_start_restart_and_fallback(self):
+        self.publish(60)
+        self.publish(30, 30.165)
+        self.start()
+        self.publish(21, 30.165)
+        base = self.checkpoint
+        x = self.publish(9, 30.165)
+        self.assertEqual(x["campaign"]["nor14_population"]["applied_seconds"], 30)
+        delta = core.checkpoint_io._windows(base, self.checkpoint, restore=False)
+        image = json.loads(json.dumps([x, delta], allow_nan=False))
+        image[1] = core.checkpoint_io._windows(base, image[1], restore=True)
+        self.assertEqual(image[1], self.checkpoint)
+        self.rig.svc.close()
+        self.rig.boot()
+        core._calibration = self.rig.svc
+        core._calibration.restore_pin(core._active_campaign["nor14_pin"])
+        self.state = core._analysis = core.AnalysisState()
+        core._restore_photons_pi_state(SimpleNamespace(canonical=image[0], ppb_restore_checkpoint=image[1]))
+        x = self.publish(30, 30.165)
+        window = x["stability"]["windows"]["60"]
+        self.assertEqual(window["applied"]["block_count"], 1)
+        self.assertEqual(window["normalized"]["block_count"], 1)
+        self.assertEqual(window["raw"]["completed_mean_ns"], 5150.)
+        self.assertAlmostEqual(window["applied"]["completed_mean_ns"], x["nor12r"]["lap_ns"])
+        self.publish(59, 31.2)
+        x = self.publish(1, 31.2, final=True)
+        self.assertEqual(x["nor12r"]["source"], "FIXED")
+        self.assertEqual(x["nor12r"]["reason"], "NO_COVERAGE")
+        pop = x["campaign"]["nor14_population"]
+        self.assertEqual((pop["applied_seconds"], pop["fixed_seconds"]), (60, 60))
+        self.assertEqual(x["campaign"]["mean_lap_ns"], pop["mean_lap_ns"])
+        self.assertEqual(x["campaign"]["raw_mean_lap_ns"], 5150.)
+        self.assertEqual(x["campaign"]["nor14_pin"]["revision"], 201)
+        window = x["stability"]["windows"]["60"]
+        self.assertEqual(window["applied"]["block_count"], 1)
+        self.assertEqual(window["normalized"]["block_count"], 2)
+        self.assertAlmostEqual(window["normalized"]["latest_completed_mean_ns"], x["nor12r"]["lap_ns"])
+        self.assertAlmostEqual(window["normalized"]["completed_mean_ns"], pop["mean_lap_ns"], places=5)
+
+    def test_parked_learning_keeps_raw_reference(self):
+        self.publish(421)
+        x = self.publish(180, 30.165)
+        model = self.rig.store.load("ClosedQH1")
+        self.assertGreater(model["revision"], 201)
+        self.assertEqual(model["reference"]["raw_ns"], 5140.)
+        self.assertEqual(model["curves"]["ASC"]["55"]["weight"]["n"], 3)
+        self.assertEqual(x["nor12r"]["revision"], model["revision"])
+        self.assertEqual(x["nor12r"]["source"], "APPLIED")
+        self.assertNotAlmostEqual(x["nor12r"]["fall_weight"], .33)
+        self.assertNotAlmostEqual(x["nor12r"]["lap_ns"], x["nor14_calibration"]["fixed_ns"])
+
+    def test_missing_pin_never_fills_from_newer_revision_or_seed(self):
+        self.publish(1)
+        self.start()
+        core._active_campaign["nor14_pin"]["revision"] = 200
+        lost = self.publish(1)
+        lap = lost["nor12r"]
+        self.assertEqual((lap["source"], lap["reason"]), ("UNAVAILABLE", "FAULT"))
+        self.assertIsNone(lap["lap_ns"])
+        self.assertIsNone(lost["campaign"]["mean_lap_ns"])
+        self.assertEqual(lost["campaign"]["raw_mean_lap_ns"], 5150.)
+        self.assertEqual(lost["campaign"]["nor14_population"]["unavailable_seconds"], 1)
+
+    def test_open_raw_campaign_finishes_in_raw(self):
+        self.publish(3)
+        self.start("RAW")
+        x = self.publish(1, final=True)
+        self.assertEqual(x["nor12r"]["model"], "RAW")
+        self.assertEqual(x["nor12r"]["lap_ns"], 5150.)
+        self.assertNotIn("nor14_population", x["campaign"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

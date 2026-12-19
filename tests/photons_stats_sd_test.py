@@ -14,6 +14,7 @@ if __name__ == "__main__":
 
 from zpnet.shared import display_format as display
 from zpnet.shared.photons_advisory import advisory, nor12_control
+from zpnet.stats.display import display_model
 
 
 def main():
@@ -69,22 +70,20 @@ def main():
     stale = snapshot(cache)
     assert all(stale[key] is None for key in ("lap_1h", "lap_sd_60s_ps", "drv200_v"))
 
+    facts, lantern, tempest = display_model(frame)["sections"]
+    assert all(row["label"] != "SD · 60-SEC" for row in facts["rows"])
+    assert lantern["badge"] == "NORM: ● " + frame["norm_advisory"]
+    rows = lantern["rows"]
+    assert [(row["label"], row["value"]) for row in rows] == [
+        ("PHOTON LAP · 1-SEC", "5,150.312500"), ("60-SEC", "5,150.125000"),
+        ("10-MIN", "5,149.500000"), ("1-HOUR", "5,148.250000"),
+        ("SD · 60-SEC", "80.307"), ("LAP DELTA · 1-HOUR", "-0.750000"), ("ALT DELTA", "---")]
+    assert rows[4]["unit"] == "ps"
+    assert [i for i, row in enumerate(rows) if row.get("emphasis")] == [0, 3, 5]
+    assert [i for i, row in enumerate(tempest["rows"]) if row.get("emphasis")] == [0, 3, 4, 7]
+    assert display_model(stale)["sections"][1]["rows"][4]["value"] == "---"
     html = (ROOT / "zpnet/stats/index.html").read_text()
-    facts = html.split('<dl class="facts">', 1)[1].split('</dl>', 1)[0]
-    lantern = html.split('<section aria-labelledby="lantern-title">', 1)[1].split('</section>', 1)[0]
-    for removed in ("bme_pi", "drv200_v", "recovery", "RECOVERABLE", "lap_raw_1s", "lap_adj_1s", "lap_model"):
-        assert removed not in html
-    assert 'id="lap_sd_60s_ps"' not in facts
-    assert 'id="norm-light"' in lantern
-    assert '<div><dt>PHOTON LAP · 1-SEC</dt><dd id="lap_1s">' in lantern
-    assert '<div><dt>1-HOUR</dt><dd id="lap_1h">' in lantern
-    for label in ("60-SEC", "10-MIN", "SD · 60-SEC"):
-        assert f'<div class="rolling"><dt>{label}</dt>' in lantern
-    for lane in ("ocxo1", "ocxo2"):
-        assert f'class="masthead" id="{lane}_delta_ppb"' in html
-    assert html.count('id="lap_sd_60s_ps"') == 1
-    fields = html.split('const fields = ', 1)[1].split(';', 1)[0]
-    assert '"lap_1h"' in fields and '"lap_sd_60s_ps"' in fields
+    assert "/display.json" in html and ".textContent" in html and "/stats.json" not in html
     print("STATS: normalized LAP, 1-HOUR delta, 60-SEC SD, stale feed and layout PASS")
     return 0
 

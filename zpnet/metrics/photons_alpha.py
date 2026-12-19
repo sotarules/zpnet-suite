@@ -1,4 +1,4 @@
-"""Format the Pi's published NOR14 preview alongside each RAW race."""
+"""Display canonical NOR14-Q races and earlier preview publications."""
 import math
 
 
@@ -29,7 +29,7 @@ def sample(payload):
 
 def publication_key(payload):
     """Identify repeat deliveries of the same PHOTONS observation."""
-    if "fall_weight" not in sample(payload):
+    if (payload.get("nor12r") or {}).get("model") != "NOR14-Q" and "fall_weight" not in sample(payload):
         return None
     stats = (payload.get("photons") or {}).get("stats") or {}
     key = (payload.get("sequence"), stats.get("update_count"),
@@ -43,6 +43,9 @@ def _value(number, spec=".6f"):
 
 def table(rows, width):
     """Pair counts belong to one second, independently of RAW race selection."""
+    if rows and "canonical_q" in rows[-1]:
+        yield from _q_table(rows, width)
+        return
     labels = ("RAW LAP", "RISE", "FALL", "MID", "NOR14-ALPHA")
     gap = "  "
     heading = "SEC".ljust(8) + " " + gap.join(label.rjust(width) for label in labels)
@@ -71,3 +74,27 @@ def table(rows, width):
             line += gap + _value(high.get("fall_weight")).center(8)
             line += gap + _value(high.get("lap_ns"), ",.6f").rjust(width)
         yield line
+
+
+def _q_table(rows, width):
+    """Always take LAP, weight and source from the same canonical publication."""
+    layout = (("SEC", -8), ("NOR14-Q", width), ("RAW LAP", width), ("q wF", 8),
+              ("SOURCE", -29), ("PAIRS/IN", 9), ("HEALTH", -16), ("HIGH1 wF", 8),
+              ("HIGH1 LAP", width), ("RISE", width), ("FALL", width), ("MID", width))
+
+    def line(values):
+        return "  ".join(v.ljust(-w) if w < 0 else v.rjust(w) for v, (_, w) in zip(values, layout))
+
+    yield line(label for label, _ in layout)
+    for row in rows:
+        lap = row["canonical_q"]
+        point = row["alpha"]
+        high = (row.get("calibration") or {}).get("high1", {})
+        pairs = f"{point['n']}/{point['input']}" if "n" in point else "---"
+        source = lap["source"]
+        if source != "APPLIED":
+            source += " " + lap["reason"]
+        yield line((str(row["second"]), _value(lap["lap_ns"], ",.6f"), _value(row["raw_mean"], ",.6f"),
+                    _value(lap["fall_weight"]), source, pairs, row["health"],
+                    _value(high.get("fall_weight")), _value(high.get("lap_ns"), ",.6f"),
+                    *(_value(point.get(k), ",.6f") for k in ("rise_ns", "fall_ns", "mid_ns"))))

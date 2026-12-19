@@ -1,72 +1,89 @@
-# NOR14-alpha paired-edge preview
+# NOR14-Q production LAP
 
-The Pi can show a second lap estimate while PHOTONS continues to use RAW
-for the campaign, statistics, bookends and recovery. The preview has no
-control over the laser, pulse width, HIGH1, temperature or firmware.
-No rebuild, flash, database migration or campaign boundary is required.
+PHOTONS uses the paired returns for the instrument LAP and for new LANTERN
+campaigns. The Pi publishes the decision in the existing `nor12r` slot,
+with schema `PI_PHOTONS_NOR14Q_V1` and model `NOR14-Q`. Laser drive,
+pulse width, comparator threshold and thermal control are unchanged.
+The firmware's `measurement`, race, buckets and recovery proofs retain RAW.
+The original `nor14_alpha` fields still describe the paired-edge calculation.
+Read `nor12r.lap_ns` and `nor12r.source` together for the authoritative LAP.
 
-## Try it during collection
+## Watch the live predictions
 
-With the patch on the Pi, leave the running service alone. Run the offline
-test and then read ten ordinary PHOTONS publications.
+    zt photons_nor14
+    zt photons_nor14_alpha --live 10
+    zt photons_nor14 --coefficients
 
-```sh
-zt photons_nor14_alpha_test
-zt photons_nor14_alpha --live 10
-```
+The first command shows the live calibration and learning conditions.
+The watcher checks the Pi's published weights and lap calculations
+against the same fragment's paired sums. The final command reads the
+latest saved q and HIGH1 grids from PostgreSQL.
 
-The watcher prints LOCAL when the running service predates the patch. It
-computes the preview from each published fragment. PI means the watcher
-checked the published preview against the same row's firmware sums.
-An explicit weight always runs locally and leaves PHOTONS unchanged.
-
-```sh
-zt photons_nor14_alpha --live 10 --fall-weight 0.33
-```
-
-If there are no usable pairs, check `tc photons nor14`. The existing Teensy
-NOR14 switch is volatile. The preview never turns acquisition on or off.
-
-## Use the live Pi setting
-
-After the next planned PHOTONS restart, `pc photons nor14_alpha_info`
-shows the requested weights and the latest processed sequence, RAW and
-preview. To try a different share for the falling edge, run
-
-```sh
-pc photons nor14_alpha_set fall_weight=0.33
-```
-
-Check `pc photons nor14_alpha_info` once a new fragment has been processed.
-The request takes effect at Pi ingress. Previously queued fragments retain
-their original weight. Use `pc photons nor14_alpha_set fall_weight=0.50`
-to restore the mean. Every PHOTONS process starts at 0.50. Old recorded
-rows keep their recorded settings, including after checkpoint recovery.
+The service uses directional Welford means in `ClosedQH1`. It learns
+automatically when parked at Peninsula between campaigns. Every named
+campaign keeps its pinned revision, including after a PHOTONS restart.
+See [automatic calibration](photons_nor14_calibration.md) for the
+parking checks, quality reports and stationary replay.
 
 ## Interpret the numbers
 
-Each one-second PHOTONS payload gains a top-level `nor14_alpha` object.
-The firmware sums remain under `photons.nor14`. The preview uses only the
-`n` paired returns after seeding and before the CORE cut. The watcher
-shows `n/input`. Published RAW can use a different population.
+The table describes `nor14_alpha`. The firmware sums remain under
+`photons.nor14`. The paired population includes the `n` returns after seeding
+and before the CORE cut. The watcher shows `n/input`. Firmware RAW can use
+a different population.
 
 | Field | Meaning in ns |
 | --- | --- |
 | `rise_ns` (R) | Average time from the rising MOD write to the rising return |
 | `fall_ns` (F) | Average time from the falling MOD write to the falling return |
-| `mid_ns` (MID) | Fixed (R + F) / 2, the NOR14-A value on the same pairs |
-| `lap_ns` (ALPHA) | (1 − w) R + w F, where w is the stored `fall_weight` in [0, 1] |
+| `mid_ns` (MID) | Fixed (R + F) / 2 on the same pairs |
+| `lap_ns` (ALPHA) | R + wF × (F − R), using the effective `fall_weight` |
 
-The default calculation uses the original sums, including half cycles on
-the falling edge. It adds no voltage, phase, offset or RTD correction.
-Temperature readings are optional here. The offline `--compare` report
-has additional selection criteria for thermal analysis.
+The q index is (270 mV − LOW1) / (HIGH1 − LOW1). It sets the fall
+weight through the directional interpolation in `ClosedQH1`.
 
-An absent or disabled acquisition reports OFF. A mode or pulse change
-reports TRANSITION. NO_PAIRS, UNSUPPORTED and INCONSISTENT distinguish
-empty, incompatible and incomplete or conflicting observations. In each
-case timing fields are null. No result is carried forward.
+| Pi source | Meaning |
+| --- | --- |
+| `APPLIED` | q selected a calibrated weight. It may equal 0.33. |
+| `FIXED` | The pairs are usable. PHOTONS uses wF = 0.33 and records WARMUP, NO_DIRECTION, NO_COVERAGE, ADC or THRESHOLD as the reason. |
+| `UNAVAILABLE` | No LAP for this second. Inspect the reason for missing or unhealthy pairs, no accepted races, or a calibration fault such as a lost pin. |
 
-Compare changes over time at a fixed weight. The two capture paths have
-different delays, so an absolute separation from RAW does not measure
-accuracy. Keep the 50/50 midpoint available for every comparison.
+The NOR12 controller's FIXED label refers to the laser drive. Only the
+Pi LAP source identifies a timing fallback. RAW and the independent
+`nor14_calibration.high1` prediction remain available for comparison.
+Neither fills a missing Q observation. The signed adjustment is Q minus RAW.
+These populations can have different counts.
+
+## Compare a campaign
+
+    zt photons_nor14 CAMPAIGN --fast
+    zt lantern_laps CAMPAIGN --every 60
+    zt photons_voltage_witness --campaign CAMPAIGN --require-nor14q
+
+Replace CAMPAIGN with the name of a new run. The first report counts
+sources before diagnostic cuts and compares q, HIGH1 and RAW on the same
+seconds. The witness independently reconstructs Q from the paired sums and
+recorded weights. The live watcher retains its existing command name.
+
+The rolling LAP, campaign mean and bookends weight each observed second by
+its paired count. These operational means include FIXED. The rolling SD
+uses the observed one-second means. `lap_scatter.raw_windows` retains RAW
+scatter for the same Q epoch. The first Q second starts fresh Q windows.
+The original RAW buckets still cover the firmware epoch.
+
+Check `applied_seconds`, `fixed_seconds`, `unavailable_seconds` and
+`missing_seconds` in the rolling buckets and campaign `nor14_population`.
+Use `applied_mean_lap_ns` and the separate complete APPLIED blocks in
+`stability.windows` for calibrated comparisons. A rolling START or END can
+include time before a campaign started. Check for adequate coverage and
+a single `applied_revision` equal to the campaign pin at both ends. Stats
+withholds the calibrated delta across mixed or different revisions.
+A new campaign can collect observations while a table still has gaps.
+
+## Local fixed-weight check
+
+    zt photons_nor14_alpha --live 10 --fall-weight 0.33
+
+This calculation runs only in the watcher and prints LOCAL. The Pi profile
+and published results stay unchanged. Capture paths can have different
+offsets, so compare changes over time against a consistent reference.

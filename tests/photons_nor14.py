@@ -1,4 +1,4 @@
-"""Read-only NOR14 paired-edge characterization for stationary R500 campaigns.
+"""Read-only NOR14-Q campaign reports and paired-edge characterization.
 
     zt photons_nor14 --self-test
     zt photons_nor14 --live 10
@@ -9,8 +9,12 @@
     zt photons_nor14 NOR14Heat1 --noise --seconds 600 --fast
     zt photons_nor14 NOR14Heat1 --sensor pd --csv
     zt photons_nor14 NOR14Cal1 --q --seq-start 104159 --fast
+    zt photons_nor14
+    zt photons_nor14 --status
+    zt photons_nor14 --coefficients
     zt photons_nor14 --coefficients ClosedQH1
 
+Campaign reports show recorded LAP sources before thermal exclusions.
 Use the same threshold, optical path and fixed DAC throughout the cycle.
 The Pi stores photons.nor14 in campaign_detail alongside both thermal sensors.
 R and F are paired edge intervals relative to their respective MOD writes.
@@ -64,7 +68,7 @@ WITH page AS MATERIALIZED (
 DETAIL = """, unpacked AS MATERIALIZED (
     SELECT page.id, page.ts, page.campaign AS name, page.sequence, d.*
     FROM page CROSS JOIN LATERAL jsonb_to_record(page.payload) AS d(
-        schema jsonb, campaign jsonb, photons jsonb, nor12r jsonb, laser_dac jsonb,
+        schema jsonb, campaign jsonb, photons jsonb, nor12r jsonb, nor14_calibration jsonb, laser_dac jsonb,
         rtd jsonb, environment jsonb, context_timing jsonb, gnss jsonb)
 )
 """
@@ -72,7 +76,7 @@ DETAIL = """, unpacked AS MATERIALIZED (
 # Rebuild only the learner's inputs. Never import a published calibration or
 # its already adjusted alpha into a run started from a fresh reference.
 REPLAY = DETAIL + """
-SELECT id, name, sequence, schema #>> '{}' AS schema, campaign, nor12r, laser_dac,
+SELECT id, name, sequence, schema #>> '{}' AS schema, campaign, nor12r - 'lap_buckets' AS nor12r, laser_dac,
        jsonb_build_object(
          'stats', photons->'stats', 'recovery', photons->'recovery',
          'snapshot_ok', photons->'snapshot_ok', 'fragment_period_ns', photons->'fragment_period_ns',
@@ -101,6 +105,12 @@ SELECT id, ts, name, sequence, schema #>> '{}' AS report_schema,
        photons #>> '{voltage_normalization,model_id}' AS model,
        photons #>> '{voltage_normalization,adjustment_ns}' AS adjustment,
        nor12r->>'model' AS pi_model, nor12r->>'adjustment_ns' AS pi_adjustment,
+       nor12r->>'source' AS lap_source, nor12r->>'reason' AS lap_reason,
+       nor12r->>'revision' AS lap_revision, nor12r->>'fall_weight' AS lap_wf,
+       nor12r->>'n' AS lap_n, nor12r->>'lap_ns' AS lap_ns,
+       nor14_calibration->>'q' AS q,
+       nor14_calibration #>> '{high1,status}' AS high1_status,
+       nor14_calibration #>> '{high1,lap_ns}' AS high1_lap_ns,
        laser_dac->>'state' AS dac_state, laser_dac->>'commanded_code' AS dac,
        laser_dac->>'write_count' AS writes, laser_dac->>'mode' AS dac_mode,
        photons #>> '{pd_out,high_delay_target_ns}' AS target,
@@ -217,7 +227,7 @@ def temperature(row, key):
 
 def replay_q(source, seed=.33):
     """One chronological pass with live q and HIGH1 crossings and scoring."""
-    from zpnet.processes.photons import nor14_alpha, nor14_calibration as cal
+    from zpnet.processes.photons import nor12r, nor14_alpha, nor14_calibration as cal
 
     class MemoryOnly:
         @staticmethod
@@ -233,6 +243,11 @@ def replay_q(source, seed=.33):
             raise ValueError(f'incomplete PHOTONS campaign at sequence {seq}')
         if row['campaign'].get('final'):
             continue
+        if row['nor12r']['model'] == nor12r.Q_MODEL:
+            # A fresh replay begins at the original firmware observation.
+            # A published FIXED second gets the same treatment as APPLIED.
+            raw = ph['race']['flight_ns']
+            row = dict(row, nor12r=nor12r.raw_result(dict(sequence=seq, measurement=dict(raw_flight_ns=raw))))
         if run is None:
             model = cal.initial('q', row, seed)
             run = cal.Run('LEARN', 'Replay', model, row)
@@ -277,6 +292,8 @@ def saved_coefficients(profile):
     from zpnet.processes.photons import nor14_calibration as cal
     from zpnet.shared.db import open_db
 
+    profile = profile or cal.DEFAULT_PROFILE
+
     @contextmanager
     def read_only():
         with open_db() as db:
@@ -290,7 +307,42 @@ def saved_coefficients(profile):
     if model['schema'] not in cal.Q_SCHEMAS:
         raise ValueError(f'{profile!r} is a temperature profile. Choose a q/HIGH1 profile.')
     print(f"Saved NOR14 coefficients  {profile}  revision {model['revision']}  seed {model['seed']}")
+    print("Latest saved revision. Use --status to check the revision pinned for a science campaign.")
     print_coefficients(cal.describe(model))
+
+
+def sum_squares(d):
+    """Recover sum of squared errors from sample SD and the running mean."""
+    return d['n'] * d['mean']**2 + (d['n']-1) * (d['sd'] or 0.)**2
+
+
+def score_fields(d):
+    rms = math.sqrt(sum_squares(d)/d['n']) if d['n'] else None
+    return d['mean'], d['sd'], rms
+
+
+def print_quality(model):
+    from zpnet.processes.photons import nor14_calibration as cal
+
+    print('Coefficient history by direction. Repeat counts cells with two or more visits.')
+    print('SD and SE are medians for repeat cells. Visit RMS scores the mean in force before each recorded revisit.')
+    print(f"{'Index':8} {'Dir':5} {'Min':>8} {'Max':>8} {'Holes':>6} {'Cells':>6} {'Repeat':>7}"
+          f" {'Visits':>8} {'wF SD':>10} {'wF SE':>10}"
+          f" {'Scored':>8} {'Visit RMS ps':>13}")
+    for label, item, axis in (('q', model, cal.Q), ('HIGH1 mV', model['high1'], cal.HIGH1)):
+        for leg in axis.legs:
+            nodes = item['curves'][leg]
+            positions = [n[axis.coordinate] for n in nodes]
+            lo, hi = min(positions, default=None), max(positions, default=None)
+            holes = round((hi-lo)*axis.scale)+1-len(nodes) if nodes else 0
+            repeated = [n['weight'] for n in nodes if n['weight']['n'] > 1]
+            visits = sum(n['weight']['n'] for n in nodes)
+            errors = [n['mean_error_ps'] for n in nodes if (n.get('mean_error_ps') or {}).get('n')]
+            count = sum(d['n'] for d in errors)
+            rms = math.sqrt(sum(map(sum_squares, errors))/count) if count else None
+            medians = [st.median(w[k] for w in repeated) if repeated else None for k in ('sd','se')]
+            print(f"{label:8} {leg:5} {fmt(lo):>8} {fmt(hi):>8} {holes:6} {len(nodes):6} {len(repeated):7} {visits:8}"
+                  f" {fmt(medians[0],6):>10} {fmt(medians[1],6):>10} {count:8} {fmt(rms,2):>13}")
 
 
 def print_coefficients(model):
@@ -300,41 +352,122 @@ def print_coefficients(model):
         if node is None:
             return f"{'---':>10} {0:6} {'---':>8} {'---':>8} {'---':>8}"
         w = node['weight']
-        return (f"  {node['current_wf']:8.6f} {w['n']:6} {w['mean']:8.6f} "
+        last = fmt(node['last_wf'], 6) if node.get('last_wf') is not None else '---'
+        return (f"  {w['mean']:8.6f} {w['n']:6} {last:>8} "
                 f"{fmt(w['sd'], 6):>8} {fmt(w['se'], 6):>8}")
 
-    print('ASC and DESC wF use the latest visit. Legacy nodes keep their saved mean until revisited.')
-    print('Mean and sample SD use all visits. SE = SD/sqrt(visits) assumes independent visits and applies to the mean.')
-    print('n/a = one visit.  --- = missing direction or unavailable difference.')
+    print_quality(model)
+    print('\nASC and DESC wF are Welford means. Last shows the latest individual visit for comparison.')
+    print('Sample SD uses all visits. SE = SD/sqrt(visits) assumes independent visits and applies to the mean.')
+    print('n/a = insufficient visits.  --- = missing direction, unrecorded last visit or unavailable difference.')
     for name, curves, axis, digits in (('q', model['curves'], cal.Q, 3),
                                        ('HIGH1 mV', model['high1']['curves'], cal.HIGH1, 1)):
         by_index = defaultdict(dict)
         for leg in axis.legs:
             for node in curves[leg]:
                 by_index[node[axis.coordinate]][leg] = node
-        print(f'{name:>9}' + ''.join(f'  {leg:>5} wF visits     mean       SD       SE' for leg in axis.legs)
-              + '  ASC-DESC wF  ASC-DESC mean')
+        print(f'{name:>9}' + ''.join(f'  {leg:>5} wF visits     Last       SD       SE' for leg in axis.legs)
+              + '  ASC-DESC mean  ASC-DESC last')
         if not by_index:
             print('  No learned nodes yet.')
         for value, nodes in sorted(by_index.items()):
             asc, desc = nodes.get('ASC'), nodes.get('DESC')
-            gap = mean_gap = '---'
+            last_gap = mean_gap = '---'
             if asc and desc:
-                gap = f"{asc['current_wf'] - desc['current_wf']:+.6f}"
                 mean_gap = f"{asc['weight']['mean'] - desc['weight']['mean']:+.6f}"
-            print(f'{value:9.{digits}f}{cells(asc)}{cells(desc)}{gap:>13}{mean_gap:>15}')
+                if asc.get('last_wf') is not None and desc.get('last_wf') is not None:
+                    last_gap = f"{asc['last_wf'] - desc['last_wf']:+.6f}"
+            print(f'{value:9.{digits}f}{cells(asc)}{cells(desc)}{mean_gap:>15}{last_gap:>15}')
 
 
 def print_replay_scores(info):
     scores, seconds = info['comparison'], info['comparison_seconds']
     print(f"Matched complete minutes {scores['n']}   Matched seconds {seconds['n']} in complete blocks   "
           "Errors against initial references in ps")
-    print(f"{'model':16} {'1s bias':>10} {'1s SD':>10} {'60s bias':>10} {'60s SD':>10}")
+    print(f"{'model':12} {'1s bias':>10} {'1s SD':>10} {'1s RMS':>10} {'1s ps/hr':>11}"
+          f" {'60s bias':>10} {'60s SD':>10} {'60s RMS':>10} {'60s ps/hr':>11}")
     for name in ('raw_ps', 'fixed_ps', 'q_ps', 'high1_ps'):
-        print(f"{name:16}" + ''.join(f'{fmt(table[name][k], 2):>11}'
-                                     for table in (seconds, scores) for k in ('mean','sd')))
+        line = f"{name:12}"
+        for sample in (seconds[name], scores[name]):
+            line += ''.join(f'{fmt(v,2):>11}' for v in score_fields(sample))
+            line += f" {fmt(sample.get('slope_ps_hr'),2):>11}"
+        print(line)
+    if seconds.get('span_h') is not None:
+        print(f"Matched span  1s {fmt(seconds['span_h'],2)} hours  60s {fmt(scores.get('span_h'),2)} hours.")
+        print("Drift fits elapsed time across gaps. Check span and coverage before interpreting slopes.")
     if scores['n'] < 2:
         print('Need at least two complete minutes with both predictors applied to compare scatter.')
+
+
+def live_status():
+    """One read-only Pi command. No campaign scan or calibration changes."""
+    from zpnet.processes.processes import send_command
+    try:
+        reply = send_command(machine='PI', subsystem='PHOTONS', command='NOR14_CAL_INFO',
+                             retries=1, timeout_s=5)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
+    if not reply.get('success'):
+        raise ValueError((reply.get('payload') or {}).get('error') or reply.get('message'))
+    info = reply['payload']
+    gate = info.get('gate') or {}
+    frozen = info.get('mode') == 'FROZEN'
+    campaign = (info.get('campaign') or [None])[0]
+    label = campaign or ('Unknown campaign' if frozen else 'No named campaign')
+    print(f"NOR14  {info.get('profile','---')}  revision {info.get('revision','---')}  "
+          f"{label}  {info.get('mode','---')}  "
+          f"{info.get('policy','---')}  seed {fmt(info.get('seed'),6)}")
+    if info.get('error'):
+        print(f"ERROR  {info['error']}")
+    if info.get('site_error'):
+        print(f"Peninsula lookup error  {info['site_error']}")
+    if gate:
+        print(f"Learning gate  {gate['reason']}  {gate['site']}  distance {fmt(gate.get('distance_m'),1)} m  "
+              f"speed {fmt(gate.get('speed_mph'),2)} mph  dwell {gate['dwell_s']}/{gate['required_s']} s  "
+              f"minute pending {'yes' if gate['pending'] else 'no'}")
+    lap = info.get('lap') or {}
+    if lap.get('model') == 'NOR14-Q':
+        reason = '' if lap['source'] == 'APPLIED' else f" ({lap['reason']})"
+        print(f"NOR14-Q  seq {lap['sequence']}  revision {lap['revision']}  {lap['source']}{reason}"
+              f"  wF {fmt(lap['fall_weight'],6)}  LAP {fmt(lap['lap_ns'],6)} ns  RAW {fmt(lap['raw_ns'],6)} ns")
+        hour = lap.get('lap_buckets', {}).get('60_min')
+        if hour:
+            print(f"Instrument 1 h  APPLIED {hour['applied_seconds']} s  FIXED 0.33 {hour['fixed_seconds']} s"
+                  f"  unavailable {hour['unavailable_seconds']} s  missing {hour['missing_seconds']} s"
+                  f"  all {fmt(hour['mean_lap_ns'],6)} ns  APPLIED only {fmt(hour['applied_mean_lap_ns'],6)} ns"
+                  f"  applied revision {hour['applied_revision'] if hour.get('applied_revision') is not None else 'n/a'}")
+    latest = info.get('latest')
+    if latest:
+        print(f"Latest predictions at revision {latest['revision']}")
+        for label, item, key, digits in (('q', latest, 'q', 6),
+                                         ('HIGH1 mV', latest['high1'], 'high1_mv', 3)):
+            print(f"{label:8} {fmt(item.get(key), digits):>9}  {item['direction']:6}  {item['status']:14}"
+                  f"  wF {fmt(item.get('fall_weight'),6):>8}  LAP {fmt(item.get('lap_ns'),6):>12} ns")
+    if info.get('model'):
+        print()
+        print_quality(info['model'])
+    if frozen and not info.get('error'):
+        print("\nScience campaign. Predictions use the pinned revision. Training and calibration scores are paused.")
+    if not frozen and info.get('session'):
+        print(f"\nSession {info['session']}  through seq {info.get('through_sequence','---')}"
+              f"  rejected {info.get('rejected',0)}")
+    if info.get('received_seconds'):
+        q = info['received_seconds']
+        high = q.get('high1', {})
+        total = sum(v for k, v in q.items() if k != 'high1')
+        if total:
+            population = 'campaign since attach' if frozen else 'training'
+            print(f"Received seconds {total} ({population})  applied q {q.get('APPLIED',0)}  HIGH1 {high.get('APPLIED',0)}"
+                  f"  no coverage q {q.get('NO_COVERAGE',0)}  HIGH1 {high.get('NO_COVERAGE',0)}")
+    if info.get('comparison') and info.get('comparison_seconds') and info.get('blocks'):
+        matched = info['comparison']['n']
+        print(f"Complete blocks {info['blocks']}  q scored {info['scored']}"
+              f"  matched {matched} ({matched/info['blocks']:.1%})")
+        if info.get('scores') and info['scored']:
+            bias, sd, rms = score_fields(info['scores']['alpha_ps'])
+            print(f"All scored q minutes  bias {fmt(bias,2)} ps  SD {fmt(sd,2)} ps  RMS {fmt(rms,2)} ps")
+        print_replay_scores(info)
+    return 1 if info.get('error') or info.get('site_error') else 0
 
 
 def exclusion(row):
@@ -349,8 +482,8 @@ def exclusion(row):
             any(row[k] is None for k in ('campaign_id','sequence','upd','reset','acq'))):
         return 'incomplete_identity_or_cadence'
     if (int(row['acq']) != 0x52353030 or row['model'] != 'RAW_FLIGHT_V1'
-            or row['pi_model'] != 'RAW' or sd.num(row['adjustment']) != 0
-            or sd.num(row['pi_adjustment']) != 0):
+            or row['pi_model'] not in ('RAW', 'NOR14-Q') or sd.num(row['adjustment']) != 0
+            or (row['pi_model'] == 'RAW' and sd.num(row['pi_adjustment']) != 0)):
         return 'not_raw500'
     if int(row['pulse']) != 500 or int(row['changes']):
         return 'pulse_change'
@@ -377,6 +510,11 @@ def decode(row, weight):
                   elapsed_ms=row['elapsed_ms'], cps=b['cps'], pairs=b['n'], inputs=b['input'],
                   yield_pct=100*b['n']/b['input'],
                   raw_n=int(row['raw_n']) if row['raw_n'] is not None else None, raw_ns=raw,
+                  lap_model=row['pi_model'], lap_ns=sd.num(row.get('lap_ns')),
+                  lap_source=row.get('lap_source'), lap_reason=row.get('lap_reason'),
+                  lap_wf=sd.num(row.get('lap_wf')), lap_revision=row.get('lap_revision'),
+                  q=sd.num(row.get('q')), high1_status=row.get('high1_status'),
+                  high1_lap_ns=sd.num(row.get('high1_lap_ns')),
                   pairing_shift_ns=p['rise_ns']-input_mean if input_mean is not None else None,
                   paired_minus_raw_ns=p['rise_ns']-raw if raw is not None else None,
                   **{x:b[x] for x in LOSS}, **p,
@@ -410,7 +548,7 @@ def add_models(x, args):
 
 
 def regime(x):
-    return tuple(x[k] for k in ('campaign','campaign_id','reset','cadence','high_delay_ns',
+    return tuple(x[k] for k in ('campaign','campaign_id','lap_model','lap_revision','reset','cadence','high_delay_ns',
                                  'dac_code','dac_mode','dac_writes'))
 
 
@@ -650,8 +788,58 @@ def noise_report(rows):
               f' {base/math.sqrt(width):11.2f} {fmt(gap,2):>14}')
 
 
+class PublishedLaps:
+    """Keep recorded populations independent of diagnostic and thermal cuts."""
+    def __init__(self):
+        self.sources = Counter()
+        self.reasons = Counter()
+        self.seconds = Counter()
+        self.samples = Counter()
+        self.total_fs = Counter()
+
+    def add(self, key, n, lap):
+        if n and lap is not None:
+            self.seconds[key] += 1
+            self.samples[key] += n
+            self.total_fs[key] += n * round(lap * 1_000_000)
+
+    def observe(self, row):
+        source = row['lap_source']
+        self.sources[source] += 1
+        if source != 'APPLIED':
+            self.reasons[(source, row['lap_reason'])] += 1
+        n, lap = int(row['lap_n']), sd.num(row['lap_ns'])
+        raw_n, raw = int(row['raw_n'] or 0), sd.num(row['raw'])
+        high = sd.num(row['high1_lap_ns']) if row['high1_status'] == 'APPLIED' else None
+        self.add('LAP', n, lap)
+        self.add('RAW', raw_n, raw)
+        self.add('HIGH1', (row['edge'] or {}).get('n'), high)
+        if source == 'APPLIED':
+            self.add('APPLIED', n, lap)
+            if high is not None and raw_n and raw is not None:
+                self.add('matched q', n, lap)
+                self.add('matched HIGH1', n, high)
+                self.add('matched RAW', raw_n, raw)
+
+    def means(self, key):
+        n = self.samples[key]
+        return fmt(self.total_fs[key] / (n * 1_000_000) if n else None, 6)
+
+    def report(self, campaign, revision, out):
+        print(f"Recorded NOR14-Q  #{campaign}  revision {revision}  before diagnostic cuts", file=out)
+        print(f"Seconds  APPLIED {self.sources['APPLIED']}  FIXED 0.33 {self.sources['FIXED']}"
+              f"  UNAVAILABLE {self.sources['UNAVAILABLE']}  HIGH1 applied {self.seconds['HIGH1']}", file=out)
+        if self.reasons:
+            print('  '.join(f"{src}/{why} {n}" for (src, why), n in self.reasons.items()), file=out)
+        print(f"Pair-weighted ns  LAP including FIXED {self.means('LAP')}  APPLIED only {self.means('APPLIED')}"
+              f"  HIGH1 {self.means('HIGH1')}  race-weighted RAW {self.means('RAW')}", file=out)
+        print(f"Matched APPLIED {self.seconds['matched q']} s  q {self.means('matched q')} ns"
+              f"  HIGH1 {self.means('matched HIGH1')} ns  RAW {self.means('matched RAW')} ns", file=out)
+
+
 def analyze(source, args):
     groups, excluded, all_counts = [], Counter(), Counter()
+    published = defaultdict(PublishedLaps)
     previous = None
     out = sys.stderr if args.csv else sys.stdout
     if args.seq_start is not None or args.seq_end is not None:
@@ -659,6 +847,8 @@ def analyze(source, args):
         hi = args.seq_end if args.seq_end is not None else 'latest'
         print(f'Requested sequence {lo}..{hi} inclusive. Counts cover this selection only.', file=out)
     for row in source:
+        if row['pi_model'] == 'NOR14-Q':
+            published[row['campaign_id'], row['lap_revision']].observe(row)
         b = row['edge']
         if b and b.get('schema') == SCHEMA:
             all_counts.update({k:b[k] for k in ('input','n',*LOSS)})
@@ -686,6 +876,8 @@ def analyze(source, args):
         groups[-1].append(x)
 
     groups = [g for g in groups if g]
+    for (campaign, revision), laps in published.items():
+        laps.report(campaign, revision, out)
     print('NOR14 read-only. All recorded NOR14 seconds including transitions:', dict(all_counts), file=out)
     print('Excluded rows:', dict(excluded), file=out)
     if not groups:
@@ -703,7 +895,7 @@ def analyze(source, args):
     print('Pairing shift compares R to all pre-CORE inputs. Paired minus RAW includes any CORE cut.')
     print('No edge weight fitted. A common thermal delay in both edges survives averaging.')
     if args.compare:
-        print(f'Offline only. RAW = published LAP. NOR14-A = M. NOR14-B = R + {args.fall_weight}*(F-R).')
+        print(f'Offline only. RAW = firmware leading LAP. NOR14-A = M. NOR14-B = R + {args.fall_weight}*(F-R).')
         print(f'NOR14-C = B minus {args.rtd_ps_per_c} ps/C * (MAX31865 - {args.rtd_ref_c} C).'
               f' Fixed coefficients. Thermal axis = {args.sensor.upper()}.')
     count = sum(summary(group, args) for group in groups)
@@ -885,8 +1077,10 @@ def main(argv):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--live',type=int,metavar='N',help='observe N fragments on the Pi tap')
     mode.add_argument('--self-test',action='store_true')
-    mode.add_argument('--coefficients', metavar='PROFILE',
-                      help='show current q and HIGH1 weights, visits, means, SD, SE and ASC-DESC')
+    mode.add_argument('--coefficients', nargs='?', const='', metavar='PROFILE',
+                      help='show saved means, visits, SD, SE and ASC-DESC gaps (default ClosedQH1)')
+    mode.add_argument('--status', action='store_true',
+                      help='explain automatic learning, live predictions and matched errors')
     mode.add_argument('--csv',action='store_true',help='emit unblocked one-second rows to stdout')
     mode.add_argument('--q', '--high1', action='store_true',
                       help='replay stationary q and HIGH1 learning in memory (default seed 0.33)')
@@ -907,14 +1101,14 @@ def main(argv):
     if '--self-test' not in argv[1:]:
         from zpnet.shared.report_db import add_read_arguments, validate_read_arguments
         add_read_arguments(parser)
-    args = parser.parse_args(argv[1:])
+    args = parser.parse_args(argv[1:] or ['--status'])
     start, end = args.seq_start, args.seq_end
-    if args.coefficients is not None:
+    if args.coefficients is not None or args.status:
         options = (args.campaign, start, end, args.seconds, args.block, args.sensor, args.deadband,
                    args.fall_weight, args.rtd_ps_per_c, args.rtd_ref_c, args.batch_size,
                    args.batch_pause, args.read_backoff)
         if args.compare or args.fast or any(v is not None for v in options):
-            parser.error('use --coefficients PROFILE alone, without a campaign or scan options')
+            parser.error('use --status or --coefficients [PROFILE] alone without campaign or scan options')
     if args.compare or start is not None or end is not None:
         if args.noise or args.live is not None or args.self_test:
             parser.error('use comparison and sequence bounds with a campaign report or --csv')
@@ -958,13 +1152,15 @@ def main(argv):
     if args.live is not None and (args.live < 1 or args.campaign or args.csv):
         parser.error('use --live N alone with a positive count')
     try:
+        if args.status:
+            return live_status()
         if args.coefficients is not None:
             saved_coefficients(args.coefficients)
             return 0
         if args.live is not None:
             return live(args.live)
         if not args.campaign:
-            parser.error('supply an exact campaign name or use --live N')
+            parser.error('supply a campaign name or use --status, --coefficients or --live N')
         validate_read_arguments(parser,args)
         with closing(sd.scan([args.campaign],args,projection=projection(start,end,high1=args.q))) as source:
             if args.q:

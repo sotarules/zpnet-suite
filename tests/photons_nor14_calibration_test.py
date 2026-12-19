@@ -15,6 +15,7 @@ if __name__ == "__main__":
 from tests.photons_nor14_alpha import sample
 from tests.photons_nor14_alpha_test import observation
 from zpnet.processes.photons import core, nor14_alpha, nor14_calibration as cal
+from zpnet.processes.photons.nor14_auto import Automatic
 
 
 POSTGRES = "--postgres" in sys.argv
@@ -63,6 +64,37 @@ def set_high1(x, mv):
     ph["voltage_normalization"].update(adc_sample_count=n, high_mv=mean)
 
 
+class Replay(Automatic):
+    """Drive the underlying Run directly with synthetic stationary ramps.
+    Production eligibility and holdback are covered by photons_nor14_auto_test.
+    """
+
+    @property
+    def token(self):
+        return self.active.token if self.active else None
+
+    def start(self, args, first, seed):
+        name, mode = args["profile"], args["mode"].upper()
+        model = self.store.load(name, args.get("revision"), create=mode == "LEARN")
+        self.active = cal.Run(mode, name, model or cal.initial("q", first, seed), first)
+
+    def stop(self):
+        run, self.active = self.active, None
+        return {"previous": run.info()}
+
+    def apply(self, token, x):
+        if token == self.token:
+            self.active.decorate(x)
+            self.active.latest = x["nor14_calibration"]
+
+    def committed(self, x, detail):
+        if x["nor14_calibration"]["session"] != self.token or self.active.mode == "FROZEN":
+            return
+        batch = self.active.collect(x)
+        if batch:
+            self.pending = self.writer.submit(self.active.process, self.store, *batch, detail)
+
+
 class CalibrationTest(unittest.TestCase):
     def setUp(self):
         if POSTGRES:
@@ -79,7 +111,7 @@ class CalibrationTest(unittest.TestCase):
             self.conn = sqlite3.connect(":memory:", check_same_thread=False)
             self.conn.row_factory = lambda _, values: (json.loads(values[0]),)
             self.addCleanup(self.conn.close)
-        self.service = cal.Calibration(self.database)
+        self.service = Replay(self.database)
         self.addCleanup(self.service.writer.shutdown)
         self.seq = 0
 
@@ -135,10 +167,10 @@ class CalibrationTest(unittest.TestCase):
         self.assertIsNone(svc.token)
         self.assertEqual(svc.info(dict(profile="Closed", revision=1))["curves"]["ASC"], [])
         opts = dict(START, mode="validate", revision=info["revision"])
-        with self.assertRaisesRegex(ValueError, "outside"):
-            svc.start(opts, row(0), .33)
+        self.assertIn(cal.campaign_key(row(0)), info["model"]["trained_on"])
+        self.assertNotIn(cal.campaign_key(row(0, name="New")), info["model"]["trained_on"])
         # Restore from PostgreSQL or the test adapter into a fresh process object.
-        self.service = svc = cal.Calibration(self.database)
+        self.service = svc = Replay(self.database)
         self.addCleanup(svc.writer.shutdown)
         self.assertIsNone(svc.token)
         svc.start(dict(opts, campaign="New"), row(0, name="New"), .33)
@@ -391,32 +423,29 @@ class CalibrationTest(unittest.TestCase):
             svc.stop()
             first = svc.info(dict(profile=profile))
             self.assertEqual(first["curves"]["WARM"][0]["temperature_c"], 32.)
-            for opts in (dict(START, profile=profile),
-                         dict(START, profile=profile, mode="frozen", revision=1)):
-                with self.assertRaisesRegex(ValueError, "new profile"):
-                    svc.start(opts, row(1), .33)
+            self.assertNotIn(first["schema"], cal.Q_SCHEMAS)
             self.assertEqual(svc.info(dict(profile=profile)), first)
-        for bad in (0, 2, "HIGH5"):
-            with self.assertRaisesRegex(ValueError, "high1=1"):
-                svc.start(dict(START, high1=bad), row(1), .33)
 
-    def test_commands_and_ingress(self):
-        svc = self.service
-        with patch.multiple(core, _calibration=svc, _latest_photons=row(1), _alpha_fall_weight=.33):
-            start = core.COMMANDS["NOR14_CAL_START"]
-            for bad in (dict(stationary=0), dict(sensor="pd"), dict(sensor="rtd"),
-                        dict(sensor="out"), dict(campaign="Other"),
-                        dict(profile="."), dict(revision=1), dict(typo=1)):
-                self.assertFalse(start(dict(START, **bad))["success"])
-            self.assertTrue(start(START)["success"])
-            self.assertFalse(start(START)["success"])
-            self.assertFalse(core.COMMANDS["NOR14_ALPHA_SET"](dict(fall_weight=.2))["success"])
-            x = row(2)
-            svc.apply(None, x)
-            self.assertNotIn("nor14_calibration", x)
-            self.assertEqual(core.COMMANDS["NOR14_CAL_INFO"](None)["payload"]["mode"], "LEARN")
-            self.assertTrue(core.COMMANDS["NOR14_CAL_STOP"](None)["success"])
-            self.assertTrue(core.COMMANDS["NOR14_ALPHA_SET"](dict(fall_weight=.2))["success"])
+    def test_read_only_commands(self):
+        self.assertNotIn("NOR14_CAL_START", core.COMMANDS)
+        self.assertNotIn("NOR14_CAL_STOP", core.COMMANDS)
+        self.assertNotIn("NOR14_ALPHA_SET", core.COMMANDS)
+        with patch.object(core, "_calibration", self.service):
+            info = core.COMMANDS["NOR14_CAL_INFO"]
+            self.assertTrue(info(None)["success"])
+            self.assertFalse(info({"mode": "learn"})["success"])
+
+    def test_elapsed_time_drift(self):
+        comparison = cal.Comparison()
+        ref = dict(lap_ns=5000., raw_ns=5001.)
+        for seq in (10000, 10060, 10540, 13600):
+            hours = (seq - 10000) / 3600
+            comparison.score(ref, 5000. + .12 * hours, 5000. - .08 * hours,
+                             5000., 5001. + hours, seq)
+        report = comparison.summary()
+        self.assertEqual(report["span_h"], 1.)
+        for name, expected in (("q_ps", 120), ("high1_ps", -80), ("fixed_ps", 0), ("raw_ps", 1000)):
+            self.assertAlmostEqual(report[name]["slope_ps_hr"], expected)
 
     def test_admission_and_boundaries(self):
         svc = self.service
@@ -445,17 +474,9 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual(x["nor14_calibration"]["status"], "PAIRS")
         x = row(126)
         x["laser_dac"]["write_count"] += 1
-        with self.assertLogs(level="ERROR"):
+        with self.assertRaisesRegex(ValueError, "drive changed"):
             svc.apply(svc.token, x)
         self.assertEqual(x["nor14_calibration"]["status"], "FAULT")
-        svc.stop()
-        with self.assertRaisesRegex(ValueError, "mismatch"):
-            svc.start(START, row(127), .32)
-        svc.start(START, row(127), .33)
-        x = row(128, name="Elsewhere")
-        svc.apply(svc.token, x)
-        self.assertNotIn("nor14_calibration", x)
-        self.assertIn("ended", svc.info(None)["error"])
 
     def test_calibration_write_failure(self):
         svc = self.service
@@ -503,7 +524,7 @@ class CalibrationTest(unittest.TestCase):
             run.select(model, {}, .2755)
         self.assertEqual(run.mix, 0.)
 
-    def test_latest_weights_and_independent_visit_statistics(self):
+    def test_mean_weights_and_independent_visit_statistics(self):
         model = cal.initial("q", row(0), .33)
         model["reference"] = dict(lap_ns=5130.)
         q, high = cal.Traversal(cal.Q), cal.Traversal(cal.HIGH1)
@@ -522,22 +543,23 @@ class CalibrationTest(unittest.TestCase):
                     stats = cal.weight_stats(curve[str(round(x * axis.scale))]["weight"])
                     self.assertEqual(stats["n"], cycle)
                     self.assertAlmostEqual(stats["mean"], statistics.mean(history))
-                    self.assertEqual(cal.interpolate(curve, x, axis.scale), history[-1])
+                    self.assertAlmostEqual(cal.interpolate(curve, x, axis.scale), statistics.mean(history))
                     if cycle == 1:
                         self.assertIsNone(stats["sd"])
                         self.assertIsNone(stats["se"])
                     else:
                         self.assertAlmostEqual(stats["sd"], statistics.stdev(history))
                         self.assertAlmostEqual(stats["se"], statistics.stdev(history) / cycle**.5)
-        # The third crossing must be scored against .375, not the prior mean .3125.
+        # Score the third crossing against the prior mean .3125.
         for node in (model["curves"]["ASC"]["55"], model["high1"]["curves"]["DESC"]["378"]):
-            self.assertEqual(node["error_ps"], dict(n=2, mean=5000., m2=0.))
-        self.assertAlmostEqual(cal.interpolate(model["curves"]["ASC"], .2775), .375)
+            self.assertEqual(node["error_ps"], dict(n=2, mean=6250., m2=3125000.))
+            self.assertEqual(node["mean_error_ps"], node["error_ps"])
+        self.assertAlmostEqual(cal.interpolate(model["curves"]["ASC"], .2775), .3125)
         lookup = cal.Lookup(cal.Q)
         for value in [.270] * 60 + [.275] * 60:
             reading = {}
             status, wf = lookup.select(model, reading, value)
-        self.assertEqual((status, wf), ("APPLIED", .5))
+        self.assertEqual((status, wf), ("APPLIED", .375))
         self.assertAlmostEqual(reading["weight_sd"], .125)
         self.assertAlmostEqual(reading["weight_se"], .125 / 3**.5)
 
@@ -551,7 +573,8 @@ class CalibrationTest(unittest.TestCase):
             accepted, rejected = cal.learn(model, traversal, (.275, rise, fall), ["Field"], 2)
             self.assertEqual((accepted, rejected), (True, 0) if fall == 5100. else (False, 1))
         self.assertEqual(model["revision"], 2)
-        self.assertEqual(cal.interpolate(curve, .275), 0.)
+        self.assertEqual(curve["55"]["last_wf"], 0.)
+        self.assertEqual(cal.interpolate(curve, .275), .125)
         self.assertEqual(curve["55"]["weight"]["n"], 2)
         self.assertAlmostEqual(curve["55"]["weight"]["mean"], .125)
 
@@ -579,7 +602,8 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual(svc.info(dict(profile="Closed")), active)
         for part, leg, opposite in ((active, "ASC", "DESC"), (active["high1"], "DESC", "ASC")):
             visited = next(n for n in part["curves"][leg] if n["weight"]["n"] == 3)
-            self.assertNotEqual(visited["current_wf"], visited["weight"]["mean"])
+            self.assertEqual(visited["current_wf"], visited["weight"]["mean"])
+            self.assertNotEqual(visited["last_wf"], visited["current_wf"])
             untouched = part["curves"][opposite][0]
             self.assertEqual(untouched["current_wf"], untouched["weight"]["mean"])
             self.assertEqual(untouched["weight"]["n"], 2)
@@ -598,8 +622,7 @@ class CalibrationTest(unittest.TestCase):
             # Duplicate model PK must fail, never overwrite an older revision.
             svc.store.record(svc.active, *svc.active.snapshot, detail=99, changed=True)
         svc.stop()
-        with self.assertRaisesRegex(ValueError, "adjacent"):
-            svc.start(dict(START, mode="frozen", revision=1), row(0), .33)
+        self.assertIsNone(cal.interpolate(svc.store.load("Closed", 1)["curves"]["ASC"], .275))
         svc.start(START, row(0), .33)
         svc.committed(x, 1)
         self.assertEqual(svc.active.block, [])

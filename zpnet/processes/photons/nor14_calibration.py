@@ -1,4 +1,4 @@
-"""Stationary, directional NOR14-alpha calibration. No authority over RAW.
+"""Directional calibration for NOR14-Q and its HIGH1 comparison.
 
 The live path reads one immutable snapshot. The persistence owner offers
 committed seconds to the learner. Only the calibration worker writes models.
@@ -7,11 +7,8 @@ import copy
 import json
 import logging
 import math
-import re
-import threading
 import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from statistics import fmean
 from typing import NamedTuple
 
@@ -25,8 +22,11 @@ from zpnet.shared.photons_voltage import (
 SCHEMA = "PI_PHOTONS_NOR14_CAL_V1"
 DUAL_SCHEMA = "PI_PHOTONS_NOR14_CAL_V2"
 Q_MEAN_SCHEMA = "PI_PHOTONS_NOR14_CAL_V3"
-Q_SCHEMA = "PI_PHOTONS_NOR14_CAL_V4"
-Q_SCHEMAS = (Q_MEAN_SCHEMA, Q_SCHEMA)
+Q_LAST_SCHEMA = "PI_PHOTONS_NOR14_CAL_V4"
+Q_SCHEMA = "PI_PHOTONS_NOR14_CAL_V5"
+Q_SCHEMAS = (Q_MEAN_SCHEMA, Q_LAST_SCHEMA, Q_SCHEMA)
+DEFAULT_PROFILE = "ClosedQH1"
+POLICY = "WELFORD_MEAN"
 SECONDS = 60
 GRID = 10                    # V1/V2 archival temperature grid
 REVERSAL_C = .05
@@ -78,8 +78,8 @@ def weight_stats(m):
 
 
 def current_weight(node):
-    """An inherited V3 node keeps its mean until its first new crossing."""
-    return node.get("last_wf", node["weight"]["mean"])
+    """Interpolate the visit means, including untouched V3 and V4 nodes."""
+    return node["weight"]["mean"]
 
 
 def configuration(row):
@@ -197,7 +197,7 @@ class Traversal:
 
 
 def _fit(curves, traversal, block, campaign, sequence, target):
-    """Score the prior weight, then keep the newest fit and all visit moments."""
+    """Score the prior mean before admitting this visit to either statistic."""
     changed, rejected = False, 0
     for leg, key, r, f in traversal.crossings(block):
         if abs(f - r) < MIN_SEPARATION_NS or not 0 <= (wf := (target - r) / (f - r)) <= 1:
@@ -206,7 +206,11 @@ def _fit(curves, traversal, block, campaign, sequence, target):
         node = curves[leg].setdefault(key, dict(weight=moments(), error_ps=moments()))
         w = node["weight"]
         if w["n"]:
-            add(node["error_ps"], 1000 * (r + current_weight(node) * (f - r) - target))
+            residual = 1000 * (r + current_weight(node) * (f - r) - target)
+            add(node["error_ps"], residual)
+            # V4 historical residuals evaluated the latest visit. Keep a
+            # separate series so that mean-policy diagnostics start clean.
+            add(node.setdefault("mean_error_ps", moments()), residual)
         add(w, wf)
         node.update(last_wf=wf, last_sequence=sequence, last_campaign=campaign[0])
         changed = True
@@ -248,7 +252,8 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
 
 def _describe(axis, curves):
     return {d: [{axis.coordinate: int(k) / axis.scale, "current_wf": current_weight(v),
-                 "weight": weight_stats(v["weight"]),
+                 "weight": weight_stats(v["weight"]), "last_wf": v.get("last_wf"),
+                 "mean_error_ps": stats(v.get("mean_error_ps", moments())),
                  "prior_error_ps": stats(v["error_ps"]), "last_campaign": v["last_campaign"],
                  "last_sequence": v["last_sequence"]}
                 for k, v in sorted(curve.items(), key=lambda p: int(p[0]))]
@@ -264,7 +269,7 @@ def describe(model):
     return result
 
 
-# Separate append-only snapshots. No DDL at boot or on the RAW writer.
+# Append-only snapshots. Startup owns DDL, independently of the RAW writer.
 DDL = """CREATE TABLE IF NOT EXISTS photons_nor14_calibration (
     profile text NOT NULL, revision bigint NOT NULL CHECK (revision > 0),
     recorded_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -345,6 +350,23 @@ class Lookup:
         self.trend = Direction(axis)
         self.mix = None
 
+    def checkpoint(self):
+        """The input window alone cannot recover a held leg or a partial reversal."""
+        image = dict(values=list(self.values))
+        if len(self.values) == SECONDS:
+            # Only a full window has observed finite extrema.
+            image.update(low=self.trend.low, high=self.trend.high,
+                         leg=self.trend.leg, mix=self.mix)
+        return image
+
+    def restore(self, image):
+        self.values = deque(image["values"], maxlen=SECONDS)
+        self.trend = Direction(self.axis)
+        self.mix = None
+        if len(self.values) == SECONDS:
+            self.trend.low, self.trend.high = image["low"], image["high"]
+            self.trend.leg, self.mix = image["leg"], image["mix"]
+
     def select(self, model, c, value):
         self.values.append(value)
         up, down = self.axis.legs
@@ -420,21 +442,42 @@ class Comparison:
 
     def __init__(self):
         self.errors = {k: moments() for k in ("q_ps", "high1_ps", "fixed_ps", "raw_ps")}
+        self.time = moments()
+        self.cross = dict.fromkeys(self.errors, 0.)
+        self.first = self.last = None
 
-    def score(self, ref, q_lap, high1, fixed, raw):
+    def score(self, ref, q_lap, high1, fixed, raw, sequence):
+        # Use elapsed instrument seconds. Missing matches leave gaps in time.
+        if self.first is None:
+            self.first = sequence
+        self.last = sequence
+        t = (sequence - self.first) / 3600
+        dt = t - self.time["mean"]
+        add(self.time, t)
         for name, lap in (("q_ps", q_lap), ("high1_ps", high1),
                           ("fixed_ps", fixed), ("raw_ps", raw)):
             anchor = ref["raw_ns"] if name == "raw_ps" else ref["lap_ns"]
-            add(self.errors[name], 1000 * (lap - anchor))
+            error = 1000 * (lap - anchor)
+            add(self.errors[name], error)
+            self.cross[name] += dt * (error - self.errors[name]["mean"])
 
     def summary(self):
-        return dict(n=self.errors["high1_ps"]["n"], **{k: stats(m) for k, m in self.errors.items()})
+        span = (self.last - self.first) / 3600 if self.first is not None else None
+        result = dict(n=self.time["n"], span_h=span)
+        for key, errors in self.errors.items():
+            slope = self.cross[key] / self.time["m2"] if self.time["m2"] > 0 else None
+            result[key] = dict(stats(errors), slope_ps_hr=slope)
+        return result
 
 
 class Run:
     def __init__(self, mode, profile, model, row):
         self.mode, self.profile = mode, profile
         self.campaign, self.epoch = campaign_key(row), epoch(row)
+        if mode == "AUTO":
+            # No campaign_master row exists between campaigns. Zero is
+            # confined to the calibration tables (campaign_id is NOT NULL).
+            self.campaign = [None, 0, None]
         self.token = uuid.uuid4().hex
         self.last = self.latest = self.error = None
         self.reset_live()
@@ -448,6 +491,7 @@ class Run:
         self.scores = {k: moments() for k in ("alpha_ps", "fixed_ps", "raw_ps")}
         self.coverage = {}
         report = dict(session=self.token, mode=mode, profile=profile,
+                      seed=model["seed"], policy=POLICY,
                       campaign=self.campaign, revision=model["revision"], sensor=model["sensor"],
                       initial_revision=model["revision"], blocks=0, rejected=0,
                       scored=0, bias_ps=None, sd_ps=None)
@@ -465,9 +509,9 @@ class Run:
         p = row["nor14_alpha"]
         c = {k: report[k] for k in ("mode", "profile", "session", "revision",
                                    "scored", "blocks", "bias_ps", "sd_ps")}
-        c.update(schema=model["schema"], sensor=model["sensor"], direction="STEADY",
+        c.update(schema=Q_SCHEMA, source_schema=model["schema"], sensor=model["sensor"], direction="STEADY",
                  q=None, threshold_mv=THRESHOLD_MV, low1_mv=None, weight_sd=None, weight_se=None,
-                 segment=self.segment,
+                 segment=self.segment, fall_weight=None, lap_ns=None, policy=POLICY,
                  status="FAULT", fixed_ns=p["lap_ns"], seed=model["seed"], **_counts(model))
         c["comparison"] = report["comparison"]
         c["matched_seconds"] = report["comparison_seconds"]["n"]
@@ -475,10 +519,10 @@ class Run:
                               fall_weight=None, lap_ns=None, weight_sd=None, weight_se=None,
                               **_counts(model["high1"]))
         row["nor14_calibration"] = c
-        if self.error:
-            return
+        # A failed persistence worker pauses updates. The last committed
+        # snapshot remains available for prediction.
         if epoch(row) != self.epoch or configuration(row) != model["settings"]:
-            raise ValueError("acquisition, reset or drive changed; stop calibration")
+            raise ValueError("acquisition, reset or drive changed")
         pair = row["sequence"], row["photons"]["stats"]["update_count"]
         if self.last and pair != (self.last[0] + 1, self.last[1] + 1):
             self.reset_live()
@@ -513,17 +557,22 @@ class Run:
             c["status"], w = self.primary.select(model, c, q)
             if w is not None:
                 row["nor14_alpha"] = nor14_alpha.preview(ph, w)
+                c.update(fall_weight=w, lap_ns=row["nor14_alpha"]["lap_ns"])
             return
         self.primary = Lookup(Q)
+
+    def note_coverage(self, c):
+        """Count each predictor independently, without labelling motion as drift."""
+        self.coverage[c["status"]] = self.coverage.get(c["status"], 0) + 1
+        status = c["high1"]["status"]
+        self.voltage_coverage[status] = self.voltage_coverage.get(status, 0) + 1
 
     def collect(self, row):
         """Retain one aligned block from committed fragments only."""
         c, p = row["nor14_calibration"], row["nor14_alpha"]
         raw = row["nor12r"]["raw_ns"]
-        self.coverage[c["status"]] = self.coverage.get(c["status"], 0) + 1
         h = c["high1"]
-        status = h["status"]
-        self.voltage_coverage[status] = self.voltage_coverage.get(status, 0) + 1
+        self.note_coverage(c)
         here = (c["segment"], row["sequence"])
         if self.committed_seq != (here[0], here[1] - 1):
             self.block.clear()
@@ -561,15 +610,15 @@ class Run:
             if self.mode != "FROZEN" and ref:
                 # Isolated holes can leave many matched seconds but no
                 # complete minute. Keep the two populations explicit.
-                for a, h, b, x in zip(applied, high1, fixed, raw):
+                for i, (a, h, b, x) in enumerate(zip(applied, high1, fixed, raw)):
                     if a is not None and h is not None:
-                        self.common_seconds.score(ref, a, h, b, x)
+                        self.common_seconds.score(ref, a, h, b, x, here[1] - SECONDS + 1 + i)
                 if None not in applied and None not in high1:
-                    self.common.score(ref, fmean(applied), fmean(high1), fmean(fixed), fmean(raw))
+                    self.common.score(ref, fmean(applied), fmean(high1), fmean(fixed), fmean(raw), here[1])
                 report.update(comparison=self.common.summary(),
                               comparison_seconds=self.common_seconds.summary())
             changed = False
-            if self.mode == "LEARN":
+            if self.mode in ("AUTO", "LEARN"):
                 gap = (old.get("through_sequence") != here[1] - SECONDS or
                        old.get("segment") != here[0])
                 if gap or None in q:
@@ -601,120 +650,3 @@ class Run:
         model, report = self.snapshot
         return dict(report, error=self.error, latest=self.latest, model=describe(model),
                     received_seconds=self._coverage())
-
-
-class Calibration:
-    """Session switches are explicit. No learning is rearmed on process startup."""
-
-    def __init__(self, database):
-        self.store = Store(database)
-        self.commands = threading.RLock()
-        self.dispatch = threading.Lock()
-        self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nor14")
-        self.pending = self.active = None
-
-    @property
-    def token(self):
-        run = self.active
-        return run.token if run else None
-
-    def start(self, args, row, weight):
-        args = dict(args or {})
-        mode = str(args.pop("mode", "")).upper()
-        name = args.pop("campaign", None)
-        profile = args.pop("profile", "")
-        sensor = args.pop("sensor", "q")
-        if sensor != "q":
-            raise ValueError("use sensor=q and a new profile for q vs HIGH1")
-        high1 = args.pop("high1", None)
-        if high1 is not None and high1 is not True and str(high1) != "1":
-            raise ValueError("HIGH1 comparison is always enabled; omit high1 or use high1=1")
-        revision = args.pop("revision", None)
-        stationary = args.pop("stationary", None)
-        if (args or mode not in ("LEARN", "VALIDATE", "FROZEN") or
-                not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,23}", profile)):
-            raise ValueError("expected mode=learn|validate|frozen campaign=NAME profile=NAME")
-        if mode != "FROZEN" and stationary is not True and str(stationary) != "1":
-            raise ValueError("stationary=1 confirmation required")
-        if (not name or campaign_key(row)[0] != name or None in campaign_key(row)
-                or row["campaign"].get("final") or row["nor14_alpha"]["status"] != "OK"):
-            raise ValueError("wait for a live paired row of the named campaign")
-        if mode == "LEARN":
-            if revision is not None:
-                raise ValueError("learn uses the latest revision")
-        elif not re.fullmatch("[1-9][0-9]*", str(revision)):
-            raise ValueError("specify the frozen revision number")
-        with self.commands:
-            if self.active:
-                raise ValueError("stop the current calibration session first")
-            model = self.store.load(profile, int(revision) if revision else None, mode == "LEARN")
-            if model is None:
-                model = initial(sensor, row, weight)
-            if model["schema"] not in Q_SCHEMAS:
-                raise ValueError("temperature profiles are read-only; use a new profile for q vs HIGH1")
-            if configuration(row) != model["settings"] or weight != model["seed"]:
-                raise ValueError("profile settings or manual seed weight mismatch")
-            if mode != "LEARN":
-                for predictor in (model, model["high1"]):
-                    if not any(str(int(k) + 1) in curve
-                               for curve in predictor["curves"].values() for k in curve):
-                        raise ValueError("each predictor needs two adjacent nodes on one leg")
-            if mode == "VALIDATE" and campaign_key(row) in model["trained_on"]:
-                raise ValueError("validation needs a campaign outside the training set")
-            run = Run(mode, profile, model, row)
-            if mode != "FROZEN":
-                self.store.record(run, *run.snapshot)
-            self.active = run
-            return run.snapshot[1]
-
-    def stop(self):
-        with self.commands:
-            with self.dispatch:
-                run, self.active = self.active, None
-            if self.pending:
-                self.pending.result()
-            return dict(mode="OFF", previous=run.info() if run else None)
-
-    def info(self, args):
-        if args:
-            if set(args) == {"session"}:
-                return self.store.report(args["session"])
-            if set(args) - {"profile", "revision"} or "profile" not in args:
-                raise ValueError("expected profile=NAME [revision=N]")
-            rev = int(args["revision"]) if "revision" in args else None
-            return describe(self.store.load(args["profile"], rev))
-        run = self.active
-        return run.info() if run else dict(mode="OFF")
-
-    def apply(self, token, row):
-        run = self.active
-        if run is None or token != run.token:
-            return
-        if campaign_key(row) != run.campaign or row["campaign"].get("final"):
-            run.error = "campaign ended; stop and explicitly rearm"
-            return
-        try:
-            run.decorate(row)
-            run.latest = row["nor14_calibration"]
-        except Exception as exc:
-            run.error = str(exc)
-            run.latest = row.get("nor14_calibration")
-            logging.exception("[photons/nor14] calibration paused; RAW unaffected")
-
-    def committed(self, row, detail):
-        c = row.get("nor14_calibration")
-        if not c:
-            return
-        with self.dispatch:
-            run = self.active
-            if not run or run.token != c["session"] or run.error or run.mode == "FROZEN":
-                return
-            try:
-                result = run.collect(row)
-                if result:
-                    if self.pending and not self.pending.done():
-                        raise RuntimeError("calibration database worker fell behind")
-                    self.pending = self.writer.submit(run.process, self.store, *result, detail)
-            except Exception as exc:
-                run.error = str(exc)
-                logging.exception("[photons/nor14] calibration paused after detail commit")

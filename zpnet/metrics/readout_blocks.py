@@ -63,7 +63,7 @@ from zpnet.shared.display_format import (
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.photons_advisory import (
-    advisory, nor12_control, recovery_status, _photons_race_health,
+    advisory, nor12_control, q_revision_note, recovery_status, _photons_race_health,
 )
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
@@ -1987,6 +1987,11 @@ def _photons_producer_lap_buckets(payload: dict | None, *, historical: bool = Fa
             raise ValueError(f"PHOTONS {key} bucket must be an object")
         n = _to_int(item.get("sample_count"))
         value = _to_float(item.get(field))
+        if ((root.get("nor12r") or {}).get("model") == "NOR14-Q"
+                and n == 0 and item.get(field) is None):
+            # Empty Q buckets still carry the count of unavailable seconds.
+            values[key] = None
+            continue
         if n is None or n <= 0 or value is None or not math.isfinite(value):
             raise ValueError(f"PHOTONS {key} bucket has invalid population/mean")
         if baseline_ns is not None:
@@ -2065,6 +2070,15 @@ def _get_lantern_campaign_summaries() -> list[dict]:
             """
             SELECT master.id, master.campaign, master.active,
                    master.payload ->> 'interrupted_at' AS interrupted_at,
+                   master.payload ->> 'lap_model' AS lap_model,
+                   master.payload #> '{nor14_pin,revision}' AS pinned_revision,
+                   master.payload #> '{nor14_start,applied_revision}' AS start_revision,
+                   CASE WHEN master.active THEN master.payload #> '{nor14_latest,applied_revision}'
+                        ELSE master.payload #> '{nor14_end,applied_revision}' END AS end_revision,
+                   master.payload #>> '{nor14_population,fixed_seconds}' AS fixed_seconds,
+                   master.payload #>> '{nor14_start,fixed_seconds}' AS start_fixed,
+                   CASE WHEN master.active THEN master.payload #>> '{nor14_latest,fixed_seconds}'
+                        ELSE master.payload #>> '{nor14_end,fixed_seconds}' END AS end_fixed,
                    master.payload ->> 'start_altitude_m' AS start_altitude_m,
                    CASE WHEN master.active THEN master.payload ->> 'latest_altitude_m'
                         ELSE master.payload ->> 'end_altitude_m' END AS end_altitude_m,
@@ -2106,6 +2120,11 @@ def _get_lantern_campaign_summaries() -> list[dict]:
             "end_altitude_m": _to_float(row["end_altitude_m"]),
             "start_lap_ns": _to_float(row["start_lap_ns"]),
             "end_lap_ns": _to_float(row["end_lap_ns"]),
+            "lap_model": row["lap_model"],
+            "revision_note": q_revision_note(row["pinned_revision"], row["start_revision"], row["end_revision"]),
+            "fixed_seconds": _to_int(row["fixed_seconds"]),
+            "start_fixed": _to_int(row["start_fixed"]),
+            "end_fixed": _to_int(row["end_fixed"]),
             "lap_bookend_window": row["lap_bookend_window"],
             "stop_pending": row["stop_pending"],
             "mean_lap_ns": _to_float(row["mean_lap_ns"]),
@@ -2164,7 +2183,7 @@ def _nor12_observe(samples, previous, payload, high, low):
 
 
 def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
-    """Keep published LAP and race health independent of the paired preview."""
+    """Display the Pi LAP alongside the independent firmware race health."""
     # Do not mix normalization or optical window sources in the live tail.
     start = len(payloads)
     if payloads:
@@ -2187,7 +2206,8 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             raise ValueError("PHOTONS cadence-cell seconds are missing")
         n = stats["n"]
         result = current.get("nor12r")
-        witness_only = (result or {}).get("model") == "RAW"
+        q = (result or {}).get("model") == "NOR14-Q"
+        witness_only = q or (result or {}).get("model") == "RAW"
         normalization = current["photons"]["voltage_normalization"]
         if not witness_only:
             pd_out = current["photons"].get("pd_out") or {}
@@ -2208,7 +2228,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             raw_mean = float(raw["mean"])
             if witness_only:
                 if (not math.isfinite(raw_mean) or published != raw or adjustment != 0
-                        or result["adjustment_ns"] != 0 or result["lap_ns"] != raw_mean):
+                        or (not q and (result["adjustment_ns"] != 0 or result["lap_ns"] != raw_mean))):
                     raise ValueError("PHOTONS RAW timing must be unadjusted")
             else:
                 recorded_mv = float(normalization["high_mv"])
@@ -2223,6 +2243,8 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         if witness_only:
             # NOR14 uses the same fragment's paired returns even without ADC.
             cells = {"alpha": alpha_panel.sample(current), "calibration": current.get("nor14_calibration")}
+            if q:
+                cells["canonical_q"] = result
         else:
             # Preserve historical voltage witnesses and published corrections.
             servo = nor12_control(current)
@@ -2237,8 +2259,8 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         rows.append({
             "second": seconds,
             "health": _photons_race_health(stats, current["photons"]["race"]),
-            "normalized_mean": lap if n else None,
-            "adjustment_ns": (result["adjustment_ns"] if result else adjustment) if n else None,
+            "normalized_mean": lap if q or n else None,
+            "adjustment_ns": (result["adjustment_ns"] if result else adjustment) if q or n else None,
             "raw_mean": raw_mean if n > 0 else None,
             **cells,
         })
@@ -2250,13 +2272,31 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
     """Use the producer's published LAP population and scatter."""
     keys = ("1_sec", *PPB_BUCKET_KEYS)
     fields = [("LAP N", "n", ",d"), ("SD PS", "sd_ps", ",.3f"), ("SE PS", "se_ps", ",.3f")]
+    if (payload.get("nor12r") or {}).get("model") == "NOR14-Q":
+        fields.append(("FIXED N", "fixed_seconds", ",d"))
     lines = []
     windows = (payload.get("lap_scatter") or {}).get("windows", {})
     for label, field, spec in fields:
         cells = [_fmt(windows.get(key, {}).get(field), spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH)
                  for key in keys]
         lines.append(f"{label:<8} " + " ".join(cells))
+    if (payload.get("nor12r") or {}).get("model") == "NOR14-Q":
+        pin = ((payload.get("campaign") or {}).get("nor14_pin") or {}).get("revision")
+        warnings = {}
+        for key, heading in zip(PPB_BUCKET_KEYS, ("60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")):
+            bucket = payload["nor12r"]["lap_buckets"].get(key) or {}
+            note = q_revision_note(pin, bucket.get("applied_revision"))
+            if note:
+                warnings.setdefault(note, []).append(heading)
+        for note, headings in warnings.items():
+            lines[-1] += "    " + note + " " + "/".join(headings)
     return lines
+
+
+def _q_bookend_note(campaign, end):
+    return q_revision_note((campaign.get("nor14_pin") or {}).get("revision"),
+                           (campaign.get("nor14_start") or {}).get("applied_revision"),
+                           (end or {}).get("applied_revision"))
 
 
 class _PhotonsReadModel:
@@ -2414,13 +2454,14 @@ def photons_detail_readout() -> list[str]:
     tone, note = ("idle", "STALE") if _PHOTONS_LIVE_TAP.stale() else advisory(live)
     line = NormalizationLine(line, tone, note)
     raw = normalization == "RAW"
-    lines = [line, "", _photons_summary_header("RAW SEC" if raw else "SEC"),
+    q = normalization == "NOR14-Q"
+    lines = [line, "", _photons_summary_header("Q SEC" if q else "RAW SEC" if raw else "SEC"),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"])]
-    if not raw:
+    if not (raw or q):
         lines.append("")
     lines.extend(_photons_lap_scatter_lines(live))
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
-    if raw:
+    if raw or q:
         lines.extend(alpha_panel.table(rolling_rows, PHOTONS_MEAN_WIDTH))
     else:
         gap = "    "
@@ -2458,9 +2499,21 @@ def photons_detail_readout() -> list[str]:
         lap_heading = label if reading == "LIVE" else f"{reading} LAP"
         if reading != "LIVE" and window == "60_min":
             lap_heading += f" {label}"
+        if q and not campaign and footer.get("lap_model") != "NOR14-Q":
+            lap_heading += " " + (footer.get("lap_model") or "LEGACY")
+        if footer.get("lap_model") == "NOR14-Q":
+            bookend = (residual["lap_buckets"].get(window) if campaign and not campaign.get("final")
+                       else footer.get("nor14_end"))
+            note = _q_bookend_note(footer, bookend)
+            if note:
+                delta += " " + note
         table = [("CAMP", "START LAP", "START ALT", lap_heading,
                   "DELTA LAP", f"{reading} ALT", "CAMP MEAN", "DELTA ALT"),
                  (footer["campaign"], start, start_alt, lap, delta, altitude, mean, delta_alt)]
+        if footer.get("lap_model") == "NOR14-Q":
+            table[0] += ("FIXED START", "FIXED " + reading, "FIXED CAMP")
+            table[1] += tuple(_fmt((item or {}).get("fixed_seconds"), ",d", 0) for item in
+                              (footer.get("nor14_start"), bookend, footer.get("nor14_population")))
         lines.extend(["", *_campaign_table_lines(table, 1, separator="    ")])
     return lines
 
@@ -2489,6 +2542,10 @@ def photons_campaigns_readout() -> list[str]:
         return lines + ["", "NO LANTERN CAMPAIGNS"]
     table = [("CAMPAIGN", "SEC", "START WIN", "START LAP", "START ALT", "END LAP", "END ALT",
               "DELTA LAP", "DELTA ALT", "CAMP LAP")]
+    show_model = any(r.get("lap_model") == "NOR14-Q" for r in rows) or any(
+        frame["campaign"].get("lap_model") == "NOR14-Q" for frame in observations.values())
+    if show_model:
+        table[0] += ("MODEL", "FIXED START", "FIXED END", "FIXED CAMP")
     for row in rows:
         active = bool(row.get("active"))
         window = row["lap_bookend_window"]
@@ -2498,6 +2555,9 @@ def photons_campaigns_readout() -> list[str]:
         mean = row["mean_lap_ns"]
         end = row.get("end_lap_ns")
         end_alt = row.get("end_altitude_m")
+        model = row.get("lap_model")
+        note = row.get("revision_note")
+        fixed = (row.get("start_fixed"), row.get("end_fixed"), row.get("fixed_seconds"))
         frame = observations.get(row["id"])
         if frame is not None:
             campaign = frame["campaign"]
@@ -2513,6 +2573,13 @@ def photons_campaigns_readout() -> list[str]:
                        else _photons_producer_lap_buckets(frame)[window])
                 end_alt = (frame.get("gnss") or {}).get("altitude_m")
                 mean = _campaign_mean_lap(campaign)
+                if campaign.get("lap_model") == "NOR14-Q":
+                    model = campaign["lap_model"]
+                    bookend = (campaign.get("nor14_end") if final
+                               else frame["nor12r"]["lap_buckets"].get(window))
+                    note = _q_bookend_note(campaign, bookend)
+                    fixed = tuple((item or {}).get("fixed_seconds") for item in
+                                  (campaign.get("nor14_start"), bookend, campaign.get("nor14_population")))
                 active = not final
         name = str(row.get("campaign") or "?")
         if row.get("interrupted_at"):
@@ -2521,9 +2588,13 @@ def photons_campaigns_readout() -> list[str]:
             name += " [WAIT]"
         start_cell, start_alt, end_cell, end_alt, camp, delta, delta_alt = _campaign_cells(
             start, end, start_alt, end_alt, mean)
+        if note:
+            delta += " " + note
         table.append((_campaign_cell(name, active, 18).rstrip(), _fmt(seconds, "d", 0),
                       _window_label(window), start_cell, start_alt, end_cell, end_alt,
                       delta if window in ("60_sec", "60_min") else "---", delta_alt, camp))
+        if show_model:
+            table[-1] += (model or "---", *(_fmt(n, ",d", 0) for n in fixed))
     for index, line in enumerate(_campaign_table_lines(table, 1, separator="  ")):
         if index > 1:
             lines.append("")

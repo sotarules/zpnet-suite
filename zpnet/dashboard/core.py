@@ -1,305 +1,197 @@
-"""
-ZPNet Dashboard — Stable Render + WebSocket Edition (v2026-01-25)
+"""800×480 STATS terminal. Only the local STATS service reads instrument data."""
 
-Terminal-style real-time dashboard using pygame.
-
-Key invariants:
-  • Rendering must NEVER throw
-  • No imperative hardware queries in core
-  • WebSocket failures must never affect UI
-  • Dashboard is an observer, not an instrument
-  • Dashboard must never initialize host audio
-  • CLOCKS_V4 owns platform context and live always-on clock science
-
-Author: The Mule + GPT
-"""
-
-import os
-import json
-import signal
-import sys
-import time
-import threading
+import argparse
 import asyncio
-from collections.abc import Generator
-from typing import Callable
+from contextlib import suppress
+from functools import lru_cache
+from http.client import HTTPConnection, HTTPException
+import json
+import logging
+import os
+import signal
+import time
 
-# This dashboard is visual-only.  Keep SDL away from PipeWire/RTKit even if a
-# future refactor accidentally calls pygame.init() again.
+# This dashboard is visual-only. Never initialize host audio.
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 import pygame
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from zpnet.stats.relay import DASHBOARD_HOST, DASHBOARD_PORT
 
-# ---------------------------------------------------------------------
-# Signal Handling
-# ---------------------------------------------------------------------
-def handle_exit(signum: int | None = None, frame: object | None = None) -> None:
-    pygame.quit()
-    sys.exit(0)
+
+OFFLINE = {"sections": [], "status": "NO CONNECTION"}
+GREEN = "#00ff00"
+LABEL = "#85ff85"
+RULE = "#285428"
+TONES = {"green": LABEL, "amber": "#ffd35c", "red": "#ff716d"}
 
 
-signal.signal(signal.SIGINT, handle_exit)
-signal.signal(signal.SIGTERM, handle_exit)
-
-# ---------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------
-SCREEN_WIDTH, SCREEN_HEIGHT = 800, 480
-FONT_NAME = "IBM 3270"
-FONT_SIZE = 30
-READOUT_PADDING = 2
-
-BG_COLOR = (0, 0, 0)
-HEADER_COLOR = (255, 255, 255)
-TEXT_COLOR = (0, 255, 0)
-
-READOUT_DELAY = 3.0
-LOCKED_REFRESH_S = 1
-
-# ---------------------------------------------------------------------
-# SYSTEM Snapshot Source (authoritative)
-# ---------------------------------------------------------------------
-from zpnet.dashboard.readout_blocks import get_system_snapshot
-
-# ---------------------------------------------------------------------
-# Header (SYSTEM-driven)
-# ---------------------------------------------------------------------
-def header_readout(prefix: str = "") -> list[str]:
-    system = get_system_snapshot() or {}
-
-    # ------------------------------------------------------------
-    # Collect subsystem health states
-    # ------------------------------------------------------------
-    health_states: list[str] = []
-
-    for block in system.values():
-        if isinstance(block, dict):
-            state = block.get("health_state")
-            if state:
-                health_states.append(state)
-
-    if not health_states:
-        overall = "DOWN"
-    elif all(state == "NOMINAL" for state in health_states):
-        overall = "NOMINAL"
-    elif any(state == "DOWN" for state in health_states):
-        overall = "DOWN"
-    else:
-        overall = "HOLD"
-
-    # ------------------------------------------------------------
-    # Header fields
-    # ------------------------------------------------------------
-    network = system.get("network", {}) if isinstance(system.get("network"), dict) else {}
-    net_state = network.get("network_status", "UNKNOWN")
-
-    power = system.get("power", {})
-    battery_rail = power.get("i2c-1", {}).get("0x44", {})
-    volts = battery_rail.get("volts")
-    batt_str = f"{volts:.2f}V" if isinstance(volts, (int, float)) else "N/A"
-
-    return [
-        f"{prefix}NET: {net_state}  BAT: {batt_str}  SYS: {overall}",
-        "",
-    ]
-
-
-# ---------------------------------------------------------------------
-# Readout imports (SYSTEM-backed)
-# ---------------------------------------------------------------------
-from zpnet.dashboard.readout_blocks import (
-    clocks_tau_readout,
-    clocks_prediction_readout,
-    clocks_comparison_readout,
-    clocks_servo_readout,
-    clocks_dac_welford_readout,
-    gnss_report_readout,
-    feature_status_readout,
-    environment_status_readout,
-    power_status_readout,
-    network_status_readout,
-    raspberry_pi_status_readout,
-)
-
-Readout = Generator[str, None, None]
-
-READOUTS: list[Callable[[], Readout]] = [
-    clocks_tau_readout,
-    clocks_prediction_readout,
-    clocks_comparison_readout,
-    clocks_servo_readout,
-    clocks_dac_welford_readout,
-    gnss_report_readout,
-    feature_status_readout,
-    environment_status_readout,
-    power_status_readout,
-    network_status_readout,
-    raspberry_pi_status_readout,
-]
-
-# ---------------------------------------------------------------------
-# Event Pump (never blocks)
-# ---------------------------------------------------------------------
-def pump_events(locked: bool, idx: int, count: int) -> tuple[bool, int]:
-    for event in pygame.event.get():
-        if event.type == pygame.QUIT:
-            handle_exit()
-        if event.type == pygame.KEYDOWN:
-            if event.key == pygame.K_ESCAPE:
-                handle_exit()
-            elif event.key == pygame.K_l:
-                locked = not locked
-            elif event.key == pygame.K_SPACE and locked:
-                idx = (idx + 1) % count
-    return locked, idx
-
-# ---------------------------------------------------------------------
-# Renderers
-# ---------------------------------------------------------------------
-def render_tty(screen, font, header: list[str], body: list[str], clock) -> None:
-    screen.fill(BG_COLOR)
-    y = 20
-    line_h = FONT_SIZE + READOUT_PADDING * 2
-
-    for line in header:
-        surf = font.render(line.upper(), True, HEADER_COLOR)
-        screen.blit(surf, (20, y))
-        y += line_h
-
-    pygame.display.flip()
-
-    for line in body:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                handle_exit()
-
-        surf = font.render(line.upper(), True, TEXT_COLOR)
-        screen.blit(surf, (20, y))
-        y += line_h
-
-        pygame.display.flip()
-        clock.tick(15)
-
-
-def render_panel(screen, font, header: list[str], body: list[str]) -> None:
-    screen.fill(BG_COLOR)
-    y = 20
-    line_h = FONT_SIZE + READOUT_PADDING * 2
-
-    for line in header:
-        surf = font.render(line.upper(), True, HEADER_COLOR)
-        screen.blit(surf, (20, y))
-        y += line_h
-
-    for line in body:
-        surf = font.render(line.upper(), True, TEXT_COLOR)
-        screen.blit(surf, (20, y))
-        y += line_h
-
-    pygame.display.flip()
-
-# ---------------------------------------------------------------------
-# WebSocket Surface (hardened)
-# ---------------------------------------------------------------------
-_ws_clients: set = set()
-_ws_loop: asyncio.AbstractEventLoop | None = None
-
-
-async def _ws_handler(ws):
-    _ws_clients.add(ws)
+def read_display(port):
+    # Never use an HTTP proxy or follow a redirect off the Pi.
+    conn = HTTPConnection("127.0.0.1", port, timeout=0.8)
     try:
-        await ws.wait_closed()
+        conn.request("GET", "/display.json")
+        response = conn.getresponse()
+        if response.status == 200:
+            model = json.load(response)
+            if model["version"] == 1:
+                return model
+    except (OSError, HTTPException, ValueError, KeyError, TypeError):
+        pass  # STATS may start after the screen, or restart mid-request.
     finally:
-        _ws_clients.discard(ws)
+        conn.close()
+    return OFFLINE
 
 
-async def _ws_server():
-    # Only the local STATS relay needs the screen's header/body frames.
-    async with websockets.serve(_ws_handler, DASHBOARD_HOST, DASHBOARD_PORT):
-        await asyncio.Future()  # run forever
+def reading(row):
+    return f"{row['value']} {row['unit']}" if row.get("unit") else row["value"]
 
 
-def start_ws_server():
-    global _ws_loop
-    _ws_loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(_ws_loop)
-    _ws_loop.run_until_complete(_ws_server())
+def mirror_frame(model):
+    """Preserve the existing local 8766 header/body wire format."""
+    lines = []
+    for section in model["sections"]:
+        if section["title"]:
+            lines.append(section["title"])
+        if section.get("badge"):
+            lines.append(section["badge"])
+        lines.extend(f"{row['label']}  {reading(row)}" for row in section["rows"])
+    return json.dumps({"header": model["status"] or "ZPNET STATS", "body": lines})
 
 
-def ws_broadcast(payload: dict) -> None:
-    if not _ws_clients or _ws_loop is None:
+async def serve_mirror(handler):
+    try:
+        async with websockets.serve(handler, DASHBOARD_HOST, DASHBOARD_PORT):
+            await asyncio.Future()
+    except OSError as exc:
+        logging.warning("STATS mirror unavailable: %s", exc)
+
+
+@lru_cache(maxsize=8)
+def font(size):
+    return pygame.font.SysFont("IBM 3270,3270,DejaVu Sans Mono", size)
+
+
+def draw(screen, model):
+    """Facts across the top, one column per titled section below."""
+    screen.fill("black")
+    width, height = screen.get_size()
+
+    def text(value, x, y, w, size, color=GREEN, align="centerx"):
+        image = font(size).render(value, True, color)
+        if image.get_width() > w:
+            image = pygame.transform.smoothscale(image, (w, size))
+        rect = image.get_rect(centery=y, **{align: x})
+        screen.blit(image, rect)
+        return rect
+
+    if not model["sections"]:
+        text(model["status"], width // 2, height // 2, width - 24, 30, TONES["amber"])
         return
 
-    msg = json.dumps(payload, separators=(",", ":"))
+    facts, *columns = model["sections"]
+    for i, row in enumerate(facts["rows"]):
+        cell = width // len(facts["rows"])
+        center = cell * i + cell // 2
+        if i:
+            pygame.draw.line(screen, RULE, (i * cell, 9), (i * cell, 59))
+        text(row["label"], center, 18, cell - 16, 18, LABEL)
+        text(reading(row), center, 46, cell - 16, 24)
+    pygame.draw.line(screen, RULE, (0, 69), (width, 69))
 
-    for ws in list(_ws_clients):
-        try:
-            asyncio.run_coroutine_threadsafe(ws.send(msg), _ws_loop)
-        except Exception:
-            _ws_clients.discard(ws)
+    for i, column in enumerate(columns):
+        span = width // len(columns)
+        left, right = span * i + 14, span * (i + 1) - 14
+        if i:
+            pygame.draw.line(screen, RULE, (left - 14, 69), (left - 14, height - 35))
+        text(column["title"], (left + right) // 2, 94, right - left, 24, LABEL)
+        y = 116
+        if column.get("badge"):
+            text(column["badge"], (left + right) // 2, 129, right - left, 20,
+                 TONES.get(column.get("tone"), "#cccccc"))
+            y += 32
+        rows = column["rows"]
+        if not rows:
+            continue
+        gaps = sum(8 for row in rows if row.get("gap"))
+        step = (height - 35 - y - gaps) // len(rows)
+        for row in rows:
+            if row.get("gap"):
+                y += 8
+            center = y + step // 2
+            size = min(28 if row.get("emphasis") else 23, step - 2)
+            value = text(reading(row), right, center, span // 2, size, GREEN, "right")
+            text(row["label"], left, center, value.left - left - 8, min(19, size), LABEL, "left")
+            y += step
+    if model["status"]:
+        text(model["status"], width // 2, height - 16, width - 24, 20, TONES["amber"])
 
-# ---------------------------------------------------------------------
-# Main Loop
-# ---------------------------------------------------------------------
-def main() -> None:
-    # Initialize only the subsystems the dashboard actually uses.  pygame.init()
-    # also starts SDL audio, creating an unnecessary real-time SDLAudio thread.
+
+async def run(screen, port):
+    latest = OFFLINE
+    frame = mirror_frame(OFFLINE)
+
+    async def poll():
+        nonlocal latest
+        while True:
+            start = time.monotonic()
+            latest = await asyncio.to_thread(read_display, port)
+            await asyncio.sleep(max(0, start + 1 - time.monotonic()))
+
+    async def mirror(ws):
+        # No cross-thread client set or send backlog; slow readers skip frames.
+        last = None
+        with suppress(ConnectionClosed):
+            while True:
+                if last != frame:
+                    last = frame
+                    await ws.send(last)
+                try:
+                    await asyncio.wait_for(ws.wait_closed(), timeout=0.1)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+
+    tasks = [asyncio.create_task(poll()), asyncio.create_task(serve_mirror(mirror))]
+    previous = None
+    try:
+        while True:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
+                    return
+            if previous != latest:
+                try:
+                    draw(screen, latest)
+                    frame = mirror_frame(latest)
+                except (KeyError, TypeError, ValueError, AttributeError, pygame.error):
+                    latest = OFFLINE
+                    draw(screen, latest)
+                    frame = mirror_frame(latest)
+                pygame.display.flip()
+                previous = latest
+            await asyncio.sleep(0.05)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stats-port", type=int, default=8080)
+    args = parser.parse_args()
     pygame.display.init()
     pygame.font.init()
-    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
-    pygame.display.set_caption("ZPNET TERMINAL DASHBOARD")
-    font = pygame.font.SysFont(FONT_NAME, FONT_SIZE, bold=False)
-    clock = pygame.time.Clock()
+    try:
+        screen = pygame.display.set_mode((800, 480))
+        pygame.display.set_caption("ZPNET STATS")
+        signal.signal(signal.SIGTERM, lambda *_: pygame.event.post(pygame.event.Event(pygame.QUIT)))
+        asyncio.run(run(screen, args.stats_port))
+    finally:
+        pygame.quit()
 
-    locked = False
-    readout_idx = 0
-    last_rendered: list[str] | None = None
 
-    threading.Thread(target=start_ws_server, daemon=True).start()
-
-    while True:
-        try:
-            locked, readout_idx = pump_events(locked, readout_idx, len(READOUTS))
-            prefix = "* " if locked else ""
-
-            header = header_readout(prefix=prefix)
-            readout_fn = READOUTS[readout_idx]
-
-            try:
-                body = list(readout_fn())
-            except Exception:
-                body = ["READOUT ERROR"]
-
-            combined = header + body
-            payload = {
-                "header": header[0].upper(),
-                "body": [line.upper() for line in body],
-            }
-
-            if locked:
-                if combined != last_rendered:
-                    render_panel(screen, font, header, body)
-                    last_rendered = combined
-
-                # A new relay connection also needs an unchanged locked screen.
-                ws_broadcast(payload)
-                time.sleep(LOCKED_REFRESH_S)
-                continue
-
-            render_tty(screen, font, header, body, clock)
-            ws_broadcast(payload)
-
-            time.sleep(READOUT_DELAY)
-            readout_idx = (readout_idx + 1) % len(READOUTS)
-
-        except Exception:
-            time.sleep(0.2)
-
-# ---------------------------------------------------------------------
-# Entrypoint
-# ---------------------------------------------------------------------
 if __name__ == "__main__":
     main()

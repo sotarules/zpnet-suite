@@ -1,0 +1,314 @@
+"""zt photons_nor14_auto_test — live policy, with an in-memory calibration store."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests.photons_nor14_calibration_test import row
+from tests.photons_nor14_site_test import SITE, add_navigation
+from zpnet.processes.photons import core, nor14_calibration as cal
+from zpnet.processes.photons.nor14_auto import Automatic
+
+
+class AutomaticTest(unittest.TestCase):
+    def setUp(self):
+        self.seq = 0
+        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self.addCleanup(self.conn.close)
+        self.conn.row_factory = lambda _, values: (json.loads(values[0]),)
+        with self.conn:
+            self.conn.execute("CREATE TABLE locations (location text, payload jsonb)")
+            self.conn.execute("INSERT INTO locations VALUES ('PENINSULA',?)", (json.dumps(SITE),))
+        self.store = cal.Store(self.database)
+
+    @contextmanager
+    def database(self):
+        class Adapter:
+            def execute(_, sql, args=()):
+                return self.conn.execute(sql.replace("%s", "?"), args)
+        with self.conn:
+            yield Adapter()
+
+    def boot(self):
+        self.svc = Automatic(self.database)
+        self.addCleanup(self.svc.close)
+        self.svc.startup()
+
+    def feed(self, count, temp=30., *, pin=None, final=False, hdop=.6, fix_offset=0, commit=True, **navigation):
+        for _ in range(count):
+            self.seq += 1
+            x = row(self.seq, temp, name="NOR14Cal1")
+            if pin is None:
+                del x["campaign"]
+            else:
+                x["campaign"].update(nor14_pin=pin, final=final)
+            add_navigation(x, self.seq + fix_offset, **navigation)
+            x["gnss"]["navigation"]["hdop"] = hdop
+            raw = x["nor12r"].copy()
+            self.svc.apply(x)
+            self.assertEqual(x["nor12r"], raw)
+            if commit:
+                self.commit(x)
+        return x
+
+    def commit(self, x):
+        self.svc.committed(x, x["sequence"] + 100)
+        if self.svc.pending:
+            self.svc.pending.result()
+
+    def gate(self):
+        return self.svc.info(None)["gate"]["reason"]
+
+    def test_dwell_holdback_and_resume(self):
+        self.boot()
+        self.feed(299)
+        self.assertEqual(self.gate(), "DWELL")
+        self.feed(119)
+        self.assertEqual(self.gate(), "LEARNING")
+        self.assertEqual(self.svc.info(None)["revision"], 0)
+        self.feed(3)
+        first = self.store.load("ClosedQH1")
+        self.assertEqual(first["revision"], 1)
+        # q rises and HIGH1 falls. Both learn by crossing adjacent nodes.
+        for t in (30.1, 30.2, 30.3, 30.4):
+            self.feed(60, t)
+        saved = self.store.load("ClosedQH1")
+        self.assertTrue(saved["curves"]["ASC"])
+        self.assertTrue(saved["high1"]["curves"]["DESC"])
+        self.assertEqual(saved["reference"], first["reference"])
+        self.svc.close()
+        self.boot()
+        self.assertEqual(self.svc.pin()["revision"], saved["revision"])
+        self.feed(1)
+        self.assertEqual(self.gate(), "DWELL")
+        self.assertEqual(self.store.load("ClosedQH1"), saved)
+
+    def test_interruption_discards_pending_minute_and_restarts_dwell(self):
+        self.boot()
+        for event in (dict(speed_knots=2.), dict(longitude=-118.99),
+                      dict(hdop=5.), dict(fix_offset=-2), dict()):
+            with self.subTest(event=event):
+                self.feed(400)
+                self.assertEqual(self.gate(), "LEARNING")
+                if not event:
+                    self.seq += 1  # Lost fragment and GNSS second.
+                self.feed(1, **event)
+                self.assertNotEqual(self.gate(), "LEARNING")
+                self.feed(1)
+                self.assertEqual(self.gate(), "DWELL")
+                self.assertEqual(self.svc.info(None)["revision"], 0)
+        self.svc.close()
+        self.assertIsNone(self.store.load("ClosedQH1", create=True))
+
+    def test_recovered_rows_cannot_train(self):
+        self.boot()
+        self.feed(301)
+        # Old process decorated these rows, but the persistence queue
+        # did not commit them before shutdown.
+        backlog = [self.feed(1, commit=False) for _ in range(130)]
+        self.assertEqual(self.svc.info(None)["revision"], 0)
+        self.svc.close()
+        self.boot()
+        self.feed(1)
+        for x in backlog:
+            self.commit(x)
+        self.assertEqual(self.gate(), "DWELL")
+        self.assertEqual(self.svc.info(None)["revision"], 0)
+        self.assertIsNone(self.store.load("ClosedQH1", create=True))
+
+    def test_no_site(self):
+        with self.conn:
+            self.conn.execute("DELETE FROM locations")
+        self.boot()
+        self.feed(430)
+        self.assertEqual(self.gate(), "NO_SITE")
+        self.assertEqual(self.svc.info(None)["revision"], 0)
+
+    def save_profile(self, revision, q_weight, high_weight):
+        # Old V4 snapshots used the last crossing. Make it distinctly different
+        # from the mean, on both sides of each interpolation interval.
+        self.store.load("ClosedQH1", create=True)
+        model = cal.initial("q", row(1), .33)
+        model.update(schema="PI_PHOTONS_NOR14_CAL_V4", revision=revision,
+                     reference=dict(lap_ns=5126.8, raw_ns=5140., sequence=1))
+        for part, leg, keys, mean in ((model, "ASC", (55, 56), q_weight),
+                                     (model["high1"], "DESC", (378, 379), high_weight)):
+            for k in keys:
+                w = cal.moments()
+                cal.add(w, mean-.05)
+                cal.add(w, mean+.05)
+                part["curves"][leg][str(k)] = dict(weight=w, last_wf=mean+.05,
+                    error_ps=cal.moments(), last_sequence=2, last_campaign="NOR14Cal1")
+        run = SimpleNamespace(profile="ClosedQH1", token=str(revision),
+                              campaign=["NOR14Cal1", 143, "old"], mode="LEARN")
+        self.store.record(run, model, {}, 2, True)
+        return model
+
+    def test_ambient_visits_extend_saved_moments(self):
+        old = self.save_profile(1, .34, .36)
+        self.boot()
+        self.feed(421)
+        self.feed(180, 30.165)
+        model = self.store.load("ClosedQH1")
+        self.assertEqual(self.store.load("ClosedQH1", 1), old)
+        self.assertEqual(model["schema"], cal.Q_SCHEMA)
+        self.assertEqual(model["reference"], old["reference"])
+        for node, prior in ((model["curves"]["ASC"]["55"], .34),
+                            (model["high1"]["curves"]["DESC"]["379"], .36)):
+            self.assertEqual(node["weight"]["n"], 3)
+            self.assertAlmostEqual(node["weight"]["mean"], (2 * prior + node["last_wf"]) / 3)
+            self.assertEqual(node["mean_error_ps"]["n"], 1)
+
+    def test_start_master_hot_cut_and_recovery(self):
+        self.save_profile(1, .34, .36)
+        self.boot()
+        db = MagicMock()
+        cur = db.return_value.__enter__.return_value.cursor.return_value
+        cur.fetchone.side_effect = [None, None, {"id": 201}, None, {"id": 202}]
+        cur.rowcount = 1
+        latest = dict(nor12r=dict(schema=core.nor12r.RAW_SCHEMA, lap_ns=5140.))
+        with patch.multiple(core, _calibration=self.svc, open_db=db, _active_campaign=None,
+                            _closing_campaigns=[], _campaign_start_count=0, _flash_cut_count=0,
+                            _last_campaign_transition=None, _campaign_control_gate=lambda action: None,
+                            _latest_canonical_photons_snapshot=lambda: latest,
+                            _lap_bookend=lambda *a, **kw: 5140.,
+                            _request_teensy_campaign_command=lambda *a, **kw: {}):
+            first = core.cmd_start(dict(campaign="NOR14Cal1"))
+            self.assertTrue(first["success"], first)
+            master = json.loads(cur.execute.call_args.args[1][-1])
+            self.assertEqual(first["payload"]["nor14_pin"], master["nor14_pin"])
+            self.assertEqual(first["payload"]["lap_model"], "NOR14-Q")
+            self.assertEqual(master["nor14_pin"]["revision"], 1)
+            self.assertTrue(core.cmd_start(dict(campaign="Summit"))["success"])
+            self.assertEqual(core._closing_campaigns[0]["nor14_pin"], master["nor14_pin"])
+            self.assertEqual(core._active_campaign["campaign"], "Summit")
+
+            self.svc.close()
+            self.save_profile(2, .44, .46)
+            self.boot()
+            core._calibration = self.svc
+            item = dict(campaign="NOR14Cal1", campaign_id=201, started_at=master["started_at"],
+                        master_payload=master)
+            master.update(start_lap_ns=5140., start_after_sequence=5, firmware_public_count=3)
+            master.pop("temperature_monitor")
+            core._rehydrate_pi_campaign(item, source=None, live_report=None,
+                                        allow_first_public_count_splice=False)
+            final = dict(campaign="NOR14Cal1", start_after_sequence=5, stop_after_sequence=9,
+                         public_count=4, final=True, stats={}, schema=core.LANTERN_FRAGMENT_SCHEMA)
+            x = add_navigation(row(9), 9)
+            x["campaign"] = core._campaign_decoration_from_firmware(final, {}, x)
+            self.svc.apply(x)
+            self.assertEqual(x["nor14_calibration"]["revision"], 1)
+            self.assertEqual(self.gate(), "SCIENCE")
+            # A damaged Q pin is a visible fault, never permission to adopt.
+            del master["nor14_pin"]
+            core._rehydrate_pi_campaign(item, source=None, live_report=None,
+                                        allow_first_public_count_splice=False)
+            self.assertIsNone(core._active_campaign["nor14_pin"])
+            # An older RAW campaign predating the automatic service adopts once.
+            master["lap_model"] = "RAW"
+            core._rehydrate_pi_campaign(item, source=None, live_report=None,
+                                        allow_first_public_count_splice=False)
+            self.assertEqual(core._active_campaign["nor14_pin"]["revision"], 2)
+
+    def test_store_failure_holds_last_committed_revision(self):
+        saved = self.save_profile(1, .34, .36)
+        self.boot()
+        self.feed(419)
+        with self.assertLogs(level="ERROR"), patch.object(self.svc.store, "record",
+                                                         side_effect=RuntimeError("offline")):
+            self.feed(1)
+        x = self.feed(120, 30.165)
+        self.assertEqual(self.gate(), "STORAGE_ERROR")
+        self.assertEqual(self.svc.info()["error"], "offline")
+        self.assertAlmostEqual(x["nor14_alpha"]["fall_weight"], .34)
+        self.assertEqual(self.store.load("ClosedQH1"), saved)
+
+    def test_campaign_discards_held_minute(self):
+        self.boot()
+        self.feed(419)
+        self.assertTrue(self.svc.info(None)["gate"]["pending"])
+        pin = self.svc.pin()
+        self.assertEqual(pin["revision"], 0)
+        # A campaign takes ownership just before the next second would
+        # release the first training minute.
+        self.feed(1, pin=pin)
+        self.assertEqual(self.gate(), "SCIENCE")
+        self.assertFalse(self.svc.info(None)["gate"]["pending"])
+        self.feed(1, pin=pin, final=True)
+        self.feed(400)
+        self.assertEqual(self.gate(), "LEARNING")
+        self.assertIsNone(self.store.load("ClosedQH1", create=True))
+
+    def test_revision_zero_keeps_seed_after_restart(self):
+        self.boot()
+        pin = self.svc.pin()
+        self.assertEqual(pin["revision"], 0)
+        self.feed(60, pin=pin)
+        self.svc.close()
+        self.save_profile(1, .34, .36)
+        self.boot()
+        self.svc.restore_pin(pin)
+        self.feed(60, pin=pin)
+        x = self.feed(400, 30.165, pin=pin)
+        c = x["nor14_calibration"]
+        self.assertIsNone(self.svc.info(None)["error"])
+        self.assertEqual((c["revision"], c["status"], c["high1"]["status"]),
+                         (0, "NO_COVERAGE", "NO_COVERAGE"))
+        self.assertEqual(x["nor14_alpha"]["fall_weight"], pin["seed"])
+        self.assertIsNone(c["high1"]["lap_ns"])
+
+    def test_missing_revision_never_substitutes_latest(self):
+        self.save_profile(2, .34, .36)
+        self.boot()
+        missing = dict(self.svc.pin(), revision=1)
+        with self.assertLogs(level="ERROR"):
+            self.svc.restore_pin(missing)
+        self.feed(60, pin=missing)
+        x = self.feed(400, 30.165, pin=missing)
+        self.assertTrue(self.svc.info(None)["error"])
+        self.assertEqual(x["nor14_alpha"]["fall_weight"], missing["seed"])
+        self.assertNotEqual(x["nor14_calibration"]["status"], "APPLIED")
+        self.assertEqual(self.store.load("ClosedQH1")["revision"], 2)
+
+    def test_campaign_uses_pinned_means_through_restart_and_final(self):
+        self.save_profile(1, .34, .36)
+        self.boot()
+        self.feed(400)
+        pin = json.loads(json.dumps(self.svc.pin()))
+        self.assertEqual(pin["revision"], 1)
+        self.feed(60, pin=pin)
+        self.assertEqual(self.gate(), "SCIENCE")
+        self.svc.close()
+        # A newer model at startup cannot change a recovered science campaign.
+        newest = self.save_profile(2, .44, .46)
+        self.boot()
+        self.svc.restore_pin(pin)
+        self.feed(60, pin=pin)
+        x = self.feed(400, 30.165, pin=pin)
+        c = x["nor14_calibration"]
+        self.assertEqual((c["revision"], c["status"], c["high1"]["status"]), (1, "APPLIED", "APPLIED"))
+        self.assertAlmostEqual(x["nor14_alpha"]["fall_weight"], .34)
+        self.assertAlmostEqual(c["high1"]["fall_weight"], .36)
+        science = self.svc.info()
+        self.assertGreater(science["received_seconds"]["APPLIED"], 0)
+        self.assertGreater(science["received_seconds"]["high1"]["APPLIED"], 0)
+        self.assertEqual(science["comparison"]["n"], 0)
+        self.assertEqual(self.gate(), "SCIENCE")
+        x = self.feed(1, 30.165, pin=pin, final=True)
+        self.assertEqual(x["nor14_calibration"]["revision"], 1)
+        self.assertEqual(self.gate(), "SCIENCE")
+        self.feed(1)
+        self.assertEqual(self.gate(), "DWELL")
+        self.assertEqual(self.store.load("ClosedQH1"), newest)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

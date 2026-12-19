@@ -28,42 +28,31 @@
     font-size: var(--reading-size);
     line-height: 1.1;
   }
-  dl, dd, p { margin: 0; }
-  .facts { display: grid; row-gap: 0.2rem; }
-  .facts div, .clock-ppb div, .campaign-alt {
-    display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.5rem;
+  dl, dd, h2, p { margin: 0; }
+  section + section { margin-top: 0.45rem; border-top: 1px solid #285428; padding-top: 0.35rem; }
+  h2, dl div {
+    display: flex; justify-content: space-between; align-items: baseline;
+    column-gap: 0.4rem; overflow-wrap: anywhere;
   }
-  .facts dd, .clock-ppb dd { margin-inline-start: auto; }
-  .facts dt, .campaign-name, .unit { color: #85ff85; }
-  .unit, .lap dt, .clock-ppb dt { font-size: var(--label-size); }
-  dd { white-space: nowrap; }
-  section { margin-top: 0.45rem; border-top: 1px solid #285428; padding-top: 0.35rem; }
-  .campaign-name { margin-bottom: 0.2rem; overflow-wrap: anywhere; }
-  .lantern-heading {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
-    column-gap: 0.5rem; font-size: var(--label-size);
-  }
-  #norm-light { font-size: var(--reading-size); }
-  .campaign-alt { margin-top: 0.2rem; justify-content: space-between; }
-  .campaign-alt span { white-space: nowrap; }
-  .lap div { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
-  .lap div + div { margin-top: 0.15rem; }
-  .lap dd, .clock-ppb .masthead { text-align: right; font-size: var(--masthead-size); line-height: 1.05; }
-  .lap dt, .clock-ppb dt { min-width: 0; }
-  .lap dd, .clock-ppb dd { flex-shrink: 0; }
-  .lap .rolling dd { font-size: inherit; }
-  .clock-ppb { line-height: 1.1; }
-  .clock-ppb + .clock-ppb { margin-top: 0.3rem; }
+  h2 { flex-wrap: wrap; margin-bottom: 0.2rem; font: inherit; color: #85ff85; }
+  .plain h2 { display: none; }
+  .plain dt { color: #85ff85; font-size: inherit; }
+  .plain div + div { margin-top: 0.2rem; }
+  .badge { color: #ccc; margin-inline-start: auto; }
+  [data-tone="green"] { color: #85ff85; }
+  [data-tone="amber"] { color: #ffd35c; }
+  [data-tone="red"] { color: #ff716d; }
+  .unit { color: #85ff85; }
+  dt, .unit { font-size: var(--label-size); }
+  dd { flex-shrink: 0; max-width: 70%; text-align: right; }
+  .emphasis dd { font-size: var(--masthead-size); line-height: 1.05; }
+  .gap { margin-top: 0.3rem; }
   #status { margin-top: 0.5rem; color: #ffdc67; }
   #status:empty { display: none; }
   @media (max-height: 26rem) and (orientation: landscape) {
-    main { font-size: 1rem; --label-size: 1rem; line-height: 1.15; }
-    .facts { row-gap: 0; }
-    section { margin-top: 0.25rem; padding-top: 0.25rem; }
-    .campaign-name { margin-bottom: 0.15rem; font-size: 1rem; }
-    .campaign-alt { margin-top: 0; font-size: 1rem; }
-    .lap div + div { margin-top: 0; }
-    main { --masthead-size: clamp(1.65rem, 9.3dvh, 2.85rem); }
+    main { font-size: 1rem; --label-size: 1rem; --masthead-size: clamp(1.65rem, 9.3dvh, 2.85rem); }
+    .plain div + div { margin-top: 0; }
+    section + section { margin-top: 0.25rem; padding-top: 0.25rem; }
   }
   @media (max-width: 32rem) and (orientation: portrait) {
     main {
@@ -72,103 +61,73 @@
       --masthead-size: clamp(1.25rem, 6.5vw, 2rem);
       line-height: 1.05;
     }
-    .facts { row-gap: 0.1rem; }
-    section { margin-top: 0.35rem; padding-top: 0.25rem; }
-    .lap div + div, .campaign-alt { margin-top: 0.1rem; }
+    .plain div + div, .gap { margin-top: 0.1rem; }
+    section + section { margin-top: 0.35rem; padding-top: 0.25rem; }
   }
 </style>
 <main>
-  <dl class="facts">
-    <div><dt>SYSTEM TIME</dt><dd><span id="system_time">---</span> <span class="unit">UTC</span></dd></div>
-    <div><dt>ALT</dt><dd id="altitude">---</dd></div>
-    <div><dt>BME PD</dt><dd><span id="bme_pd">---</span> <span class="unit">°C</span></dd></div>
-    <div><dt>MAX31865</dt><dd><span id="max31865">---</span> <span class="unit">°C</span></dd></div>
-    <div><dt>BME OUT</dt><dd><span id="bme_out">---</span> <span class="unit">°C</span></dd></div>
-  </dl>
-  <section aria-labelledby="lantern-title">
-    <p class="campaign-name lantern-heading"><span id="lantern-title">LANTERN</span>
-      <span id="norm-light">NORM: ● NO DATA</span></p>
-    <dl class="lap">
-      <div><dt>PHOTON LAP · 1-SEC</dt><dd id="lap_1s">---</dd></div>
-      <div class="rolling"><dt>60-SEC</dt><dd id="lap_60s">---</dd></div>
-      <div class="rolling"><dt>10-MIN</dt><dd id="lap">---</dd></div>
-      <div><dt>1-HOUR</dt><dd id="lap_1h">---</dd></div>
-      <div class="rolling"><dt>SD · 60-SEC</dt><dd><span id="lap_sd_60s_ps">---</span> <span class="unit">ps</span></dd></div>
-      <div><dt id="lap-delta-label">LAP DELTA</dt><dd id="lap_delta">---</dd></div>
-    </dl>
-    <footer class="campaign-alt">
-      <span><span class="unit">ALT DELTA</span> <span id="lantern_delta_alt">---</span></span>
-    </footer>
-  </section>
-  <section aria-labelledby="tempest-title">
-    <p class="campaign-name" id="tempest-title">TEMPEST</p>
-    <dl class="clock-ppb" aria-labelledby="ocxo1-title">
-      <div><dt id="ocxo1-title">OCXO1 · 1-HOUR PPB</dt><dd class="masthead" id="ocxo1_60_min">---</dd></div>
-      <div><dt>8-HOUR</dt><dd id="ocxo1_8_hour">---</dd></div>
-      <div><dt>24-HOUR</dt><dd id="ocxo1_24_hour">---</dd></div>
-      <div><dt id="ocxo1_delta_label">Δ PPB</dt><dd class="masthead" id="ocxo1_delta_ppb">---</dd></div>
-    </dl>
-    <dl class="clock-ppb" aria-labelledby="ocxo2-title">
-      <div><dt id="ocxo2-title">OCXO2 · 1-HOUR PPB</dt><dd class="masthead" id="ocxo2_60_min">---</dd></div>
-      <div><dt>8-HOUR</dt><dd id="ocxo2_8_hour">---</dd></div>
-      <div><dt>24-HOUR</dt><dd id="ocxo2_24_hour">---</dd></div>
-      <div><dt id="ocxo2_delta_label">Δ PPB</dt><dd class="masthead" id="ocxo2_delta_ppb">---</dd></div>
-    </dl>
-    <footer class="campaign-alt">
-      <span><span class="unit">ALT DELTA</span> <span id="tempest_delta_alt">---</span></span>
-    </footer>
-  </section>
+  <div id="display"></div>
   <p id="status" role="status">CONNECTING TO ZPNET</p>
 </main>
+<template id="section">
+  <section>
+    <h2><span></span><span class="badge"></span></h2>
+    <dl></dl>
+  </section>
+</template>
+<template id="row">
+  <div><dt></dt><dd><span></span> <span class="unit"></span></dd></div>
+</template>
 <script>
-  const fields = ["system_time", "altitude", "bme_pd", "max31865", "bme_out",
-                  "lap_1s", "lap_60s", "lap", "lap_1h", "lap_sd_60s_ps"];
-  function setText(id, value) { document.getElementById(id).textContent = value ?? "---"; }
+  const display = document.getElementById("display");
+  const statusLine = document.getElementById("status");
 
-  function campaignTitle(label, run) {
-    if (!run) return label;
-    return (run.active ? label : "LAST " + label) + " · " + run.name;
+  function text(node, value = "") {
+    if (node.textContent !== value) node.textContent = value;
   }
 
-  function render(stats, message) {
-    for (const name of fields) setText(name, stats[name]);
-    const lantern = stats.lantern;
-    setText("lantern-title", campaignTitle("LANTERN", lantern));
-    setText("norm-light", "NORM: ● " + (stats.norm_advisory ?? "NO DATA"));
-    document.getElementById("norm-light").style.color =
-      ({green:"#85ff85", amber:"#ffd35c", red:"#ff716d"})[stats.norm_tone] ?? "#ccc";
-    setText("lantern_delta_alt", lantern?.delta_alt);
-    setText("lap_delta", lantern?.delta);
-    const deltaLabel = lantern?.active === false ? "LAST LAP DELTA" : "LAP DELTA";
-    setText("lap-delta-label", lantern?.lap_window ? deltaLabel + " · " + lantern.lap_window : deltaLabel);
+  // Keep the existing rows between snapshots, even when a measurement changes.
+  function sync(list, templateId, items, update) {
+    const template = document.getElementById(templateId).content.firstElementChild;
+    while (list.childElementCount > items.length) list.lastElementChild.remove();
+    items.forEach((item, i) => {
+      const node = list.children[i] || list.appendChild(template.cloneNode(true));
+      update(node, item);
+    });
+  }
 
-    const tempest = stats.tempest;
-    setText("tempest-title", campaignTitle("TEMPEST", tempest));
-    setText("tempest_delta_alt", tempest?.delta_alt);
-    const ppbLabel = tempest?.active === false ? "LAST Δ PPB" : "Δ PPB";
-    for (const lane of ["ocxo1", "ocxo2"]) {
-      setText(lane + "_delta_label", tempest?.ppb_window ? ppbLabel + " · " + tempest.ppb_window : ppbLabel);
-      setText(lane + "_delta_ppb", tempest?.[lane]?.bookend_delta_ppb);
-      for (const period of ["60_min", "8_hour", "24_hour"]) {
-        setText(lane + "_" + period, stats.ocxo_ppb?.[period]?.[lane]);
-      }
-    }
-    setText("status", message);
+  function render(model) {
+    if (model.version !== 1) throw new Error("Unknown STATS display version");
+    sync(display, "section", model.sections, (section, group) => {
+      const [title, badge] = section.querySelector("h2").children;
+      text(title, group.title);
+      text(badge, group.badge);
+      const tone = group.tone || "idle";
+      if (badge.dataset.tone !== tone) badge.dataset.tone = tone;
+      section.classList.toggle("plain", !group.title && !group.badge);
+
+      sync(section.querySelector("dl"), "row", group.rows, (line, row) => {
+        line.classList.toggle("emphasis", !!row.emphasis);
+        line.classList.toggle("gap", !!row.gap);
+        const [label, reading] = line.children;
+        text(label, row.label);
+        text(reading.firstElementChild, row.value);
+        text(reading.lastElementChild, row.unit);
+      });
+    });
+    text(statusLine, model.status);
   }
 
   async function refresh() {
     const request = new AbortController();
     const timeout = setTimeout(() => request.abort(), 2500);
     try {
-      const response = await fetch("/stats.json", {signal: request.signal, cache: "no-store"});
+      const response = await fetch("/display.json", {signal: request.signal, cache: "no-store"});
       if (!response.ok) throw new Error("STATS request failed");
-      const stats = await response.json();
-      const stale = [];
-      if (!stats.clocks_live) stale.push("CLOCKS");
-      if (!stats.photons_live) stale.push("PHOTONS");
-      render(stats, stale.length ? stale.join(" + ") + " FEED UNAVAILABLE" : "");
+      render(await response.json());
     } catch {
-      render({}, "ZPNET CONNECTION LOST");
+      display.replaceChildren();
+      text(statusLine, "NO CONNECTION");
     } finally {
       clearTimeout(timeout);
       setTimeout(refresh, 1000);

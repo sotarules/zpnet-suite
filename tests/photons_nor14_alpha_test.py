@@ -87,26 +87,19 @@ class Alpha(unittest.TestCase):
         self.assertEqual(alpha.preview(ph)["status"], "TRANSITION")
 
     def test_commands(self):
-        info, change = core.COMMANDS["NOR14_ALPHA_INFO"], core.COMMANDS["NOR14_ALPHA_SET"]
-        with patch.multiple(core, _alpha_fall_weight=.5, _latest_photons=None):
+        info = core.COMMANDS["NOR14_ALPHA_INFO"]
+        self.assertNotIn("NOR14_ALPHA_SET", core.COMMANDS)
+        with patch.object(core, "_latest_photons", None):
             self.assertIsNone(info(None)["payload"]["latest"])
             self.assertFalse(info({"x": 1})["success"])
-            for w in (0, 1, "0.33"):
-                result = change(dict(fall_weight=w))["payload"]
-                self.assertEqual(result["requested_fall_weight"], float(w))
-                self.assertEqual(result["requested_rise_weight"], 1 - float(w))
-            for bad in (None, True, -1, 1.01, "NaN", "inf", "bad", [], {}):
-                self.assertFalse(change({"fall_weight": bad})["success"])
-            for args in (None, {}, {"fall_weight": .7, "offset": 1}):
-                self.assertFalse(change(args)["success"])
-            self.assertEqual(info({})["payload"]["requested_fall_weight"], .33)
+            self.assertEqual(info({})["payload"]["seed"], .33)
 
     def test_ingress_and_publication(self):
         # Exercise real queueing and row creation. Bypass only unrelated
         # firmware recovery fields and checkpoint/cadence bookkeeping.
         pending = queue.Queue()
         with patch.multiple(
-                core, _fragment_queue=pending, _alpha_fall_weight=.5, _latest_photons=None,
+                core, _fragment_queue=pending, _latest_photons=None,
                 _latest_fragment=None, _fragments_received=0, _fragments_queued=0,
                 _latest_fragment_received_monotonic=None, _latest_fragment_received_utc=None,
                 _fan_snapshot=lambda: {}, _note_ingress_queue_depth=lambda: None,
@@ -118,10 +111,9 @@ class Alpha(unittest.TestCase):
             del third["photons"]["nor14"]["f2"]
             core.on_photons_fragment(first)
             self.assertNotIn("_pi_alpha_fall_weight", first)
-            core.COMMANDS["NOR14_ALPHA_SET"]({"fall_weight": .33})
             core.on_photons_fragment(second)
             core.on_photons_fragment(third)
-            for seq, w in enumerate((.5, .33, .33), 1):
+            for seq, w in enumerate((.33, .33, .33), 1):
                 f = pending.get_nowait()
                 t = f["_pi_ingress"]
                 ctx = dict(environment={"pd": {}}, _pi_context_timing=dict(
@@ -139,7 +131,7 @@ class Alpha(unittest.TestCase):
                 self.assertEqual(info["latest_sequence"], seq)
                 self.assertEqual(info["latest"], p)
                 self.assertEqual(info["latest_raw_ns"], 5150.)
-                self.assertEqual(info["requested_fall_weight"], .33)
+                self.assertEqual(info["seed"], .33)
 
     @staticmethod
     def watch(*rows, override=None):

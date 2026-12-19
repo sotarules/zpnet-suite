@@ -149,9 +149,9 @@ class Fixed(unittest.TestCase):
             db.assert_not_called()
             command.assert_not_called()
             self.assertTrue(core.cmd_start(args)["success"])  # zero addition, not a missing LAP
-            self.assertEqual(core._active_campaign["lap_model"], "RAW")
+            self.assertEqual(core._active_campaign["lap_model"], "NOR14-Q")
             master = json.loads(cur.execute.call_args.args[1][2])
-            self.assertEqual((master["lap_model"], master["lap_bookend_window"]), ("RAW", "60_min"))
+            self.assertEqual((master["lap_model"], master["lap_bookend_window"]), ("NOR14-Q", "60_min"))
 
     def test_campaign_unequal_races_mid_run_restart_and_missing_pair(self):
         analysis, counts = core.AnalysisState(), {}

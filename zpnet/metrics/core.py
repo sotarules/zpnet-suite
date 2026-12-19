@@ -77,10 +77,10 @@ def _photons_visible_lines(lines: list[str], body_height: int) -> list[str]:
         return lines
     for index, line in enumerate(lines):
         columns = line.split()
-        if columns[:2] != ["SEC", "LAP"] and columns[:3] != ["SEC", "RAW", "LAP"]:
+        if columns[:2] not in (["SEC", "LAP"], ["SEC", "NOR14-Q"]) and columns[:3] != ["SEC", "RAW", "LAP"]:
             continue
         head, tail = lines[:index], lines[index + 1:]
-        if columns[1] == "RAW" and len(head) + 2 > body_height:
+        if columns[1] in ("RAW", "NOR14-Q") and len(head) + 2 > body_height:
             # Shorten the live tail before sacrificing any section. On
             # very short terminals omit whole lower-priority sections,
             # retaining one blank line between the remaining sections.

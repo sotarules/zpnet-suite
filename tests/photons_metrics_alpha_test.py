@@ -11,6 +11,8 @@ if __name__ == "__main__":
 
 with patch("threading.Thread.start"):
     from zpnet.metrics import core, photons_alpha, readout_blocks as metrics
+    from zpnet.stats import core as stats
+    from zpnet.processes.photons import nor12r
 
 
 def point(seq, lap=5130., count=850, weight=.33):
@@ -46,6 +48,154 @@ def publication(seq):
 
 
 class AlphaMetrics(unittest.TestCase):
+    def q_publication(self, seq, source="APPLIED", reason="APPLIED"):
+        row = publication(seq)
+        row["photons"]["stats"]["lap_buckets"] = {"60_min": dict(sample_count=800, mean_lap_ns=5141.)}
+        high = dict(status="APPLIED", lap_ns=5129.125, fall_weight=.35)
+        row["nor14_calibration"] = dict(sensor="q", status=reason, high1=high, q=.315, direction="ASC",
+                                       policy="WELFORD_MEAN", seed=.33, fixed_ns=5130., profile="ClosedQH1",
+                                       revision=201, fall_weight=.33 if source == "APPLIED" else None,
+                                       lap_ns=5130. if source == "APPLIED" else None)
+        # q can also predict .33. Only the published source identifies a fallback.
+        bucket = dict(mean_lap_ns=5130.25, applied_mean_lap_ns=5130.125, applied_revision=201,
+                      sample_count=51000, fixed_seconds=3)
+        row["campaign"].update(campaign_id=1, lap_model="NOR14-Q", mean_lap_ns=5130.5, start_lap_ns=5130.,
+                               nor14_pin=dict(revision=201),
+                               nor14_start=dict(applied_mean_lap_ns=5130.0625, fixed_seconds=1,
+                                                applied_revision=201),
+                               nor14_population=dict(fixed_seconds=2))
+        row["lap_scatter"]["windows"]["60_min"] = dict(n=60, fixed_seconds=3)
+        if source == "UNAVAILABLE":
+            bucket = dict(sample_count=0, mean_lap_ns=None, fixed_seconds=0, unavailable_seconds=60)
+            row["nor14_alpha"].update(status="NO_PAIRS", n=0)
+        row["nor12r"]["raw_ns"] = 5141.
+        row["nor12r"] = nor12r.q_result(row)
+        row["nor12r"]["lap_buckets"] = {"60_min": bucket}
+        self.assertEqual(row["nor12r"]["source"], source)
+        return row
+
+    def test_q_canonical_races_and_layout(self):
+        rows = [self.q_publication(n) for n in range(1, 25)]
+        rows.append(self.q_publication(25, "FIXED", "NO_COVERAGE"))
+        with patch.object(metrics, "_get_photons_rolling_payloads", return_value=rows), \
+                patch.object(metrics, "_get_system_snapshot", return_value={}), \
+                patch.object(metrics._PHOTONS_READ_MODEL, "get", return_value=(None, None, "NOMINAL")), \
+                patch.object(metrics._PHOTONS_LIVE_TAP, "stale", return_value=False):
+            lines = metrics.photons_detail_readout()
+            self.assertIn("NORMALIZATION: NOR14-Q", lines[0])
+            self.assertIn("FIXED 0.33 NO_COVERAGE", lines[0])
+            self.assertEqual(lines[0].tone, "amber")
+            self.assertEqual(lines[3].split()[1:5], ["5,130.000000", "---", "---", "5,130.250000"])
+            self.assertEqual(lines[7].split()[:6], ["FIXED", "N", "---", "---", "---", "3"])
+            self.assertIn("+0.250000", lines[-1])
+            self.assertEqual(lines[-1].split()[-3:], ["1", "3", "2"])
+            self.assertEqual(lines[-5].split()[3:5], ["0.330000", "APPLIED"])
+            self.assertEqual(lines[-4].split()[:10],
+                             ["25", "5,130.000000", "5,141.000000", "0.330000", "FIXED",
+                              "NO_COVERAGE", "850/851", "NOMINAL", "0.350000", "5,129.125000"])
+            header = next(s for s in lines if s.startswith("SEC "))
+            self.assertIn("NOR14-Q", header)
+            self.assertNotIn("PREVIEW", header)
+            self.assertEqual(header.index("SOURCE"), lines[-4].index("FIXED"))
+            self.assertEqual(len(header), len(lines[-4]))
+            for height in range(16, len(lines)):
+                visible = core._photons_visible_lines(lines, height)
+                self.assertIn(header, visible)
+                self.assertIn(lines[-4], visible)
+                self.assertLessEqual(len(visible), height)
+
+            self.assertNotIn("MIXED REV", lines[-1])
+            rows[-1]["nor12r"]["lap_buckets"]["60_min"]["applied_revision"] = "MIXED"
+            lines = metrics.photons_detail_readout()
+            self.assertIn("MIXED REV 1-HOUR", lines[7])
+            self.assertIn("+0.250000 MIXED REV", lines[-1])
+            rows[-1]["nor12r"]["lap_buckets"]["60_min"]["applied_revision"] = 200
+            rows[-1]["campaign"]["nor14_start"]["applied_revision"] = 200
+            lines = metrics.photons_detail_readout()
+            self.assertIn("REV != PIN 1-HOUR", lines[7])
+            self.assertIn("+0.250000 REV != PIN", lines[-1])
+            rows.append(self.q_publication(26, "UNAVAILABLE", "NO_PAIRS"))
+            lines = metrics.photons_detail_readout()
+            self.assertEqual(lines[3].split()[1:], ["---"] * 6)
+            self.assertEqual(lines[-4].split()[:6], ["26", "---", "5,141.000000", "---", "UNAVAILABLE", "NO_PAIRS"])
+            self.assertNotIn("+0.250000", lines[-1])
+            past = dict(rows[-1].pop("campaign"), lap_model="RAW", final=True, end_lap_ns=5140.)
+            with patch.object(metrics.last_lantern, "get", return_value=past):
+                self.assertIn("1-HOUR RAW", metrics.photons_detail_readout()[-2])
+
+    def test_q_campaign_columns_follow_selected_bookends(self):
+        live = self.q_publication(11)
+        master = dict(id=1, campaign="Night", active=True, lap_bookend_window="60_min",
+                      lap_model="NOR14-Q", seconds=10, start_lap_ns=5130., end_lap_ns=5130.125,
+                      mean_lap_ns=5130.25, start_fixed=1, end_fixed=6, fixed_seconds=5)
+        with patch.object(metrics, "_get_photons_rolling_payloads", return_value=[live]), \
+                patch.object(metrics._PHOTONS_READ_MODEL, "get", return_value=([master], None, "NOMINAL")):
+            self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-5:],
+                             ["5,130.500000", "NOR14-Q", "1", "3", "2"])
+            live["nor12r"]["lap_buckets"]["60_min"]["applied_revision"] = 200
+            self.assertIn("+0.250000 MIXED REV", metrics.photons_campaigns_readout()[-1])
+            live["campaign"].update(final=True, end_lap_ns=5130.5, nor14_end=dict(fixed_seconds=4))
+            self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-3:], ["1", "4", "2"])
+            self.assertNotIn("MIXED REV", metrics.photons_campaigns_readout()[-1])
+            master.update(active=False, seconds=12, revision_note="REV != PIN")
+            self.assertIn("+0.125000 REV != PIN", metrics.photons_campaigns_readout()[-1])
+            self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-5:],
+                             ["5,130.250000", "NOR14-Q", "1", "6", "5"])
+
+    def test_q_stats_compares_sources_and_bookends(self):
+        class Cache:
+            def age_s(self, topic):
+                return 0 if topic == "PHOTONS" else None
+            def get(self, topic):
+                return self.row
+        cache = Cache()
+        with patch.object(stats.last_tempest, "get", return_value=None):
+            for source, reason, tone in (("APPLIED", "APPLIED", "green"), ("FIXED", "WARMUP", "amber"),
+                                         ("UNAVAILABLE", "NO_PAIRS", "red")):
+                cache.row = self.q_publication(11, source, reason)
+                result = stats.snapshot(cache)
+                self.assertEqual(result["lap_model"], "NOR14-Q")
+                self.assertEqual(result["lap_source"], source)
+                self.assertEqual(result["lap_reason"], reason)
+                self.assertEqual(result["norm_tone"], tone)
+                self.assertEqual(result["lap_revision"], 201)
+                self.assertEqual(result["lap_raw_1s"], "5,141.000000")
+                self.assertEqual(result["lap_high1_1s"], "5,129.125000")
+                if source == "UNAVAILABLE":
+                    for key in ("lap_1s", "lap_adj_1s", "lap_1h", "lap_weight"):
+                        self.assertIsNone(result[key])
+                    self.assertIsNone(result["lantern"]["delta"])
+                    self.assertIsNone(result["lantern"]["applied_delta"])
+                    continue
+                self.assertEqual(result["lap_1s"], "5,130.000000")
+                self.assertEqual(result["lap_adj_1s"], "-11.000000")
+                self.assertEqual(result["lap_fixed_seconds"]["60_min"], 3)
+                self.assertEqual(result["lantern"]["delta"], "+0.250000")
+                self.assertEqual(result["lantern"]["applied_delta"], "+0.062500")
+                self.assertEqual(result["lantern"]["fixed_seconds"], 2)
+                self.assertIsNone(result["lantern"]["revision_note"])
+                cache.row["nor12r"]["lap_buckets"]["60_min"]["applied_revision"] = "MIXED"
+                self.assertEqual(stats.snapshot(cache)["lap_revision_notes"]["60_min"], "MIXED REV")
+                cache.row["campaign"].update(final=True, end_lap_ns=5130.5,
+                    nor14_end=dict(fixed_seconds=4, applied_mean_lap_ns=5130.25, applied_revision=201))
+                final = stats.snapshot(cache)["lantern"]
+                self.assertEqual(final["end_fixed_seconds"], 4)
+                self.assertEqual(final["delta"], "+0.500000")
+                self.assertEqual(final["applied_delta"], "+0.187500")
+                for start, end, note in ((201, 200, "MIXED REV"), (200, 200, "REV != PIN"),
+                                         ("MIXED", "MIXED", "MIXED REV"), (None, None, None)):
+                    cache.row["campaign"]["nor14_start"]["applied_revision"] = start
+                    cache.row["campaign"]["nor14_end"]["applied_revision"] = end
+                    final = stats.snapshot(cache)["lantern"]
+                    self.assertEqual(final["pinned_revision"], 201)
+                    self.assertEqual(final["revision_note"], note)
+                    self.assertEqual(final["start_applied_revision"], start)
+                    self.assertEqual(final["end_applied_revision"], end)
+                    self.assertEqual(final["delta"], "+0.500000")
+                    self.assertIsNone(final["applied_delta"])
+                cache.row["nor12"].update(status="FAULT", reason="DAC")
+                self.assertEqual(stats.advisory(cache.row), ("red", "FAULT: DAC"))
+
     def test_effective_weight_and_fixed_fallback(self):
         row = publication(11)
         row["nor14_calibration"] = dict(sensor="pd", status="APPLIED")

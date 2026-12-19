@@ -23,7 +23,8 @@ if __name__ == "__main__":
 
 from zpnet.shared import display_format as display, photons_voltage as voltage
 from zpnet.shared.photons_advisory import _photons_race_health, advisory, nor12_control
-
+from zpnet.stats.display import display_model
+from zpnet.processes.photons import nor12r
 
 def source(name):
     return (ROOT / name).read_text()
@@ -47,7 +48,7 @@ def test_photons_bookends():
                         "_missed_hour_anchor", "_missed_start_lap",
                         "_campaign_public_decoration", "_campaign_decoration_from_firmware",
                         "_master_campaign_mean_lap"], {
-        "copy": copy, "_campaign_lock": RLock(), "_state_lock": RLock(),
+        "copy": copy, "nor12r": nor12r, "_campaign_lock": RLock(), "_state_lock": RLock(),
         "_closing_campaigns": [],
         "PHOTONS_RECOVERY_60_SEC_SECONDS": 60,
         "PHOTONS_RECOVERY_10_MIN_SECONDS": 600,
@@ -322,6 +323,19 @@ def test_stats():
                     "8_hour": {"ocxo1": None, "ocxo2": None},
                     "24_hour": {"ocxo1": None, "ocxo2": None}}
     assert drive["ocxo_ppb"] == expected_ppb
+    facts, lantern, tempest = display_model(drive)["sections"]
+    assert [(r["label"], r["value"], r.get("unit", "")) for r in facts["rows"]] == [
+        ("SYSTEM TIME", "20:00:00", "UTC"), ("ALT", "2,531 (8,304)", ""),
+        ("BME PD", "32.50", "°C"), ("MAX31865", "33.25", "°C"), ("BME OUT", "19.75", "°C")]
+    assert lantern["title"].startswith("LANTERN") and tempest["title"].startswith("LAST TEMPEST")
+    assert [(r["label"], r["value"]) for r in lantern["rows"][-2:]] == [
+        ("LAP DELTA · 10-MIN", "+0.400000"), ("ALT DELTA", "+2,500 (+8,202)")]
+    assert [(r["label"], r["value"]) for r in tempest["rows"]] == [
+        ("OCXO1 · 1-HOUR PPB", "+0.125000"), ("8-HOUR", "---"), ("24-HOUR", "---"),
+        ("LAST Δ PPB · 10-MIN", "+1.000000"),
+        ("OCXO2 · 1-HOUR PPB", "---"), ("8-HOUR", "---"), ("24-HOUR", "---"),
+        ("LAST Δ PPB · 10-MIN", "-0.500000"), ("ALT DELTA", "+2 (+7)")]
+    assert lantern["rows"][-1]["gap"] and tempest["rows"][-1]["gap"] and tempest["rows"][4]["gap"]
     ns["last_tempest"].row = None
     no_campaign = ns["snapshot"](cache)
     assert no_campaign["tempest"] is None and no_campaign["ocxo_ppb"] == expected_ppb
@@ -393,23 +407,6 @@ def test_metrics_html():
     })
     assert len(footer) == 3 and "START C" in footer[0] and "DELTA ALT" in footer[0]
     assert all("31.1250" in line and "+2525" in line for line in footer[1:])
-    html = source("zpnet/stats/index.html")
-    for removed in ("optical_", "thermal-", "target_c", "heater_detail", "fan_pwm",
-                    "high1_mv", "low1_mv", "delta_mv", "_delta_temp", "temperature_monitor"):
-        assert removed not in html
-    assert 'class="rolling"><dt>SD · 60-SEC' in html
-    assert 'PHOTON LAP · 1-SEC</dt><dd id="lap_1s"' in html
-    for name in ("system_time", "altitude", "bme_pd", "max31865", "bme_out", "norm-light",
-                 "lap_1h", "lap_60s", "lap", "lap_sd_60s_ps",
-                 "lantern_delta_alt", "tempest_delta_alt"):
-        assert html.count(f'id="{name}"') == 1
-    for lane in ("ocxo1", "ocxo2"):
-        assert f'class="masthead" id="{lane}_60_min"' in html
-        for reading in ("delta_ppb", "8_hour", "24_hour"):
-            assert f'id="{lane}_{reading}"' in html
-    assert '<th scope="col">N</th>' not in html
-
-
 
 
 def test_platform_header():

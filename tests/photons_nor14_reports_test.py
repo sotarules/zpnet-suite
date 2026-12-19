@@ -1,0 +1,196 @@
+"""zt photons_nor14_reports_test. Synthetic read-only CLI and tap checks."""
+from contextlib import redirect_stderr, redirect_stdout
+import csv
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests import photons_nor14 as report, photons_nor14_alpha as tap
+from tests.photons_nor14_alpha_test import observation
+from zpnet.processes.photons import nor12r, nor14_alpha as alpha, nor14_calibration as cal
+
+
+class Reports(unittest.TestCase):
+    def test_drift_uses_elapsed_time_across_unmatched_intervals(self):
+        matched = cal.Comparison()
+        ref = dict(lap_ns=5130., raw_ns=5140.)
+        for seq, h in ((100000, 0.), (101800, .5), (107200, 2.)):
+            matched.score(ref, 5130.+.1*h, 5130.-.04*h, 5130., 5140.+h, seq)
+        stats = matched.summary()
+        self.assertEqual((stats["n"], stats["span_h"]), (3, 2.))
+        self.assertAlmostEqual(stats["q_ps"]["slope_ps_hr"], 100.)
+        self.assertAlmostEqual(stats["high1_ps"]["slope_ps_hr"], -40.)
+
+    def test_status(self):
+        def entry(mean):
+            return dict(n=2, mean=mean, sd=2., slope_ps_hr=-4.5)
+
+        scores = dict(n=2, span_h=0.5, raw_ps=entry(12.), fixed_ps=entry(3.),
+                      q_ps=entry(-1.), high1_ps=entry(0.))
+        gate = dict(reason="LEARNING", site="Peninsula", distance_m=3., speed_mph=.01,
+                    dwell_s=300, required_s=300, pending=True)
+        latest = dict(revision=10, direction="ASC", q=.275, status="APPLIED",
+                      fall_weight=.315, lap_ns=5000., high1=dict(direction="DESC",
+                      high1_mv=374., status="NO_COVERAGE"))
+        p = dict(mode="AUTO", profile="ClosedQH1", revision=11, campaign=[None,0,None],
+                 policy="WELFORD_MEAN", seed=.33,
+                 gate=gate, latest=latest, error=None, blocks=4, scored=3, comparison=scores,
+                 scores=dict(alpha_ps=dict(n=3, mean=-1., sd=2.)),
+                 comparison_seconds=dict(scores, q_ps=dict(entry(-1.), slope_ps_hr=6.5), span_h=1.2),
+                 received_seconds=dict(APPLIED=180, NO_COVERAGE=60,
+                 high1=dict(APPLIED=120, NO_COVERAGE=120)))
+        with patch("zpnet.processes.processes.send_command", return_value=dict(success=True, payload=p)) as rpc, \
+                patch.object(report.sd, "scan") as scan, redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.main(["zt"]), 0)
+            rpc.assert_called_once_with(machine="PI", subsystem="PHOTONS", command="NOR14_CAL_INFO",
+                                        retries=1, timeout_s=5)
+            scan.assert_not_called()
+        for field in ("WELFORD_MEAN", "seed 0.330000", "LEARNING", "300/300 s", "pending yes",
+                      "revision 10", "0.315000", "NO_COVERAGE",
+                      "All scored q minutes  bias -1.00 ps  SD 2.00 ps  RMS 1.91 ps",
+                      "matched 2 (50.0%)", "Received seconds 240", "1s 1.20 hours  60s 0.50 hours"):
+            self.assertIn(field, out.getvalue())
+        q = next(line.split() for line in out.getvalue().splitlines() if line.startswith("q_ps"))
+        self.assertEqual(q[1:5], ["-1.00", "2.00", "1.73", "6.50"])
+        self.assertEqual(q[-1], "-4.50")
+
+    def test_fixed_status_and_rolling_coverage(self):
+        hour = dict(applied_seconds=120, fixed_seconds=20, unavailable_seconds=4, missing_seconds=1,
+                    mean_lap_ns=5130.02, applied_mean_lap_ns=5130.01, applied_revision="MIXED")
+        lap = dict(sequence=500, revision=6, model="NOR14-Q", source="FIXED", reason="NO_COVERAGE",
+                   lap_ns=5131., raw_ns=5142., fall_weight=.33, lap_buckets={"60_min": hour})
+        result = dict(success=True, payload=dict(revision=7, lap=lap))
+        with patch("zpnet.processes.processes.send_command", return_value=result), redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.live_status(), 0)
+        for field in ("seq 500  revision 6  FIXED (NO_COVERAGE)", "wF 0.330000", "RAW 5142.000000",
+                      "APPLIED 120 s  FIXED 0.33 20 s  unavailable 4 s  missing 1 s",
+                      "APPLIED only 5130.010000 ns  applied revision MIXED"):
+            self.assertIn(field, out.getvalue())
+
+    def test_campaign_coverage_and_csv(self):
+        row = dict(id=1, ts="t", name="Test", sequence=1, campaign_id="7", reset="0", upd="1",
+                   report_schema="PHOTONS_V1", snapshot="true", period="1000000000", acq=str(0x52353030),
+                   model="RAW_FLIGHT_V1", adjustment="0", pi_model="NOR14-Q", pi_adjustment="-10",
+                   pulse="500", changes="0", dac_state="CONFIGURED", dac="45875", dac_mode="NOR12",
+                   writes="0", cadence="1000", target="4700", raw="5140", raw_n="3", high="370",
+                   low="220", low_n="2", high_n="2", outside=None, altitude=None, elapsed_ms="1000",
+                   edge=observation()["photons"]["nor14"], cps="600000000", inp="4", input_mean="5140",
+                   lap_revision="6", lap_source="APPLIED", lap_reason="APPLIED", lap_ns="5130", lap_n="2",
+                   lap_wf=".33", high1_status="APPLIED", high1_lap_ns="5131")
+        fixed = dict(row, sequence=2, upd="2", lap_source="FIXED", lap_reason="WARMUP",
+                     lap_ns="5129", high1_status="WARMUP", high1_lap_ns=None)
+        missing = dict(fixed, sequence=3, upd="3", edge=None, lap_source="UNAVAILABLE",
+                       lap_n="0", lap_ns=None, lap_reason="OFF")
+        with patch.object(report.sd, "scan", return_value=(r for r in [row, fixed, missing])), \
+                redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            self.assertEqual(report.main(["zt", "Test", "--csv"]), 0)
+        decoded = list(csv.DictReader(StringIO(out.getvalue())))
+        self.assertEqual([r["lap_source"] for r in decoded], ["APPLIED", "FIXED"])
+        self.assertEqual(decoded[1]["raw_ns"], "5140.0")
+        self.assertEqual(decoded[1]["lap_reason"], "WARMUP")
+        self.assertIn("FIXED/WARMUP 1  UNAVAILABLE/OFF 1", err.getvalue())
+        self.assertIn("Matched APPLIED 1 s  q 5130.000000 ns  HIGH1 5131.000000 ns  RAW 5140.000000 ns",
+                      err.getvalue())
+        tally = report.PublishedLaps()
+        tally.observe(row)
+        tally.observe(dict(fixed, lap_n="6"))
+        self.assertEqual(tally.means("LAP"), "5129.250000")
+        self.assertEqual(tally.means("APPLIED"), "5130.000000")
+
+    def test_prior_mean_quality(self):
+        def node(q, n, bias, sd):
+            return dict(q=q, weight=dict(n=n+1, sd=.003, se=.002),
+                        mean_error_ps=dict(n=n, mean=bias, sd=sd))
+
+        model = dict(curves=dict(ASC=[node(.27, 1, -3., None), node(.28, 2, 1., 2.)], DESC=[]),
+                     high1=dict(curves=dict(ASC=[], DESC=[])))
+        with redirect_stdout(StringIO()) as out:
+            report.print_quality(model)
+        cells = next(line.split() for line in out.getvalue().splitlines() if line.startswith("q "))
+        # One hole between nodes. RMS = sqrt((9 + 2*1 + 4)/3).
+        self.assertEqual(cells, ["q","ASC","0.270","0.280","1","2","2","5",
+                                 "0.003000","0.002000","3","2.24"])
+
+    def test_frozen_status(self):
+        p = dict(mode="FROZEN", campaign=["Field",12,"start"], profile="ClosedQH1", revision=8,
+                 session="S", received_seconds=dict(high1={}), blocks=0)
+        with patch("zpnet.processes.processes.send_command", return_value=dict(success=True,payload=p)), \
+                redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.main(["zt", "--status"]), 0)
+        self.assertIn("revision 8  Field  FROZEN", out.getvalue())
+        self.assertIn("pinned revision", out.getvalue())
+        self.assertNotIn("Received seconds", out.getvalue())
+
+    def test_status_errors_and_options(self):
+        with patch("zpnet.processes.processes.send_command",
+                   return_value=dict(success=False, message="offline")), redirect_stderr(StringIO()) as err:
+            self.assertEqual(report.main(["zt", "--status"]), 1)
+            self.assertIn("offline", err.getvalue())
+        reply = dict(success=True, payload=dict(site_error="Ambiguous location"))
+        with patch("zpnet.processes.processes.send_command", return_value=reply), redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.main(["zt", "--status"]), 1)
+            self.assertIn("Ambiguous location", out.getvalue())
+        for args in (["name"], ["--coefficients"], ["--fast"], ["--seq-end","50"]):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                report.main(["zt", "--status"] + args)
+
+    def test_science_tap(self):
+        row = observation()
+        row["nor14_alpha"] = alpha.preview(row["photons"], .31)
+        row["nor14_calibration"] = dict(mode="FROZEN", sensor="q", session="S", profile="ClosedQH1",
+            revision=5, direction="ASC", q=.275, status="APPLIED", gate=dict(reason="SCIENCE"),
+            high1=dict(direction="DESC", high1_mv=370., status="NO_COVERAGE"))
+        stream = BytesIO(json.dumps(dict(type="publish", topic="PHOTONS", payload=row)).encode())
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(tap.watch(stream, 1, None), 0)
+        self.assertIn("0.310000", out.getvalue())
+        self.assertIn("NO_COVERAGE", out.getvalue())
+        self.assertIn("SCIENCE", out.getvalue())
+        fault = row["nor14_calibration"]
+        del fault["session"]
+        fault.update(revision=None, status="FAULT", error="Unavailable campaign pin")
+        stream = BytesIO(json.dumps(dict(type="publish", topic="PHOTONS", payload=row)).encode())
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(tap.watch(stream, 1, None), 0)
+        self.assertIn("Unavailable campaign pin", out.getvalue())
+
+    def test_canonical_tap(self):
+        def message(seq, source, reason):
+            row = observation(seq)
+            if source == "UNAVAILABLE":
+                del row["photons"]["nor14"]
+            p = row["nor14_alpha"] = alpha.preview(row["photons"], .33)
+            row["nor14_calibration"] = dict(mode="FROZEN", sensor="q", session="S", profile="ClosedQH1",
+                                           revision=5, direction="ASC", q=.275, status=reason,
+                                           policy="WELFORD_MEAN", fall_weight=.33, seed=.33,
+                                           lap_ns=p["lap_ns"], fixed_ns=p["lap_ns"])
+            row["nor12r"] = nor12r.q_result(row)
+            self.assertEqual(row["nor12r"]["source"], source)
+            return dict(type="publish", topic="PHOTONS", payload=row)
+
+        rows = [message(1, "APPLIED", "APPLIED"), message(2, "FIXED", "NO_DIRECTION"),
+                message(3, "UNAVAILABLE", "OFF")]
+        with redirect_stdout(StringIO()) as out:
+            stream = BytesIO(b"".join((json.dumps(row)+"\n").encode() for row in rows))
+            self.assertEqual(tap.watch(stream, len(rows), None), 0)
+        _, header, applied, fixed, unavailable = out.getvalue().splitlines()
+        self.assertIn("NOR14-Q LAP", header)
+        self.assertIn("APPLIED", applied)
+        self.assertIn("0.330000", fixed)
+        self.assertIn("FIXED/NO_DIRECTION", fixed)
+        self.assertIn("UNAVAILABLE/OFF", unavailable)
+        self.assertEqual(header.rindex("|"), unavailable.rindex("|"))
+        row = rows[1]["payload"]
+        row["nor12r"]["lap_ns"] = row["nor12r"]["raw_ns"]
+        with self.assertRaisesRegex(ValueError, "NOR14-Q disagrees"):
+            tap.sample(row, None)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

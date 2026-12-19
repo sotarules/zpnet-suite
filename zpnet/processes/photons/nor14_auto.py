@@ -1,0 +1,313 @@
+"""PHOTONS policy. Only committed, parked, campaign-free minutes can teach.
+
+Live predictions never wait for PostgreSQL. A campaign owns a reference to
+an immutable revision, even across a restart or a hot campaign change.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import logging
+import threading
+
+from zpnet.processes.photons import nor14_calibration as cal
+from zpnet.processes.photons.nor14_site import evidence
+
+
+SITE = "Peninsula"
+DWELL_SECONDS = 300
+DEFAULT_SEED = .33
+
+
+def _lookup_owner(row, offset=0):
+    return dict(campaign=cal.campaign_key(row), pin=dict(row["campaign"]["nor14_pin"]),
+                epoch=list(cal.epoch(row)), sequence=row["sequence"] + offset,
+                update=row["photons"]["stats"]["update_count"] + offset)
+
+
+class Parking:
+    """Require continuous good fixes and consecutive physical observations."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.first = self.previous = None
+        self.repeated = False
+        self.count = 0
+
+    def check(self, row, site, hold=None):
+        g = evidence(row, site)
+        reason = hold or g["reason"]
+        fix = g["fix_second"]
+        if reason == "PARKED":
+            seq = row["sequence"]
+            update = row["photons"]["stats"]["update_count"]
+            if self.previous:
+                last, prev, old_fix, epoch = self.previous
+                if (seq != last + 1 or update != prev + 1 or cal.epoch(row) != epoch):
+                    self.reset()
+                elif not 0 <= fix - old_fix <= 2 or (fix == old_fix and self.repeated):
+                    reason = "STALE_FIX"
+                else:
+                    self.repeated = fix == old_fix
+            if reason == "PARKED":
+                if self.first is None:
+                    self.first = fix
+                self.previous = seq, update, fix, cal.epoch(row)
+                self.count += 1
+        if reason != "PARKED":
+            self.reset()
+        elapsed = min(self.count - 1, fix - self.first) if self.count else 0
+        if reason == "PARKED":
+            reason = "LEARNING" if elapsed >= DWELL_SECONDS else "DWELL"
+        return dict(g, site=SITE, reason=reason, dwell_s=min(elapsed, DWELL_SECONDS),
+                    required_s=DWELL_SECONDS, pending=False)
+
+
+class Automatic:
+    def __init__(self, database):
+        self.store = cal.Store(database)
+        self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nor14")
+        self.lock = threading.RLock()
+        self.parking = Parking()
+        self.loaded = self.site = self.ambient = self.active = self.fault = None
+        self.pins = {}
+        self.error = "Awaiting startup"
+        self.site_error = None
+        self.gate = self.parking.check({}, None, "STARTUP")
+        self.held = self.pending = self.last_detail = None
+        self.lookup_image = None
+        self.closed = False
+
+    def startup(self):
+        """Load once after SYSTEM is ready and before campaign recovery."""
+        try:
+            model = self.store.load(cal.DEFAULT_PROFILE, create=True)
+            if model and (model["schema"] not in cal.Q_SCHEMAS or model["seed"] != DEFAULT_SEED):
+                raise ValueError("ClosedQH1 requires q, HIGH1 and seed 0.33")
+            self.loaded, self.error = model, None
+        except Exception as exc:
+            self.error = str(exc)
+            logging.exception("[photons/nor14] cannot load ClosedQH1")
+        try:
+            with self.store.database() as conn:
+                rows = conn.execute("SELECT payload FROM locations WHERE lower(location)=lower(%s)",
+                                    (SITE,)).fetchall()
+            if len(rows) == 1:
+                value = rows[0][0]
+                self.site = json.loads(value) if isinstance(value, str) else value
+            elif rows:
+                self.site_error = "Ambiguous Peninsula location"
+        except Exception as exc:
+            self.site_error = str(exc)
+            logging.exception("[photons/nor14] cannot look up Peninsula")
+        self.gate = self.parking.check({}, self.site, "WAITING_FOR_PHOTONS")
+
+    def pin(self):
+        """Command boundary. Capture a *committed* version, never a pending fit."""
+        with self.lock:
+            model = self.ambient.snapshot[0] if self.ambient else self.loaded
+            revision = model["revision"] if model else 0
+            if revision:
+                # At most one closing and one opening campaign can coexist.
+                # Already selected runs also own their immutable snapshots.
+                self.pins[revision] = model
+                while len(self.pins) > 2:
+                    del self.pins[next(iter(self.pins))]
+            pin = dict(profile=cal.DEFAULT_PROFILE, revision=revision, seed=DEFAULT_SEED,
+                       policy=cal.POLICY)
+            if self.error:
+                pin["error"] = self.error
+            return pin
+
+    def restore_pin(self, pin):
+        """Recovery may read an earlier revision. Never replace it with latest."""
+        try:
+            revision = pin["revision"]
+            if revision and revision not in self.pins:
+                model = self.store.load(cal.DEFAULT_PROFILE, revision)
+                if model["revision"] != revision or model["schema"] not in cal.Q_SCHEMAS:
+                    raise ValueError("incompatible pinned revision")
+                self.pins[revision] = model
+        except Exception:
+            # _select reports a missing pin on every affected observation.
+            logging.exception("[photons/nor14] unavailable campaign revision %r", pin)
+
+    def save_lookup(self, row, scatter):
+        """Keep directional history in the private checkpoint of this exact second."""
+        with self.lock:
+            run = self.active
+            if run and run.mode == "FROZEN" and not row["campaign"].get("final"):
+                if run.latest is not row["nor14_calibration"]:
+                    raise ValueError("NOR14 checkpoint is not the last applied observation")
+                scatter["nor14_lookup"] = dict(owner=_lookup_owner(row), segment=run.segment,
+                                              q=run.primary.checkpoint(), high1=run.voltage.checkpoint())
+
+    def restore_lookup(self, row, scatter):
+        """Stage a one-use frozen lookup. Never restore dwell or training observations."""
+        with self.lock:
+            self.parking.reset()
+            self._discard()
+            self.active = None
+            image = (scatter or {}).get("nor14_lookup")
+            if image and image["owner"] != _lookup_owner(row):
+                raise ValueError("NOR14 lookup checkpoint owner mismatch")
+            self.lookup_image = image
+
+    def _select(self, row):
+        previous = self.active
+        campaign = row.get("campaign")
+        if campaign is not None:
+            pin = campaign.get("nor14_pin")
+            if not pin or (pin["profile"], pin["seed"], pin["policy"]) != (
+                    cal.DEFAULT_PROFILE, DEFAULT_SEED, cal.POLICY):
+                raise ValueError("missing or incompatible NOR14 campaign pin")
+            if pin.get("error"):
+                raise ValueError(pin["error"])
+            revision = pin["revision"]
+            model = self.pins.get(revision)
+            if revision and (not model or model["seed"] != DEFAULT_SEED):
+                raise ValueError(f"unavailable pinned NOR14 revision {revision}")
+            if not (self.active and self.active.mode == "FROZEN"
+                    and self.active.campaign == cal.campaign_key(row)
+                    and self.active.snapshot[0]["revision"] == revision):
+                model = model or cal.initial("q", row, DEFAULT_SEED)
+                self.active = cal.Run("FROZEN", cal.DEFAULT_PROFILE, model, row)
+        else:
+            if self.error:
+                raise ValueError(self.error)
+            if self.ambient is None:
+                model = self.loaded or cal.initial("q", row, DEFAULT_SEED)
+                self.ambient = cal.Run("AUTO", cal.DEFAULT_PROFILE, model, row)
+            if self.active is not self.ambient:
+                self.active = self.ambient
+                self.active.reset_live()
+                self.active.last = None
+        run = self.active
+        model = run.snapshot[0]
+        if cal.configuration(row) != model["settings"]:
+            raise ValueError("acquisition or DAC differs from ClosedQH1")
+        if cal.epoch(row) != run.epoch:
+            run.reset_live()
+            run.epoch = cal.epoch(row)
+        # A live START, STOP or flash cut can change the table, but the two
+        # trailing input windows still describe the same physical signal.
+        # Transfer only the directional observations. Look up both weights
+        # afresh in the selected model. Training stays private to AUTO.
+        if (previous is not None and previous is not run and previous.epoch == run.epoch
+                and previous.snapshot[0]["settings"] == model["settings"]
+                and previous.last == (row["sequence"] - 1, row["photons"]["stats"]["update_count"] - 1)):
+            run.primary.restore(previous.primary.checkpoint())
+            run.voltage.restore(previous.voltage.checkpoint())
+        return run
+
+    def apply(self, row):
+        """Called only in the admitted live path, after campaign decoration."""
+        fixed = row["nor14_alpha"]
+        science = row.get("campaign") is not None
+        with self.lock:
+            image, self.lookup_image = self.lookup_image, None
+            try:
+                run = self._select(row)
+                if image and science and image["owner"] == _lookup_owner(row, -1):
+                    run.primary.restore(image["q"])
+                    run.voltage.restore(image["high1"])
+                    run.segment = image["segment"]
+                run.decorate(row)
+                c = row["nor14_calibration"]
+                hold = None
+                if science:
+                    # Coverage is observable in the field. A change of LAP
+                    # there is not a stationary calibration error.
+                    run.note_coverage(c)
+                    hold = "SCIENCE"
+                elif run.error:
+                    hold = "STORAGE_ERROR"
+                elif c["status"] in ("HEALTH", "PAIRS", "FAULT") or c["high1"]["status"] == "ADC":
+                    hold = c["status"]
+                self.gate = self.parking.check(row, self.site, hold)
+                self.gate["pending"] = self.held is not None and self.gate["reason"] == "LEARNING"
+                c["gate"] = self.gate
+                run.latest = c
+                self.fault = None
+            except Exception as exc:
+                # Incompatible settings and unavailable pins have no authority
+                # over RAW or the seed preview. Never switch to a newer model.
+                self.active = None
+                self.gate = self.parking.check(row, self.site, "SCIENCE" if science else "HOLD")
+                self.gate["error"] = str(exc)
+                row["nor14_alpha"] = fixed
+                self.fault = row["nor14_calibration"] = dict(
+                    session=None, campaign=cal.campaign_key(row),
+                    mode="FROZEN" if science else "AUTO", profile=cal.DEFAULT_PROFILE,
+                    schema=cal.Q_SCHEMA, policy=cal.POLICY, seed=DEFAULT_SEED, revision=None,
+                    gate=self.gate, status="FAULT", direction="STEADY", sensor="q",
+                    error=str(exc), fixed_ns=fixed.get("lap_ns"), q=None, lap_ns=None,
+                    fall_weight=None, high1=dict(status="FAULT", direction="STEADY",
+                    high1_mv=None, lap_ns=None, fall_weight=None))
+
+    def _discard(self):
+        self.held = None
+        if self.ambient:
+            self.ambient.block.clear()
+            self.ambient.committed_seq = None
+
+    def committed(self, row, detail):
+        """A second clean minute must follow each candidate before submission."""
+        with self.lock:
+            run = self.ambient
+            c = row.get("nor14_calibration") or {}
+            if (self.closed or not run or run.error or row.get("campaign") is not None
+                    or c.get("session") != run.token or c["gate"]["reason"] != "LEARNING"):
+                self._discard()
+                return
+            try:
+                if self.last_detail is not None and detail <= self.last_detail:
+                    self._discard()
+                    return
+                self.last_detail = detail
+                if run.committed_seq != (c["segment"], row["sequence"] - 1):
+                    self._discard()
+                result = run.collect(row)
+                if run.committed_seq is None:
+                    self._discard()
+                if result:
+                    previous, self.held = self.held, (*result, detail)
+                    if previous:
+                        if self.pending and not self.pending.done():
+                            raise RuntimeError("NOR14 calibration writer fell behind")
+                        self.pending = self.writer.submit(run.process, self.store, *previous)
+            except Exception as exc:
+                run.error = str(exc)
+                self._discard()
+                logging.exception("[photons/nor14] calibration paused after detail commit")
+
+    def info(self, args=None):
+        if args:
+            if set(args) == {"session"}:
+                return self.store.report(args["session"])
+            if set(args) - {"profile", "revision"} or "profile" not in args:
+                raise ValueError("expected profile=NAME [revision=N] or session=ID")
+            revision = int(args["revision"]) if "revision" in args else None
+            return cal.describe(self.store.load(args["profile"], revision))
+        with self.lock:
+            if self.active:
+                result = self.active.info()
+            else:
+                result = dict(mode="FROZEN" if self.gate["reason"] == "SCIENCE" else "AUTO",
+                              profile=cal.DEFAULT_PROFILE, policy=cal.POLICY, seed=DEFAULT_SEED,
+                              error=self.gate.get("error") or self.error)
+                if self.fault:
+                    result.update(latest=self.fault, campaign=self.fault["campaign"])
+                if self.loaded and not result["error"]:
+                    result.update(model=cal.describe(self.loaded), revision=self.loaded["revision"])
+            result["gate"] = dict(self.gate, pending=self.held is not None
+                                  and self.gate["reason"] == "LEARNING")
+            if self.site_error:
+                result["site_error"] = self.site_error
+            return result
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._discard()
+        self.writer.shutdown(wait=True)
