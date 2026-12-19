@@ -150,6 +150,7 @@ class AlphaMetrics(unittest.TestCase):
         self.assertEqual([desc[i:i+n] for i, n in desc.spans], ["0.323000"] * 2)
         self.assertIn("HIGH1=380.200mV   VISITS 380/381   ASC=2/2   DESC=2/2", info)
         self.assertIn("DESC  APPLIED  wF=0.323000  LAP=5,130.254545 ns", status)
+        self.assertTrue(status.endswith("NODE wF SD=0.001000"))
         self.assertIn("MATCHED 95 SEC / 1 FULL MIN    MINUTE ERRORS    BME PD BIAS=+54.0 SD=--- ps    HIGH1 BIAS=-6.0 SD=--- ps", score)
         rows = metrics._photons_rolling_rows([publication(12), row])
         heading, old, current = photons_alpha.table(rows, 14)
@@ -162,6 +163,62 @@ class AlphaMetrics(unittest.TestCase):
         high.update(high1_mv=None, status="ADC", fall_weight=None, lap_ns=None)
         self.assertIn("ADC  wF=---  LAP=--- ns", render()[-2])
         self.assertEqual(list(photons_alpha.table(rows, 14))[-1].split()[-2:], ["---", "---"])
+
+    def test_q_and_high1_keep_independent_legs_and_scores(self):
+        def curve(first, left, right):
+            return {str(first+i): dict(weight=dict(mean=w, n=2)) for i, w in enumerate((left, right))}
+
+        cache = photons_alpha.CurveCache(None)
+        model = dict(revision=5, sensor="q",
+                     curves=dict(ASC=curve(55, .325, .330), DESC=curve(55, .321, .326)),
+                     high1=dict(curves=dict(ASC=curve(375, .32, .32), DESC=curve(375, .34, .34))))
+        # Mix revisited nodes with older nodes that still use the stored mean.
+        for node in (model["curves"]["ASC"]["55"], model["high1"]["curves"]["DESC"]["376"]):
+            node["last_wf"] = node["weight"]["mean"]
+            node["weight"]["mean"] -= .005
+        row = publication(10)
+        row["nor14_alpha"].update(rise_ns=5142., fall_ns=5102., fall_weight=.327, lap_ns=5128.92)
+        high = dict(direction="DESC", status="APPLIED", high1_mv=375.5, asc_fraction=0.,
+                    nodes=4, visits=8, weight_sd=.001, weight_se=.000707, fall_weight=.34, lap_ns=5128.4)
+        cal = row["nor14_calibration"] = dict(
+            mode="LEARN", session="S", profile="ClosedQ", revision=5, sensor="q",
+            q=.277, status="APPLIED", direction="ASC", asc_fraction=1., nodes=4, visits=8,
+            weight_sd=.002, weight_se=.001414, blocks=10, scored=3, bias_ps=11., sd_ps=15., high1=high,
+            matched_seconds=127, comparison=dict(n=2, q_ps=dict(mean=3., sd=5.),
+                                                 high1_ps=dict(mean=-8., sd=19.)))
+        with patch.object(cache.store, "load", return_value=model) as read:
+            self.assertIn("LOADING", photons_alpha.coefficient_lines(row, cache, False)[1])
+            cache.worker.join(2)
+            grid, up, down, info, _, grid_h, up_h, down_h, info_h, status_h, scores = (
+                photons_alpha.coefficient_lines(row, cache, False))
+            read.assert_called_once_with("ClosedQ", 5)
+        self.assertTrue(grid.startswith("q GRID"))
+        self.assertEqual([grid[i:i+n].strip() for i, n in up.spans], ["[0.275]", "[0.280]"])
+        self.assertEqual([up[i:i+n] for i, n in up.spans], ["0.325000", "0.330000"])
+        self.assertIn("q=0.277000   VISITS 0.275/0.280", info)
+        self.assertIn("ASC-DESC=-160.0 ps", info)
+        self.assertFalse(down.spans or up_h.spans)
+        self.assertEqual([grid_h[i:i+n].strip() for i, n in down_h.spans], ["[375]", "[376]"])
+        self.assertEqual([down_h[i:i+n] for i, n in down_h.spans], ["0.340000"] * 2)
+        self.assertIn("ASC-DESC=+800.0 ps", info_h)
+        self.assertIn("NODE wF SD=0.001000  MEAN SE=0.000707", status_h)
+        self.assertIn("q BIAS=+3.0 SD=5.0 ps    HIGH1 BIAS=-8.0 SD=19.0 ps", scores)
+        panel = metrics._photons_lap_scatter_lines(row, alpha=True)
+        self.assertIn("q=0.277000 ASC  APPLIED", panel[0])
+        self.assertIn("NODE wF SD=0.002000  MEAN SE=0.001414", panel[2])
+        self.assertLess(len(panel[2]), 140)
+        header, race = photons_alpha.table(metrics._photons_rolling_rows([row]), 14)
+        self.assertIn("q wF", header)
+        self.assertEqual(race.split()[6:9], ["0.327000", "850/851", "APPLIED"])
+        self.assertEqual(race.split()[-2:], ["0.340000", "5,128.400000"])
+        cal.update(q=.999, status="NO_COVERAGE")
+        heading = photons_alpha.coefficient_lines(row, cache, False)[0]
+        self.assertEqual(heading.split()[-2:], ["[0.995]", "[1.000]"])
+        cal.update(q=None, status="ADC")
+        lines = photons_alpha.coefficient_lines(row, cache, False)
+        self.assertEqual(lines[0], "q GRID   ADC")
+        self.assertIn("DESC  APPLIED  wF=0.340000", lines[-2])
+        self.assertEqual(photons_alpha.coefficient_lines(row, cache, True)[0], "q GRID   STALE")
 
     def test_adaptive_weight_revision_fallback_and_session_boundaries(self):
         history = photons_alpha.AlphaWindows()
@@ -361,13 +418,16 @@ class AlphaMetrics(unittest.TestCase):
             with patch.object(tap, "stale", return_value=True):
                 self.assertIn("STALE", metrics.photons_detail_readout()[14])
             dual = publication(73)
-            dual["nor14_calibration"] = dict(fresh["nor14_calibration"],
+            dual["nor14_calibration"] = dict(fresh["nor14_calibration"], sensor="q",
+                q=.28, direction="DESC", asc_fraction=0.,
                 high1=dict(direction="STEADY", status="WARMUP", high1_mv=381.4, nodes=0,
                            visits=0, weight_sd=None, fall_weight=None, lap_ns=None),
-                matched_seconds=0, comparison=dict(n=0, temperature_ps=dict(mean=None, sd=None),
+                matched_seconds=0, comparison=dict(n=0, q_ps=dict(mean=None, sd=None),
                                 high1_ps=dict(mean=None, sd=None)))
             tap._receive(dual)
             lines = metrics.photons_detail_readout()
+            self.assertTrue(lines[14].startswith("q GRID"))
+            self.assertIn("[0.280]", lines[14])
             self.assertEqual(lines[18], "")
             self.assertTrue(lines[19].startswith("HIGH1 mV"))
             for height in range(16, len(lines)):

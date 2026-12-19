@@ -8,20 +8,21 @@
     zt photons_nor14 NOR14Heat1 --noise --fast
     zt photons_nor14 NOR14Heat1 --noise --seconds 600 --fast
     zt photons_nor14 NOR14Heat1 --sensor pd --csv
-    zt photons_nor14 NOR14Cal1 --high1 --sensor pd --fast
+    zt photons_nor14 NOR14Cal1 --q --seq-start 104159 --fast
+    zt photons_nor14 --coefficients ClosedQH1
 
 Use the same threshold, optical path and fixed DAC throughout the cycle.
 The Pi stores photons.nor14 in campaign_detail alongside both thermal sensors.
 R and F are paired edge intervals relative to their respective MOD writes.
 They have different electronic delays. Compare movement, not absolute offsets.
-Only --high1 fits curves, entirely in memory. No hardware commands, DB writes
+Only --q (alias --high1) fits curves, entirely in memory. No hardware commands, DB writes
 or changes to the published LAP.
 """
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 import csv
 from itertools import islice
 import json
@@ -72,7 +73,6 @@ DETAIL = """, unpacked AS MATERIALIZED (
 # its already adjusted alpha into a run started from a fresh reference.
 REPLAY = DETAIL + """
 SELECT id, name, sequence, schema #>> '{}' AS schema, campaign, nor12r, laser_dac,
-       context_timing AS timing, rtd, environment->'pd' AS pd,
        jsonb_build_object(
          'stats', photons->'stats', 'recovery', photons->'recovery',
          'snapshot_ok', photons->'snapshot_ok', 'fragment_period_ns', photons->'fragment_period_ns',
@@ -215,21 +215,14 @@ def temperature(row, key):
     return sd.num(item.get('raw_temperature_c'))
 
 
-def replay_high1(source, sensor='pd', seed=.33):
-    """One chronological pass with the live filters, crossings and scoring."""
+def replay_q(source, seed=.33):
+    """One chronological pass with live q and HIGH1 crossings and scoring."""
     from zpnet.processes.photons import nor14_alpha, nor14_calibration as cal
 
     class MemoryOnly:
         @staticmethod
         def record(*args):
             pass
-
-    def reading(row, key):
-        item = row.get(key) or {}
-        if item.get('stale') or (key == 'rtd' and
-                item.get('source', 'TEENSY.SPI1.MAX31865') != 'TEENSY.SPI1.MAX31865'):
-            return None
-        return temperature(row, key)
 
     run = previous = None
     gaps = 0
@@ -241,7 +234,7 @@ def replay_high1(source, sensor='pd', seed=.33):
         if row['campaign'].get('final'):
             continue
         if run is None:
-            model = cal.initial(sensor, row, seed, high1=True)
+            model = cal.initial('q', row, seed)
             run = cal.Run('LEARN', 'Replay', model, row)
             first = seq
         if (run.campaign != identity or run.epoch != cal.epoch(row)
@@ -254,7 +247,7 @@ def replay_high1(source, sensor='pd', seed=.33):
             gaps += (seq, update) != (previous[0]+1, previous[1]+1)
         previous = seq, update
         row['nor14_alpha'] = nor14_alpha.preview(ph, seed)
-        run.decorate(row, reading)
+        run.decorate(row)
         batch = run.collect(row)
         if batch:
             run.process(MemoryOnly, *batch, row['id'])
@@ -266,34 +259,82 @@ def replay_high1(source, sensor='pd', seed=.33):
     print(f"Stationary replay  {run.campaign[0]} #{run.campaign[1]}  seq {first}..{previous[0]}  "
           f"gaps {gaps}  seed {seed}  revision {info['revision']}")
     print('Exploratory estimates before each update. No held-out validation or saved changes.')
+    print(f'q = ({cal.THRESHOLD_MV:g} mV - LOW1) / (HIGH1 - LOW1). ASC and DESC follow each index independently.')
     counts = info['received_seconds']
-    print(f"Applied seconds  {sensor.upper()} {counts.get('APPLIED', 0)}  "
+    print(f"Applied seconds  q {counts.get('APPLIED', 0)}  "
           f"HIGH1 {counts['high1'].get('APPLIED', 0)}  Blocks {info['blocks']}")
-    print(f"Missing seconds  {sensor.upper()} {counts.get('SENSOR', 0)}  "
-          f"HIGH1 {counts['high1'].get('ADC', 0)}  "
+    print(f"Excluded seconds  q ADC {counts.get('ADC', 0)}  q THRESHOLD {counts.get('THRESHOLD', 0)}  "
+          f"HIGH1 ADC {counts['high1'].get('ADC', 0)}  "
           f"Health {counts.get('HEALTH', 0)}  Pairs {counts.get('PAIRS', 0)}")
-    model = info['model']
-    for name, curves, index, legs in ((sensor.upper()+' C', model['curves'], 'temperature_c', cal.DIRECTIONS),
-                                     ('HIGH1 mV', model['high1']['curves'], 'high1_mv', cal.HIGH1.legs)):
+    print_coefficients(info['model'])
+    print_replay_scores(info)
+    return info
+
+
+def saved_coefficients(profile):
+    """Read one committed revision even when the learner is stopped."""
+    import psycopg
+    from zpnet.processes.photons import nor14_calibration as cal
+    from zpnet.shared.db import open_db
+
+    @contextmanager
+    def read_only():
+        with open_db() as db:
+            db.execute('SET TRANSACTION READ ONLY')
+            yield db
+
+    try:
+        model = cal.Store(read_only).load(profile)
+    except (ValueError, psycopg.Error) as exc:
+        raise ValueError(f'Cannot read profile {profile!r}: {exc}') from exc
+    if model['schema'] not in cal.Q_SCHEMAS:
+        raise ValueError(f'{profile!r} is a temperature profile. Choose a q/HIGH1 profile.')
+    print(f"Saved NOR14 coefficients  {profile}  revision {model['revision']}  seed {model['seed']}")
+    print_coefficients(cal.describe(model))
+
+
+def print_coefficients(model):
+    from zpnet.processes.photons import nor14_calibration as cal
+
+    def cells(node):
+        if node is None:
+            return f"{'---':>10} {0:6} {'---':>8} {'---':>8} {'---':>8}"
+        w = node['weight']
+        return (f"  {node['current_wf']:8.6f} {w['n']:6} {w['mean']:8.6f} "
+                f"{fmt(w['sd'], 6):>8} {fmt(w['se'], 6):>8}")
+
+    print('ASC and DESC wF use the latest visit. Legacy nodes keep their saved mean until revisited.')
+    print('Mean and sample SD use all visits. SE = SD/sqrt(visits) assumes independent visits and applies to the mean.')
+    print('n/a = one visit.  --- = missing direction or unavailable difference.')
+    for name, curves, axis, digits in (('q', model['curves'], cal.Q, 3),
+                                       ('HIGH1 mV', model['high1']['curves'], cal.HIGH1, 1)):
         by_index = defaultdict(dict)
-        for leg in legs:
+        for leg in axis.legs:
             for node in curves[leg]:
-                by_index[node[index]][leg] = node['weight']
-        print(f'{name:>9}' + ''.join(f' {leg:>6} wF   visits     wF SD' for leg in legs))
+                by_index[node[axis.coordinate]][leg] = node
+        print(f'{name:>9}' + ''.join(f'  {leg:>5} wF visits     mean       SD       SE' for leg in axis.legs)
+              + '  ASC-DESC wF  ASC-DESC mean')
+        if not by_index:
+            print('  No learned nodes yet.')
         for value, nodes in sorted(by_index.items()):
-            print(f'{value:9.1f}' + ''.join(
-                f" {nodes[d]['mean']:9.6f} {nodes[d]['n']:8} {fmt(nodes[d]['sd'],6):>9}"
-                if d in nodes else f"{'---':>10} {'0':>8} {'---':>9}" for d in legs))
+            asc, desc = nodes.get('ASC'), nodes.get('DESC')
+            gap = mean_gap = '---'
+            if asc and desc:
+                gap = f"{asc['current_wf'] - desc['current_wf']:+.6f}"
+                mean_gap = f"{asc['weight']['mean'] - desc['weight']['mean']:+.6f}"
+            print(f'{value:9.{digits}f}{cells(asc)}{cells(desc)}{gap:>13}{mean_gap:>15}')
+
+
+def print_replay_scores(info):
     scores, seconds = info['comparison'], info['comparison_seconds']
     print(f"Matched complete minutes {scores['n']}   Matched seconds {seconds['n']} in complete blocks   "
           "Errors against initial references in ps")
     print(f"{'model':16} {'1s bias':>10} {'1s SD':>10} {'60s bias':>10} {'60s SD':>10}")
-    for name in ('raw_ps', 'fixed_ps', 'temperature_ps', 'high1_ps'):
+    for name in ('raw_ps', 'fixed_ps', 'q_ps', 'high1_ps'):
         print(f"{name:16}" + ''.join(f'{fmt(table[name][k], 2):>11}'
                                      for table in (seconds, scores) for k in ('mean','sd')))
     if scores['n'] < 2:
         print('Need at least two complete minutes with both predictors applied to compare scatter.')
-    return info
 
 
 def exclusion(row):
@@ -844,15 +885,17 @@ def main(argv):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--live',type=int,metavar='N',help='observe N fragments on the Pi tap')
     mode.add_argument('--self-test',action='store_true')
+    mode.add_argument('--coefficients', metavar='PROFILE',
+                      help='show current q and HIGH1 weights, visits, means, SD, SE and ASC-DESC')
     mode.add_argument('--csv',action='store_true',help='emit unblocked one-second rows to stdout')
-    mode.add_argument('--high1', action='store_true',
-                      help='replay stationary HIGH1 and temperature learning in memory (defaults pd, seed 0.33)')
+    mode.add_argument('--q', '--high1', action='store_true',
+                      help='replay stationary q and HIGH1 learning in memory (default seed 0.33)')
     mode.add_argument('--noise',action='store_true',help='print a seven-row timing noise table to stdout')
     parser.add_argument('--seconds',type=int,metavar='N',help='first N campaign seconds for --noise (default 1800)')
     parser.add_argument('--block',type=int,metavar='SECONDS')
     parser.add_argument('--sensor',choices=('rtd','pd'))
     parser.add_argument('--deadband',type=float,help='direction deadband in C/min')
-    parser.add_argument('--fall-weight',type=float,help='offline fixed F weight or initial seed for --high1')
+    parser.add_argument('--fall-weight',type=float,help='offline fixed F weight or initial seed for --q')
     parser.add_argument('--compare', action='store_true',
                         help='compare RAW and NOR14-A/B/C on common seconds (defaults: 300 s, 0.003 C/min, F=0.42)')
     parser.add_argument('--rtd-ps-per-c', type=float, metavar='K',
@@ -866,6 +909,12 @@ def main(argv):
         add_read_arguments(parser)
     args = parser.parse_args(argv[1:])
     start, end = args.seq_start, args.seq_end
+    if args.coefficients is not None:
+        options = (args.campaign, start, end, args.seconds, args.block, args.sensor, args.deadband,
+                   args.fall_weight, args.rtd_ps_per_c, args.rtd_ref_c, args.batch_size,
+                   args.batch_pause, args.read_backoff)
+        if args.compare or args.fast or any(v is not None for v in options):
+            parser.error('use --coefficients PROFILE alone, without a campaign or scan options')
     if args.compare or start is not None or end is not None:
         if args.noise or args.live is not None or args.self_test:
             parser.error('use comparison and sequence bounds with a campaign report or --csv')
@@ -891,10 +940,9 @@ def main(argv):
         return 0
     if args.noise and any(x is not None for x in (args.block, args.sensor, args.deadband, args.fall_weight)):
         parser.error('--noise uses fixed intervals and equal weights, omit thermal and weight options')
-    if args.high1:
-        if args.compare or args.block is not None or args.deadband is not None:
-            parser.error('--high1 uses live calibration settings. Omit --compare, --block and --deadband.')
-        args.sensor = args.sensor or 'pd'
+    if args.q:
+        if args.compare or any(x is not None for x in (args.sensor, args.block, args.deadband)):
+            parser.error('Use --q without --sensor, --compare, --block or --deadband to replay q and HIGH1.')
         if args.fall_weight is None:
             args.fall_weight = .33
     if args.block is None:
@@ -910,14 +958,17 @@ def main(argv):
     if args.live is not None and (args.live < 1 or args.campaign or args.csv):
         parser.error('use --live N alone with a positive count')
     try:
+        if args.coefficients is not None:
+            saved_coefficients(args.coefficients)
+            return 0
         if args.live is not None:
             return live(args.live)
         if not args.campaign:
             parser.error('supply an exact campaign name or use --live N')
         validate_read_arguments(parser,args)
-        with closing(sd.scan([args.campaign],args,projection=projection(start,end,high1=args.high1))) as source:
-            if args.high1:
-                replay_high1(source, args.sensor, args.fall_weight)
+        with closing(sd.scan([args.campaign],args,projection=projection(start,end,high1=args.q))) as source:
+            if args.q:
+                replay_q(source, args.fall_weight)
                 return 0
             if args.noise:
                 noise_report(noise_rows(source, args.seconds or 1800))

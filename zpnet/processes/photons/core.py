@@ -47,6 +47,7 @@ from zpnet.shared.temperature_monitor import (
 from zpnet.shared.photons_voltage import (
     NOR11_ACQUISITION_ID, NOR11_MODEL, RAW500_ACQUISITION_ID,
     voltage_coefficients, voltage_coefficient_fields,
+    pd_sample_moments as _pd_sample_moments, pd_low_statistics as _pd_low_statistics,
 )
 
 
@@ -1965,20 +1966,7 @@ _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
 _alpha_fall_weight = nor14_alpha.DEFAULT_FALL_WEIGHT
-
-
-def _calibration_temperature(row, sensor):
-    item = (row.get("rtd") if sensor == "rtd" else row["environment"].get("pd")) or {}
-    if item.get("raw_temperature_c") is None or item.get("age_ms") is None:
-        return None
-    if item.get("status") != "OK" or item.get("stale") or item.get("age_ms", -1) < 0:
-        return None
-    if item.get("source", THERMAL_SENSOR_PATHS[sensor][1]) != THERMAL_SENSOR_PATHS[sensor][1]:
-        return None
-    return _instantaneous_rtd(row) if sensor == "rtd" else _instantaneous_pd(row)
-
-
-_calibration = Calibration(open_db, _calibration_temperature)
+_calibration = Calibration(open_db)
 
 _campaign_lock = threading.Lock()
 _recovery_lock = threading.RLock()
@@ -5463,40 +5451,6 @@ def _complete_live_checkpoint():
             raise RuntimeError("PHOTONS failed before whole live checkpoint reached durability")
         time.sleep(0.05)
     raise RuntimeError("PHOTONS whole live checkpoint did not reach durability")
-
-
-def _pd_sample_moments(n, total, squares, scale):
-    """Sample SD and nominal IID SE from exact ADC/DWT integer moments."""
-    if any(type(value) is not int for value in (n, total, squares)):
-        raise ValueError("PD OUT moments must be integers")
-    if n < 0 or squares < 0 or (n == 0 and (total != 0 or squares != 0)):
-        raise ValueError("PD OUT moment population is inconsistent")
-    centered = n * squares - total * total
-    if centered < 0:
-        raise ValueError("PD OUT exact second moment is inconsistent")
-    sd = math.sqrt(centered / (n * (n - 1))) * scale if n >= 2 else None
-    return {"count": n, "mean": total * scale / n if n else None,
-            "sd": sd, "se": sd / math.sqrt(n) if sd is not None else None}
-
-
-def _pd_low_statistics(pd):
-    """Decode the independent median-of-three baseline witness; old rows have none."""
-    keys = {"low_acquisition", "low_sample_count", "low_sum_counts", "low_sum_squares_counts"}
-    if not (keys | {"low1_mv"}).intersection(pd):
-        return None
-    if not keys.issubset(pd) or pd["low_acquisition"] != "PRELAUNCH_MEDIAN3_V1":
-        raise ValueError("PHOTONS LOW1 acquisition contract mismatch")
-    n, total, squares = (pd[key] for key in ("low_sample_count", "low_sum_counts", "low_sum_squares_counts"))
-    if (any(type(v) is not int or v < 0 for v in (n, total, squares))
-            or total > 4095 * n or squares > 4095 * total):
-        raise ValueError("PHOTONS LOW1 ADC moments/custody mismatch")
-    moments = _pd_sample_moments(n, total, squares, 3300.0 / 4095.0)
-    if n:
-        if not math.isclose(float(pd["low1_mv"]), moments["mean"], rel_tol=0, abs_tol=1e-6):
-            raise ValueError("PHOTONS LOW1 witness differs from its exact ADC mean")
-    elif "low1_mv" in pd:
-        raise ValueError("PHOTONS empty LOW1 fragment carries voltage")
-    return moments
 
 
 def _pd_out_statistics(instrument):

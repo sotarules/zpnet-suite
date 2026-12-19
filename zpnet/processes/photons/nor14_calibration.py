@@ -18,13 +18,17 @@ from typing import NamedTuple
 from zpnet.processes.photons import nor14_alpha
 from zpnet.shared.photons_voltage import (
     RAW500_ACQUISITION_ID, NOR11_MODEL, fragment_high1, photons_race_health,
+    NOR12_THRESHOLD_MV as THRESHOLD_MV, pd_low_statistics,
 )
 
 
 SCHEMA = "PI_PHOTONS_NOR14_CAL_V1"
 DUAL_SCHEMA = "PI_PHOTONS_NOR14_CAL_V2"
+Q_MEAN_SCHEMA = "PI_PHOTONS_NOR14_CAL_V3"
+Q_SCHEMA = "PI_PHOTONS_NOR14_CAL_V4"
+Q_SCHEMAS = (Q_MEAN_SCHEMA, Q_SCHEMA)
 SECONDS = 60
-GRID = 10                    # integer tenths of one degree Celsius
+GRID = 10                    # V1/V2 archival temperature grid
 REVERSAL_C = .05
 MAX_STEP_C = .25             # do not interpolate rapid thermal jumps
 MIN_SEPARATION_NS = 1.
@@ -42,6 +46,8 @@ class Axis(NamedTuple):
 
 
 TEMPERATURE = Axis(GRID, REVERSAL_C, MAX_STEP_C, DIRECTIONS, "temperature_c", "warm_fraction")
+# q is dimensionless. 0.005 is about 0.73 mV of translation at 146 mV swing.
+Q = Axis(200, .0025, .0125, ("ASC", "DESC"), "q", "asc_fraction")
 HIGH1 = Axis(HIGH1_GRID, .5, 2.5, ("ASC", "DESC"), "high1_mv", "asc_fraction")
 
 
@@ -62,6 +68,18 @@ def sd(m):
 
 def stats(m):
     return dict(n=m["n"], mean=m["mean"] if m["n"] else None, sd=sd(m))
+
+
+def weight_stats(m):
+    """SE describes the visit mean under the independent-visits assumption."""
+    result = stats(m)
+    result["se"] = result["sd"] / math.sqrt(m["n"]) if m["n"] > 1 else None
+    return result
+
+
+def current_weight(node):
+    """An inherited V3 node keeps its mean until its first new crossing."""
+    return node.get("last_wf", node["weight"]["mean"])
 
 
 def configuration(row):
@@ -85,19 +103,24 @@ def _voltage_settings():
     return dict(step_mv=1 / HIGH1.scale, reversal_mv=HIGH1.reversal, max_step_mv=HIGH1.max_step)
 
 
-def initial(sensor, row, seed, high1=False):
-    model = dict(schema=DUAL_SCHEMA if high1 else SCHEMA, sensor=sensor,
-                 settings=configuration(row), seed=seed, revision=0, reference=None,
-                 trained_on=[], curves={d: {} for d in DIRECTIONS})
-    if high1:
-        model["high1"] = dict(_voltage_settings(), curves={d: {} for d in HIGH1.legs})
-    return model
+def _q_settings():
+    return dict(threshold_mv=THRESHOLD_MV, step_q=1 / Q.scale, reversal_q=Q.reversal,
+                max_step_q=Q.max_step, window_seconds=SECONDS)
+
+
+def initial(sensor, row, seed):
+    if sensor != "q":
+        raise ValueError("NOR14 calibration requires sensor=q")
+    return dict(schema=Q_SCHEMA, sensor=sensor, q_settings=_q_settings(),
+                settings=configuration(row), seed=seed, revision=0, reference=None,
+                trained_on=[], curves={d: {} for d in Q.legs},
+                high1=dict(_voltage_settings(), curves={d: {} for d in HIGH1.legs}))
 
 
 class Direction:
     """Remember the last confirmed leg through small reversals or holds."""
 
-    def __init__(self, axis=TEMPERATURE):
+    def __init__(self, axis=Q):
         self.axis = axis
         self.low = math.inf
         self.high = -math.inf
@@ -106,27 +129,28 @@ class Direction:
     def observe(self, t):
         self.low, self.high = min(self.low, t), max(self.high, t)
         up, down = self.axis.legs
-        if t - self.low >= self.axis.reversal and self.leg != up:
+        # Treat an exact half-step as a reversal in either direction.
+        if round(t - self.low, 12) >= self.axis.reversal and self.leg != up:
             self.leg, self.high = up, t
-        elif self.high - t >= self.axis.reversal and self.leg != down:
+        elif round(self.high - t, 12) >= self.axis.reversal and self.leg != down:
             self.leg, self.low = down, t
         return self.leg
 
 
-def interpolate(curve, coordinate, scale=GRID):
+def interpolate(curve, coordinate, scale=Q.scale):
     """Use adjacent observed nodes only. Never bridge holes or extrapolate."""
     x = round(coordinate * scale, 10)
     a, b = math.floor(x), math.ceil(x)
     if str(a) not in curve or str(b) not in curve:
         return None
-    lo, hi = (curve[str(i)]["weight"]["mean"] for i in (a, b))
+    lo, hi = (current_weight(curve[str(i)]) for i in (a, b))
     return lo + (x - a) * (hi - lo)
 
 
 class Traversal:
     """A physical visit is a directed crossing between contiguous block means."""
 
-    def __init__(self, axis=TEMPERATURE):
+    def __init__(self, axis=Q):
         self.axis = axis
         self.trend = Direction(axis)
         self.previous = None
@@ -137,26 +161,30 @@ class Traversal:
         old, self.previous = self.previous, block
         t = block[0]
         scale = self.axis.scale
-        if old and abs(t - old[0]) > self.axis.max_step:
+        # Match interpolate() on exact node boundaries, including descending
+        # crossings such as 0.280 * 200 == 56.00000000000001.
+        x = round(t * scale, 10)
+        prev = round(old[0] * scale, 10) if old else x
+        if round(abs(x - prev), 10) > self.axis.max_step * scale:
             self.__init__(self.axis)
             self.previous, old = block, None
         prior = self.trend.leg
         leg = self.trend.observe(t)
-        if old is None or t == old[0]:
+        if old is None or x == prev:
             return
-        travel = self.axis.legs[0 if t > old[0] else 1]
+        travel = self.axis.legs[0 if x > prev else 1]
         # Preserve a node crossed during the initial deadband of a new leg.
         # Release it only when the excursion confirms that direction.
         if leg != prior:
             self.seen.clear()
         for key, (d, _, _) in list(self.pending.items()):
-            if d != travel and (int(key) / scale - t) * (t - old[0]) <= 0:
+            if d != travel and (int(key) - x) * (x - prev) <= 0:
                 del self.pending[key]
-        lo, hi = sorted((old[0], t))
-        for i in range(math.ceil(lo * scale), math.floor(hi * scale) + 1):
-            if i / scale == old[0]:
+        lo, hi = sorted((prev, x))
+        for i in range(math.ceil(lo), math.floor(hi) + 1):
+            if i == prev:
                 continue
-            f = (i / scale - old[0]) / (t - old[0])
+            f = (i - prev) / (x - prev)
             rise, fall = (a + f * (b - a) for a, b in zip(old[1:], block[1:]))
             self.pending[str(i)] = (travel, rise, fall)
         if travel == leg:
@@ -169,18 +197,18 @@ class Traversal:
 
 
 def _fit(curves, traversal, block, campaign, sequence, target):
-    """Score the prior estimate before updating. One vote per directed visit."""
+    """Score the prior weight, then keep the newest fit and all visit moments."""
     changed, rejected = False, 0
     for leg, key, r, f in traversal.crossings(block):
-        if abs(f - r) < MIN_SEPARATION_NS or not 0 <= (target - r) / (f - r) <= 1:
+        if abs(f - r) < MIN_SEPARATION_NS or not 0 <= (wf := (target - r) / (f - r)) <= 1:
             rejected += 1
             continue
         node = curves[leg].setdefault(key, dict(weight=moments(), error_ps=moments()))
         w = node["weight"]
         if w["n"]:
-            add(node["error_ps"], 1000 * (r + w["mean"] * (f - r) - target))
-        add(w, (target - r) / (f - r))
-        node.update(last_sequence=sequence, last_campaign=campaign[0])
+            add(node["error_ps"], 1000 * (r + current_weight(node) * (f - r) - target))
+        add(w, wf)
+        node.update(last_wf=wf, last_sequence=sequence, last_campaign=campaign[0])
         changed = True
     return changed, rejected
 
@@ -192,10 +220,10 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
     if reference is None:
         if block is None:
             return False, 0
-        t, r, f = block
+        q, r, f = block
         if abs(r - f) < MIN_SEPARATION_NS:
             return False, 1
-        reference = model["reference"] = dict(temperature_c=t, sequence=sequence,
+        reference = model["reference"] = dict(q=q, sequence=sequence,
             rise_ns=r, fall_ns=f, lap_ns=r + model["seed"] * (f - r))
         if voltage:
             reference["high1_mv"] = voltage[1][0]
@@ -210,6 +238,8 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
         changed |= fitted
         rejected += skipped
     if changed:
+        # Only a new committed revision changes schema. Pinned V3 stays intact.
+        model["schema"] = Q_SCHEMA
         if campaign not in model["trained_on"]:
             model["trained_on"].append(campaign)
         model["revision"] += 1
@@ -217,7 +247,8 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
 
 
 def _describe(axis, curves):
-    return {d: [{axis.coordinate: int(k) / axis.scale, "weight": stats(v["weight"]),
+    return {d: [{axis.coordinate: int(k) / axis.scale, "current_wf": current_weight(v),
+                 "weight": weight_stats(v["weight"]),
                  "prior_error_ps": stats(v["error_ps"]), "last_campaign": v["last_campaign"],
                  "last_sequence": v["last_sequence"]}
                 for k, v in sorted(curve.items(), key=lambda p: int(p[0]))]
@@ -225,7 +256,8 @@ def _describe(axis, curves):
 
 
 def describe(model):
-    result = dict(model, curves=_describe(TEMPERATURE, model["curves"]))
+    axis = Q if model["schema"] in Q_SCHEMAS else TEMPERATURE
+    result = dict(model, curves=_describe(axis, model["curves"]))
     if "high1" in model:
         h = model["high1"]
         result["high1"] = dict(h, curves=_describe(HIGH1, h["curves"]))
@@ -264,7 +296,12 @@ class Store:
                 return None
             raise ValueError("unknown profile or revision")
         model = row[0]
-        if model["schema"] != (DUAL_SCHEMA if "high1" in model else SCHEMA):
+        if model["schema"] in Q_SCHEMAS:
+            if (model["sensor"] != "q" or "high1" not in model
+                    or model.get("q_settings") != _q_settings()):
+                raise ValueError("incompatible q threshold or grid settings")
+        elif (model["sensor"] not in ("pd", "rtd") or
+              model["schema"] != (DUAL_SCHEMA if "high1" in model else SCHEMA)):
             raise ValueError("incompatible calibration schema")
         if "high1" in model and any(model["high1"][k] != v for k, v in _voltage_settings().items()):
             raise ValueError("incompatible HIGH1 grid settings")
@@ -311,10 +348,8 @@ class Lookup:
     def select(self, model, c, value):
         self.values.append(value)
         up, down = self.axis.legs
-        # Index HIGH1 by this fragment's own voltage. Only its direction
-        # uses the slower trend. Preserve the existing 15 s thermal filter.
-        t = value if self.axis == HIGH1 else fmean(list(self.values)[-15:])
-        c[self.axis.coordinate] = t
+        # Index the current second. Only the direction uses a trailing mean.
+        t = c[self.axis.coordinate] = value
         if len(self.values) < SECONDS:
             return "WARMUP", None
         leg = c["direction"] = self.trend.observe(fmean(self.values))
@@ -333,7 +368,8 @@ class Lookup:
         c[self.axis.fraction] = self.mix
         node = curves[leg].get(str(round(t * self.axis.scale)))
         if node:
-            c["weight_sd"] = sd(node["weight"])
+            weight = weight_stats(node["weight"])
+            c.update(weight_sd=weight["sd"], weight_se=weight["se"])
         w = 0.
         for d, share in ((up, self.mix), (down, 1 - self.mix)):
             if share > 0:
@@ -356,19 +392,37 @@ def _high1(ph):
     try:
         mv = fragment_high1(ph["voltage_normalization"], pd)
     except (KeyError, TypeError, ValueError, OverflowError):
-        # Loss of ADC evidence cannot disable temperature or invalidate RAW.
+        # Missing HIGH1 withholds both predictors while RAW continues.
         return None
     return mv if mv is not None and 0 < mv < 3300 else None
+
+
+def _low1(pd):
+    try:
+        low = pd_low_statistics(pd)
+        if low and low["count"]:
+            mv = float(pd["low1_mv"])
+            if 0 < mv < 3300:
+                return mv
+    except (KeyError, TypeError, ValueError, OverflowError):
+        # Missing LOW1 only withholds q. The HIGH1 comparison is independent.
+        return None
+
+
+def threshold_fraction(high_mv, low_mv):
+    """Fraction of this fragment's measured swing below the comparator."""
+    if low_mv < THRESHOLD_MV < high_mv:
+        return (THRESHOLD_MV - low_mv) / (high_mv - low_mv)
 
 
 class Comparison:
     """Same returns and same anchors for all four estimates."""
 
     def __init__(self):
-        self.errors = {k: moments() for k in ("temperature_ps", "high1_ps", "fixed_ps", "raw_ps")}
+        self.errors = {k: moments() for k in ("q_ps", "high1_ps", "fixed_ps", "raw_ps")}
 
-    def score(self, ref, temperature, high1, fixed, raw):
-        for name, lap in (("temperature_ps", temperature), ("high1_ps", high1),
+    def score(self, ref, q_lap, high1, fixed, raw):
+        for name, lap in (("q_ps", q_lap), ("high1_ps", high1),
                           ("fixed_ps", fixed), ("raw_ps", raw)):
             anchor = ref["raw_ns"] if name == "raw_ps" else ref["lap_ns"]
             add(self.errors[name], 1000 * (lap - anchor))
@@ -383,14 +437,12 @@ class Run:
         self.campaign, self.epoch = campaign_key(row), epoch(row)
         self.token = uuid.uuid4().hex
         self.last = self.latest = self.error = None
-        self.dual = "high1" in model
         self.reset_live()
-        self.traversal = Traversal()
-        if self.dual:
-            self.voltage_traversal = Traversal(HIGH1)
-            self.voltage_coverage = {}
-            self.common = Comparison()
-            self.common_seconds = Comparison()
+        self.traversal = Traversal(Q)
+        self.voltage_traversal = Traversal(HIGH1)
+        self.voltage_coverage = {}
+        self.common = Comparison()
+        self.common_seconds = Comparison()
         self.block = []
         self.committed_seq = None
         self.scores = {k: moments() for k in ("alpha_ps", "fixed_ps", "raw_ps")}
@@ -399,30 +451,29 @@ class Run:
                       campaign=self.campaign, revision=model["revision"], sensor=model["sensor"],
                       initial_revision=model["revision"], blocks=0, rejected=0,
                       scored=0, bias_ps=None, sd_ps=None)
-        if self.dual:
-            report.update(comparison=self.common.summary(), high1_blocks=0,
-                          comparison_seconds=self.common_seconds.summary())
+        report.update(comparison=self.common.summary(), high1_blocks=0, q_blocks=0,
+                      comparison_seconds=self.common_seconds.summary())
         self.snapshot = model, report
 
     def reset_live(self):
-        self.temperature = Lookup(TEMPERATURE)
-        if self.dual:
-            self.voltage = Lookup(HIGH1)
+        self.primary = Lookup(Q)
+        self.voltage = Lookup(HIGH1)
         self.segment = getattr(self, "segment", 0) + 1
 
-    def decorate(self, row, read_temperature):
+    def decorate(self, row):
         model, report = self.snapshot
         p = row["nor14_alpha"]
         c = {k: report[k] for k in ("mode", "profile", "session", "revision",
                                    "scored", "blocks", "bias_ps", "sd_ps")}
         c.update(schema=model["schema"], sensor=model["sensor"], direction="STEADY",
-                 temperature_c=None, raw_c=None, weight_sd=None, segment=self.segment,
+                 q=None, threshold_mv=THRESHOLD_MV, low1_mv=None, weight_sd=None, weight_se=None,
+                 segment=self.segment,
                  status="FAULT", fixed_ns=p["lap_ns"], seed=model["seed"], **_counts(model))
-        if self.dual:
-            c["comparison"] = report["comparison"]
-            c["matched_seconds"] = report["comparison_seconds"]["n"]
-            h = c["high1"] = dict(status="FAULT", raw_mv=None, high1_mv=None, direction="STEADY",
-                                  fall_weight=None, lap_ns=None, weight_sd=None, **_counts(model["high1"]))
+        c["comparison"] = report["comparison"]
+        c["matched_seconds"] = report["comparison_seconds"]["n"]
+        h = c["high1"] = dict(status="FAULT", raw_mv=None, high1_mv=None, direction="STEADY",
+                              fall_weight=None, lap_ns=None, weight_sd=None, weight_se=None,
+                              **_counts(model["high1"]))
         row["nor14_calibration"] = c
         if self.error:
             return
@@ -432,7 +483,6 @@ class Run:
         if self.last and pair != (self.last[0] + 1, self.last[1] + 1):
             self.reset_live()
         self.last = pair
-        t = read_temperature(row, model["sensor"])
         ph = row["photons"]
         race = ph["race"]
         health = photons_race_health(dict(n=race["flight_ns"]["n"],
@@ -441,57 +491,53 @@ class Run:
         pair_loss = p["status"] != "OK" or p["n"] < .99 * p["input"]
         if pair_loss or health != "NOMINAL":
             c["status"] = "PAIRS" if pair_loss else "HEALTH"
-            if self.dual:
-                h["status"] = c["status"]
+            h["status"] = c["status"]
             self.reset_live()
             return
         c["segment"] = self.segment
-        if t is None or not math.isfinite(t):
-            c["status"] = "SENSOR"
-            self.temperature = Lookup(TEMPERATURE)
-            if not self.dual:
-                self.segment += 1
+        mv = h["raw_mv"] = _high1(ph)
+        low = c["low1_mv"] = _low1(ph["pd_out"])
+        if mv is None:
+            self.voltage = Lookup(HIGH1)
+            h["status"] = "ADC"
         else:
-            c["raw_c"] = t
-            c["status"], w = self.temperature.select(model, c, t)
+            h["status"], w = self.voltage.select(model["high1"], h, mv)
+            if w is not None:
+                h.update(fall_weight=w, lap_ns=nor14_alpha.preview(ph, w)["lap_ns"])
+
+        if mv is None or low is None:
+            c["status"] = "ADC"
+        elif (q := threshold_fraction(mv, low)) is None:
+            c["status"] = "THRESHOLD"
+        else:
+            c["status"], w = self.primary.select(model, c, q)
             if w is not None:
                 row["nor14_alpha"] = nor14_alpha.preview(ph, w)
-        if self.dual:
-            mv = h["raw_mv"] = _high1(ph)
-            if mv is None:
-                self.voltage = Lookup(HIGH1)
-                h["status"] = "ADC"
-            else:
-                h["status"], w = self.voltage.select(model["high1"], h, mv)
-                if w is not None:
-                    h.update(fall_weight=w, lap_ns=nor14_alpha.preview(ph, w)["lap_ns"])
+            return
+        self.primary = Lookup(Q)
 
     def collect(self, row):
         """Retain one aligned block from committed fragments only."""
         c, p = row["nor14_calibration"], row["nor14_alpha"]
         raw = row["nor12r"]["raw_ns"]
         self.coverage[c["status"]] = self.coverage.get(c["status"], 0) + 1
-        h = c.get("high1", {})
-        if self.dual:
-            status = h["status"]
-            self.voltage_coverage[status] = self.voltage_coverage.get(status, 0) + 1
+        h = c["high1"]
+        status = h["status"]
+        self.voltage_coverage[status] = self.voltage_coverage.get(status, 0) + 1
         here = (c["segment"], row["sequence"])
         if self.committed_seq != (here[0], here[1] - 1):
             self.block.clear()
-        if raw is None or (c["raw_c"] is None and h.get("high1_mv") is None):
+        if raw is None or h["high1_mv"] is None:
             self.block.clear()
             self.committed_seq = None
             return
         self.committed_seq = here
-        self.block.append((c["temperature_c"], p["rise_ns"], p["fall_ns"], raw,
+        self.block.append((c["q"], p["rise_ns"], p["fall_ns"], raw,
                            c["fixed_ns"], p["lap_ns"] if c["status"] == "APPLIED" else None,
-                           h.get("high1_mv"), h.get("lap_ns")))
+                           h["high1_mv"], h["lap_ns"]))
         if len(self.block) == SECONDS:
             batch, self.block = self.block, []
-            coverage = self.coverage.copy()
-            if self.dual:
-                coverage["high1"] = self.voltage_coverage.copy()
-            return here, batch, coverage
+            return here, batch, self._coverage()
 
     def process(self, store, here, batch, coverage, detail):
         """Single writer. Expose a new model only after PostgreSQL commit."""
@@ -502,16 +548,17 @@ class Run:
             model = copy.deepcopy(current)
             report = dict(old, blocks=old["blocks"] + 1, through_sequence=here[1],
                           source_detail_id=detail, seconds=coverage)
-            t, r, f, raw, fixed, applied, mv, high1 = zip(*batch)
-            if self.dual and None not in mv:
-                report["high1_blocks"] += 1
+            q, r, f, raw, fixed, applied, mv, high1 = zip(*batch)
+            report["high1_blocks"] += 1
+            if None not in q:
+                report["q_blocks"] += 1
             ref = current["reference"]
             if self.mode != "FROZEN" and ref and None not in applied:
                 for name, values, anchor in (("alpha_ps", applied, ref["lap_ns"]),
                                              ("fixed_ps", fixed, ref["lap_ns"]),
                                              ("raw_ps", raw, ref["raw_ns"])):
                     add(self.scores[name], 1000 * (fmean(values) - anchor))
-            if self.dual and self.mode != "FROZEN" and ref:
+            if self.mode != "FROZEN" and ref:
                 # Isolated holes can leave many matched seconds but no
                 # complete minute. Keep the two populations explicit.
                 for a, h, b, x in zip(applied, high1, fixed, raw):
@@ -525,15 +572,14 @@ class Run:
             if self.mode == "LEARN":
                 gap = (old.get("through_sequence") != here[1] - SECONDS or
                        old.get("segment") != here[0])
-                if gap or None in t:
-                    self.traversal = Traversal()
-                if self.dual and (gap or None in mv):
+                if gap or None in q:
+                    self.traversal = Traversal(Q)
+                if gap:
                     self.voltage_traversal = Traversal(HIGH1)
                 rise, fall = fmean(r), fmean(f)
-                block = (fmean(t), rise, fall) if None not in t else None
-                voltage = None
-                if self.dual and None not in mv:
-                    voltage = self.voltage_traversal, (fmean(mv), rise, fall)
+                # Mean of per-second ratios, never a ratio of rolling means.
+                block = (fmean(q), rise, fall) if None not in q else None
+                voltage = self.voltage_traversal, (fmean(mv), rise, fall)
                 changed, rejected = learn(model, self.traversal, block, self.campaign, here[1], voltage)
                 if changed and not ref:
                     model["reference"]["raw_ns"] = fmean(raw)
@@ -548,20 +594,20 @@ class Run:
             self.error = str(exc)
             logging.exception("[photons/nor14] calibration paused after storage or fitting failure")
 
+    def _coverage(self):
+        return dict(self.coverage, high1=self.voltage_coverage.copy())
+
     def info(self):
         model, report = self.snapshot
-        coverage = self.coverage.copy()
-        if self.dual:
-            coverage["high1"] = self.voltage_coverage.copy()
         return dict(report, error=self.error, latest=self.latest, model=describe(model),
-                    received_seconds=coverage)
+                    received_seconds=self._coverage())
 
 
 class Calibration:
     """Session switches are explicit. No learning is rearmed on process startup."""
 
-    def __init__(self, database, read_temperature):
-        self.store, self.read_temperature = Store(database), read_temperature
+    def __init__(self, database):
+        self.store = Store(database)
         self.commands = threading.RLock()
         self.dispatch = threading.Lock()
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nor14")
@@ -577,10 +623,12 @@ class Calibration:
         mode = str(args.pop("mode", "")).upper()
         name = args.pop("campaign", None)
         profile = args.pop("profile", "")
-        sensor = args.pop("sensor", None)
+        sensor = args.pop("sensor", "q")
+        if sensor != "q":
+            raise ValueError("use sensor=q and a new profile for q vs HIGH1")
         high1 = args.pop("high1", None)
         if high1 is not None and high1 is not True and str(high1) != "1":
-            raise ValueError("use high1=1 to compare HIGH1 with temperature")
+            raise ValueError("HIGH1 comparison is always enabled; omit high1 or use high1=1")
         revision = args.pop("revision", None)
         stationary = args.pop("stationary", None)
         if (args or mode not in ("LEARN", "VALIDATE", "FROZEN") or
@@ -592,8 +640,8 @@ class Calibration:
                 or row["campaign"].get("final") or row["nor14_alpha"]["status"] != "OK"):
             raise ValueError("wait for a live paired row of the named campaign")
         if mode == "LEARN":
-            if sensor not in ("pd", "rtd") or revision is not None:
-                raise ValueError("learn requires sensor=pd|rtd and uses the latest revision")
+            if revision is not None:
+                raise ValueError("learn uses the latest revision")
         elif not re.fullmatch("[1-9][0-9]*", str(revision)):
             raise ValueError("specify the frozen revision number")
         with self.commands:
@@ -601,17 +649,15 @@ class Calibration:
                 raise ValueError("stop the current calibration session first")
             model = self.store.load(profile, int(revision) if revision else None, mode == "LEARN")
             if model is None:
-                model = initial(sensor, row, weight, high1=high1 is not None)
-            if high1 is not None and "high1" not in model:
-                raise ValueError("temperature-only profile; use a new profile for high1=1")
-            if ((sensor is not None and sensor != model["sensor"])
-                    or configuration(row) != model["settings"] or weight != model["seed"]):
-                raise ValueError("profile sensor, settings or manual seed weight mismatch")
+                model = initial(sensor, row, weight)
+            if model["schema"] not in Q_SCHEMAS:
+                raise ValueError("temperature profiles are read-only; use a new profile for q vs HIGH1")
+            if configuration(row) != model["settings"] or weight != model["seed"]:
+                raise ValueError("profile settings or manual seed weight mismatch")
             if mode != "LEARN":
-                predictors = (model, model["high1"]) if "high1" in model else (model,)
-                for axis in predictors:
+                for predictor in (model, model["high1"]):
                     if not any(str(int(k) + 1) in curve
-                               for curve in axis["curves"].values() for k in curve):
+                               for curve in predictor["curves"].values() for k in curve):
                         raise ValueError("each predictor needs two adjacent nodes on one leg")
             if mode == "VALIDATE" and campaign_key(row) in model["trained_on"]:
                 raise ValueError("validation needs a campaign outside the training set")
@@ -648,7 +694,7 @@ class Calibration:
             run.error = "campaign ended; stop and explicitly rearm"
             return
         try:
-            run.decorate(row, self.read_temperature)
+            run.decorate(row)
             run.latest = row["nor14_calibration"]
         except Exception as exc:
             run.error = str(exc)

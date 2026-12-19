@@ -5,7 +5,8 @@ zt photons_nor14_alpha --live 10 --fall-weight 0.33
 
 PI verifies the published preview. LOCAL calculates from the same fragment
 when the service predates alpha or the operator supplies a local weight.
-Dual profiles show the two applied predictions on the same paired returns.
+Dual profiles show q and HIGH1 (temperature and HIGH1 on older profiles)
+on the same paired returns. q is the threshold fraction above LOW1.
 """
 import argparse
 import json
@@ -40,8 +41,8 @@ def ns(value):
     return f"{value:12.6f}" if value is not None else "           -"
 
 
-def prediction(index, state, result):
-    reading = f"{index:.3f}" if index is not None else "-"
+def prediction(index, state, result, digits=3):
+    reading = f"{index:.{digits}f}" if index is not None else "-"
     applied = state["status"] == "APPLIED"
     weight = f"{result['fall_weight']:.6f}" if applied else "-"
     lap = ns(result["lap_ns"] if applied else None)
@@ -70,17 +71,19 @@ def watch(stream, count, override):
         pairs = "-" if p["n"] is None else f"{p['n']}/{p['input']}"
         cal = row.get("nor14_calibration") if source == "PI" else None
         high = cal.get("high1") if cal else None
-        if high:
+        is_q = cal and cal.get("sensor") == "q"
+        if high or is_q:
             if heading != cal["session"]:
                 heading = cal["session"]
-                sensor = cal["sensor"].upper() + " C"
+                sensor = "q" if is_q else cal["sensor"].upper() + " C"
+                primary = "q lap" if is_q else "TEMP lap"
                 print(f"PI {cal['mode']} {cal['profile']}   Lookup values and applied predictions only. Laps in ns.")
                 print(f"{'seq':>7} {'rev':>5} {'pairs/input':>11} {'RAW':>12} | "
-                      f"{sensor:>8} dir          wF     TEMP lap status       | "
+                      f"{sensor:>8} dir          wF {primary:>12} status       | "
                       "HIGH1 mV dir          wF    HIGH1 lap status")
-            temp = prediction(cal["temperature_c"], cal, p)
-            adc = prediction(high["high1_mv"], high, high)
-            print(f"{seq:7} {cal['revision']:5} {pairs:>11} {ns(raw)} | {temp} | {adc}", flush=True)
+            first = prediction(cal["q"], cal, p, 6) if is_q else prediction(cal["temperature_c"], cal, p)
+            adc = prediction(high["high1_mv"], high, high) if high else "HIGH1 unavailable"
+            print(f"{seq:7} {cal['revision']:5} {pairs:>11} {ns(raw)} | {first} | {adc}", flush=True)
         else:
             if heading != "alpha":
                 heading = "alpha"

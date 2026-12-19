@@ -22,103 +22,63 @@ temporary tables. The first test also works offline with SQLite.
     zt photons_checkpoint10_test
     zt ten_min_population_symmetry_test --nor12
 
-## Compare HIGH1 with temperature
+## Compare q with HIGH1 before restarting
 
-For an existing **stationary** campaign, replay both calibrations before
-restarting PHOTONS. This reads the saved paired moments and ADC evidence.
-It writes nothing, requires no live calibration session and prints to stdout.
+Run this on the Pi with the patched code and a stationary interval. The
+second command includes any later returns from the same campaign. Use it
+only while the instrument remains stationary with unchanged settings.
 
-    zt photons_nor14 NOR14Cal1 --high1 --sensor pd --fast
+    zt photons_nor14 NOR14Cal1 --q --seq-start 104159 --seq-end 108950 --fast
+    zt photons_nor14 NOR14Cal1 --q --seq-start 104159 --fast
 
-The default sensor is BME PD and the default seed is 0.33. Use
-`--sensor rtd` for MAX31865 or `--fall-weight` for another seed.
-Use `--seq-start` and `--seq-end` to isolate a stationary interval with
-unchanged equipment and thermal controls. Each replay starts from empty
-curves. A new range starts a new fit. The replay scores each block before
-updating and makes the learned revision available for the following block.
-Live persistence can delay availability. Use a separate campaign and a
-pinned revision for independent validation.
+Replay reads paired timing and ADC evidence and prints to stdout. It starts
+empty, scores predictions before each update, and writes nothing. Each new
+revision is available for the next block. Live persistence can introduce
+a delay. The default seed is 0.33. Use `--fall-weight` for another seed.
+`--high1` is an alias for `--q`. Omit `--sensor` in this mode. Ordinary
+thermal reports still accept `--sensor pd` and `--sensor rtd`.
 
-To **watch both live**, stop any active learning session before the planned
-PHOTONS and Metrics restart. No firmware update or new campaign is needed.
-Confirm the existing campaign is still live, stationary and producing RAW500
-paired returns. Start a fresh comparison profile after the restart.
+## Start a stationary q profile
 
-    pc photons nor14_alpha_set fall_weight=0.33
-    pc photons nor14_cal_start mode=learn campaign=NOR14Cal1 profile=ClosedPDH1 sensor=pd high1=1 stationary=1
-    pc photons nor14_cal_info
-    zt photons_nor14_alpha --live 10
+Keep the car parked at the same reference site. Use stable settings for
+the optical path, enclosure, threshold, drive and timing. Stationarity is
+an operator promise. There is no GPS motion interlock. Stop the existing
+learning session before restarting PHOTONS and Metrics.
 
-Use a new name for the first dual profile. This preserves ClosedPD and
-starts both predictors on the same footing. Temperature-only profiles keep
-their V1 schema. A dual profile saves both axes together in the existing
-PostgreSQL tables as a V2 revision. On resume the profile remembers HIGH1.
-Use the same STOP, VALIDATE and FROZEN commands described below with the
-dual profile name and a revision containing adjacent nodes on both axes.
-Stop learning before moving the car.
+    pc photons nor14_cal_stop
 
-* Temperature continues to supply NOR14-alpha. HIGH1 has its own preview
-  under `nor14_calibration.high1`. Both use the same R and F and the
-  same first eligible temperature minute for the fixed reference. A
-  missing ADC reading can never substitute for a temperature or vice versa.
-* HIGH1 uses the actual one-second `pd_out.high1_mv` for lookup. The
-  existing ADC moment check must pass, with samples present, no busy edges
-  and a mean strictly between the rails. An ADC gap clears voltage history.
-  HIGH5 and LOW1 do not enter either weight.
-* The 11 voltage columns show whole mV around the current HIGH1. ASC means
-  voltage rising and DESC means voltage falling, independent of the thermal
-  direction. A trailing 60 s voltage mean must move 0.5 mV from its extreme
-  to establish or reverse direction. The transition blends over 60 seconds
-  where both branches cover the reading. Missing coverage leaves the HIGH1
-  prediction blank. Nodes come from directed crossings of adjacent minute
-  means with jumps over 2.5 mV breaking the leg. These are starting settings.
-* MATCHED reports overlapping applied seconds and complete 60/60 minutes.
-  The displayed bias and sample SD are from matched minute means in ps.
-  `comparison_seconds` gives the one-second scores and `comparison` gives
-  the minute scores. Both use completed blocks, exclude fixed fallbacks,
-  and include RAW and fixed-weight controls. RAW uses its own first-minute
-  reference. The original alpha rolling windows still use all temperature
-  APPLIED seconds. FROZEN makes predictions without stationary scoring.
-* Check coverage before ranking scatter. On an independent stationary
-  cycle compare bias, SD and the ASC–DESC gap. A change in the actual
-  flight time might also affect the scheduled ADC sample. Verify the
-  response to a known timing shift before adopting a voltage correction.
-
-## Stationary training
-
-Use the same parked reference site, instrument, comparator, enclosure, and
-sensor configuration for all training and stationary validation for a profile.
-Use a new profile when those conditions change. Start with a settled minute.
-Stationarity is an operator promise. There is no GPS motion interlock.
-Leave the drive and timing settings alone during a session.
+After the restart confirm that NOR14Cal1 is still active and producing
+paired RAW500 seconds, then set the seed and start or resume a profile. Use the
+actual live campaign name. There is no need to cut the campaign. If the
+Teensy was also restarted, check paired acquisition and re-enable it with
+`tc photons nor14 enable=1` if needed.
 
     tc photons nor14
     pc photons dac_info
     pc photons nor14_alpha_set fall_weight=0.33
-
-If paired acquisition is off, enable it with `tc photons nor14 enable=1`.
-Choose a fresh campaign name or use the name of an existing stationary
-campaign. Starting a new campaign cuts an active one. Only run the following
-START if a new campaign is wanted.
-
-    pc photons start campaign=NOR14Cal1
-    sleep 3
-    pc photons nor14_cal_start mode=learn campaign=NOR14Cal1 profile=ClosedPD sensor=pd stationary=1
+    pc photons nor14_cal_start mode=learn campaign=NOR14Cal1 profile=ClosedQH1 sensor=q stationary=1
     pc photons nor14_cal_info
     zt photons_nor14_alpha --live 10
 
+q is the primary NOR14-alpha predictor. HIGH1 always runs alongside it.
+BME PD and MAX31865 remain in telemetry and thermal control. Their readings
+and sensor ages play no role in this calibration. RAW continues unchanged.
+
 The first LEARN creates photons_nor14_calibration and photons_nor14_runs
-in the application's PostgreSQL schema (the role needs CREATE there).
-No bootstrap or migration runs on startup. Existing profiles resume the
-latest committed revision. Use sensor=rtd with a different profile for
-MAX31865. Profiles bind the manual seed, sensor, DAC mode/code, timing and
-cadence. CAL_START requires a live named RAW500 campaign with paired returns.
+if absent. Existing installations reuse those PostgreSQL tables without
+migration. V1 and V2 temperature profiles remain available through INFO,
+for example `pc photons nor14_cal_info profile=ClosedPDH1`. They are
+read-only. Both q and HIGH1 use the same reference and persist together.
+Only committed revisions can be resumed. The profile binds the
+nominal threshold, grids, seed, DAC mode and code, HIGH delay and cadence.
+Use a different profile after changing the apparatus or reference site.
+
 A new session starts on subsequent fragment ingress. Manual weight changes
 are refused during a session. Stop explicitly before moving, cutting the
 campaign, or changing hardware settings.
 
     pc photons nor14_cal_stop
-    pc photons nor14_cal_info profile=ClosedPD
+    pc photons nor14_cal_info profile=ClosedQH1
 
 CAL_STOP leaves the ordinary campaign running and restores the manual
 preview. Incomplete minutes and rows still waiting for ordinary persistence
@@ -129,6 +89,24 @@ explicitly. Each activation uses a new session ID. After restarting PHOTONS,
 reapply the original seed before rearming. Partial blocks and direction are
 always reacquired. Calibration never scans historical campaign rows.
 
+## Current weights and visit history
+
+    zt photons_nor14 --coefficients ClosedQH1
+
+The report reads the latest committed profile while learning or stopped.
+Each q and HIGH1 bucket has independent ASC and DESC histories. The wF
+columns show the coefficients used for interpolation. Mean, sample SD
+and SE describe the full history of accepted visits. The final columns
+compare ASC minus DESC for the current coefficients and the historical
+means separately. Missing directions have no difference.
+
+V3 saved the running mean and Welford moments. Its active weight remains
+that mean until a new visit replaces it. The first update saves a new V4
+revision without changing the reference, counts or previous revisions.
+FROZEN and VALIDATE still reproduce a pinned V3 profile. Update PHOTONS,
+Metrics and the report together before resuming learning. Older software
+cannot read a V4 revision.
+
 ## Validation and field use
 
 For validation, start a separate stationary campaign at the reference site.
@@ -136,65 +114,113 @@ For field work, bind FROZEN to the field campaign. Replace 17 below with the
 chosen saved revision. Each example assumes that the named campaign is
 already live and the manual seed matches. Use one mode at a time.
 
-    pc photons nor14_cal_info profile=ClosedPD revision=17
-    pc photons nor14_cal_start mode=validate campaign=NOR14Check1 profile=ClosedPD revision=17 stationary=1
+    pc photons nor14_cal_info profile=ClosedQH1 revision=17
+    pc photons nor14_cal_start mode=validate campaign=NOR14Check1 profile=ClosedQH1 revision=17 stationary=1
     pc photons nor14_cal_info
     pc photons nor14_cal_stop
 
-    pc photons nor14_cal_start mode=frozen campaign=NOR14Field1 profile=ClosedPD revision=17
+    pc photons nor14_cal_start mode=frozen campaign=NOR14Field1 profile=ClosedQH1 revision=17
     zt photons_nor14_alpha --live 10
     pc photons nor14_cal_stop
 
 VALIDATE refuses campaigns that contributed to that model. It records
 prediction errors without modifying coefficients. FROZEN is read-only and
 makes no assumption of a constant reference during travel. Neither mode
-can follow future revisions. A revision needs adjacent learned nodes.
+can follow future revisions. Each predictor needs two adjacent
+learned nodes on at least one branch.
 With a session ID from LEARN or VALIDATE, use
 `pc photons nor14_cal_info session=ID` to recover the last full-block report.
 The summary tables are independent of campaign retention. Keep source rows
 for reproducibility. Retiring campaign rows does not erase learned profiles.
 
+## What the predictors measure
+
+For each eligible second compute the dimensionless threshold fraction
+
+    q = (270.0 mV - LOW1) / (HIGH1 - LOW1)
+
+The shared threshold constant is nominal. Verify the physical comparator
+setting separately. Both inputs come from this fragment's PD OUT record.
+HIGH1 must agree with the ADC moments and the voltage witness, with no busy
+edges. LOW1 must agree with its independent prelaunch median-of-three
+moments. Sample counts can differ. Neither value can be at an ADC rail.
+HIGH5, LOW5 and temperature never substitute for a missing input.
+
+* Require LOW1 < threshold < HIGH1. A missing or inconsistent voltage
+  produces ADC and a failed crossing condition produces THRESHOLD. In
+  either case q has no value, its direction history restarts, and it cannot
+  train across the gap. HIGH1 can still run when only LOW1 is unavailable.
+  If HIGH1 is missing both predictors must reacquire direction.
+* Lookup uses the current second. The trailing 60-second mean establishes
+  direction. ASC means the predictor itself is increasing. For example,
+  q can rise as HIGH1 falls. The last confirmed direction persists inside
+  the deadband. After a reversal, blend over 60 seconds where both branches
+  have coverage. The two grids have independent visits and coefficients.
+
+| Predictor | Grid spacing | Reversal from extreme | Break leg above this change between minute means |
+| --- | ---: | ---: | ---: |
+| q | 0.005 | 0.0025 | 0.0125 |
+| HIGH1 | 1 mV | 0.5 mV | 2.5 mV |
+
+At 146 mV swing, a 0.005 step corresponds to a 0.73 mV vertical translation
+of the whole waveform. These settings are starting values for testing.
+Metrics displays 11 columns for each predictor. The signed ASC-DESC value
+in ps uses the current paired edges. Replay prints the signed difference
+in weights at each shared node. Both are diagnostics for direction effects.
+
 ## Interpretation
 
-* The first eligible 60-second block sets a fixed alpha reference L0 from
-  the seed weight, and its own RAW reference. These are relative baselines.
-  The policy absorbs reproducible stationary path changes, including the
-  fiber. It cannot establish absolute flight time.
-* The input is a trailing 15-s mean of fresh raw sensor samples. A 60-s
-  mean and a 0.05 C excursion identify direction in the live path. Hold
-  the last confirmed direction through small fluctuations. Blend across
-  60 seconds after a reversal when both curves cover the observation.
-* Training uses complete, contiguous, nonoverlapping minutes of committed
-  paired observations. Bad race health, pair yield below 99%, stale sensors,
-  and gaps break continuity. Infer R and F at each 0.1 C grid crossing
-  between adjacent minute means. A change over 0.25 C between minutes breaks
-  a leg. A visit counts at most once per node per confirmed leg. Grid points
-  from one leg are correlated. A stationary hold cannot create extra visits.
+* The first eligible minute containing both inputs sets a fixed alpha
+  reference L0 from the seed weight and a separate RAW reference. These
+  are relative baselines. Learning absorbs repeatable changes of the parked
+  instrument, including its fiber. It cannot establish absolute flight time.
+* Training uses contiguous, nonoverlapping 60-second blocks of committed
+  paired observations. Bad race health, pair yield below 99% and sequence
+  gaps break continuity. Average the 60 individual q ratios within a
+  complete minute. Infer R and F at each grid crossing between adjacent
+  minute means. Count at most one visit per node per confirmed leg.
+  Neighboring nodes on one leg are correlated.
 * Each visit solves w = (L0 - R) / (F - R). Skip separations below 1 ns
-  and weights outside [0,1]. The stored coefficient is the running mean of
-  visit weights. This anchors both curves to one baseline despite the
-  R/F offset. It is a reference fit, not a local derivative fit. Every
-  update produces a new PostgreSQL revision. Only a successful commit makes
-  a revision visible. A learning series can include several revisions.
+  and weights outside [0,1]. Score the previous active coefficient first.
+  Each accepted crossing replaces that node's active coefficient and adds
+  its weight once to the node's Welford moments. The new value becomes
+  visible only after its PostgreSQL revision commits. The old mean makes
+  a useful comparison when checking how much the latest visit moved.
 * Linear interpolation needs neighboring nodes on the selected curve.
-  WARMUP, NO_DIRECTION, NO_COVERAGE, SENSOR, HEALTH, PAIRS and FAULT never
-  enter adaptive windows. When paired timing exists, these rows show the
-  original fixed-weight preview. No edge substitution or extrapolation.
+  WARMUP, NO_DIRECTION, NO_COVERAGE, ADC, THRESHOLD, HEALTH, PAIRS and
+  FAULT never enter adaptive windows. When paired timing exists, these
+  rows show the fixed preview. No edge substitution or extrapolation.
   Expect coverage mostly on revisits. A perfectly steady start cannot
   establish direction. On a cold start wait for coverage before comparing.
 * PHOTONS.nor14_alpha contains the actual effective weight and its LAP.
   PHOTONS.nor14_calibration accompanies it with status, session, revision,
-  direction, temperature and fixed_ns. Require APPLIED for analysis.
+  direction, q, threshold_mv, low1_mv and fixed_ns. The independent
+  HIGH1 preview lives under nor14_calibration.high1. Require APPLIED
+  separately for each. Gaps in q leave the effective weight at the seed.
+  A missing HIGH1 prediction has no weight or lap.
   The tap's --fall-weight argument explicitly requests a local fixed
   computation. The older photons_nor14 --compare report fits no adaptive
   table and always reports fixed-weight models.
 * Metrics N counts APPLIED seconds observed by that subscriber. NODES counts
   populated directional cells. VISITS counts accepted crossings. NODE wF SD
-  is the nearest node's sample SD across visits. INFO also shows each node's
-  prior_error_ps (scored against its previous mean before updating).
+  is the nearest node's sample SD across visits in the selected direction.
+  MEAN SE is SD / sqrt(node visits), assuming independent visits. Both
+  require at least two visits. Correlated visits can make SE optimistic.
+  These statistics do not measure the uncertainty of the newest weight,
+  an interpolation or a blended LAP. INFO includes current_wf, weight
+  (n, mean, sd, se) and prior_error_ps for each node.
   SCORED counts full minutes of applied predictions over eligible minutes.
   BIAS and SD are the mean and sample SD of those minute differences from
   L0. Compare scores.alpha_ps, fixed_ps and raw_ps on the same minutes.
   A missing SD means fewer than two observations. Review seconds by status,
   both directions and independent validation runs before drawing conclusions.
   A small SD over sparse coverage cannot certify a scientific error budget.
+* `comparison_seconds` scores only seconds when both apply in completed
+  blocks. `comparison` requires both predictions for all 60 seconds.
+  Compare q_ps, high1_ps, fixed_ps and raw_ps on this matched population.
+  The rolling alpha windows and scores.alpha_ps cover q on its own.
+  FROZEN produces predictions without stationary scoring.
+* Compare bias, scatter, coverage and direction gaps on an independent
+  stationary campaign before ranking predictors. A real delay could shift
+  the scheduled HIGH1 sample along the waveform. Test with a known timing
+  shift on the instrument before adopting a correction for field science.

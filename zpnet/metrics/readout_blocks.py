@@ -2263,14 +2263,17 @@ def _photons_lap_scatter_lines(payload: dict, *, alpha=False) -> list[str]:
         status = "STALE" if _PHOTONS_LIVE_TAP.stale() else point["status"]
         cal = payload.get("nor14_calibration")
         if cal:
-            reading = _fmt(cal["temperature_c"], ".3f", 0)
+            if cal["sensor"] == "q":
+                reading = f"q={_fmt(cal['q'], '.6f', 0)}"
+            else:
+                reading = f"{cal['sensor'].upper()}={_fmt(cal['temperature_c'], '.3f', 0)}C"
             weight = _fmt(point.get("fall_weight"), ".6f", 0)
             lines.append(f"NOR14-ALPHA  wF={weight}  {status}  {cal['mode']} {cal['profile']} "
-                         f"v{cal['revision']}  {cal['sensor'].upper()}={reading}C {cal['direction']}  "
+                         f"v{cal['revision']}  {reading} {cal['direction']}  "
                          f"{cal['status']}  N = APPLIED SECONDS")
             sidebar = [
                 f"NODES={cal['nodes']}  VISITS={cal['visits']}",
-                f"NODE wF SD={_fmt(cal['weight_sd'], '.6f', 0)}",
+                alpha_panel.node_statistics(cal),
                 f"SCORED={cal['scored']}/{cal['blocks']} MIN",
                 f"BIAS={_fmt(cal['bias_ps'], '+.1f', 0)} SD={_fmt(cal['sd_ps'], '.1f', 0)} PS",
             ]

@@ -85,7 +85,7 @@ def _photons_visible_lines(lines: list[str], body_height: int) -> list[str]:
             # Shorten the live tail before sacrificing any section. On
             # very short terminals omit whole lower-priority sections,
             # retaining one blank line between the remaining sections.
-            for name in ("BARO hPa", "mV ", "TEMP ", "GNSS ", "HIGH1 mV", "wF GRID"):
+            for name in ("BARO hPa", "mV ", "TEMP ", "GNSS ", "HIGH1 mV", "q GRID", "wF GRID"):
                 if len(head) + 2 <= body_height:
                     break
                 start = next((i for i, s in enumerate(head) if s.startswith(name)), None)

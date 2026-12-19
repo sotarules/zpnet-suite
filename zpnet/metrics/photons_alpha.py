@@ -139,11 +139,11 @@ class CurveCache:
             model = self.store.load(profile, revision)
             if (model["revision"], model["sensor"]) != (revision, sensor):
                 raise ValueError("NOR14 calibration revision or sensor mismatch")
-            # WARM/COOL belong to temperature, ASC/DESC to voltage. Publish
-            # one cache entry so a repaint cannot mix different revisions.
+            # q and HIGH1 both have ASC/DESC legs. Keep their node maps
+            # separate and publish them together under the same revision.
             curves = model["curves"]
             if "high1" in model:
-                curves = {**curves, **model["high1"]["curves"]}
+                curves = dict(curves, high1=model["high1"]["curves"])
             self.entry = (key, curves, 0.)
         except Exception:
             logging.exception("[metrics] cannot read NOR14 %s v%s", profile, revision)
@@ -151,7 +151,10 @@ class CurveCache:
 
     def get(self, cal):
         if not cal["nodes"] and not cal.get("high1", {}).get("nodes"):
-            return {"WARM": {}, "COOL": {}, "ASC": {}, "DESC": {}}, None
+            axis = calibration.Q if cal["sensor"] == "q" else calibration.TEMPERATURE
+            curves = {leg: {} for leg in axis.legs}
+            curves["high1"] = {leg: {} for leg in calibration.HIGH1.legs}
+            return curves, None
         key = cal["profile"], cal["revision"], cal["sensor"]
         saved, curves, retry = self.entry
         if saved == key:
@@ -183,9 +186,12 @@ def _grid(title, reading, cal, axis, curves, state, point):
     t, scale = cal[axis.coordinate], axis.scale
     x = round(t * scale, 10)
     center = math.floor(x + .5)
+    if axis == calibration.Q:
+        center = min(max(center, 5), scale - 5)  # Keep all eleven labels within [0, 1].
     grid = range(center - 5, center + 6)
     keys = range(math.floor(x), math.ceil(x) + 1)
-    labels = {i: f"{i/scale:.1f}" if scale != 1 else str(i) for i in grid}
+    digits = {calibration.Q: 3, calibration.HIGH1: 0, calibration.TEMPERATURE: 1}[axis]
+    labels = {i: f"{i/scale:.{digits}f}" for i in grid}
     lines = [WeightRow(title, [f"[{labels[i]}]" if i in keys else labels[i] for i in grid])]
     if state:
         return [*lines, f" ASC      {state}", f" DESC     {state}", reading]
@@ -196,7 +202,7 @@ def _grid(title, reading, cal, axis, curves, state, point):
         curve = curves[leg]
         active = mix is not None and (mix > 0 if label == "ASC" else mix < 1)
         used = active and cal["status"] == "APPLIED"
-        cells = [f"{curve[str(i)]['weight']['mean']:.6f}" if str(i) in curve else "---"
+        cells = [f"{calibration.current_weight(curve[str(i)]):.6f}" if str(i) in curve else "---"
                  for i in grid]
         lines.append(WeightRow((">" if active else " ") + label, cells,
                                [i - grid.start for i in keys] if used else []))
@@ -218,21 +224,35 @@ def _value(number, spec=".6f"):
     return "---" if number is None else format(number, spec)
 
 
+def node_statistics(reading):
+    """Scatter across visits and standard error of the nearest node's mean."""
+    text = f"NODE wF SD={_value(reading['weight_sd'])}"
+    if "weight_se" in reading:
+        text += f"  MEAN SE={_value(reading['weight_se'])}"
+    return text
+
+
 def coefficient_lines(payload, cache, stale):
     """Show each published predictor against its own independent direction."""
     cal = payload["nor14_calibration"]
-    sensor = "MAX31865" if cal["sensor"] == "rtd" else "BME PD"
+    if cal["sensor"] == "q":
+        axis, title, sensor, primary_key = calibration.Q, "q GRID", "q", "q_ps"
+        caption = title
+    else:
+        axis, title, primary_key = calibration.TEMPERATURE, "wF GRID", "temperature_ps"
+        sensor = "MAX31865" if cal["sensor"] == "rtd" else "BME PD"
+        caption = f"{title}   {sensor}"
     high = cal.get("high1")
     if stale:
-        return [f"wF GRID   {sensor}   STALE"] + (["", "HIGH1 mV   STALE"] if high else [])
+        return [f"{caption}   STALE"] + (["", "HIGH1 mV   STALE"] if high else [])
     curves, state = cache.get(cal)
     point = sample(payload)
-    t = cal["temperature_c"]
+    t = cal[axis.coordinate]
     if t is None:
-        lines = [f"wF GRID   {sensor}   {cal['status']}"]
+        lines = [f"{caption}   {cal['status']}"]
     else:
-        lines = _grid("wF GRID", f"{sensor}={t:.3f}C", cal, calibration.TEMPERATURE,
-                      curves, state, point)
+        reading = f"q={t:.6f}" if axis == calibration.Q else f"{sensor}={t:.3f}C"
+        lines = _grid(title, reading, cal, axis, curves, state, point)
     if not high:
         return lines
 
@@ -242,14 +262,14 @@ def coefficient_lines(payload, cache, stale):
         lines.append("HIGH1 mV   ---")
     else:
         lines.extend(_grid("HIGH1 mV", f"HIGH1={mv:.3f}mV", high, calibration.HIGH1,
-                           curves, state, point))
+                           curves["high1"] if curves else None, state, point))
     lines.append(f"HIGH1  {high['direction']}  {high['status']}  wF={_value(high['fall_weight'])}  "
                  f"LAP={_value(high['lap_ns'], ',.6f')} ns  NODES={high['nodes']}  "
-                 f"VISITS={high['visits']}  NODE wF SD={_value(high['weight_sd'])}")
+                 f"VISITS={high['visits']}  {node_statistics(high)}")
     matched = cal.get("comparison")
     if matched:
         parts = [f"MATCHED {cal['matched_seconds']} SEC / {matched['n']} FULL MIN    MINUTE ERRORS"]
-        for name, key in ((sensor, "temperature_ps"), ("HIGH1", "high1_ps")):
+        for name, key in ((sensor, primary_key), ("HIGH1", "high1_ps")):
             record = matched[key]
             parts.append(f"{name} BIAS={_value(record['mean'], '+.1f')} SD={_value(record['sd'], '.1f')} ps")
         lines.append("    ".join(parts))
@@ -261,9 +281,11 @@ def table(rows, width):
     labels = ("RAW LAP", "RISE", "FALL", "MID", "NOR14-ALPHA")
     gap = "  "
     heading = "SEC".ljust(8) + " " + gap.join(label.rjust(width) for label in labels)
-    dual = rows and "high1" in (rows[-1].get("calibration") or {})
+    cal = (rows[-1].get("calibration") or {}) if rows else {}
+    dual = "high1" in cal
+    label = "q wF" if cal.get("sensor") == "q" else ("TEMP wF" if dual else "wF")
     health_width = 16 if dual else 0
-    heading += gap + gap.join((("TEMP wF" if dual else "wF").center(8), "PAIRS/IN".rjust(9), "PREVIEW".ljust(12),
+    heading += gap + gap.join((label.center(8), "PAIRS/IN".rjust(9), "PREVIEW".ljust(12),
                                "HEALTH".ljust(health_width)))
     if dual:
         heading += gap + "HIGH1 wF" + gap + "HIGH1 LAP".rjust(width)

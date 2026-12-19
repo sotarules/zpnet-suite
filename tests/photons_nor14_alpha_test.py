@@ -178,6 +178,40 @@ class Alpha(unittest.TestCase):
         self.assertIn("LOCAL", local)
         self.assertNotIn("HIGH1", local)
 
+    def test_q_tap(self):
+        one = observation()
+        one["nor14_alpha"] = alpha.preview(one["photons"], .31)
+        one["nor14_calibration"] = dict(
+            session="B", profile="ClosedQ", revision=8, sensor="q", mode="LEARN",
+            direction="ASC", q=.279135, status="APPLIED",
+            high1=dict(direction="DESC", high1_mv=375.15, status="APPLIED",
+                       fall_weight=.5, lap_ns=5000.))
+        two = copy.deepcopy(one)
+        two["sequence"] = 2
+        two["nor14_calibration"].update(status="THRESHOLD", q=None, direction="STEADY")
+        two["nor14_alpha"] = alpha.preview(two["photons"], .33)
+        three = copy.deepcopy(one)
+        three["sequence"] = 3
+        three["nor14_calibration"]["high1"].update(status="NO_COVERAGE", fall_weight=None, lap_ns=None)
+        four = copy.deepcopy(one)
+        four["sequence"] = 4
+        del four["nor14_calibration"]["high1"]
+        code, out = self.watch(one, two, three, four)
+        self.assertEqual(code, 0)
+        _, header, first, second, third, fourth = out.splitlines()
+        self.assertIn("q lap", header)
+        self.assertNotIn("TEMP", header)
+        self.assertEqual(header.rindex("|"), first.rindex("|"))
+        self.assertEqual(header.rindex("|"), second.rindex("|"))
+        lap = one["nor14_alpha"]["lap_ns"]
+        self.assertEqual(first.split("|")[1].split(), ["0.279135", "ASC", "0.310000", f"{lap:.6f}", "APPLIED"])
+        self.assertEqual(second.split("|")[1].split(), ["-", "STEADY", "-", "-", "THRESHOLD"])
+        self.assertEqual(second.split("|")[2].split(), ["375.150", "DESC", "0.500000", "5000.000000", "APPLIED"])
+        self.assertEqual(first.split("|")[1], third.split("|")[1])
+        self.assertEqual(third.split("|")[2].split(), ["375.150", "DESC", "-", "-", "NO_COVERAGE"])
+        self.assertEqual(first.split("|")[1], fourth.split("|")[1])
+        self.assertIn("HIGH1 unavailable", fourth)
+
     def test_old_and_new_tap(self):
         watch = self.watch
         one, two = observation(), observation(2)

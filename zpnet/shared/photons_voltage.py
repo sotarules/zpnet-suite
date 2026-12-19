@@ -201,6 +201,40 @@ def photons_race_health(stats: dict, race: dict) -> str:
     return "NOMINAL"
 
 
+def pd_sample_moments(n, total, squares, scale):
+    """Sample SD and nominal IID SE from exact ADC/DWT integer moments."""
+    if any(type(value) is not int for value in (n, total, squares)):
+        raise ValueError("PD OUT moments must be integers")
+    if n < 0 or squares < 0 or (n == 0 and (total != 0 or squares != 0)):
+        raise ValueError("PD OUT moment population is inconsistent")
+    centered = n * squares - total * total
+    if centered < 0:
+        raise ValueError("PD OUT exact second moment is inconsistent")
+    sd = math.sqrt(centered / (n * (n - 1))) * scale if n >= 2 else None
+    return {"count": n, "mean": total * scale / n if n else None,
+            "sd": sd, "se": sd / math.sqrt(n) if sd is not None else None}
+
+
+def pd_low_statistics(pd):
+    """Decode the independent median-of-three baseline witness; old rows have none."""
+    keys = {"low_acquisition", "low_sample_count", "low_sum_counts", "low_sum_squares_counts"}
+    if not (keys | {"low1_mv"}).intersection(pd):
+        return None
+    if not keys.issubset(pd) or pd["low_acquisition"] != "PRELAUNCH_MEDIAN3_V1":
+        raise ValueError("PHOTONS LOW1 acquisition contract mismatch")
+    n, total, squares = (pd[key] for key in ("low_sample_count", "low_sum_counts", "low_sum_squares_counts"))
+    if (any(type(v) is not int or v < 0 for v in (n, total, squares))
+            or total > 4095 * n or squares > 4095 * total):
+        raise ValueError("PHOTONS LOW1 ADC moments/custody mismatch")
+    moments = pd_sample_moments(n, total, squares, 3300.0 / 4095.0)
+    if n:
+        if not math.isclose(float(pd["low1_mv"]), moments["mean"], rel_tol=0, abs_tol=1e-6):
+            raise ValueError("PHOTONS LOW1 witness differs from its exact ADC mean")
+    elif "low1_mv" in pd:
+        raise ValueError("PHOTONS empty LOW1 fragment carries voltage")
+    return moments
+
+
 def fragment_high1(witness, pd_out):
     """Return the recorded one-second mean after checking its exact ADC moments."""
     if (witness["voltage_source"] != HIGH1_VOLTAGE_SOURCE

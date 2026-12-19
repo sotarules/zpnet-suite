@@ -1,5 +1,5 @@
-"""zt photons_nor14_replay_test — stationary HIGH1 replay, without a database."""
-from contextlib import redirect_stdout
+"""zt photons_nor14_replay_test — stationary q and HIGH1 replay, without a database."""
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from itertools import islice
 from pathlib import Path
@@ -15,48 +15,128 @@ from tests import photons_nor14_calibration_test as fixtures
 
 
 def rows():
-    """Two cycles with HIGH1 falling as temperature rises."""
+    """Two cycles with the entire waveform moving through a fixed threshold."""
     for seq, t in enumerate(fixtures.CalibrationTest.ramp() * 2, 1):
         x = fixtures.row(seq, t)
         x.update(id=seq, schema="PHOTONS_V1")
         fixtures.set_high1(x, 380 - (t - 30) * 10)
+        fixtures.set_low1(x, 230 - (t - 30) * 10)
         yield x
 
 
 def projected():
     for x in rows():
-        x.update(timing=x["context_timing"], pd=x["environment"]["pd"], name="Field")
-        yield x
+        yield dict(name="Field", **{k: x[k] for k in ("id", "sequence", "schema", "campaign",
+                                                       "nor12r", "laser_dac", "photons")})
 
 
 class Replay(unittest.TestCase):
+    def test_saved_coefficients(self):
+        cal = fixtures.cal
+
+        def node(*values):
+            weight = cal.moments()
+            for value in values:
+                cal.add(weight, value)
+            return dict(weight=weight, last_wf=values[-1], error_ps=cal.moments(),
+                        last_campaign="Field", last_sequence=60)
+
+        model = cal.initial("q", fixtures.row(1), .33)
+        model["revision"] = 7
+        model["curves"]["ASC"] = {"55": node(.33, .35), "54": node(.31)}
+        model["curves"]["DESC"]["55"] = node(.32)
+        model["high1"]["curves"]["ASC"]["378"] = node(.32)
+        model["high1"]["curves"]["DESC"]["378"] = node(.34, .32, .36)
+        out = StringIO()
+        with patch("zpnet.shared.db.open_db") as connect, patch.object(report.sd, "scan") as scan, \
+                redirect_stdout(out):
+            db = connect.return_value.__enter__.return_value
+            db.execute.return_value.fetchone.return_value = (model,)
+            self.assertEqual(report.main(["zt", "--coefficients", "ClosedQH1"]), 0)
+            scan.assert_not_called()
+            setup, query = db.execute.call_args_list
+            self.assertEqual(setup.args, ("SET TRANSACTION READ ONLY",))
+            self.assertEqual(query.args[1], ("ClosedQH1",))
+        self.assertIn("ClosedQH1  revision 7", out.getvalue())
+        self.assertEqual(out.getvalue().count("ASC-DESC mean"), 2)
+        self.assertLessEqual(max(map(len, out.getvalue().splitlines())), 130)
+        rows = [s.split() for s in out.getvalue().splitlines() if s.strip()[:1].isdigit()]
+        self.assertEqual(rows, [
+            "0.270 0.310000 1 0.310000 n/a n/a --- 0 --- --- --- --- ---".split(),
+            "0.275 0.350000 2 0.340000 0.014142 0.010000 0.320000 1 0.320000 n/a n/a +0.030000 +0.020000".split(),
+            "378.0 0.320000 1 0.320000 n/a n/a 0.360000 3 0.340000 0.020000 0.011547 -0.040000 -0.020000".split()])
+
+    def test_saved_v3_coefficients(self):
+        cal = fixtures.cal
+        model = cal.initial("q", fixtures.row(1), .33)
+        model.update(schema=cal.Q_MEAN_SCHEMA, revision=3)
+        model["curves"]["DESC"]["55"] = dict(weight=dict(n=2, mean=.34, m2=.0002),
+            error_ps=cal.moments(), last_campaign="Field", last_sequence=180)
+        with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
+            db = connect.return_value.__enter__.return_value
+            db.execute.return_value.fetchone.return_value = (model,)
+            self.assertEqual(report.main(["zt", "--coefficients", "ClosedQH1"]), 0)
+        cells = next(s.split() for s in out.getvalue().splitlines() if s.strip().startswith("0.275"))
+        self.assertEqual(cells, "0.275 --- 0 --- --- --- 0.340000 2 0.340000 0.014142 0.010000 --- ---".split())
+        self.assertIn("No learned nodes yet.", out.getvalue())
+
+    def test_coefficient_options(self):
+        args = ["zt", "--coefficients", "ClosedQH1"]
+        for extra in (["Field"], ["--q"], ["--seq-start", "0"], ["--compare"], ["--fast"]):
+            with self.subTest(extra=extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                report.main(args + extra)
+        legacy = dict(schema=fixtures.cal.SCHEMA, sensor="pd")
+        with patch("zpnet.shared.db.open_db") as connect:
+            db = connect.return_value.__enter__.return_value
+            for row, message in ((None, "unknown profile"), ((legacy,), "temperature profile")):
+                db.execute.return_value.fetchone.return_value = row
+                with redirect_stderr(StringIO()) as err:
+                    self.assertEqual(report.main(args), 1)
+                self.assertIn(message, err.getvalue())
+
     def test_report(self):
         out = StringIO()
         with redirect_stdout(out), patch.object(report.sd, "scan", return_value=projected()) as scan:
-            self.assertEqual(report.main(["zt", "Field", "--high1", "--seq-start", "1",
+            self.assertEqual(report.main(["zt", "Field", "--q", "--seq-start", "1",
                                           "--seq-end", "2400", "--fast"]), 0)
         self.assertEqual(scan.call_args.kwargs["projection"], report.projection(1, 2400, high1=True))
-        for label in ("PD C", "HIGH1 mV", "WARM", "COOL", "ASC", "DESC", "temperature_ps", "high1_ps"):
+        for label in ("q = (270 mV - LOW1)", "HIGH1 mV", "ASC-DESC wF", "ASC-DESC mean",
+                      "SE = SD/sqrt(visits)", "q_ps", "high1_ps", "0.275"):
             self.assertIn(label, out.getvalue())
+        self.assertNotIn("temperature_ps", out.getvalue())
         self.assertRegex(out.getvalue(), r"Matched complete minutes [1-9]")
+
+    def test_alias_and_options(self):
+        out = StringIO()
+        with redirect_stdout(out), patch.object(report.sd, "scan", return_value=projected()):
+            self.assertEqual(report.main(["zt", "Field", "--high1", "--fall-weight", ".31"]), 0)
+        self.assertIn("seed 0.31", out.getvalue())
+        self.assertIn("q_ps", out.getvalue())
+        for extra in (["--sensor", "pd"], ["--sensor", "rtd"], ["--compare"],
+                      ["--block", "120"], ["--deadband", "0.005"]):
+            with self.subTest(extra=extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                report.main(["zt", "Field", "--q", *extra])
 
     def test_gap_and_settings(self):
         data = list(islice(projected(), 105))
         del data[51]
         with redirect_stdout(StringIO()):
-            self.assertEqual(report.replay_high1(data)["blocks"], 0)
+            self.assertEqual(report.replay_q(data)["blocks"], 0)
         data[-1]["laser_dac"]["write_count"] += 1
         with self.assertRaisesRegex(ValueError, "settings"):
-            report.replay_high1(data)
+            report.replay_q(data)
 
     def test_independent_coverage(self):
         data = list(projected())
         for x in data:
             if x["sequence"] > 900:
-                x["pd"]["stale"] = True
-        with redirect_stdout(StringIO()):
-            info = report.replay_high1(data)
-        self.assertEqual(info["received_seconds"]["SENSOR"], 1500)
+                del x["photons"]["pd_out"]["low1_mv"]
+            elif x["sequence"] == 900:
+                fixtures.set_low1(x, 275)
+        with redirect_stdout(StringIO()) as out:
+            info = report.replay_q(data)
+        self.assertIn("q ADC 1500  q THRESHOLD 1", out.getvalue())
+        self.assertEqual(info["received_seconds"]["ADC"], 1500)
         self.assertGreater(info["received_seconds"]["high1"]["APPLIED"], 0)
         self.assertEqual(info["comparison"]["n"], 0)
         self.assertEqual(info["comparison_seconds"]["n"], 0)
