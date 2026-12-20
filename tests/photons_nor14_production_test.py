@@ -122,6 +122,32 @@ class Production(unittest.TestCase):
         self.assertEqual(set(q), {"55", "60"})
         self.assertEqual(set(high), {"378", "380"})
 
+    def test_pinned_clamps_use_endpoint_means_and_stay_out_of_applied_only(self):
+        model = self.rig.svc.loaded
+        model["curves"]["ASC"]["56"]["weight"]["mean"] = .31
+        self.publish(60)
+        self.publish(30, 30.165)
+        self.start()
+        # q ~0.295 above 0.280, HIGH1 ~375.8 mV below 378 mV.
+        x = self.publish(60, 30.42)
+        lap, c = x["nor12r"], x["nor14_calibration"]
+        self.assertEqual((c["mode"], c["revision"]), ("FROZEN", 201))
+        self.assertEqual((lap["source"], lap["reason"], c["high1"]["status"]),
+                         ("CLAMPED", "CLAMPED", "CLAMPED"))
+        self.assertAlmostEqual(lap["fall_weight"], .31)
+        self.assertAlmostEqual(c["high1"]["fall_weight"], .36)
+        self.assertEqual(lap["lap_ns"], c["lap_ns"])
+        self.assertNotAlmostEqual(lap["lap_ns"], c["fixed_ns"])
+        for pop in (lap["lap_buckets"]["60_sec"], x["campaign"]["nor14_population"]):
+            self.assertEqual(pop["clamped_seconds"], 60)
+            self.assertEqual(pop["fixed_seconds"] + pop["interpolated_seconds"] + pop["applied_seconds"], 0)
+            self.assertEqual(pop["missing_seconds"], 0)
+            self.assertIsNone(pop["applied_mean_lap_ns"])
+            self.assertAlmostEqual(pop["mean_lap_ns"], lap["lap_ns"], places=5)
+        window = x["stability"]["windows"]["60"]
+        self.assertEqual(window["normalized"]["block_count"], 1)
+        self.assertEqual(window["applied"]["block_count"], 0)
+
     def test_high1_prediction_never_substitutes_for_q(self):
         self.publish(60)
         self.publish(30, 30.165)

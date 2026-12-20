@@ -220,7 +220,8 @@ class CalibrationTest(unittest.TestCase):
         def predictions(x):
             c = x["nor14_calibration"]
             h = c["high1"]
-            if c["status"] == h["status"] == "APPLIED":
+            covered = ("APPLIED", "INTERPOLATED", "CLAMPED")
+            if c["status"] in covered and h["status"] in covered:
                 return (x["nor14_alpha"]["lap_ns"], h["lap_ns"], c["fixed_ns"], x["nor12r"]["raw_ns"])
 
         self.assertTrue(any(x["nor14_calibration"]["direction"] == "ASC" and
@@ -647,8 +648,12 @@ class CalibrationTest(unittest.TestCase):
                     return cal._estimate(curve, x / axis.scale, axis.scale)
                 self.assertEqual(lookup(start), ("APPLIED", .28))
                 self.assertEqual(lookup(end), ("APPLIED", .38))
-                for x in (start - .1, end + .1):
-                    self.assertEqual(lookup(x), ("NO_COVERAGE", None))
+                for distance in (.1, 1, 3.99, 4):
+                    self.assertEqual(lookup(start - distance), ("CLAMPED", .28))
+                    self.assertEqual(lookup(end + distance), ("CLAMPED", .38))
+                for distance in (4.000001, 5):
+                    self.assertEqual(lookup(start - distance), ("NO_COVERAGE", None))
+                    self.assertEqual(lookup(end + distance), ("NO_COVERAGE", None))
                 # Include the exact missing levels and both fringes of the gap.
                 for x in (start + .1, *range(start + 1, end), end - .1):
                     with self.subTest(axis=axis.coordinate, missing=missing, x=x):
@@ -659,6 +664,15 @@ class CalibrationTest(unittest.TestCase):
                             self.assertEqual(source, "INTERPOLATED" if missing else "APPLIED")
                             self.assertAlmostEqual(w, .28 + .10 * (x - start) / (end - start))
                 self.assertEqual(curve, before)
+
+    def test_clamp_uses_numeric_extremes_and_never_extends_itself(self):
+        curve = {"100": dict(weight=dict(mean=.32)), "99": dict(weight=dict(mean=.31))}
+        self.assertEqual(cal._estimate(curve, .475, 200), ("CLAMPED", .31))
+        self.assertEqual(cal._estimate(curve, .520, 200), ("CLAMPED", .32))
+        self.assertEqual(cal._estimate(curve, .525, 200), ("NO_COVERAGE", None))
+        self.assertEqual(cal._estimate({}, .495, 200), ("NO_COVERAGE", None))
+        self.assertEqual(cal._estimate(curve, 10.1, cal.TEMPERATURE.scale), ("NO_COVERAGE", None))
+        self.assertEqual(set(curve), {"99", "100"})
 
     def test_reversal_requires_both_legs_and_real_visits_replace_estimates(self):
         def node(w):
@@ -678,7 +692,21 @@ class CalibrationTest(unittest.TestCase):
                 self.assertIsNone(reading.get("weight_sd"))
                 self.assertNotIn(str(k), curves[sparse])
                 del curves[sparse][str(k - 1)]
+                # A lone real endpoint can clamp. During a reversal a clamp
+                # on either side takes precedence over a gap on the other.
+                self.assertEqual(run.select(dict(curves=curves), {}, x)[0], "CLAMPED")
+                other = "DESC" if sparse == "ASC" else "ASC"
+                curves[other] = {str(k - 1): node(.2), str(k + 1): node(.4)}
+                reading = {}
+                source, w = run.select(dict(curves=curves), reading, x)
+                self.assertEqual(source, "CLAMPED")
+                share = run.mix if sparse == "ASC" else 1 - run.mix
+                self.assertAlmostEqual(w, .4 * share + .3 * (1 - share))
+                self.assertNotIn("weight_sd", reading)
+                self.assertNotIn("weight_se", reading)
+                curves[sparse].clear()
                 self.assertEqual(run.select(dict(curves=curves), {}, x), ("NO_COVERAGE", None))
+                curves[other][str(k)] = node(.4)
                 curves[sparse][str(k)] = node(.4)
                 source, w = run.select(dict(curves=curves), {}, x)
                 self.assertEqual(source, "APPLIED")
@@ -693,7 +721,8 @@ class CalibrationTest(unittest.TestCase):
         curve = {str(i): dict(weight=dict(mean=w)) for i, w in [(54, .3), (55, .4), (57, .2)]}
         self.assertAlmostEqual(cal.interpolate(curve, .2725), .35)
         self.assertAlmostEqual(cal.interpolate(curve, .280), .30)
-        self.assertIsNone(cal.interpolate(curve, .269))
+        self.assertEqual(cal.interpolate(curve, .269), .3)
+        self.assertIsNone(cal.interpolate(curve, .249))
         traversal = cal.Traversal(cal.Q)
         legs = []
         for i in [*range(8, 23), *range(21, 7, -1)]:

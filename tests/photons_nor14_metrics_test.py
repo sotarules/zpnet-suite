@@ -120,8 +120,26 @@ class TrainingPanel(unittest.TestCase):
         self.assertIn("INTERPOLATED  Estimated weight 0.310000", text)
         self.assertEqual(text.count("INTERPOLATED  Weight 0.310000"), 2)
         self.assertIn("+  .  .  +", text)
-        self.assertIn("APPLIED 100  INTERPOLATED 60  FIXED 40", text)
+        self.assertIn("APPLIED 100  INTERPOLATED 60  CLAMPED 0  FIXED 40", text)
         self.assertIn("50.0% of timed seconds", text)
+        self.assertLessEqual(max(map(len, self.screen(79).splitlines())), 79)
+
+    def test_clamped_predictions_preserve_measured_coverage_and_hour_share(self):
+        self.info["model"]["curves"]["DESC"] = [node(q=.36)]
+        self.info["model"]["high1"]["curves"]["ASC"] = [node(high1_mv=364)]
+        self.c.update(status="CLAMPED", fall_weight=.31)
+        self.c["high1"].update(status="CLAMPED", fall_weight=.31)
+        hour = dict(applied_seconds=100, interpolated_seconds=40, clamped_seconds=20,
+                    fixed_seconds=40, unavailable_seconds=5, missing_seconds=6)
+        self.row["nor12r"].update(source="CLAMPED", reason="CLAMPED",
+                                  fall_weight=.31, lap_buckets={"60_min": hour})
+        text = self.screen()
+        self.assertIn("CLAMPED  Using nearest endpoint weight 0.310000", text)
+        self.assertEqual(text.count("CLAMPED  Weight 0.310000"), 2)
+        self.assertIn("APPLIED 100  INTERPOLATED 40  CLAMPED 20  FIXED 40", text)
+        self.assertIn("50.0% of timed seconds", text)
+        self.assertIn("APPLIED, INTERPOLATED, CLAMPED", text)
+        self.assertNotIn("Missing nearby weights", text)
         self.assertLessEqual(max(map(len, self.screen(79).splitlines())), 79)
 
     def test_gates_and_unavailable_inputs(self):

@@ -58,6 +58,8 @@ class Replay(unittest.TestCase):
             self.assertEqual(setup.args, ("SET TRANSACTION READ ONLY",))
             self.assertEqual(query.args[1], ("ClosedQH1",))
         self.assertIn("ClosedQH1  revision 7", out.getvalue())
+        self.assertIn("CLAMPED q ASC below 0.270 through 0.250  wF 0.310000", out.getvalue())
+        self.assertIn("CLAMPED HIGH1 mV DESC above 378.0 through 382.0  wF 0.340000", out.getvalue())
         self.assertEqual(out.getvalue().count("ASC-DESC mean"), 2)
         self.assertLessEqual(max(map(len, out.getvalue().splitlines())), 130)
         rows = [s.split() for s in out.getvalue().splitlines() if s.strip()[:1].isdigit()]
@@ -121,7 +123,7 @@ class Replay(unittest.TestCase):
                 pi = row["nor12r"]
                 row["photons"]["race"]["flight_ns"]["mean"] = pi["raw_ns"]
                 pi.update(model="NOR14-Q", adjustment_ns=-12., lap_ns=pi["raw_ns"]-12.,
-                          source=("APPLIED", "INTERPOLATED", "FIXED")[row["sequence"] % 3])
+                          source=("APPLIED", "INTERPOLATED", "CLAMPED", "FIXED")[row["sequence"] % 4])
                 yield row
 
         with redirect_stdout(StringIO()):
@@ -157,13 +159,19 @@ class Replay(unittest.TestCase):
                 del x["photons"]["pd_out"]["low1_mv"]
             elif x["sequence"] == 900:
                 fixtures.set_low1(x, 275)
+        # Clamping can supply matches even on the first pass. Once LOW1
+        # disappears only HIGH1 can keep predicting.
+        with redirect_stdout(StringIO()):
+            before = report.replay_q(data[:900])
         with redirect_stdout(StringIO()) as out:
             info = report.replay_q(data)
         self.assertIn("q ADC 1500  q THRESHOLD 1", out.getvalue())
+        self.assertRegex(out.getvalue(), r"CLAMPED q [1-9]\d*  HIGH1 [1-9]\d*")
         self.assertEqual(info["received_seconds"]["ADC"], 1500)
         self.assertGreater(info["received_seconds"]["high1"]["APPLIED"], 0)
-        self.assertEqual(info["comparison"]["n"], 0)
-        self.assertEqual(info["comparison_seconds"]["n"], 0)
+        for key in ("comparison", "comparison_seconds"):
+            self.assertGreater(before[key]["n"], 0)
+            self.assertEqual(info[key], before[key])
 
 
 if __name__ == "__main__":

@@ -43,8 +43,8 @@ class Reports(unittest.TestCase):
                  gate=gate, latest=latest, error=None, blocks=4, scored=3, comparison=scores,
                  scores=dict(alpha_ps=dict(n=3, mean=-1., sd=2.)),
                  comparison_seconds=dict(scores, q_ps=dict(entry(-1.), slope_ps_hr=6.5), span_h=1.2),
-                 received_seconds=dict(APPLIED=180, INTERPOLATED=20, NO_COVERAGE=40,
-                 high1=dict(APPLIED=120, INTERPOLATED=30, NO_COVERAGE=90)))
+                 received_seconds=dict(APPLIED=180, INTERPOLATED=20, CLAMPED=7, NO_COVERAGE=33,
+                 high1=dict(APPLIED=120, INTERPOLATED=30, CLAMPED=11, NO_COVERAGE=79)))
         with patch("zpnet.processes.processes.send_command", return_value=dict(success=True, payload=p)) as rpc, \
                 patch.object(report.sd, "scan") as scan, redirect_stdout(StringIO()) as out:
             self.assertEqual(report.main(["zt"]), 0)
@@ -53,6 +53,7 @@ class Reports(unittest.TestCase):
             scan.assert_not_called()
         for field in ("WELFORD_MEAN", "seed 0.330000", "LEARNING", "300/300 s", "pending yes",
                       "revision 10", "0.315000", "NO_COVERAGE", "INTERPOLATED q 20  HIGH1 30",
+                      "CLAMPED q 7  HIGH1 11", "Matches include APPLIED, INTERPOLATED and CLAMPED",
                       "All scored q minutes  bias -1.00 ps  SD 2.00 ps  RMS 1.91 ps",
                       "matched 2 (50.0%)", "Received seconds 240", "1s 1.20 hours  60s 0.50 hours"):
             self.assertIn(field, out.getvalue())
@@ -69,9 +70,15 @@ class Reports(unittest.TestCase):
         with patch("zpnet.processes.processes.send_command", return_value=result), redirect_stdout(StringIO()) as out:
             self.assertEqual(report.live_status(), 0)
         for field in ("seq 500  revision 6  FIXED (NO_COVERAGE)", "wF 0.330000", "RAW 5142.000000",
-                      "APPLIED 120 s  INTERPOLATED 0 s  FIXED 0.33 20 s  unavailable 4 s  missing 1 s",
+                      "APPLIED 120 s  INTERPOLATED 0 s  CLAMPED 0 s  FIXED 0.33 20 s  unavailable 4 s  missing 1 s",
                       "APPLIED only 5130.010000 ns  applied revision MIXED"):
             self.assertIn(field, out.getvalue())
+        lap.update(source="CLAMPED", reason="CLAMPED", fall_weight=.315)
+        hour.update(interpolated_seconds=2, clamped_seconds=18, fixed_seconds=0)
+        with patch("zpnet.processes.processes.send_command", return_value=result), redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.live_status(), 0)
+        self.assertIn("revision 6  CLAMPED  wF 0.315000", out.getvalue())
+        self.assertIn("INTERPOLATED 2 s  CLAMPED 18 s  FIXED 0.33 0 s", out.getvalue())
 
     def test_campaign_coverage_and_csv(self):
         row = dict(id=1, ts="t", name="Test", sequence=1, campaign_id="7", reset="0", upd="1",
@@ -89,15 +96,21 @@ class Reports(unittest.TestCase):
                        lap_n="0", lap_ns=None, lap_reason="OFF")
         bridge = dict(row, sequence=4, upd="4", lap_source="INTERPOLATED", lap_reason="INTERPOLATED", lap_ns="5132")
         other = dict(row, sequence=5, upd="5", high1_status="INTERPOLATED", high1_lap_ns="5133")
-        with patch.object(report.sd, "scan", return_value=(r for r in [row, fixed, missing, bridge, other])), \
+        clamp = dict(other, sequence=6, upd="6", lap_source="CLAMPED", lap_reason="CLAMPED", lap_ns="5134")
+        high = dict(row, sequence=7, upd="7", high1_status="CLAMPED", high1_lap_ns="5135")
+        rows = (r for r in [row, fixed, missing, bridge, other, clamp, high])
+        with patch.object(report.sd, "scan", return_value=rows), \
                 redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             self.assertEqual(report.main(["zt", "Test", "--csv"]), 0)
         decoded = list(csv.DictReader(StringIO(out.getvalue())))
-        self.assertEqual([r["lap_source"] for r in decoded], ["APPLIED", "FIXED", "INTERPOLATED", "APPLIED"])
-        self.assertEqual(decoded[-1]["high1_status"], "INTERPOLATED")
-        self.assertIn("APPLIED 2  INTERPOLATED 1  FIXED 0.33 1", err.getvalue())
-        self.assertIn("HIGH1 seconds  APPLIED 2  INTERPOLATED 1", err.getvalue())
+        self.assertEqual([r["lap_source"] for r in decoded],
+                         ["APPLIED", "FIXED", "INTERPOLATED", "APPLIED", "CLAMPED", "APPLIED"])
+        self.assertEqual([r["high1_status"] for r in decoded[-2:]], ["INTERPOLATED", "CLAMPED"])
+        self.assertIn("APPLIED 3  INTERPOLATED 1  CLAMPED 1  FIXED 0.33 1", err.getvalue())
+        self.assertIn("HIGH1 seconds  APPLIED 2  INTERPOLATED 2  CLAMPED 1", err.getvalue())
         self.assertIn("APPLIED only 5130.000000  INTERPOLATED only 5132.000000", err.getvalue())
+        self.assertIn("CLAMPED only 5134.000000", err.getvalue())
+        self.assertIn("Matched either CLAMPED 2 s  q 5132.000000 ns  HIGH1 5134.000000 ns", err.getvalue())
         self.assertIn("Matched either INTERPOLATED 2 s  q 5131.000000 ns  HIGH1 5132.000000 ns", err.getvalue())
         self.assertEqual(decoded[1]["raw_ns"], "5140.0")
         self.assertEqual(decoded[1]["lap_reason"], "WARMUP")
@@ -123,6 +136,11 @@ class Reports(unittest.TestCase):
         self.assertEqual(estimates[0], "INTERPOLATED q DESC 0.390  wF 0.300000  between 0.385 and 0.410")
         self.assertIn("HIGH1 mV ASC 360.0", estimates[-1])
         self.assertNotIn("0.415", out.getvalue())
+        limits = [s.strip() for s in out.getvalue().splitlines() if s.startswith("  CLAMPED")]
+        self.assertEqual(limits, ["CLAMPED q DESC below 0.385 through 0.365  wF 0.300000",
+                                  "CLAMPED q DESC above 0.440 through 0.460  wF 0.300000",
+                                  "CLAMPED HIGH1 mV ASC below 359.0 through 355.0  wF 0.300000",
+                                  "CLAMPED HIGH1 mV ASC above 361.0 through 365.0  wF 0.300000"])
 
     def test_prior_mean_quality(self):
         def node(q, n, bias, sd):
@@ -196,20 +214,24 @@ class Reports(unittest.TestCase):
             return dict(type="publish", topic="PHOTONS", payload=row)
 
         rows = [message(1, "APPLIED", "APPLIED"), message(2, "FIXED", "NO_DIRECTION"),
-                message(3, "UNAVAILABLE", "OFF"), message(4, "INTERPOLATED", "INTERPOLATED")]
-        last = rows[-1]["payload"]
-        high = last["nor14_calibration"]["high1"] = dict(direction="DESC", high1_mv=370.,
-            status="INTERPOLATED", fall_weight=.31, lap_ns=alpha.preview(last["photons"], .31)["lap_ns"])
+                message(3, "UNAVAILABLE", "OFF"), message(4, "INTERPOLATED", "INTERPOLATED"),
+                message(5, "CLAMPED", "CLAMPED")]
+        for msg in rows[-2:]:
+            row = msg["payload"]
+            row["nor14_calibration"]["high1"] = dict(direction="DESC", high1_mv=370.,
+                status=row["nor12r"]["source"], fall_weight=.31, lap_ns=alpha.preview(row["photons"], .31)["lap_ns"])
         with redirect_stdout(StringIO()) as out:
             stream = BytesIO(b"".join((json.dumps(row)+"\n").encode() for row in rows))
             self.assertEqual(tap.watch(stream, len(rows), None), 0)
-        _, header, applied, fixed, unavailable, bridge = out.getvalue().splitlines()
-        self.assertEqual(bridge.count("INTERPOLATED"), 2)
-        self.assertIn("0.330000", bridge)
-        self.assertIn("0.310000", bridge)
-        high["lap_ns"] += 1
-        with self.assertRaisesRegex(ValueError, "HIGH1 disagrees"):
-            tap.sample(last, None)
+        _, header, applied, fixed, unavailable, bridge, clamp = out.getvalue().splitlines()
+        for line, msg in zip((bridge, clamp), rows[-2:]):
+            row = msg["payload"]
+            self.assertEqual(line.count(row["nor12r"]["source"]), 2)
+            self.assertIn("0.330000", line)
+            self.assertIn("0.310000", line)
+            row["nor14_calibration"]["high1"]["lap_ns"] += 1
+            with self.assertRaisesRegex(ValueError, "HIGH1 disagrees"):
+                tap.sample(row, None)
         self.assertIn("NOR14-Q LAP", header)
         self.assertIn("APPLIED", applied)
         self.assertIn("0.330000", fixed)

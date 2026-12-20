@@ -123,7 +123,7 @@ def advisory(payload):
         source = result["source"]
         if source == "APPLIED":
             tone, label = "green", "APPLIED"
-        elif source == "INTERPOLATED":
+        elif source in ("INTERPOLATED", "CLAMPED"):
             tone, label = "amber", source
         elif source == "FIXED":
             tone, label = "amber", f"FIXED {result['fall_weight']:.2f} {result['reason']}"

@@ -19,6 +19,8 @@ QUERY = """
            p.nor12r #>> '{lap_buckets,60_sec,applied_seconds}' AS applied,
            CASE WHEN p.nor12r ->> 'model' = 'NOR14-Q'
                 THEN COALESCE(p.nor12r #>> '{lap_buckets,60_sec,interpolated_seconds}', '0') END AS interpolated,
+           CASE WHEN p.nor12r ->> 'model' = 'NOR14-Q'
+                THEN COALESCE(p.nor12r #>> '{lap_buckets,60_sec,clamped_seconds}', '0') END AS clamped,
            p.nor12r #>> '{lap_buckets,60_sec,fixed_seconds}' AS fixed,
            p.nor12r #>> '{lap_buckets,60_sec,unavailable_seconds}' AS unavailable,
            p.nor12r #>> '{lap_buckets,60_sec,missing_seconds}' AS missing,
@@ -50,7 +52,7 @@ def main(argv):
             rows.itersize = 64
             rows.execute(QUERY, (args.campaign,))
             print(f"{'SEC':>7}  {'TIME (UTC)':19}  {'60-SEC LAP (ns)':>15}  {'ALT m (ft)':>16}"
-                  "  MODEL      APPLIED  INTERPOLATED  FIXED 0.33  UNAVAIL  MISSING")
+                  "  MODEL      APPLIED  INTERPOLATED  CLAMPED  FIXED 0.33  UNAVAIL  MISSING")
             printed = 0
             for row in rows:
                 if (row["sec"] - 1) % args.skip:
@@ -58,8 +60,8 @@ def main(argv):
                 lap = "---" if row["lap_ns"] is None else f"{float(row['lap_ns']):,.6f}"
                 altitude = altitude_text(row["altitude_m"])
                 counts = "  ".join(f"{row[k] if row[k] is not None else '---':>{width}}"
-                                   for k, width in (("applied", 7), ("interpolated", 12), ("fixed", 10),
-                                                    ("unavailable", 7), ("missing", 7)))
+                                   for k, width in (("applied", 7), ("interpolated", 12), ("clamped", 7),
+                                                    ("fixed", 10), ("unavailable", 7), ("missing", 7)))
                 print(f"{row['sec']:7d}  {row['utc']:19}  {lap:>15}  {altitude:>16}  {row['model']:9}  {counts}")
                 printed += 1
 

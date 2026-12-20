@@ -32,6 +32,7 @@ GRID = 10                    # V1/V2 archival temperature grid
 REVERSAL_C = .05
 MAX_STEP_C = .25             # do not interpolate rapid thermal jumps
 MAX_MISSING = 4              # lookup only, independent of training step limits
+MAX_CLAMP_STEPS = 4          # distance outside the learned range on one leg
 MIN_SEPARATION_NS = 1.
 DIRECTIONS = ("WARM", "COOL")
 HIGH1_GRID = 1               # one node per mV
@@ -139,10 +140,10 @@ class Direction:
 
 
 def _estimate(curve, coordinate, scale):
-    """Find the nearest real bounds on this leg, including at an empty grid mark."""
+    """Use learned means on this leg. Only its outer endpoints can clamp."""
     x = round(coordinate * scale, 10)
     a, b = math.floor(x), math.ceil(x)
-    # Four missing marks span five intervals. Never chain estimates or extrapolate.
+    # Four missing marks span five intervals. Never chain estimates.
     while b - a <= MAX_MISSING + 1:
         if str(a) not in curve:
             a -= 1
@@ -155,6 +156,15 @@ def _estimate(curve, coordinate, scale):
             hi = current_weight(curve[str(b)])
             source = "APPLIED" if b == a + 1 else "INTERPOLATED"
             return source, lo + (x - a) / (b - a) * (hi - lo)
+    # A failed bracket can also be a wide internal hole. Check the actual
+    # numeric extremes before holding a weight beyond the trained range.
+    if curve and scale in (Q.scale, HIGH1.scale):
+        first = min(curve, key=int)
+        if 0 < int(first) - x <= MAX_CLAMP_STEPS:
+            return "CLAMPED", current_weight(curve[first])
+        last = max(curve, key=int)
+        if 0 < x - int(last) <= MAX_CLAMP_STEPS:
+            return "CLAMPED", current_weight(curve[last])
     return "NO_COVERAGE", None
 
 
@@ -395,7 +405,7 @@ class Lookup:
         curves = model["curves"]
         target = float(leg == up)
         # Crossfade over a minute after reversal. Hold the last direction in
-        # the deadband. Neither branch is extended beyond its measured range.
+        # the deadband. Each contributing branch must cover the reading.
         if self.mix is None:
             self.mix = target
         if abs(target - self.mix) <= 1 / SECONDS + 1e-12:
@@ -409,7 +419,7 @@ class Lookup:
                 source, value = _estimate(curves[d], t, self.axis.scale)
                 if value is None:
                     return "NO_COVERAGE", None
-                if source == "INTERPOLATED":
+                if source == "CLAMPED" or (source == "INTERPOLATED" and status == "APPLIED"):
                     status = source
                 w += share * value
         if status == "APPLIED":

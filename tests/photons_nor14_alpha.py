@@ -20,6 +20,8 @@ if __name__ == "__main__":
 
 from zpnet.processes.photons import nor12r, nor14_alpha as alpha
 
+PREDICTIONS = ("APPLIED", "INTERPOLATED", "CLAMPED")
+
 
 def sample(row, override):
     recorded = row.get("nor14_alpha")
@@ -35,7 +37,7 @@ def sample(row, override):
         if any(lap[key] != value for key, value in canonical.items()):
             raise ValueError(f"NOR14-Q disagrees with paired moments or source at {row['sequence']}")
     high = (row.get("nor14_calibration") or {}).get("high1")
-    if high and high["status"] in ("APPLIED", "INTERPOLATED"):
+    if high and high["status"] in PREDICTIONS:
         predicted = alpha.preview(row["photons"], high["fall_weight"])
         if predicted["status"] != "OK" or high["lap_ns"] != predicted["lap_ns"]:
             raise ValueError(f"HIGH1 disagrees with paired moments at {row['sequence']}")
@@ -49,7 +51,7 @@ def ns(value):
 def prediction(index, state, result, digits=3, *, canonical=False):
     reading = f"{index:.{digits}f}" if index is not None else "-"
     status = result["source"] if canonical else state["status"]
-    predicted = status in ("APPLIED", "INTERPOLATED")
+    predicted = status in PREDICTIONS
     available = predicted or (canonical and status == "FIXED")
     if canonical and not predicted:
         status += "/" + result["reason"]

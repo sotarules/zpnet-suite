@@ -42,7 +42,7 @@ def q_result(row):
         reason = edge["status"]
     elif raw is None:
         reason = "NO_ACCEPTED_RACES"
-    elif reason in ("APPLIED", "INTERPOLATED"):
+    elif reason in ("APPLIED", "INTERPOLATED", "CLAMPED"):
         source = reason
     elif reason in _FIXED_REASONS:
         source = "FIXED"

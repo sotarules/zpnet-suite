@@ -18,15 +18,17 @@ from zpnet.processes.photons.lap_scatter import LapScatter
 
 def records():
     history, counts = LapScatter(), {}
-    for seq in range(1, 62):
+    for seq in range(1, 63):
         row = observation(seq, 800, counts, 475)
         # Paired n deliberately differs from the firmware accepted population.
         n = 799 if seq % 2 else 800
-        # An applied weight can itself equal the fallback.
-        w = .33 if seq % 2 or seq == 2 else .35
+        # Any learned source can happen to equal the fixed fallback.
+        w = .33 if seq % 2 or seq in (2, 62) else .35
         reason = 'NO_COVERAGE' if seq % 2 else 'APPLIED'
-        if seq == 61:  # The bridge can also equal the seed.
+        if seq == 61:
             reason = 'INTERPOLATED'
+        elif seq == 62:
+            reason = 'CLAMPED'
         row['photons']['nor14'] = dict(population='POST_SEED_PRE_CORE', n=n,
                                        r=3084*n, f2=6120*n, cps=600_000_000)
         pd = row['photons']['pd_out']
@@ -59,8 +61,10 @@ class Witness(unittest.TestCase):
 
     def test_mixed_minutes(self):
         data = list(records())
-        # The first minute predates the new counter.
+        # The first two windows predate clamping and the first also predates interpolation.
         data[59][2]['nor12r']['lap_buckets']['60_sec'].pop('interpolated_seconds', None)
+        for _, _, row in data[59:61]:
+            row['nor12r']['lap_buckets']['60_sec'].pop('clamped_seconds', None)
 
         def report(expected, *args):
             out = io.StringIO()
@@ -70,13 +74,16 @@ class Witness(unittest.TestCase):
             return out.getvalue()
 
         text = report(0)
-        self.assertIn('APPLIED=30 INTERPOLATED=1 FIXED=29 UNAVAILABLE=1', text)
+        self.assertIn('APPLIED=30 INTERPOLATED=1 CLAMPED=1 FIXED=29 UNAVAILABLE=1', text)
         self.assertIn('NOR14-Q INTERPOLATED wF=0.330000', text)
+        self.assertIn('NOR14-Q CLAMPED wF=0.330000', text)
         self.assertIn('FIXED NO_COVERAGE wF=0.330000', text)
-        info = json.loads(report(0, '--jsonl').splitlines()[-1])
-        self.assertEqual(info['nor14q_60s_checked'], 2)
+        lines = report(0, '--jsonl').splitlines()
+        self.assertEqual(json.loads(lines[-2])['nor12r']['seconds']['CLAMPED'], 1)
+        self.assertEqual(json.loads(lines[-1])['nor14q_60s_checked'], 3)
         bucket = data[-1][2]['nor12r']['lap_buckets']['60_sec']
-        for key in ('sample_count', 'applied_mean_lap_ns', 'mean_lap_ns', 'fixed_seconds', 'interpolated_seconds'):
+        for key in ('sample_count', 'applied_mean_lap_ns', 'mean_lap_ns', 'fixed_seconds',
+                    'interpolated_seconds', 'clamped_seconds'):
             with patch.dict(bucket, {key: bucket[key] + 1}):
                 self.assertIn('NOR14-Q 60-SEC bucket error', report(2))
 

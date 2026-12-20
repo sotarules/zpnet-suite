@@ -38,8 +38,10 @@ normal rotation.
 Read the first two sections separately. **LEARNING** means PHOTONS is
 collecting parked observations. **LAP NOW** shows how PHOTONS calculated
 this second's travel time. **APPLIED** uses direct coverage. **INTERPOLATED**
-uses measured weights on either side of a short gap. Wider or unbounded
-gaps still give **FIXED 0.33** for q. **FROZEN** means a campaign has locked
+uses measured weights on either side of a short gap. **CLAMPED** holds
+the nearest learned weight up to four grid steps outside a curve.
+Wider gaps and more distant readings still give **FIXED 0.33** for q.
+**FROZEN** means a campaign has locked
 its revision. The panel follows that revision even if a newer one exists.
 
 Each map symbol counts visits to one level in one direction. A dot
@@ -126,8 +128,8 @@ ID with a recorded session identifier to retrieve its saved report.
   describes the mean under independence. Visits can be correlated.
   **Visit RMS** measures the error of the prior mean at scored revisits.
   Check the count and the grid holes before judging convergence.
-* **Matched seconds** require both predictors to return APPLIED or
-  INTERPOLATED in the same second of a completed block.
+* **Matched seconds** require both predictors to return APPLIED,
+  INTERPOLATED or CLAMPED in the same second of a completed block.
   **Matched minutes** require both throughout all
   60 seconds. Compare RAW, fixed, q and HIGH1 on those same observations.
   `scores.alpha_ps` also covers complete q minutes when HIGH1 has gaps.
@@ -135,7 +137,7 @@ ID with a recorded session identifier to retrieve its saved report.
   coverage and elapsed span. A small slope can hide a round trip or reflect
   very sparse coverage. Assess a frozen revision on an independent parked
   campaign before drawing conclusions about field stability.
-* During a campaign the live report counts APPLIED and INTERPOLATED
+* During a campaign the live report counts APPLIED, INTERPOLATED and CLAMPED
   predictions separately since attachment. It suspends stationary scoring
   because real changes to LAP may be the signal under study. Counts reset
   when PHOTONS restarts.
@@ -171,9 +173,21 @@ between two adjacent learned points gives APPLIED.
 For a gap, take the two nearest learned means on the same branch.
 With one through four consecutive missing levels, interpolate linearly
 at the actual signal value. Four missing levels span five intervals
-between endpoints (0.025 in q or 5 mV in HIGH1). If either contributing
-branch uses a gap, the result is INTERPOLATED. A wider gap or missing
-endpoint gives NO_COVERAGE. HIGH1 then has no prediction.
+between endpoints (0.025 in q or 5 mV in HIGH1). This gives INTERPOLATED.
+A wider internal gap always gives NO_COVERAGE.
+
+Outside a branch's learned range, CLAMPED holds the nearest endpoint
+mean for up to four grid steps inclusive (0.020 in q or 4 mV in HIGH1).
+For example, if the last rising q level is 0.465, a rising q of 0.485
+uses its weight. At 0.486 that branch has NO_COVERAGE. A single learned
+level can serve as both endpoints. An empty branch has no coverage.
+The report lists these limits separately for each direction.
+
+During a reversal the blend retains its usual shares. If either contributing
+branch lacks coverage, q falls back to 0.33 or HIGH1 withholds its comparison,
+according to which predictor lacks coverage. Otherwise CLAMPED takes
+precedence over INTERPOLATED, which takes precedence over APPLIED.
+Warmup and direction checks still run before lookup.
 
 Estimates never become endpoints, visits or samples for SD and SE.
 They leave holes visible in the grid. The coefficient report lists

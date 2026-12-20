@@ -19,7 +19,11 @@ LEGACY_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V1"
 CHECKPOINT_SCHEMA = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V2"
 B_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V3"
 Q_CHECKPOINT_V4 = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V4"
-Q_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V5"
+Q_CHECKPOINT_V5 = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V5"
+Q_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V6"
+# Counters appended to the prefix rings since each earlier Q checkpoint.
+_Q_ADDITIONS = {Q_CHECKPOINT_V4: ("interpolated_seconds", "clamped_seconds"),
+                Q_CHECKPOINT_V5: ("clamped_seconds",)}
 # Equal-second N/sum/squares, then a *race-weighted* additive correction.
 ZERO = (0, 0, 0, 0)
 # B replaces the additive correction with normalized race sum and count.
@@ -43,6 +47,7 @@ class _QPrefix(NamedTuple):
     revision: int | None = None
     before_revision: int = 0
     interpolated_seconds: int = 0
+    clamped_seconds: int = 0
 
     def advance(self, lap):
         # RAW may be present even when there are no usable edge pairs.
@@ -64,7 +69,8 @@ class _QPrefix(NamedTuple):
             self.applied_seconds + applied, self.applied_weighted + (weighted if applied else 0),
             self.applied_pairs + (pairs if applied else 0), self.unavailable_seconds + unavailable,
             self.raw_n + (raw is not None), self.raw_total + r, self.raw_squares + r * r,
-            revision, before_revision, self.interpolated_seconds + (lap["source"] == "INTERPOLATED"))
+            revision, before_revision, self.interpolated_seconds + (lap["source"] == "INTERPOLATED"),
+            self.clamped_seconds + (lap["source"] == "CLAMPED"))
 
     def coverage(self, before, span):
         count = self.n - before.n
@@ -76,8 +82,9 @@ class _QPrefix(NamedTuple):
         if before.applied_seconds < self.before_revision:
             revision = "MIXED"
         interpolated = self.interpolated_seconds - before.interpolated_seconds
-        return dict(applied_seconds=applied, interpolated_seconds=interpolated,
-                    fixed_seconds=count - applied - interpolated,
+        clamped = self.clamped_seconds - before.clamped_seconds
+        return dict(applied_seconds=applied, interpolated_seconds=interpolated, clamped_seconds=clamped,
+                    fixed_seconds=count - applied - interpolated - clamped,
                     applied_revision=revision,
                     unavailable_seconds=unavailable, missing_seconds=span - count - unavailable,
                     applied_sample_count=pairs,
@@ -294,13 +301,13 @@ class LapScatter:
         legacy = image is not None and image["schema"] == LEGACY_CHECKPOINT and "nor12r" not in canonical
         identity = lap_scatter_identity(canonical)
         schema = _CHECKPOINTS[identity.get("pi_model")]
-        old_q = schema == Q_CHECKPOINT and image is not None and image["schema"] == Q_CHECKPOINT_V4
-        if (image is None or not (legacy or old_q or image["schema"] == schema)
+        additions = _Q_ADDITIONS.get(image["schema"], ()) if schema == Q_CHECKPOINT and image else ()
+        if (image is None or not (legacy or additions or image["schema"] == schema)
                 or image["identity"] != identity):
             raise ValueError("LAP scatter recovery identity mismatch")
         self.identity = dict(image["identity"])
         self.origin = image["origin"]
-        suffix = (0,) if legacy or old_q else ()
+        suffix = (0,) if legacy else (0,) * len(additions)
 
         def unpack(values):
             values = tuple(values) + suffix
@@ -311,11 +318,12 @@ class LapScatter:
         self.minutes = {row[0]: unpack(row[1:]) for row in image["minutes"]}
         surface = self._surface()
         buckets = self.corrected_buckets(canonical) if "nor12r" in canonical else None
-        if old_q:
-            # Compare against the original V4 publication without rewriting history.
+        if additions:
+            # Compare against the original publication without rewriting history.
             for item in (*surface["windows"].values(), *buckets.values()):
                 if item:
-                    del item["interpolated_seconds"]
+                    for key in additions:
+                        del item[key]
         if surface != canonical["lap_scatter"]:
             raise ValueError("LAP scatter recovery population mismatch")
         if "nor12r" in canonical and buckets != canonical["nor12r"]["lap_buckets"]:

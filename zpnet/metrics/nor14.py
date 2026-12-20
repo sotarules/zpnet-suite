@@ -147,6 +147,8 @@ def _timing(lap, width):
         role, label = "many", f"APPLIED  Using learned weight {_num(lap['fall_weight'])}"
     elif source == "INTERPOLATED":
         role, label = "once", f"INTERPOLATED  Estimated weight {_num(lap['fall_weight'])}"
+    elif source == "CLAMPED":
+        role, label = "once", f"CLAMPED  Using nearest endpoint weight {_num(lap['fall_weight'])}"
     else:
         role = "warning" if source == "FIXED" else "error"
         reason = _REASONS.get(lap["reason"], lap["reason"].replace("_", " "))
@@ -157,13 +159,15 @@ def _timing(lap, width):
     if hour:
         applied, fixed = hour["applied_seconds"], hour["fixed_seconds"]
         interpolated = hour.get("interpolated_seconds", 0)
-        timed = applied + interpolated + fixed
-        counts = f"Last hour (s)  APPLIED {applied}  INTERPOLATED {interpolated}  FIXED {fixed}"
+        clamped = hour.get("clamped_seconds", 0)
+        timed = applied + interpolated + clamped + fixed
+        counts = (f"Last hour (s)  APPLIED {applied}  INTERPOLATED {interpolated}"
+                  f"  CLAMPED {clamped}  FIXED {fixed}")
         gaps = f"Unavailable {hour['unavailable_seconds']}  Missing {hour['missing_seconds']}"
         share = f"   APPLIED {applied / timed:.1%} of timed seconds" if timed else ""
         summary = counts + "  " + gaps
         if len(summary) > width:
-            lines.extend([counts, gaps])
+            lines.extend([counts, gaps + share if len(gaps + share) <= width else gaps])
         else:
             lines.append(summary + share if len(summary + share) <= width else summary)
     return lines
@@ -206,7 +210,7 @@ class Grid:
         if mix is not None and 0 < mix < 1:
             trend += f" (blend {mix:.0%} rising)"
         detail = self.data["status"]
-        if detail in ("APPLIED", "INTERPOLATED"):
+        if detail in ("APPLIED", "INTERPOLATED", "CLAMPED"):
             detail = f"{detail}  Weight {_num(self.data['fall_weight'])}"
         elif detail == "NO_COVERAGE":
             missing = []
@@ -317,7 +321,7 @@ def _scores(title, scores):
 
 
 def _comparison(c, info, width):
-    lines = [_title("TIMING STABILITY    Parked matches (APPLIED or INTERPOLATED)   /   picoseconds")]
+    lines = [_title("TIMING STABILITY  Parked matches (APPLIED, INTERPOLATED, CLAMPED) / picoseconds")]
     if c["mode"] == "FROZEN":
         return lines + ["Scoring pauses during a campaign. Changes on the road can be real."]
     minutes = c["comparison"]

@@ -44,7 +44,7 @@ else:
 
 SCHEMA = 'NOR14_GPIO_BRACKET_V1'
 LOSS = ('low_first', 'timeout', 'wide', 'tx_outlier')
-PREDICTIONS = ('APPLIED', 'INTERPOLATED')
+PREDICTIONS = ('APPLIED', 'INTERPOLATED', 'CLAMPED')
 MODELS = {'RAW': 'raw_ns', 'NOR14-A': 'nor14_a_ns',
           'NOR14-B': 'nor14_b_ns', 'NOR14-C': 'nor14_c_ns'}
 
@@ -252,7 +252,7 @@ def replay_q(source, seed=.33):
             continue
         if row['nor12r']['model'] == nor12r.Q_MODEL:
             # A fresh replay begins at the original firmware observation.
-            # The recorded APPLIED, INTERPOLATED or FIXED choice does not train the replay.
+            # The recorded weight source does not train the replay.
             raw = ph['race']['flight_ns']
             row = dict(row, nor12r=nor12r.raw_result(dict(sequence=seq, measurement=dict(raw_flight_ns=raw))))
         if run is None:
@@ -332,6 +332,8 @@ def print_quality(model):
 
     print('Coefficient history by direction. Repeat counts cells with two or more visits.')
     print(f'INTERPOLATED spans up to {cal.MAX_MISSING} missing levels between learned weights. Holes remain until visited.')
+    print(f'CLAMPED holds the nearest endpoint for up to {cal.MAX_CLAMP_STEPS} steps outside the range for that direction'
+          f' (q {cal.MAX_CLAMP_STEPS/cal.Q.scale:.3f}, HIGH1 {cal.MAX_CLAMP_STEPS/cal.HIGH1.scale:g} mV).')
     print('SD and SE are medians for repeat cells. Visit RMS scores the mean in force before each recorded revisit.')
     print(f"{'Index':8} {'Dir':5} {'Min':>8} {'Max':>8} {'Holes':>6} {'Cells':>6} {'Repeat':>7}"
           f" {'Visits':>8} {'wF SD':>10} {'wF SE':>10}"
@@ -390,6 +392,13 @@ def print_coefficients(model):
         for leg in axis.legs:
             curve = {str(round(n[axis.coordinate] * axis.scale)): n for n in curves[leg]}
             keys = sorted(map(int, curve))
+            if not keys:
+                continue
+            for k, side, step in ((keys[0], 'below', -1), (keys[-1], 'above', 1)):
+                limit = (k + step * cal.MAX_CLAMP_STEPS) / axis.scale
+                wf = cal.current_weight(curve[str(k)])
+                print(f'  CLAMPED {name} {leg} {side} {k/axis.scale:.{digits}f}'
+                      f' through {limit:.{digits}f}  wF {wf:.6f}')
             for a, b in zip(keys, keys[1:]):
                 if 1 < b - a <= cal.MAX_MISSING + 1:
                     for k in range(a + 1, b):
@@ -401,7 +410,7 @@ def print_coefficients(model):
 
 def print_replay_scores(info):
     scores, seconds = info['comparison'], info['comparison_seconds']
-    print('Matches include APPLIED and INTERPOLATED predictions from both models.')
+    print('Matches include APPLIED, INTERPOLATED and CLAMPED predictions from both models.')
     print(f"Matched complete minutes {scores['n']}   Matched seconds {seconds['n']} in complete blocks   "
           "Errors against initial references in ps")
     print(f"{'model':12} {'1s bias':>10} {'1s SD':>10} {'1s RMS':>10} {'1s ps/hr':>11}"
@@ -453,7 +462,7 @@ def live_status():
         hour = lap.get('lap_buckets', {}).get('60_min')
         if hour:
             print(f"Instrument 1 h  APPLIED {hour['applied_seconds']} s  INTERPOLATED {hour.get('interpolated_seconds',0)} s"
-                  f"  FIXED 0.33 {hour['fixed_seconds']} s"
+                  f"  CLAMPED {hour.get('clamped_seconds',0)} s  FIXED 0.33 {hour['fixed_seconds']} s"
                   f"  unavailable {hour['unavailable_seconds']} s  missing {hour['missing_seconds']} s"
                   f"\n  all {fmt(hour['mean_lap_ns'],6)} ns  APPLIED only {fmt(hour['applied_mean_lap_ns'],6)} ns"
                   f"  applied revision {hour['applied_revision'] if hour.get('applied_revision') is not None else 'n/a'}")
@@ -840,7 +849,8 @@ class PublishedLaps:
         if source in PREDICTIONS:
             self.add(source, n, lap)
             if high is not None and raw_n and raw is not None:
-                group = 'APPLIED' if source == high_source == 'APPLIED' else 'INTERPOLATED'
+                # Count each second once, including CLAMPED paired with INTERPOLATED.
+                group = max(source, high_source, key=PREDICTIONS.index)
                 self.add((group, 'q'), n, lap)
                 self.add((group, 'HIGH1'), n, high)
                 self.add((group, 'RAW'), raw_n, raw)
@@ -852,16 +862,21 @@ class PublishedLaps:
     def report(self, campaign, revision, out):
         print(f"Recorded NOR14-Q  #{campaign}  revision {revision}  before diagnostic cuts", file=out)
         print(f"Seconds  APPLIED {self.sources['APPLIED']}  INTERPOLATED {self.sources['INTERPOLATED']}"
-              f"  FIXED 0.33 {self.sources['FIXED']}  UNAVAILABLE {self.sources['UNAVAILABLE']}", file=out)
+              f"  CLAMPED {self.sources['CLAMPED']}  FIXED 0.33 {self.sources['FIXED']}"
+              f"  UNAVAILABLE {self.sources['UNAVAILABLE']}", file=out)
         print(f"HIGH1 seconds  APPLIED {self.seconds['HIGH1 APPLIED']}"
-              f"  INTERPOLATED {self.seconds['HIGH1 INTERPOLATED']}", file=out)
+              f"  INTERPOLATED {self.seconds['HIGH1 INTERPOLATED']}  CLAMPED {self.seconds['HIGH1 CLAMPED']}", file=out)
         if self.reasons:
             print('  '.join(f"{src}/{why} {n}" for (src, why), n in self.reasons.items()), file=out)
         print(f"Pair-weighted ns  LAP including FIXED {self.means('LAP')}  APPLIED only {self.means('APPLIED')}"
-              f"  INTERPOLATED only {self.means('INTERPOLATED')}  race-weighted RAW {self.means('RAW')}", file=out)
-        print(f"HIGH1 ns  APPLIED {self.means('HIGH1 APPLIED')}  INTERPOLATED {self.means('HIGH1 INTERPOLATED')}", file=out)
+              f"  INTERPOLATED only {self.means('INTERPOLATED')}  CLAMPED only {self.means('CLAMPED')}"
+              f"  race-weighted RAW {self.means('RAW')}", file=out)
+        print(f"HIGH1 ns  APPLIED {self.means('HIGH1 APPLIED')}  INTERPOLATED {self.means('HIGH1 INTERPOLATED')}"
+              f"  CLAMPED {self.means('HIGH1 CLAMPED')}", file=out)
+        if self.seconds['CLAMPED', 'q']:
+            print('Mixed INTERPOLATED and CLAMPED pairs count once under CLAMPED.', file=out)
         for group in PREDICTIONS:
-            label = 'APPLIED' if group == 'APPLIED' else 'either INTERPOLATED'
+            label = group if group == 'APPLIED' else f'either {group}'
             print(f"Matched {label} {self.seconds[group, 'q']} s  q {self.means((group, 'q'))} ns"
                   f"  HIGH1 {self.means((group, 'HIGH1'))} ns  RAW {self.means((group, 'RAW'))} ns", file=out)
 

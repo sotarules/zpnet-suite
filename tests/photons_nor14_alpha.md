@@ -40,12 +40,13 @@ a different population.
 | `lap_ns` (ALPHA) | R + wF × (F − R), using the effective `fall_weight` |
 
 The q index is (270 mV − LOW1) / (HIGH1 − LOW1). It sets the fall
-weight through the directional interpolation in `ClosedQH1`.
+weight through the directional lookup in `ClosedQH1`.
 
 | Pi source | Meaning |
 | --- | --- |
 | `APPLIED` | q uses a learned level or the interval between adjacent learned levels. |
 | `INTERPOLATED` | q uses a straight line across one to four missing levels bounded by learned means in the same direction. |
+| `CLAMPED` | q holds the nearest endpoint mean up to 0.020 outside its directional range. HIGH1 independently permits up to 4 mV. |
 | `FIXED` | The pairs are usable. PHOTONS uses wF = 0.33 and records WARMUP, NO_DIRECTION, NO_COVERAGE, ADC or THRESHOLD as the reason. |
 | `UNAVAILABLE` | No LAP for this second. Inspect the reason for missing or unhealthy pairs, no accepted races, or a calibration fault such as a lost pin. |
 
@@ -68,16 +69,17 @@ seconds. The witness independently reconstructs Q from the paired sums and
 recorded weights. The live watcher retains its existing command name.
 
 The rolling LAP, campaign mean and bookends weight each observed second by
-its paired count. These operational means include INTERPOLATED and
+its paired count. These operational means include INTERPOLATED, CLAMPED and
 FIXED. The rolling SD uses the observed one-second means.
 `lap_scatter.raw_windows` retains RAW scatter for the same Q epoch. The first Q second starts fresh Q windows.
 The original RAW buckets still cover the firmware epoch.
 
-Check `applied_seconds`, `interpolated_seconds`, `fixed_seconds`,
+Check `applied_seconds`, `interpolated_seconds`, `clamped_seconds`, `fixed_seconds`,
 `unavailable_seconds` and `missing_seconds` in the rolling buckets and
-campaign `nor14_population`. Older rows have zero interpolated seconds.
-Metrics shows fallback and interpolation counts in that order under
-**FIX/INTERP**. The APPLIED-only population excludes both.
+campaign `nor14_population`. Earlier rows count zero for sources introduced
+later. Metrics shows **FIXED N**, **INTERP N** and **CLAMP N** for each
+window and **FIX/INTERP/CLAMP** in campaign summaries.
+The APPLIED-only population excludes all three.
 Use `applied_mean_lap_ns` and the separate complete APPLIED blocks in
 `stability.windows` for calibrated comparisons. A rolling START or END can
 include time before a campaign started. Check for adequate coverage and
