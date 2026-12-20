@@ -43,8 +43,8 @@ class Reports(unittest.TestCase):
                  gate=gate, latest=latest, error=None, blocks=4, scored=3, comparison=scores,
                  scores=dict(alpha_ps=dict(n=3, mean=-1., sd=2.)),
                  comparison_seconds=dict(scores, q_ps=dict(entry(-1.), slope_ps_hr=6.5), span_h=1.2),
-                 received_seconds=dict(APPLIED=180, NO_COVERAGE=60,
-                 high1=dict(APPLIED=120, NO_COVERAGE=120)))
+                 received_seconds=dict(APPLIED=180, INTERPOLATED=20, NO_COVERAGE=40,
+                 high1=dict(APPLIED=120, INTERPOLATED=30, NO_COVERAGE=90)))
         with patch("zpnet.processes.processes.send_command", return_value=dict(success=True, payload=p)) as rpc, \
                 patch.object(report.sd, "scan") as scan, redirect_stdout(StringIO()) as out:
             self.assertEqual(report.main(["zt"]), 0)
@@ -52,7 +52,7 @@ class Reports(unittest.TestCase):
                                         retries=1, timeout_s=5)
             scan.assert_not_called()
         for field in ("WELFORD_MEAN", "seed 0.330000", "LEARNING", "300/300 s", "pending yes",
-                      "revision 10", "0.315000", "NO_COVERAGE",
+                      "revision 10", "0.315000", "NO_COVERAGE", "INTERPOLATED q 20  HIGH1 30",
                       "All scored q minutes  bias -1.00 ps  SD 2.00 ps  RMS 1.91 ps",
                       "matched 2 (50.0%)", "Received seconds 240", "1s 1.20 hours  60s 0.50 hours"):
             self.assertIn(field, out.getvalue())
@@ -69,7 +69,7 @@ class Reports(unittest.TestCase):
         with patch("zpnet.processes.processes.send_command", return_value=result), redirect_stdout(StringIO()) as out:
             self.assertEqual(report.live_status(), 0)
         for field in ("seq 500  revision 6  FIXED (NO_COVERAGE)", "wF 0.330000", "RAW 5142.000000",
-                      "APPLIED 120 s  FIXED 0.33 20 s  unavailable 4 s  missing 1 s",
+                      "APPLIED 120 s  INTERPOLATED 0 s  FIXED 0.33 20 s  unavailable 4 s  missing 1 s",
                       "APPLIED only 5130.010000 ns  applied revision MIXED"):
             self.assertIn(field, out.getvalue())
 
@@ -87,11 +87,18 @@ class Reports(unittest.TestCase):
                      lap_ns="5129", high1_status="WARMUP", high1_lap_ns=None)
         missing = dict(fixed, sequence=3, upd="3", edge=None, lap_source="UNAVAILABLE",
                        lap_n="0", lap_ns=None, lap_reason="OFF")
-        with patch.object(report.sd, "scan", return_value=(r for r in [row, fixed, missing])), \
+        bridge = dict(row, sequence=4, upd="4", lap_source="INTERPOLATED", lap_reason="INTERPOLATED", lap_ns="5132")
+        other = dict(row, sequence=5, upd="5", high1_status="INTERPOLATED", high1_lap_ns="5133")
+        with patch.object(report.sd, "scan", return_value=(r for r in [row, fixed, missing, bridge, other])), \
                 redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             self.assertEqual(report.main(["zt", "Test", "--csv"]), 0)
         decoded = list(csv.DictReader(StringIO(out.getvalue())))
-        self.assertEqual([r["lap_source"] for r in decoded], ["APPLIED", "FIXED"])
+        self.assertEqual([r["lap_source"] for r in decoded], ["APPLIED", "FIXED", "INTERPOLATED", "APPLIED"])
+        self.assertEqual(decoded[-1]["high1_status"], "INTERPOLATED")
+        self.assertIn("APPLIED 2  INTERPOLATED 1  FIXED 0.33 1", err.getvalue())
+        self.assertIn("HIGH1 seconds  APPLIED 2  INTERPOLATED 1", err.getvalue())
+        self.assertIn("APPLIED only 5130.000000  INTERPOLATED only 5132.000000", err.getvalue())
+        self.assertIn("Matched either INTERPOLATED 2 s  q 5131.000000 ns  HIGH1 5132.000000 ns", err.getvalue())
         self.assertEqual(decoded[1]["raw_ns"], "5140.0")
         self.assertEqual(decoded[1]["lap_reason"], "WARMUP")
         self.assertIn("FIXED/WARMUP 1  UNAVAILABLE/OFF 1", err.getvalue())
@@ -102,6 +109,20 @@ class Reports(unittest.TestCase):
         tally.observe(dict(fixed, lap_n="6"))
         self.assertEqual(tally.means("LAP"), "5129.250000")
         self.assertEqual(tally.means("APPLIED"), "5130.000000")
+
+    def test_report_separates_estimates_from_learned_means(self):
+        def node(x):
+            return dict(q=x, high1_mv=x, weight=dict(n=1, mean=.3, sd=None, se=None))
+
+        model = dict(curves=dict(ASC=[], DESC=[node(.385), node(.410), node(.440)]),
+                     high1=dict(curves=dict(ASC=[node(359), node(361)], DESC=[])))
+        with redirect_stdout(StringIO()) as out:
+            report.print_coefficients(model)
+        estimates = [s.strip() for s in out.getvalue().splitlines() if s.startswith("  INTERPOLATED")]
+        self.assertEqual(len(estimates), 5)
+        self.assertEqual(estimates[0], "INTERPOLATED q DESC 0.390  wF 0.300000  between 0.385 and 0.410")
+        self.assertIn("HIGH1 mV ASC 360.0", estimates[-1])
+        self.assertNotIn("0.415", out.getvalue())
 
     def test_prior_mean_quality(self):
         def node(q, n, bias, sd):
@@ -175,11 +196,20 @@ class Reports(unittest.TestCase):
             return dict(type="publish", topic="PHOTONS", payload=row)
 
         rows = [message(1, "APPLIED", "APPLIED"), message(2, "FIXED", "NO_DIRECTION"),
-                message(3, "UNAVAILABLE", "OFF")]
+                message(3, "UNAVAILABLE", "OFF"), message(4, "INTERPOLATED", "INTERPOLATED")]
+        last = rows[-1]["payload"]
+        high = last["nor14_calibration"]["high1"] = dict(direction="DESC", high1_mv=370.,
+            status="INTERPOLATED", fall_weight=.31, lap_ns=alpha.preview(last["photons"], .31)["lap_ns"])
         with redirect_stdout(StringIO()) as out:
             stream = BytesIO(b"".join((json.dumps(row)+"\n").encode() for row in rows))
             self.assertEqual(tap.watch(stream, len(rows), None), 0)
-        _, header, applied, fixed, unavailable = out.getvalue().splitlines()
+        _, header, applied, fixed, unavailable, bridge = out.getvalue().splitlines()
+        self.assertEqual(bridge.count("INTERPOLATED"), 2)
+        self.assertIn("0.330000", bridge)
+        self.assertIn("0.310000", bridge)
+        high["lap_ns"] += 1
+        with self.assertRaisesRegex(ValueError, "HIGH1 disagrees"):
+            tap.sample(last, None)
         self.assertIn("NOR14-Q LAP", header)
         self.assertIn("APPLIED", applied)
         self.assertIn("0.330000", fixed)

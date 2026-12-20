@@ -107,6 +107,23 @@ class TrainingPanel(unittest.TestCase):
         self.assertNotIn("FROZEN", text)
         self.cache.get.assert_not_called()
 
+    def test_interpolation_preserves_measured_coverage_and_hour_share(self):
+        self.info["model"]["curves"]["DESC"] = [node(q=.36), node(q=.375)]
+        self.info["model"]["high1"]["curves"]["ASC"] = [node(high1_mv=361), node(high1_mv=364)]
+        self.c.update(status="INTERPOLATED", fall_weight=.31)
+        self.c["high1"].update(status="INTERPOLATED", fall_weight=.31)
+        hour = dict(applied_seconds=100, interpolated_seconds=60, fixed_seconds=40,
+                    unavailable_seconds=5, missing_seconds=6)
+        self.row["nor12r"].update(source="INTERPOLATED", reason="INTERPOLATED",
+                                  fall_weight=.31, lap_buckets={"60_min": hour})
+        text = self.screen()
+        self.assertIn("INTERPOLATED  Estimated weight 0.310000", text)
+        self.assertEqual(text.count("INTERPOLATED  Weight 0.310000"), 2)
+        self.assertIn("+  .  .  +", text)
+        self.assertIn("APPLIED 100  INTERPOLATED 60  FIXED 40", text)
+        self.assertIn("50.0% of timed seconds", text)
+        self.assertLessEqual(max(map(len, self.screen(79).splitlines())), 79)
+
     def test_gates_and_unavailable_inputs(self):
         self.c.update(q=None, status="ADC", direction="STEADY", asc_fraction=None)
         self.c["high1"].update(status="APPLIED", fall_weight=.34, lap_ns=5001.)

@@ -52,10 +52,11 @@ class AlphaMetrics(unittest.TestCase):
         row = publication(seq)
         row["photons"]["stats"]["lap_buckets"] = {"60_min": dict(sample_count=800, mean_lap_ns=5141.)}
         high = dict(status="APPLIED", lap_ns=5129.125, fall_weight=.35)
+        predicted = source in ("APPLIED", "INTERPOLATED")
         row["nor14_calibration"] = dict(sensor="q", status=reason, high1=high, q=.315, direction="ASC",
                                        policy="WELFORD_MEAN", seed=.33, fixed_ns=5130., profile="ClosedQH1",
-                                       revision=201, fall_weight=.33 if source == "APPLIED" else None,
-                                       lap_ns=5130. if source == "APPLIED" else None)
+                                       revision=201, fall_weight=.33 if predicted else None,
+                                       lap_ns=5130. if predicted else None)
         # q can also predict .33. Only the published source identifies a fallback.
         bucket = dict(mean_lap_ns=5130.25, applied_mean_lap_ns=5130.125, applied_revision=201,
                       sample_count=51000, fixed_seconds=3)
@@ -88,7 +89,7 @@ class AlphaMetrics(unittest.TestCase):
             self.assertEqual(lines[3].split()[1:5], ["5,130.000000", "---", "---", "5,130.250000"])
             self.assertEqual(lines[7].split()[:6], ["FIXED", "N", "---", "---", "---", "3"])
             self.assertIn("+0.250000", lines[-1])
-            self.assertEqual(lines[-1].split()[-3:], ["1", "3", "2"])
+            self.assertEqual(lines[-1].split()[-3:], ["1/0", "3/0", "2/0"])
             self.assertEqual(lines[-5].split()[3:5], ["0.330000", "APPLIED"])
             self.assertEqual(lines[-4].split()[:10],
                              ["25", "5,130.000000", "5,141.000000", "0.330000", "FIXED",
@@ -107,12 +108,12 @@ class AlphaMetrics(unittest.TestCase):
             self.assertNotIn("MIXED REV", lines[-1])
             rows[-1]["nor12r"]["lap_buckets"]["60_min"]["applied_revision"] = "MIXED"
             lines = metrics.photons_detail_readout()
-            self.assertIn("MIXED REV 1-HOUR", lines[7])
+            self.assertIn("MIXED REV 1-HOUR", lines[8])
             self.assertIn("+0.250000 MIXED REV", lines[-1])
             rows[-1]["nor12r"]["lap_buckets"]["60_min"]["applied_revision"] = 200
             rows[-1]["campaign"]["nor14_start"]["applied_revision"] = 200
             lines = metrics.photons_detail_readout()
-            self.assertIn("REV != PIN 1-HOUR", lines[7])
+            self.assertIn("REV != PIN 1-HOUR", lines[8])
             self.assertIn("+0.250000 REV != PIN", lines[-1])
             rows.append(self.q_publication(26, "UNAVAILABLE", "NO_PAIRS"))
             lines = metrics.photons_detail_readout()
@@ -123,24 +124,40 @@ class AlphaMetrics(unittest.TestCase):
             with patch.object(metrics.last_lantern, "get", return_value=past):
                 self.assertIn("1-HOUR RAW", metrics.photons_detail_readout()[-2])
 
+    def test_interpolated_races_keep_independent_sources(self):
+        q = self.q_publication(1, "INTERPOLATED", "INTERPOLATED")
+        high = self.q_publication(2, "FIXED", "NO_COVERAGE")
+        high["nor14_calibration"]["high1"]["status"] = "INTERPOLATED"
+        header, first, second = photons_alpha.table(metrics._photons_rolling_rows([q, high]), 14)
+        self.assertEqual(first.count("INTERPOLATED"), 1)
+        self.assertEqual(first.index("INTERPOLATED"), header.index("SOURCE"))
+        self.assertEqual(first.index("APPLIED"), header.index("HIGH1 SOURCE"))
+        self.assertIn("FIXED NO_COVERAGE", second)
+        self.assertEqual(second.index("INTERPOLATED"), header.index("HIGH1 SOURCE"))
+        self.assertEqual(len(header), len(second))
+        q["lap_scatter"]["windows"]["60_min"]["interpolated_seconds"] = 12
+        self.assertEqual(metrics._photons_lap_scatter_lines(q)[-1].split()[:6],
+                         ["INTERP", "N", "---", "---", "---", "12"])
+
     def test_q_campaign_columns_follow_selected_bookends(self):
         live = self.q_publication(11)
+        live["nor12r"]["lap_buckets"]["60_min"]["interpolated_seconds"] = 7
         master = dict(id=1, campaign="Night", active=True, lap_bookend_window="60_min",
                       lap_model="NOR14-Q", seconds=10, start_lap_ns=5130., end_lap_ns=5130.125,
-                      mean_lap_ns=5130.25, start_fixed=1, end_fixed=6, fixed_seconds=5)
+                      mean_lap_ns=5130.25, start_fixed=1, end_fixed=6, fixed_seconds=5, interpolated_seconds=8)
         with patch.object(metrics, "_get_photons_rolling_payloads", return_value=[live]), \
                 patch.object(metrics._PHOTONS_READ_MODEL, "get", return_value=([master], None, "NOMINAL")):
             self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-5:],
-                             ["5,130.500000", "NOR14-Q", "1", "3", "2"])
+                             ["5,130.500000", "NOR14-Q", "1/0", "3/7", "2/0"])
             live["nor12r"]["lap_buckets"]["60_min"]["applied_revision"] = 200
             self.assertIn("+0.250000 MIXED REV", metrics.photons_campaigns_readout()[-1])
             live["campaign"].update(final=True, end_lap_ns=5130.5, nor14_end=dict(fixed_seconds=4))
-            self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-3:], ["1", "4", "2"])
+            self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-3:], ["1/0", "4/0", "2/0"])
             self.assertNotIn("MIXED REV", metrics.photons_campaigns_readout()[-1])
             master.update(active=False, seconds=12, revision_note="REV != PIN")
             self.assertIn("+0.125000 REV != PIN", metrics.photons_campaigns_readout()[-1])
             self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-5:],
-                             ["5,130.250000", "NOR14-Q", "1", "6", "5"])
+                             ["5,130.250000", "NOR14-Q", "1/0", "6/0", "5/8"])
 
     def test_q_stats_compares_sources_and_bookends(self):
         class Cache:
@@ -151,6 +168,7 @@ class AlphaMetrics(unittest.TestCase):
         cache = Cache()
         with patch.object(stats.last_tempest, "get", return_value=None):
             for source, reason, tone in (("APPLIED", "APPLIED", "green"), ("FIXED", "WARMUP", "amber"),
+                                         ("INTERPOLATED", "INTERPOLATED", "amber"),
                                          ("UNAVAILABLE", "NO_PAIRS", "red")):
                 cache.row = self.q_publication(11, source, reason)
                 result = stats.snapshot(cache)
@@ -215,21 +233,21 @@ class AlphaMetrics(unittest.TestCase):
         rows = metrics._photons_rolling_rows([publication(12), row])
         heading, old, current = photons_alpha.table(rows, 14)
         self.assertEqual(old.split()[-2:], ["---", "---"])
-        self.assertEqual(current.split()[-4:], ["FIXED", "NOMINAL", "0.323000", "5,130.254545"])
+        self.assertEqual(current.split()[-5:], ["FIXED", "NOMINAL", "0.323000", "5,130.254545", "APPLIED"])
         self.assertEqual(len(heading), len(current))
         high.update(status="ADC", fall_weight=None, lap_ns=None)
-        self.assertEqual(list(photons_alpha.table(rows, 14))[-1].split()[-2:], ["---", "---"])
+        self.assertEqual(list(photons_alpha.table(rows, 14))[-1].split()[-3:], ["---", "---", "ADC"])
 
     def test_q_and_high1_race_columns(self):
         row = publication(10)
         row["nor14_alpha"].update(rise_ns=5142., fall_ns=5102., fall_weight=.327, lap_ns=5128.92)
-        high = dict(status="APPLIED", fall_weight=.34, lap_ns=5128.4)
+        high = dict(status="INTERPOLATED", fall_weight=.34, lap_ns=5128.4)
         row["nor14_calibration"] = dict(sensor="q", status="APPLIED", high1=high)
         header, race = photons_alpha.table(metrics._photons_rolling_rows([row]), 14)
         self.assertIn("q wF", header)
         self.assertIn("HIGH1 wF", header)
         self.assertEqual(race.split()[6:9], ["0.327000", "850/851", "APPLIED"])
-        self.assertEqual(race.split()[-2:], ["0.340000", "5,128.400000"])
+        self.assertEqual(race.split()[-3:], ["0.340000", "5,128.400000", "INTERPOLATED"])
 
     def test_unavailable_preview_does_not_mask_raw(self):
         for status in ("OFF", "TRANSITION", "ABSENT", "UNSUPPORTED", "INCONSISTENT", "NO_PAIRS"):

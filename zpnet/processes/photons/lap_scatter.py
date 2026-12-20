@@ -18,7 +18,8 @@ SCHEMA = "PI_PHOTONS_LAP_SCATTER_V1"
 LEGACY_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V1"
 CHECKPOINT_SCHEMA = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V2"
 B_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V3"
-Q_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V4"
+Q_CHECKPOINT_V4 = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V4"
+Q_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V5"
 # Equal-second N/sum/squares, then a *race-weighted* additive correction.
 ZERO = (0, 0, 0, 0)
 # B replaces the additive correction with normalized race sum and count.
@@ -41,6 +42,7 @@ class _QPrefix(NamedTuple):
     raw_squares: int = 0
     revision: int | None = None
     before_revision: int = 0
+    interpolated_seconds: int = 0
 
     def advance(self, lap):
         # RAW may be present even when there are no usable edge pairs.
@@ -62,7 +64,7 @@ class _QPrefix(NamedTuple):
             self.applied_seconds + applied, self.applied_weighted + (weighted if applied else 0),
             self.applied_pairs + (pairs if applied else 0), self.unavailable_seconds + unavailable,
             self.raw_n + (raw is not None), self.raw_total + r, self.raw_squares + r * r,
-            revision, before_revision)
+            revision, before_revision, self.interpolated_seconds + (lap["source"] == "INTERPOLATED"))
 
     def coverage(self, before, span):
         count = self.n - before.n
@@ -73,7 +75,9 @@ class _QPrefix(NamedTuple):
         revision = self.revision if applied else None
         if before.applied_seconds < self.before_revision:
             revision = "MIXED"
-        return dict(applied_seconds=applied, fixed_seconds=count - applied,
+        interpolated = self.interpolated_seconds - before.interpolated_seconds
+        return dict(applied_seconds=applied, interpolated_seconds=interpolated,
+                    fixed_seconds=count - applied - interpolated,
                     applied_revision=revision,
                     unavailable_seconds=unavailable, missing_seconds=span - count - unavailable,
                     applied_sample_count=pairs,
@@ -290,20 +294,29 @@ class LapScatter:
         legacy = image is not None and image["schema"] == LEGACY_CHECKPOINT and "nor12r" not in canonical
         identity = lap_scatter_identity(canonical)
         schema = _CHECKPOINTS[identity.get("pi_model")]
-        if (image is None or not (legacy or image["schema"] == schema)
+        old_q = schema == Q_CHECKPOINT and image is not None and image["schema"] == Q_CHECKPOINT_V4
+        if (image is None or not (legacy or old_q or image["schema"] == schema)
                 or image["identity"] != identity):
             raise ValueError("LAP scatter recovery identity mismatch")
         self.identity = dict(image["identity"])
         self.origin = image["origin"]
-        suffix = (0,) if legacy else ()
+        suffix = (0,) if legacy or old_q else ()
 
         def unpack(values):
-            return _QPrefix._make(values) if schema == Q_CHECKPOINT else tuple(values) + suffix
+            values = tuple(values) + suffix
+            return _QPrefix._make(values) if schema == Q_CHECKPOINT else values
 
         self.current = unpack(image["current"])
         self.seconds = {row[0]: unpack(row[1:]) for row in image["seconds"]}
         self.minutes = {row[0]: unpack(row[1:]) for row in image["minutes"]}
-        if self._surface() != canonical["lap_scatter"]:
+        surface = self._surface()
+        buckets = self.corrected_buckets(canonical) if "nor12r" in canonical else None
+        if old_q:
+            # Compare against the original V4 publication without rewriting history.
+            for item in (*surface["windows"].values(), *buckets.values()):
+                if item:
+                    del item["interpolated_seconds"]
+        if surface != canonical["lap_scatter"]:
             raise ValueError("LAP scatter recovery population mismatch")
-        if "nor12r" in canonical and self.corrected_buckets(canonical) != canonical["nor12r"]["lap_buckets"]:
+        if "nor12r" in canonical and buckets != canonical["nor12r"]["lap_buckets"]:
             raise ValueError("Pi rolling LAP recovery mismatch")

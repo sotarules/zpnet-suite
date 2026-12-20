@@ -636,6 +636,54 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual(cal.learn(model, traversal, (.29, 5100., 5100.), [], 0), (False, 1))
         self.assertIsNone(model["reference"])
 
+    def test_lookup_gap_limit_and_endpoints(self):
+        for axis, start in ((cal.Q, 76), (cal.HIGH1, 357)):
+            for missing in range(6):
+                end = start + missing + 1
+                curve = {str(k): dict(weight=dict(mean=w), last_wf=.8)
+                         for k, w in ((start, .28), (end, .38))}
+                before = copy.deepcopy(curve)
+                def lookup(x):
+                    return cal._estimate(curve, x / axis.scale, axis.scale)
+                self.assertEqual(lookup(start), ("APPLIED", .28))
+                self.assertEqual(lookup(end), ("APPLIED", .38))
+                for x in (start - .1, end + .1):
+                    self.assertEqual(lookup(x), ("NO_COVERAGE", None))
+                # Include the exact missing levels and both fringes of the gap.
+                for x in (start + .1, *range(start + 1, end), end - .1):
+                    with self.subTest(axis=axis.coordinate, missing=missing, x=x):
+                        source, w = lookup(x)
+                        if missing > 4:
+                            self.assertEqual((source, w), ("NO_COVERAGE", None))
+                        else:
+                            self.assertEqual(source, "INTERPOLATED" if missing else "APPLIED")
+                            self.assertAlmostEqual(w, .28 + .10 * (x - start) / (end - start))
+                self.assertEqual(curve, before)
+
+    def test_reversal_requires_both_legs_and_real_visits_replace_estimates(self):
+        def node(w):
+            return dict(weight=dict(mean=w, n=1, m2=0.))
+        for axis, k in ((cal.Q, 78), (cal.HIGH1, 359)):
+            for sparse in ("ASC", "DESC"):
+                curves = {"ASC": {str(k): node(.4)}, "DESC": {str(k): node(.4)}}
+                curves[sparse] = {str(k - 1): node(.2), str(k + 1): node(.4)}
+                x = k / axis.scale
+                run = cal.Lookup(axis)
+                run.restore(dict(values=[x]*60, low=x, high=x, leg="DESC", mix=.5))
+                reading = {}
+                source, w = run.select(dict(curves=curves), reading, x)
+                self.assertEqual(source, "INTERPOLATED")
+                share = run.mix if sparse == "ASC" else 1 - run.mix
+                self.assertAlmostEqual(w, .3 * share + .4 * (1 - share))
+                self.assertIsNone(reading.get("weight_sd"))
+                self.assertNotIn(str(k), curves[sparse])
+                del curves[sparse][str(k - 1)]
+                self.assertEqual(run.select(dict(curves=curves), {}, x), ("NO_COVERAGE", None))
+                curves[sparse][str(k)] = node(.4)
+                source, w = run.select(dict(curves=curves), {}, x)
+                self.assertEqual(source, "APPLIED")
+                self.assertAlmostEqual(w, .4)
+
     def test_exact_q_reversal(self):
         trend = cal.Direction(cal.Q)
         self.assertEqual([trend.observe(v) for v in (.280, .28249, .2825, .28001, .280)],
@@ -644,7 +692,7 @@ class CalibrationTest(unittest.TestCase):
     def test_nodes_hysteresis_and_statistics(self):
         curve = {str(i): dict(weight=dict(mean=w)) for i, w in [(54, .3), (55, .4), (57, .2)]}
         self.assertAlmostEqual(cal.interpolate(curve, .2725), .35)
-        self.assertIsNone(cal.interpolate(curve, .280))
+        self.assertAlmostEqual(cal.interpolate(curve, .280), .30)
         self.assertIsNone(cal.interpolate(curve, .269))
         traversal = cal.Traversal(cal.Q)
         legs = []

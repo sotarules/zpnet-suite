@@ -25,6 +25,8 @@ def records():
         # An applied weight can itself equal the fallback.
         w = .33 if seq % 2 or seq == 2 else .35
         reason = 'NO_COVERAGE' if seq % 2 else 'APPLIED'
+        if seq == 61:  # The bridge can also equal the seed.
+            reason = 'INTERPOLATED'
         row['photons']['nor14'] = dict(population='POST_SEED_PRE_CORE', n=n,
                                        r=3084*n, f2=6120*n, cps=600_000_000)
         pd = row['photons']['pd_out']
@@ -57,6 +59,8 @@ class Witness(unittest.TestCase):
 
     def test_mixed_minutes(self):
         data = list(records())
+        # The first minute predates the new counter.
+        data[59][2]['nor12r']['lap_buckets']['60_sec'].pop('interpolated_seconds', None)
 
         def report(expected, *args):
             out = io.StringIO()
@@ -66,12 +70,13 @@ class Witness(unittest.TestCase):
             return out.getvalue()
 
         text = report(0)
-        self.assertIn('APPLIED=30 FIXED=30 UNAVAILABLE=1', text)
+        self.assertIn('APPLIED=30 INTERPOLATED=1 FIXED=29 UNAVAILABLE=1', text)
+        self.assertIn('NOR14-Q INTERPOLATED wF=0.330000', text)
         self.assertIn('FIXED NO_COVERAGE wF=0.330000', text)
         info = json.loads(report(0, '--jsonl').splitlines()[-1])
         self.assertEqual(info['nor14q_60s_checked'], 2)
         bucket = data[-1][2]['nor12r']['lap_buckets']['60_sec']
-        for key in ('sample_count', 'applied_mean_lap_ns', 'mean_lap_ns', 'fixed_seconds'):
+        for key in ('sample_count', 'applied_mean_lap_ns', 'mean_lap_ns', 'fixed_seconds', 'interpolated_seconds'):
             with patch.dict(bucket, {key: bucket[key] + 1}):
                 self.assertIn('NOR14-Q 60-SEC bucket error', report(2))
 

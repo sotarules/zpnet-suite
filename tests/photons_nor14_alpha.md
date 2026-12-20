@@ -44,13 +44,15 @@ weight through the directional interpolation in `ClosedQH1`.
 
 | Pi source | Meaning |
 | --- | --- |
-| `APPLIED` | q selected a calibrated weight. It may equal 0.33. |
+| `APPLIED` | q uses a learned level or the interval between adjacent learned levels. |
+| `INTERPOLATED` | q uses a straight line across one to four missing levels bounded by learned means in the same direction. |
 | `FIXED` | The pairs are usable. PHOTONS uses wF = 0.33 and records WARMUP, NO_DIRECTION, NO_COVERAGE, ADC or THRESHOLD as the reason. |
 | `UNAVAILABLE` | No LAP for this second. Inspect the reason for missing or unhealthy pairs, no accepted races, or a calibration fault such as a lost pin. |
 
 The NOR12 controller's FIXED label refers to the laser drive. Only the
-Pi LAP source identifies a timing fallback. RAW and the independent
-`nor14_calibration.high1` prediction remain available for comparison.
+Pi LAP source identifies a timing fallback. Either lookup can produce
+exactly 0.33. RAW and the independent `nor14_calibration.high1` prediction
+remain available for comparison.
 Neither fills a missing Q observation. The signed adjustment is Q minus RAW.
 These populations can have different counts.
 
@@ -66,13 +68,16 @@ seconds. The witness independently reconstructs Q from the paired sums and
 recorded weights. The live watcher retains its existing command name.
 
 The rolling LAP, campaign mean and bookends weight each observed second by
-its paired count. These operational means include FIXED. The rolling SD
-uses the observed one-second means. `lap_scatter.raw_windows` retains RAW
-scatter for the same Q epoch. The first Q second starts fresh Q windows.
+its paired count. These operational means include INTERPOLATED and
+FIXED. The rolling SD uses the observed one-second means.
+`lap_scatter.raw_windows` retains RAW scatter for the same Q epoch. The first Q second starts fresh Q windows.
 The original RAW buckets still cover the firmware epoch.
 
-Check `applied_seconds`, `fixed_seconds`, `unavailable_seconds` and
-`missing_seconds` in the rolling buckets and campaign `nor14_population`.
+Check `applied_seconds`, `interpolated_seconds`, `fixed_seconds`,
+`unavailable_seconds` and `missing_seconds` in the rolling buckets and
+campaign `nor14_population`. Older rows have zero interpolated seconds.
+Metrics shows fallback and interpolation counts in that order under
+**FIX/INTERP**. The APPLIED-only population excludes both.
 Use `applied_mean_lap_ns` and the separate complete APPLIED blocks in
 `stability.windows` for calibrated comparisons. A rolling START or END can
 include time before a campaign started. Check for adequate coverage and

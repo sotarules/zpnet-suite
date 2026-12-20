@@ -44,6 +44,7 @@ else:
 
 SCHEMA = 'NOR14_GPIO_BRACKET_V1'
 LOSS = ('low_first', 'timeout', 'wide', 'tx_outlier')
+PREDICTIONS = ('APPLIED', 'INTERPOLATED')
 MODELS = {'RAW': 'raw_ns', 'NOR14-A': 'nor14_a_ns',
           'NOR14-B': 'nor14_b_ns', 'NOR14-C': 'nor14_c_ns'}
 
@@ -225,6 +226,12 @@ def temperature(row, key):
     return sd.num(item.get('raw_temperature_c'))
 
 
+def prediction_counts(counts):
+    high = counts.get('high1', {})
+    return '  '.join(f"{source} q {counts.get(source, 0)}  HIGH1 {high.get(source, 0)}"
+                     for source in PREDICTIONS)
+
+
 def replay_q(source, seed=.33):
     """One chronological pass with live q and HIGH1 crossings and scoring."""
     from zpnet.processes.photons import nor12r, nor14_alpha, nor14_calibration as cal
@@ -245,7 +252,7 @@ def replay_q(source, seed=.33):
             continue
         if row['nor12r']['model'] == nor12r.Q_MODEL:
             # A fresh replay begins at the original firmware observation.
-            # A published FIXED second gets the same treatment as APPLIED.
+            # The recorded APPLIED, INTERPOLATED or FIXED choice does not train the replay.
             raw = ph['race']['flight_ns']
             row = dict(row, nor12r=nor12r.raw_result(dict(sequence=seq, measurement=dict(raw_flight_ns=raw))))
         if run is None:
@@ -276,8 +283,7 @@ def replay_q(source, seed=.33):
     print('Exploratory estimates before each update. No held-out validation or saved changes.')
     print(f'q = ({cal.THRESHOLD_MV:g} mV - LOW1) / (HIGH1 - LOW1). ASC and DESC follow each index independently.')
     counts = info['received_seconds']
-    print(f"Applied seconds  q {counts.get('APPLIED', 0)}  "
-          f"HIGH1 {counts['high1'].get('APPLIED', 0)}  Blocks {info['blocks']}")
+    print(f"Prediction seconds  {prediction_counts(counts)}  Blocks {info['blocks']}")
     print(f"Excluded seconds  q ADC {counts.get('ADC', 0)}  q THRESHOLD {counts.get('THRESHOLD', 0)}  "
           f"HIGH1 ADC {counts['high1'].get('ADC', 0)}  "
           f"Health {counts.get('HEALTH', 0)}  Pairs {counts.get('PAIRS', 0)}")
@@ -325,6 +331,7 @@ def print_quality(model):
     from zpnet.processes.photons import nor14_calibration as cal
 
     print('Coefficient history by direction. Repeat counts cells with two or more visits.')
+    print(f'INTERPOLATED spans up to {cal.MAX_MISSING} missing levels between learned weights. Holes remain until visited.')
     print('SD and SE are medians for repeat cells. Visit RMS scores the mean in force before each recorded revisit.')
     print(f"{'Index':8} {'Dir':5} {'Min':>8} {'Max':>8} {'Holes':>6} {'Cells':>6} {'Repeat':>7}"
           f" {'Visits':>8} {'wF SD':>10} {'wF SE':>10}"
@@ -379,9 +386,22 @@ def print_coefficients(model):
                     last_gap = f"{asc['last_wf'] - desc['last_wf']:+.6f}"
             print(f'{value:9.{digits}f}{cells(asc)}{cells(desc)}{mean_gap:>15}{last_gap:>15}')
 
+        # Keep lookup estimates out of the measured rows, including holes on both legs.
+        for leg in axis.legs:
+            curve = {str(round(n[axis.coordinate] * axis.scale)): n for n in curves[leg]}
+            keys = sorted(map(int, curve))
+            for a, b in zip(keys, keys[1:]):
+                if 1 < b - a <= cal.MAX_MISSING + 1:
+                    for k in range(a + 1, b):
+                        x = k / axis.scale
+                        wf = cal.interpolate(curve, x, axis.scale)
+                        print(f'  INTERPOLATED {name} {leg} {x:.{digits}f}  wF {wf:.6f}'
+                              f'  between {a/axis.scale:.{digits}f} and {b/axis.scale:.{digits}f}')
+
 
 def print_replay_scores(info):
     scores, seconds = info['comparison'], info['comparison_seconds']
+    print('Matches include APPLIED and INTERPOLATED predictions from both models.')
     print(f"Matched complete minutes {scores['n']}   Matched seconds {seconds['n']} in complete blocks   "
           "Errors against initial references in ps")
     print(f"{'model':12} {'1s bias':>10} {'1s SD':>10} {'1s RMS':>10} {'1s ps/hr':>11}"
@@ -396,7 +416,7 @@ def print_replay_scores(info):
         print(f"Matched span  1s {fmt(seconds['span_h'],2)} hours  60s {fmt(scores.get('span_h'),2)} hours.")
         print("Drift fits elapsed time across gaps. Check span and coverage before interpreting slopes.")
     if scores['n'] < 2:
-        print('Need at least two complete minutes with both predictors applied to compare scatter.')
+        print('Need at least two complete minutes with both predictors available to compare scatter.')
 
 
 def live_status():
@@ -427,14 +447,15 @@ def live_status():
               f"minute pending {'yes' if gate['pending'] else 'no'}")
     lap = info.get('lap') or {}
     if lap.get('model') == 'NOR14-Q':
-        reason = '' if lap['source'] == 'APPLIED' else f" ({lap['reason']})"
+        reason = '' if lap['source'] in PREDICTIONS else f" ({lap['reason']})"
         print(f"NOR14-Q  seq {lap['sequence']}  revision {lap['revision']}  {lap['source']}{reason}"
               f"  wF {fmt(lap['fall_weight'],6)}  LAP {fmt(lap['lap_ns'],6)} ns  RAW {fmt(lap['raw_ns'],6)} ns")
         hour = lap.get('lap_buckets', {}).get('60_min')
         if hour:
-            print(f"Instrument 1 h  APPLIED {hour['applied_seconds']} s  FIXED 0.33 {hour['fixed_seconds']} s"
+            print(f"Instrument 1 h  APPLIED {hour['applied_seconds']} s  INTERPOLATED {hour.get('interpolated_seconds',0)} s"
+                  f"  FIXED 0.33 {hour['fixed_seconds']} s"
                   f"  unavailable {hour['unavailable_seconds']} s  missing {hour['missing_seconds']} s"
-                  f"  all {fmt(hour['mean_lap_ns'],6)} ns  APPLIED only {fmt(hour['applied_mean_lap_ns'],6)} ns"
+                  f"\n  all {fmt(hour['mean_lap_ns'],6)} ns  APPLIED only {fmt(hour['applied_mean_lap_ns'],6)} ns"
                   f"  applied revision {hour['applied_revision'] if hour.get('applied_revision') is not None else 'n/a'}")
     latest = info.get('latest')
     if latest:
@@ -457,7 +478,7 @@ def live_status():
         total = sum(v for k, v in q.items() if k != 'high1')
         if total:
             population = 'campaign since attach' if frozen else 'training'
-            print(f"Received seconds {total} ({population})  applied q {q.get('APPLIED',0)}  HIGH1 {high.get('APPLIED',0)}"
+            print(f"Received seconds {total} ({population})  {prediction_counts(q)}"
                   f"  no coverage q {q.get('NO_COVERAGE',0)}  HIGH1 {high.get('NO_COVERAGE',0)}")
     if info.get('comparison') and info.get('comparison_seconds') and info.get('blocks'):
         matched = info['comparison']['n']
@@ -806,20 +827,23 @@ class PublishedLaps:
     def observe(self, row):
         source = row['lap_source']
         self.sources[source] += 1
-        if source != 'APPLIED':
+        if source not in PREDICTIONS:
             self.reasons[(source, row['lap_reason'])] += 1
         n, lap = int(row['lap_n']), sd.num(row['lap_ns'])
         raw_n, raw = int(row['raw_n'] or 0), sd.num(row['raw'])
-        high = sd.num(row['high1_lap_ns']) if row['high1_status'] == 'APPLIED' else None
+        high_source = row['high1_status']
+        high = sd.num(row['high1_lap_ns']) if high_source in PREDICTIONS else None
         self.add('LAP', n, lap)
         self.add('RAW', raw_n, raw)
-        self.add('HIGH1', (row['edge'] or {}).get('n'), high)
-        if source == 'APPLIED':
-            self.add('APPLIED', n, lap)
+        if high is not None:
+            self.add('HIGH1 ' + high_source, (row['edge'] or {}).get('n'), high)
+        if source in PREDICTIONS:
+            self.add(source, n, lap)
             if high is not None and raw_n and raw is not None:
-                self.add('matched q', n, lap)
-                self.add('matched HIGH1', n, high)
-                self.add('matched RAW', raw_n, raw)
+                group = 'APPLIED' if source == high_source == 'APPLIED' else 'INTERPOLATED'
+                self.add((group, 'q'), n, lap)
+                self.add((group, 'HIGH1'), n, high)
+                self.add((group, 'RAW'), raw_n, raw)
 
     def means(self, key):
         n = self.samples[key]
@@ -827,14 +851,19 @@ class PublishedLaps:
 
     def report(self, campaign, revision, out):
         print(f"Recorded NOR14-Q  #{campaign}  revision {revision}  before diagnostic cuts", file=out)
-        print(f"Seconds  APPLIED {self.sources['APPLIED']}  FIXED 0.33 {self.sources['FIXED']}"
-              f"  UNAVAILABLE {self.sources['UNAVAILABLE']}  HIGH1 applied {self.seconds['HIGH1']}", file=out)
+        print(f"Seconds  APPLIED {self.sources['APPLIED']}  INTERPOLATED {self.sources['INTERPOLATED']}"
+              f"  FIXED 0.33 {self.sources['FIXED']}  UNAVAILABLE {self.sources['UNAVAILABLE']}", file=out)
+        print(f"HIGH1 seconds  APPLIED {self.seconds['HIGH1 APPLIED']}"
+              f"  INTERPOLATED {self.seconds['HIGH1 INTERPOLATED']}", file=out)
         if self.reasons:
             print('  '.join(f"{src}/{why} {n}" for (src, why), n in self.reasons.items()), file=out)
         print(f"Pair-weighted ns  LAP including FIXED {self.means('LAP')}  APPLIED only {self.means('APPLIED')}"
-              f"  HIGH1 {self.means('HIGH1')}  race-weighted RAW {self.means('RAW')}", file=out)
-        print(f"Matched APPLIED {self.seconds['matched q']} s  q {self.means('matched q')} ns"
-              f"  HIGH1 {self.means('matched HIGH1')} ns  RAW {self.means('matched RAW')} ns", file=out)
+              f"  INTERPOLATED only {self.means('INTERPOLATED')}  race-weighted RAW {self.means('RAW')}", file=out)
+        print(f"HIGH1 ns  APPLIED {self.means('HIGH1 APPLIED')}  INTERPOLATED {self.means('HIGH1 INTERPOLATED')}", file=out)
+        for group in PREDICTIONS:
+            label = 'APPLIED' if group == 'APPLIED' else 'either INTERPOLATED'
+            print(f"Matched {label} {self.seconds[group, 'q']} s  q {self.means((group, 'q'))} ns"
+                  f"  HIGH1 {self.means((group, 'HIGH1'))} ns  RAW {self.means((group, 'RAW'))} ns", file=out)
 
 
 def analyze(source, args):

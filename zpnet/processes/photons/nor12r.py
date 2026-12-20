@@ -42,15 +42,15 @@ def q_result(row):
         reason = edge["status"]
     elif raw is None:
         reason = "NO_ACCEPTED_RACES"
-    elif reason == "APPLIED":
-        source = "APPLIED"
+    elif reason in ("APPLIED", "INTERPOLATED"):
+        source = reason
     elif reason in _FIXED_REASONS:
         source = "FIXED"
     lap = weight = flight = None
     n = 0
     if source != "UNAVAILABLE":
-        weight = cal["fall_weight"] if source == "APPLIED" else cal["seed"]
-        lap = cal["lap_ns"] if source == "APPLIED" else cal["fixed_ns"]
+        weight = cal["seed"] if source == "FIXED" else cal["fall_weight"]
+        lap = cal["fixed_ns"] if source == "FIXED" else cal["lap_ns"]
         if (lap is None or weight != edge["fall_weight"] or lap != edge["lap_ns"]):
             raise ValueError("NOR14-Q LAP and paired-edge decision disagree")
         n = edge["n"]

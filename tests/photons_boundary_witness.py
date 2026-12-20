@@ -39,6 +39,8 @@ DETAIL_SQL = """
            payload #>> '{{nor12r,model}}' AS lap_model,
            payload #>> '{{nor12r,source}}' AS lap_source,
            payload #>> '{{nor12r,reason}}' AS lap_reason,
+           payload #>> '{{nor12r,lap_buckets,{window},applied_seconds}}' AS window_applied,
+           payload #>> '{{nor12r,lap_buckets,{window},interpolated_seconds}}' AS window_interpolated,
            payload #>> '{{nor12r,lap_buckets,{window},fixed_seconds}}' AS window_fixed,
            payload #>> '{{nor12r,lap_buckets,{window},span_seconds}}' AS window_span,
            CASE WHEN payload ? 'nor12r' THEN payload #>> '{{nor12r,adjustment_ns}}'
@@ -131,7 +133,7 @@ def run(campaign, before, after):
               '| rolling sequence:', predecessor['rolling_sequence'],
               '| anchor sequence:', predecessor['anchor_sequence'])
     print()
-    print(f'REL    UTC       CAMPAIGN          {label} LAP(ns)  LAP1(ns)  RAW1(ns)  ADJ1(ns)  HIGH1(mV)  DAC(V)  span(s)  FIXED(s)  LAP1 source')
+    print(f'REL    UTC       CAMPAIGN          {label} LAP(ns)  LAP1(ns)  RAW1(ns)  ADJ1(ns)  HIGH1(mV)  DAC(V)  span(s)  APPLIED(s)  INTERPOLATED(s)  FIXED(s)  LAP1 source')
     for row in rows:
         rel = int(row['sequence']) - boundary_sequence
         lap1 = number(row['lap1'])
@@ -147,24 +149,27 @@ def run(campaign, before, after):
                 if row['rolling_sequence'] is not None and row['anchor_sequence'] is not None
                 else None)
         source = row['lap_model'] or 'firmware'
+        interpolated = '---'
         if source == 'NOR14-Q':
             span = row['window_span']
+            interpolated = row['window_interpolated'] or '0'
             source += ' ' + row['lap_source']
             if row['lap_source'] == 'FIXED':
                 source += ' 0.33'
-            if row['lap_source'] != 'APPLIED':
+            if row['lap_source'] != row['lap_reason']:
                 source += ' ' + row['lap_reason']
         print(f'{rel:+5d}  {stamp(row["ts"])}  {str(row["campaign"] or "-")[:19]:19s}'
               f' {display(row["window_lap"]):>10s} {display(lap1):>9s}'
               f' {display(row["raw1"]):>9s} {display(row["adj1"]):>9s} {display(high1):>10s}'
               f' {display(row["dac"], 4):>7s}'
-              f' {str(span) if span is not None else "---":>9s}  {row["window_fixed"] or "---":>8}  {source}')
+              f' {str(span) if span is not None else "---":>9s}  {row["window_applied"] or "---":>10}'
+              f'  {interpolated:>15}  {row["window_fixed"] or "---":>8}  {source}')
     if predecessor and payload.get('lap_model') == 'NOR14-Q' and predecessor['lap_model'] != 'NOR14-Q':
         print('\nNOR14-Q has no prior Q bookend at this model transition. START LAP should be absent.')
     else:
         print(f'\nREADOUT: Boundary {label} should match stored START LAP.')
     if any(row['lap_model'] == 'NOR14-Q' for row in rows):
-        print(f'NOR14-Q uses pairs. FIXED(s) counts fallback seconds in the {label} LAP.')
+        print(f'NOR14-Q {label} LAP counts direct coverage, interpolated gaps and fixed 0.33 fallback separately.')
     elif any(row['lap_model'] == 'RAW' for row in rows):
         print('R500 publishes RAW. HIGH1 is a short-pulse observation, not a plateau or timing test.')
     elif any(row['model_id'] in NOR_H_WINDOWS for row in rows):

@@ -117,12 +117,14 @@ def advisory(payload):
     if decision.get("status") == "FAULT":
         return "red", f"FAULT: {decision['reason']}" if decision["reason"] else "FAULT"
     # The controller's FIXED describes laser drive. Only the Pi LAP
-    # publication says whether q was applied or used the fixed weight.
+    # publication identifies the weight source.
     result = payload.get("nor12r") or {}
     if result.get("model") == "NOR14-Q":
         source = result["source"]
         if source == "APPLIED":
             tone, label = "green", "APPLIED"
+        elif source == "INTERPOLATED":
+            tone, label = "amber", source
         elif source == "FIXED":
             tone, label = "amber", f"FIXED {result['fall_weight']:.2f} {result['reason']}"
         else:

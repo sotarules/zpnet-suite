@@ -71,6 +71,35 @@ class RollingQ(unittest.TestCase):
         self.assertEqual(state.q_bucket_between(10, 14)["applied_revision"], 202)
         self.assertEqual(cut["missing_seconds"], 1)
 
+    def test_interpolation_across_v4_restore_restart_and_expiry(self):
+        state = LapScatter()
+        observe(state, 1)
+        row = observe(state, 2, "FIXED", 5131.)
+        # Reproduce the old checkpoint rings and their published windows.
+        image = state.checkpoint()
+        image["schema"] = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V4"
+        for prefix in [image["current"], *image["seconds"], *image["minutes"]]:
+            self.assertEqual(prefix.pop(), 0)
+        for part in (row["lap_scatter"]["windows"], row["nor12r"]["lap_buckets"]):
+            for item in part.values():
+                del item["interpolated_seconds"]
+        state = LapScatter()
+        state.restore(row, image)
+        row = observe(state, 3, "INTERPOLATED", 5133., 200, revision=202)
+        bucket = row["nor12r"]["lap_buckets"]["60_sec"]
+        for item in (bucket, row["lap_scatter"]["windows"]["60_sec"]):
+            self.assertEqual((item["applied_seconds"], item["interpolated_seconds"], item["fixed_seconds"]),
+                             (1, 1, 1))
+            self.assertEqual(item["applied_revision"], 201)
+            self.assertEqual(item["applied_mean_lap_ns"], 5130.)
+        self.assertEqual(bucket["mean_lap_ns"], 5131.75)
+        resumed = LapScatter()
+        resumed.restore(row, json.loads(json.dumps(state.checkpoint())))
+        self.assertEqual(observe(resumed, 4), observe(state, 4))
+        row = observe(resumed, 63)
+        self.assertEqual(row["nor12r"]["lap_buckets"]["60_sec"]["interpolated_seconds"], 0)
+        self.assertEqual(row["nor12r"]["lap_buckets"]["total"]["interpolated_seconds"], 1)
+
     def test_unavailable_never_fills_from_raw_or_prior_second(self):
         state = LapScatter()
         observe(state, 1)

@@ -37,8 +37,9 @@ normal rotation.
 
 Read the first two sections separately. **LEARNING** means PHOTONS is
 collecting parked observations. **LAP NOW** shows how PHOTONS calculated
-this second's travel time. It can still say **FIXED 0.33** when the current direction
-lacks one or both nearby weights. **FROZEN** means a campaign has locked
+this second's travel time. **APPLIED** uses direct coverage. **INTERPOLATED**
+uses measured weights on either side of a short gap. Wider or unbounded
+gaps still give **FIXED 0.33** for q. **FROZEN** means a campaign has locked
 its revision. The panel follows that revision even if a newer one exists.
 
 Each map symbol counts visits to one level in one direction. A dot
@@ -125,17 +126,19 @@ ID with a recorded session identifier to retrieve its saved report.
   describes the mean under independence. Visits can be correlated.
   **Visit RMS** measures the error of the prior mean at scored revisits.
   Check the count and the grid holes before judging convergence.
-* **Matched seconds** require both predictors to apply in the same second
-  of a completed block. **Matched minutes** require both throughout all
+* **Matched seconds** require both predictors to return APPLIED or
+  INTERPOLATED in the same second of a completed block.
+  **Matched minutes** require both throughout all
   60 seconds. Compare RAW, fixed, q and HIGH1 on those same observations.
   `scores.alpha_ps` also covers complete q minutes when HIGH1 has gaps.
 * Check bias, SD, RMS and fitted drift in ps/hour together with matched
   coverage and elapsed span. A small slope can hide a round trip or reflect
   very sparse coverage. Assess a frozen revision on an independent parked
   campaign before drawing conclusions about field stability.
-* During a campaign the live report counts applied predictions since
-  attachment. It suspends stationary scoring because real changes to LAP
-  may be the signal under study. Counts restart on PHOTONS restart.
+* During a campaign the live report counts APPLIED and INTERPOLATED
+  predictions separately since attachment. It suspends stationary scoring
+  because real changes to LAP may be the signal under study. Counts reset
+  when PHOTONS restarts.
 
 The service reads the stored visit moments in V3 and V4 profiles and uses
 their means immediately. New V5 revisions retain visit history and the
@@ -161,8 +164,22 @@ Temperature remains available for thermal control and diagnostics.
 
 The current second selects the lookup position. A trailing 60-second mean
 drives each predictor's direction separately. After a reversal the two
-branches blend over 60 seconds where supported. Interpolation requires
-adjacent learned points. The system never extrapolates.
+branches blend over 60 seconds. Each branch with a nonzero share must
+cover the reading independently. An exact learned point or a position
+between two adjacent learned points gives APPLIED.
+
+For a gap, take the two nearest learned means on the same branch.
+With one through four consecutive missing levels, interpolate linearly
+at the actual signal value. Four missing levels span five intervals
+between endpoints (0.025 in q or 5 mV in HIGH1). If either contributing
+branch uses a gap, the result is INTERPOLATED. A wider gap or missing
+endpoint gives NO_COVERAGE. HIGH1 then has no prediction.
+
+Estimates never become endpoints, visits or samples for SD and SE.
+They leave holes visible in the grid. The coefficient report lists
+estimated weights separately. A real crossing can fill a hole, and the
+next lookup uses the newly committed mean. Campaigns use their pinned
+revision throughout.
 
 Training uses the mean of individual q ratios. It interpolates R and F
 at crossings between successive minute means, counts at most one visit

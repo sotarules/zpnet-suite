@@ -56,7 +56,7 @@ def table(rows, width):
     heading += gap + gap.join((label.center(8), "PAIRS/IN".rjust(9), "PREVIEW".ljust(12),
                                "HEALTH".ljust(health_width)))
     if dual:
-        heading += gap + "HIGH1 wF" + gap + "HIGH1 LAP".rjust(width)
+        heading += gap + "HIGH1 wF" + gap + "HIGH1 LAP".rjust(width) + gap + "HIGH1 SOURCE"
     yield heading
     for row in rows:
         point = row["alpha"]
@@ -66,13 +66,16 @@ def table(rows, width):
         weight = f"{point['fall_weight']:.6f}" if point["status"] == "OK" else "---"
         status = point["status"]
         if status == "OK" and row.get("calibration"):
-            status = "APPLIED" if row["calibration"]["status"] == "APPLIED" else "FIXED"
+            status = row["calibration"]["status"]
+            if status not in ("APPLIED", "INTERPOLATED"):
+                status = "FIXED"
         line = f"{row['second']:<8} " + gap.join([
             *cells, weight.center(8), pairs.rjust(9), status.ljust(12), row["health"].ljust(health_width)])
         if dual:
             high = (row.get("calibration") or {}).get("high1", {})
             line += gap + _value(high.get("fall_weight")).center(8)
             line += gap + _value(high.get("lap_ns"), ",.6f").rjust(width)
+            line += gap + high.get("status", "---").ljust(12)
         yield line
 
 
@@ -80,7 +83,8 @@ def _q_table(rows, width):
     """Always take LAP, weight and source from the same canonical publication."""
     layout = (("SEC", -8), ("NOR14-Q", width), ("RAW LAP", width), ("q wF", 8),
               ("SOURCE", -29), ("PAIRS/IN", 9), ("HEALTH", -16), ("HIGH1 wF", 8),
-              ("HIGH1 LAP", width), ("RISE", width), ("FALL", width), ("MID", width))
+              ("HIGH1 LAP", width), ("HIGH1 SOURCE", -12),
+              ("RISE", width), ("FALL", width), ("MID", width))
 
     def line(values):
         return "  ".join(v.ljust(-w) if w < 0 else v.rjust(w) for v, (_, w) in zip(values, layout))
@@ -92,9 +96,10 @@ def _q_table(rows, width):
         high = (row.get("calibration") or {}).get("high1", {})
         pairs = f"{point['n']}/{point['input']}" if "n" in point else "---"
         source = lap["source"]
-        if source != "APPLIED":
+        if source not in ("APPLIED", "INTERPOLATED"):
             source += " " + lap["reason"]
         yield line((str(row["second"]), _value(lap["lap_ns"], ",.6f"), _value(row["raw_mean"], ",.6f"),
                     _value(lap["fall_weight"]), source, pairs, row["health"],
                     _value(high.get("fall_weight")), _value(high.get("lap_ns"), ",.6f"),
+                    high.get("status", "---"),
                     *(_value(point.get(k), ",.6f") for k in ("rise_ns", "fall_ns", "mid_ns"))))

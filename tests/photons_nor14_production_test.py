@@ -90,6 +90,38 @@ class Production(unittest.TestCase):
         self.assertEqual(empty["raw_ns"], 5150.)
         self.assertEqual(empty["lap_buckets"]["60_sec"]["unavailable_seconds"], 1)
 
+    def test_pinned_interpolation_is_separate_from_fixed_and_applied_only(self):
+        # Use the full four-hole allowance for q and a one-hole HIGH1 gap.
+        model = self.rig.svc.loaded
+        q = model["curves"]["ASC"]
+        high = model["high1"]["curves"]["DESC"]
+        q["60"] = q.pop("56")
+        q["60"]["weight"]["mean"] = .28
+        high["380"] = high.pop("379")
+        high["380"]["weight"]["mean"] = .38
+        self.publish(60)
+        self.publish(30, 30.165)
+        self.start()
+        x = self.publish(60, 30.165)
+        lap, c = x["nor12r"], x["nor14_calibration"]
+        self.assertEqual((lap["source"], lap["reason"]), ("INTERPOLATED", "INTERPOLATED"))
+        self.assertAlmostEqual(lap["fall_weight"], .33 - .05 * (c["q"] - .275) / .025)
+        self.assertEqual(lap["lap_ns"], c["lap_ns"])
+        self.assertNotAlmostEqual(lap["lap_ns"], c["fixed_ns"])
+        self.assertEqual(c["high1"]["status"], "INTERPOLATED")
+        self.assertAlmostEqual(c["high1"]["fall_weight"], .36 + .02 * (c["high1"]["high1_mv"] - 378) / 2)
+        self.assertEqual(c["mode"], "FROZEN")
+        for pop in (lap["lap_buckets"]["60_sec"], x["campaign"]["nor14_population"]):
+            self.assertEqual(pop["interpolated_seconds"], 60)
+            self.assertEqual(pop["fixed_seconds"] + pop["applied_seconds"], 0)
+            self.assertIsNone(pop["applied_mean_lap_ns"])
+            self.assertAlmostEqual(pop["mean_lap_ns"], lap["lap_ns"], places=5)
+        window = x["stability"]["windows"]["60"]
+        self.assertEqual(window["normalized"]["block_count"], 1)
+        self.assertEqual(window["applied"]["block_count"], 0)
+        self.assertEqual(set(q), {"55", "60"})
+        self.assertEqual(set(high), {"378", "380"})
+
     def test_high1_prediction_never_substitutes_for_q(self):
         self.publish(60)
         self.publish(30, 30.165)

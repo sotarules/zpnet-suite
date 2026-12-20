@@ -145,6 +145,8 @@ def _timing(lap, width):
     source = lap["source"]
     if source == "APPLIED":
         role, label = "many", f"APPLIED  Using learned weight {_num(lap['fall_weight'])}"
+    elif source == "INTERPOLATED":
+        role, label = "once", f"INTERPOLATED  Estimated weight {_num(lap['fall_weight'])}"
     else:
         role = "warning" if source == "FIXED" else "error"
         reason = _REASONS.get(lap["reason"], lap["reason"].replace("_", " "))
@@ -154,10 +156,16 @@ def _timing(lap, width):
     hour = lap.get("lap_buckets", {}).get("60_min")
     if hour:
         applied, fixed = hour["applied_seconds"], hour["fixed_seconds"]
-        share = (f"   Learned weights used for {applied / (applied + fixed):.1%} of timed seconds"
-                 if width >= 134 and applied + fixed else "")
-        lines.append(f"Last hour (s)   Learned {applied}   Fixed {fixed}"
-                     f"   Unavailable {hour['unavailable_seconds']}   Missing {hour['missing_seconds']}" + share)
+        interpolated = hour.get("interpolated_seconds", 0)
+        timed = applied + interpolated + fixed
+        counts = f"Last hour (s)  APPLIED {applied}  INTERPOLATED {interpolated}  FIXED {fixed}"
+        gaps = f"Unavailable {hour['unavailable_seconds']}  Missing {hour['missing_seconds']}"
+        share = f"   APPLIED {applied / timed:.1%} of timed seconds" if timed else ""
+        summary = counts + "  " + gaps
+        if len(summary) > width:
+            lines.extend([counts, gaps])
+        else:
+            lines.append(summary + share if len(summary + share) <= width else summary)
     return lines
 
 
@@ -198,8 +206,8 @@ class Grid:
         if mix is not None and 0 < mix < 1:
             trend += f" (blend {mix:.0%} rising)"
         detail = self.data["status"]
-        if detail == "APPLIED":
-            detail = f"Weight {_num(self.data['fall_weight'])}"
+        if detail in ("APPLIED", "INTERPOLATED"):
+            detail = f"{detail}  Weight {_num(self.data['fall_weight'])}"
         elif detail == "NO_COVERAGE":
             missing = []
             for leg, title in _LEGS.items():
@@ -309,7 +317,7 @@ def _scores(title, scores):
 
 
 def _comparison(c, info, width):
-    lines = [_title("TIMING STABILITY    Matched parked readings only   /   picoseconds")]
+    lines = [_title("TIMING STABILITY    Parked matches (APPLIED or INTERPOLATED)   /   picoseconds")]
     if c["mode"] == "FROZEN":
         return lines + ["Scoring pauses during a campaign. Changes on the road can be real."]
     minutes = c["comparison"]
@@ -322,7 +330,7 @@ def _comparison(c, info, width):
     if not tables and c.get("matched_seconds"):
         lines.append(f"{c['matched_seconds']} matched seconds. Loading the scores.")
     elif not tables:
-        lines.append("Waiting for saved readings where both methods used learned weights.")
+        lines.append("Waiting for saved readings where both methods supplied a weight.")
     else:
         lines.extend(_columns(*tables, width) if len(tables) == 2 else tables[0])
         lines.append("Bias is the average offset. Drift near zero means less change over time.")
@@ -392,7 +400,7 @@ def render(row, stale, cache, width=120):
                           *grid.coverage(width), ""])
 
     else:
-        lines.extend([f"q   {_num(c['q'])}    HIGH1   {_num(h['high1_mv'], '.3f')} mV", ""])
+        lines.extend([f"q   {_num(c['q'])}  {c['status']}    HIGH1   {_num(h['high1_mv'], '.3f')} mV  {h['status']}", ""])
 
     lines.extend(_comparison(c, info, width))
     if not info:

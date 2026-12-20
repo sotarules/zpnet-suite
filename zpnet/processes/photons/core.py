@@ -9483,7 +9483,8 @@ def _q_campaign_population(campaign, lap):
     total = old.get("sum_fs", 0) + value
     pure = old.get("applied_sample_count", 0) + (n if applied else 0)
     pure_total = old.get("applied_sum_fs", 0) + (value if applied else 0)
-    seconds = {key: old.get(key, 0) for key in ("applied_seconds", "fixed_seconds", "unavailable_seconds")}
+    seconds = {key: old.get(key, 0) for key in
+               ("applied_seconds", "interpolated_seconds", "fixed_seconds", "unavailable_seconds")}
     seconds[lap["source"].lower() + "_seconds"] += 1
     return {
         "sample_count": count, "sum_fs": total, "span_seconds": campaign["public_count"],

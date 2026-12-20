@@ -20,7 +20,7 @@ NOR11 publishes the measured LAP and records HIGH1 as telemetry.
 NOR12 records a Pi DAC decision beside that same unchanged RAW witness.
 NOR12R and NOR13-B record their Pi corrections separately from RAW timing.
 R500 preserves RAW. NOR14-Q combines measured pairs using the recorded
-coefficient. FIXED marks the 0.33 fallback, separate from an applied fit.
+coefficient. INTERPOLATED bridges missing levels. FIXED marks the 0.33 fallback.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
 NOR-H10T adds a second term from the BME PD sample recorded by the producer.
 NOR11 and NOR-H variants verify raw LAP from the retained cycle mean and fragment DWT rate.
@@ -46,11 +46,12 @@ from datetime import datetime, timezone
 
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-12-19.1'
+VERSION = '2026-12-20.1'
 NOR12R_SCHEMA = 'PI_PHOTONS_NOR12R_V1'
 NOR13B_SCHEMA = 'PI_PHOTONS_NOR13B_V1'
 RAW_SCHEMA = 'PI_PHOTONS_RAW_V1'
 Q_SCHEMA = 'PI_PHOTONS_NOR14Q_V1'
+Q_SOURCES = ('APPLIED', 'INTERPOLATED', 'FIXED', 'UNAVAILABLE')
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
@@ -293,7 +294,7 @@ def check_nor14q(photons, raw, result):
     if source == 'FIXED':
         if w != .33 or result['reason'] not in ('WARMUP', 'NO_DIRECTION', 'NO_COVERAGE', 'ADC', 'THRESHOLD'):
             raise ValueError('NOR14-Q fixed fallback must use 0.33 with a recorded reason')
-    elif source != 'APPLIED' or result['reason'] != 'APPLIED' or not 0 <= w <= 1:
+    elif source not in ('APPLIED', 'INTERPOLATED') or result['reason'] != source or not 0 <= w <= 1:
         raise ValueError('unexpected NOR14-Q source or weight')
     if result['reason'] not in ('ADC', 'THRESHOLD'):
         pd = photons['pd_out']
@@ -605,7 +606,7 @@ def summary(rows):
         if rows[0].pi_model == 'NOR14-Q':
             info['nor12r']['seconds'] = {
                 source: sum(r.nor12r['source'] == source for r in rows)
-                for source in ('APPLIED', 'FIXED', 'UNAVAILABLE')}
+                for source in Q_SOURCES}
     return info
 
 
@@ -627,8 +628,10 @@ def check_q_minute(minute, bucket):
     """Recompute both pair-weighted populations from observed single seconds."""
     if bucket['span_seconds'] != 60 or bucket['missing_seconds']:
         raise ValueError('NOR14-Q 60-SEC time span mismatch')
-    for label in ('applied', 'fixed', 'unavailable'):
-        if bucket[label + '_seconds'] != sum(r.nor12r['source'] == label.upper() for r in minute):
+    for source in Q_SOURCES:
+        label = source.lower()
+        count = bucket.get('interpolated_seconds', 0) if source == 'INTERPOLATED' else bucket[label + '_seconds']
+        if count != sum(r.nor12r['source'] == source for r in minute):
             raise ValueError(f'NOR14-Q 60-SEC {label} count mismatch')
     for prefix in ('', 'applied_'):
         laps = [r.nor12r for r in minute
@@ -691,7 +694,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
-    print('R500 preserves firmware RAW. NOR14-Q uses paired edges and labels the FIXED 0.33 fallback.')
+    print('R500 preserves firmware RAW. NOR14-Q uses paired edges. INTERPOLATED bridges missing levels. FIXED uses 0.33.')
     print('Historical NOR13-B: Pi LAP = RAW + 39.89854 * (MID - 270) / (HIGH5 - LOW5) at fixed drive.')
     print('RAW, ADJUSTMENT and PUBLISHED below are firmware values, before any Pi correction.')
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
@@ -820,7 +823,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
                     fit_label += f' w={r.nor12r["weight"]:.4f}'
                 if r.pi_model == 'NOR14-Q':
                     fit_label += ' ' + r.nor12r['source']
-                    if r.nor12r['source'] != 'APPLIED':
+                    if r.nor12r['source'] != r.nor12r['reason']:
                         fit_label += ' ' + r.nor12r['reason']
                     if r.nor12r['lap_ns'] is not None:
                         fit_label += f' wF={r.nor12r["fall_weight"]:.6f}'

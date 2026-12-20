@@ -31,6 +31,7 @@ SECONDS = 60
 GRID = 10                    # V1/V2 archival temperature grid
 REVERSAL_C = .05
 MAX_STEP_C = .25             # do not interpolate rapid thermal jumps
+MAX_MISSING = 4              # lookup only, independent of training step limits
 MIN_SEPARATION_NS = 1.
 DIRECTIONS = ("WARM", "COOL")
 HIGH1_GRID = 1               # one node per mV
@@ -137,14 +138,28 @@ class Direction:
         return self.leg
 
 
-def interpolate(curve, coordinate, scale=Q.scale):
-    """Use adjacent observed nodes only. Never bridge holes or extrapolate."""
+def _estimate(curve, coordinate, scale):
+    """Find the nearest real bounds on this leg, including at an empty grid mark."""
     x = round(coordinate * scale, 10)
     a, b = math.floor(x), math.ceil(x)
-    if str(a) not in curve or str(b) not in curve:
-        return None
-    lo, hi = (current_weight(curve[str(i)]) for i in (a, b))
-    return lo + (x - a) * (hi - lo)
+    # Four missing marks span five intervals. Never chain estimates or extrapolate.
+    while b - a <= MAX_MISSING + 1:
+        if str(a) not in curve:
+            a -= 1
+        elif str(b) not in curve:
+            b += 1
+        else:
+            lo = current_weight(curve[str(a)])
+            if a == b:
+                return "APPLIED", lo
+            hi = current_weight(curve[str(b)])
+            source = "APPLIED" if b == a + 1 else "INTERPOLATED"
+            return source, lo + (x - a) / (b - a) * (hi - lo)
+    return "NO_COVERAGE", None
+
+
+def interpolate(curve, coordinate, scale=Q.scale):
+    return _estimate(curve, coordinate, scale)[1]
 
 
 class Traversal:
@@ -388,18 +403,20 @@ class Lookup:
         else:
             self.mix += math.copysign(1 / SECONDS, target - self.mix)
         c[self.axis.fraction] = self.mix
-        node = curves[leg].get(str(round(t * self.axis.scale)))
-        if node:
-            weight = weight_stats(node["weight"])
-            c.update(weight_sd=weight["sd"], weight_se=weight["se"])
-        w = 0.
+        status, w = "APPLIED", 0.
         for d, share in ((up, self.mix), (down, 1 - self.mix)):
             if share > 0:
-                value = interpolate(curves[d], t, self.axis.scale)
+                source, value = _estimate(curves[d], t, self.axis.scale)
                 if value is None:
                     return "NO_COVERAGE", None
+                if source == "INTERPOLATED":
+                    status = source
                 w += share * value
-        return "APPLIED", w
+        if status == "APPLIED":
+            node = curves[leg][str(round(t * self.axis.scale))]
+            weight = weight_stats(node["weight"])
+            c.update(weight_sd=weight["sd"], weight_se=weight["se"])
+        return status, w
 
 
 def _counts(model):
@@ -582,7 +599,7 @@ class Run:
             return
         self.committed_seq = here
         self.block.append((c["q"], p["rise_ns"], p["fall_ns"], raw,
-                           c["fixed_ns"], p["lap_ns"] if c["status"] == "APPLIED" else None,
+                           c["fixed_ns"], c["lap_ns"],
                            h["high1_mv"], h["lap_ns"]))
         if len(self.block) == SECONDS:
             batch, self.block = self.block, []

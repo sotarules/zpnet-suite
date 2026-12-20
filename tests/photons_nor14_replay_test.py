@@ -106,13 +106,22 @@ class Replay(unittest.TestCase):
         self.assertNotIn("temperature_ps", out.getvalue())
         self.assertRegex(out.getvalue(), r"Matched complete minutes [1-9]")
 
+    def test_missing_first_pass_levels(self):
+        # Leave holes on the first ramp. Score the second pass before it fills them.
+        with redirect_stdout(StringIO()) as out:
+            info = report.replay_q(r for r in projected() if not 240 <= r["sequence"] <= 360)
+        counts = info["received_seconds"]
+        self.assertRegex(out.getvalue(), r"INTERPOLATED q [1-9]\d*  HIGH1 [1-9]\d*")
+        for axis in (counts, counts["high1"]):
+            self.assertGreater(info["comparison_seconds"]["n"], axis["APPLIED"])
+
     def test_replay_uses_firmware_raw_on_q_rows(self):
         def canonical():
             for row in projected():
                 pi = row["nor12r"]
                 row["photons"]["race"]["flight_ns"]["mean"] = pi["raw_ns"]
                 pi.update(model="NOR14-Q", adjustment_ns=-12., lap_ns=pi["raw_ns"]-12.,
-                          source="APPLIED" if row["sequence"] % 2 else "FIXED")
+                          source=("APPLIED", "INTERPOLATED", "FIXED")[row["sequence"] % 3])
                 yield row
 
         with redirect_stdout(StringIO()):

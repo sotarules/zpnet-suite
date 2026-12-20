@@ -2079,6 +2079,10 @@ def _get_lantern_campaign_summaries() -> list[dict]:
                    master.payload #>> '{nor14_start,fixed_seconds}' AS start_fixed,
                    CASE WHEN master.active THEN master.payload #>> '{nor14_latest,fixed_seconds}'
                         ELSE master.payload #>> '{nor14_end,fixed_seconds}' END AS end_fixed,
+                   master.payload #>> '{nor14_population,interpolated_seconds}' AS interpolated_seconds,
+                   master.payload #>> '{nor14_start,interpolated_seconds}' AS start_interpolated,
+                   CASE WHEN master.active THEN master.payload #>> '{nor14_latest,interpolated_seconds}'
+                        ELSE master.payload #>> '{nor14_end,interpolated_seconds}' END AS end_interpolated,
                    master.payload ->> 'start_altitude_m' AS start_altitude_m,
                    CASE WHEN master.active THEN master.payload ->> 'latest_altitude_m'
                         ELSE master.payload ->> 'end_altitude_m' END AS end_altitude_m,
@@ -2125,6 +2129,9 @@ def _get_lantern_campaign_summaries() -> list[dict]:
             "fixed_seconds": _to_int(row["fixed_seconds"]),
             "start_fixed": _to_int(row["start_fixed"]),
             "end_fixed": _to_int(row["end_fixed"]),
+            "interpolated_seconds": _to_int(row["interpolated_seconds"]),
+            "start_interpolated": _to_int(row["start_interpolated"]),
+            "end_interpolated": _to_int(row["end_interpolated"]),
             "lap_bookend_window": row["lap_bookend_window"],
             "stop_pending": row["stop_pending"],
             "mean_lap_ns": _to_float(row["mean_lap_ns"]),
@@ -2274,11 +2281,15 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
     fields = [("LAP N", "n", ",d"), ("SD PS", "sd_ps", ",.3f"), ("SE PS", "se_ps", ",.3f")]
     if (payload.get("nor12r") or {}).get("model") == "NOR14-Q":
         fields.append(("FIXED N", "fixed_seconds", ",d"))
+        fields.append(("INTERP N", "interpolated_seconds", ",d"))
     lines = []
     windows = (payload.get("lap_scatter") or {}).get("windows", {})
     for label, field, spec in fields:
-        cells = [_fmt(windows.get(key, {}).get(field), spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH)
-                 for key in keys]
+        cells = []
+        for key in keys:
+            window = windows.get(key, {})
+            value = window.get(field, 0 if field == "interpolated_seconds" and "fixed_seconds" in window else None)
+            cells.append(_fmt(value, spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH))
         lines.append(f"{label:<8} " + " ".join(cells))
     if (payload.get("nor12r") or {}).get("model") == "NOR14-Q":
         pin = ((payload.get("campaign") or {}).get("nor14_pin") or {}).get("revision")
@@ -2297,6 +2308,15 @@ def _q_bookend_note(campaign, end):
     return q_revision_note((campaign.get("nor14_pin") or {}).get("revision"),
                            (campaign.get("nor14_start") or {}).get("applied_revision"),
                            (end or {}).get("applied_revision"))
+
+
+def _q_counts(fixed, interpolated):
+    return "---" if fixed is None else f"{fixed:,}/{interpolated or 0:,}"
+
+
+def _q_campaign_counts(campaign, end):
+    return tuple(_q_counts(item.get("fixed_seconds"), item.get("interpolated_seconds")) if item else "---"
+                 for item in (campaign.get("nor14_start"), end, campaign.get("nor14_population")))
 
 
 class _PhotonsReadModel:
@@ -2511,9 +2531,8 @@ def photons_detail_readout() -> list[str]:
                   "DELTA LAP", f"{reading} ALT", "CAMP MEAN", "DELTA ALT"),
                  (footer["campaign"], start, start_alt, lap, delta, altitude, mean, delta_alt)]
         if footer.get("lap_model") == "NOR14-Q":
-            table[0] += ("FIXED START", "FIXED " + reading, "FIXED CAMP")
-            table[1] += tuple(_fmt((item or {}).get("fixed_seconds"), ",d", 0) for item in
-                              (footer.get("nor14_start"), bookend, footer.get("nor14_population")))
+            table[0] += ("START FIX/INTERP", reading + " FIX/INTERP", "CAMP FIX/INTERP")
+            table[1] += _q_campaign_counts(footer, bookend)
         lines.extend(["", *_campaign_table_lines(table, 1, separator="    ")])
     return lines
 
@@ -2545,7 +2564,7 @@ def photons_campaigns_readout() -> list[str]:
     show_model = any(r.get("lap_model") == "NOR14-Q" for r in rows) or any(
         frame["campaign"].get("lap_model") == "NOR14-Q" for frame in observations.values())
     if show_model:
-        table[0] += ("MODEL", "FIXED START", "FIXED END", "FIXED CAMP")
+        table[0] += ("MODEL", "START FIX/INTERP", "END FIX/INTERP", "CAMP FIX/INTERP")
     for row in rows:
         active = bool(row.get("active"))
         window = row["lap_bookend_window"]
@@ -2557,7 +2576,10 @@ def photons_campaigns_readout() -> list[str]:
         end_alt = row.get("end_altitude_m")
         model = row.get("lap_model")
         note = row.get("revision_note")
-        fixed = (row.get("start_fixed"), row.get("end_fixed"), row.get("fixed_seconds"))
+        if show_model:
+            counts = (_q_counts(row.get("start_fixed"), row.get("start_interpolated")),
+                      _q_counts(row.get("end_fixed"), row.get("end_interpolated")),
+                      _q_counts(row.get("fixed_seconds"), row.get("interpolated_seconds")))
         frame = observations.get(row["id"])
         if frame is not None:
             campaign = frame["campaign"]
@@ -2578,8 +2600,7 @@ def photons_campaigns_readout() -> list[str]:
                     bookend = (campaign.get("nor14_end") if final
                                else frame["nor12r"]["lap_buckets"].get(window))
                     note = _q_bookend_note(campaign, bookend)
-                    fixed = tuple((item or {}).get("fixed_seconds") for item in
-                                  (campaign.get("nor14_start"), bookend, campaign.get("nor14_population")))
+                    counts = _q_campaign_counts(campaign, bookend)
                 active = not final
         name = str(row.get("campaign") or "?")
         if row.get("interrupted_at"):
@@ -2594,7 +2615,7 @@ def photons_campaigns_readout() -> list[str]:
                       _window_label(window), start_cell, start_alt, end_cell, end_alt,
                       delta if window in ("60_sec", "60_min") else "---", delta_alt, camp))
         if show_model:
-            table[-1] += (model or "---", *(_fmt(n, ",d", 0) for n in fixed))
+            table[-1] += (model or "---", *counts)
     for index, line in enumerate(_campaign_table_lines(table, 1, separator="  ")):
         if index > 1:
             lines.append("")
