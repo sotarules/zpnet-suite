@@ -21,7 +21,7 @@ WIRE = logging.Logger("stats-uplink", level=logging.CRITICAL + 1)
 
 
 def public_frame(snapshot):
-    text = json.dumps(display_model(snapshot, public=True), ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(display_model(snapshot), ensure_ascii=False, separators=(",", ":"))
     if len(text.encode("utf-8")) > MAX_BYTES:
         raise ValueError("STATS frame exceeds the relay limit")
     return text

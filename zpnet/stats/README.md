@@ -12,7 +12,8 @@ METRICS, acquisition, campaign math and the REST API are unchanged.
   service, and recovers if STATS restarts. For a custom STATS `--port`, match
   it with Dashboard `--stats-port`. STATS must listen on loopback or 0.0.0.0.
 * Keep the existing HTTP port and 8765 **private**. The raw `/stats.json` and
-  8765 `/stats` routes are unchanged. The old 8765 `/` mirror still receives
+  8765 `/stats` routes include the formatted `photons_panel` for the original
+  React client. The old 8765 `/` mirror still receives
   header/body text from loopback 8766, now showing STATS. None of these
   routes is the public feed.
 
@@ -23,6 +24,7 @@ Run from the suite root with the Pi's Python environment:
 ```sh
 python3 -m unittest discover -s tests -p 'test_stats*.py'
 python3 tests/photons_stats_sd_test.py
+python3 tests/photons_metrics_alpha_test.py
 python3 tests/ten_min_population_symmetry_test.py
 python3 tests/ten_min_population_symmetry_test.py --nor12
 ```
@@ -36,10 +38,35 @@ curl -fsS http://127.0.0.1:8080/stats.json |
   python3 -m json.tool
 ```
 
-Altitude is in meters (feet). The public readout retains UTC, altitude and
-altitude changes, temperatures, LANTERN, NORM and TEMPEST. It omits coordinates,
-campaign names, arbitrary diagnostic text and all other private fields.
-Review any newly added row for disclosure before deploying it.
+Altitude is in meters (feet). The phone and public readout use the same display
+model. Both include current and last LANTERN and TEMPEST names, including any
+place names the operator uses, and the PHOTONS movement and parking codes.
+Choose names intended for public display. The relay accepts printable titles
+up to 96 characters. STATS substitutes a dash for unsupported characters.
+The feed omits raw coordinates, speed, distance and free-form diagnostics.
+
+## Reading PHOTONS
+
+The first line names the mode and its current state. The second line shows
+the reason for a hold or the coefficient revision, plus the observed pair
+count for that second. During dwell it shows elapsed and required seconds.
+
+* **TRAINING** means automatic training is selected. **ACTIVE** accepts
+  observations. A coefficient can take several minutes to change. **WAIT**
+  means parked dwell is in progress. **HOLD** explains what prevents training,
+  for example MOVING, OFF SITE, a GNSS issue, pair loss or a storage error.
+  **PARTIAL** means HIGH1 can still learn while q lacks a usable reading.
+* **NON-TRAINING** means a named campaign has frozen the coefficients.
+  **LIVE** means the current second has a LAP. **HOLD** means it has none.
+  The final campaign second still belongs to the frozen run.
+* **FAULT** indicates a calibration failure in either mode. **NO FEED** means
+  the live observation expired. **MODE UNKNOWN** means the observation did
+  not specify a mode. A previous campaign never supplies the current mode.
+
+Read NORM separately. APPLIED, INTERPOLATED, CLAMPED and FIXED all produce a
+LAP. A training hold can coexist with APPLIED, and a coverage gap can show
+FIXED while training is active. The mode describes NOR14 and timing. It does
+not indicate heater power or restart readiness.
 
 ## Enable the uplink later
 

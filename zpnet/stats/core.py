@@ -19,7 +19,7 @@ from zpnet.shared.display_format import (
     altitude_text, optical_fan_text, optical_heater_text, optical_summary, photons_model_label, window_label,
 )
 from zpnet.stats import publisher
-from zpnet.stats.display import display_model
+from zpnet.stats.display import display_model, photons_section
 
 
 FONT = Path("/usr/share/fonts/truetype/3270/3270-Regular.ttf")
@@ -176,7 +176,9 @@ def snapshot(cache):
     lap = residual["lap_ns"] if residual else flight.get("mean")
     adjustment = residual["adjustment_ns"] if residual else normalization.get("adjustment_ns")
     q = field(residual, "model") == "NOR14-Q"
-    high = field(photons, "nor14_calibration", "high1")
+    calibration = field(photons, "nor14_calibration")
+    high = field(calibration, "high1")
+    gate = field(calibration, "gate")
     optical = optical_summary(photons, field(clocks, "rtd"),
                               fallback_pd=field(clocks, "environment", "pd"))
     pd_heater = field(photons, "environment", "pd", "heater")
@@ -198,6 +200,14 @@ def snapshot(cache):
         "delta_mv": number(difference(low1, high1), ".3f"),
         "lap_sd_60s_ps": number(field(photons, "lap_scatter", "windows", "60_sec", "sd_ps"), ",.3f"),
         "photons_recoverable": recovery if time.monotonic()-stamp < 6 else "UNAVAILABLE",
+        # Only this live observation knows the learning gate. The LANTERN
+        # bookends below can belong to an earlier, completed campaign.
+        "photons_mode": field(calibration, "mode"),
+        "photons_gate": field(gate, "reason"),
+        "photons_dwell_s": field(gate, "dwell_s"),
+        "photons_required_s": field(gate, "required_s"),
+        "photons_cal_status": field(calibration, "status"),
+        "photons_pairs": field(photons, "nor14_alpha", "n"),
         "norm_advisory": note, "norm_tone": tone,
         "lap_model": (residual.get("model", "NOR12R") if residual else "NOR12 (RAW)" if nor12_control(photons)
                       else photons_model_label(normalization.get("model_id"))),
@@ -257,7 +267,10 @@ def main():
         return snapshot(cache)
 
     def read_frame():
-        return json.dumps(read_snapshot())
+        frame = read_snapshot()
+        # The original WebSocket client consumes /stats, not /display.json.
+        frame["photons_panel"] = photons_section(frame)
+        return json.dumps(frame)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):

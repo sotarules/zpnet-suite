@@ -323,7 +323,8 @@ def test_stats():
                     "8_hour": {"ocxo1": None, "ocxo2": None},
                     "24_hour": {"ocxo1": None, "ocxo2": None}}
     assert drive["ocxo_ppb"] == expected_ppb
-    facts, lantern, tempest = display_model(drive)["sections"]
+    facts, mode, lantern, tempest = display_model(drive)["sections"]
+    assert mode["title"] == "PHOTONS"
     assert [(r["label"], r["value"], r.get("unit", "")) for r in facts["rows"]] == [
         ("SYSTEM TIME", "20:00:00", "UTC"), ("ALT", "2,531 (8,304)", ""),
         ("BME PD", "32.50", "°C"), ("MAX31865", "33.25", "°C"), ("BME OUT", "19.75", "°C")]

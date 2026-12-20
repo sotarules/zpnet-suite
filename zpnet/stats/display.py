@@ -3,25 +3,108 @@
 import re
 
 
-# Only rendered measurements, fixed labels and this vocabulary may leave the Pi.
-# In particular, campaign names and free-form fault reasons can identify a run.
+# Local and public viewers share one projection. Campaign names are visible,
+# but publish only known diagnostic codes, never exception text.
 PUBLIC_NOTES = (
     "NOMINAL", "RAW", "NO DATA", "N/A", "NO FRESH PD", "NO LAP", "NO LAPS",
     "MANUAL", "WARMUP", "SETTLING", "WAITING", "PAUSED", "HOLD", "FAULT",
     "THRESHOLD", "CRITICAL HEADROOM", "LOW HEADROOM", "OUTSIDE BAND",
     "SPAN OUT", "TRANSITION", "FIT GAP", "OUTSIDE FIT",
     "QUEUE LOSS", "INVALID ENDPOINT", "NO ACCEPTED LAPS", "MISSED RETURNS",
-    "LAPS EXCLUDED", "SPURIOUS EDGES",
+    "LAPS EXCLUDED", "SPURIOUS EDGES", "APPLIED", "INTERPOLATED", "CLAMPED",
+    "TRACKING", "LOCKED", "LIMIT LOW", "LIMIT HIGH", "FIXED",
 )
 DEFAULT_NOTE = {"green": "NOMINAL", "amber": "HOLD", "red": "FAULT", "idle": "NO DATA"}
 MEASUREMENT = re.compile(r"[+-]?[0-9,]+(?:\.[0-9]+| \([+-]?[0-9,]+\))?|[0-9]{2}:[0-9]{2}:[0-9]{2}")
 
+# These are producer decisions, not thresholds for STATS to evaluate again.
+TRAINING_HOLDS = {
+    "MOVING": "MOVING", "AWAY": "OFF SITE", "NO_SITE": "NO TRAINING SITE",
+    "NO_FIX": "NO GNSS FIX", "STALE_FIX": "STALE GNSS FIX",
+    "GNSS_QUALITY": "GNSS QUALITY", "NOT_NAV": "GNSS NOT NAVIGATING",
+    "ADC": "VOLTAGE MISSING", "PAIRS": "PAIR LOSS", "HEALTH": "RACE HEALTH",
+    "STARTUP": "STARTUP", "WAITING_FOR_PHOTONS": "WAITING FOR PHOTONS",
+    "STORAGE_ERROR": "STORAGE ERROR",
+}
+LAP_HOLDS = {
+    "NO_PAIRS": "NO PAIRS", "PAIRS": "PAIR LOSS", "HEALTH": "RACE HEALTH",
+    "NO_ACCEPTED_RACES": "NO ACCEPTED LAPS", "TRANSITION": "TRANSITION",
+    "OFF": "NOR14 OFF", "UNSUPPORTED": "UNSUPPORTED", "INCONSISTENT": "INCONSISTENT",
+    "FAULT": "CALIBRATION FAULT",
+}
+FIXED_NOTES = {f"FIXED 0.33 {reason}" for reason in
+               ("WARMUP", "NO_DIRECTION", "NO_COVERAGE", "ADC", "THRESHOLD")}
+UNAVAILABLE_NOTES = {"UNAVAILABLE " + reason for reason in LAP_HOLDS}
+CONTROL_REASONS = (
+    "STARTUP", "HARD FAILURE", "RECOVERY", "STATS RESET", "REPAIR", "SHUTDOWN",
+    "PAUSED", "WAITING", "OPERATOR", "MANUAL", "CONTROL", "NOT RAW", "DAC",
+    "DAC RANGE", "STORAGE", "STALE", "DAC CHANGED", "NO PAIR", "NO CROSS",
+)
 
-def display_model(frame, *, public=False):
+
+def _norm_note(note, tone):
+    # The v1 relay accepts one colon in the whole NORM badge.
+    base, _, suffix = note.partition(" / ")
+    if base.startswith(("FAULT: ", "HOLD: ")):
+        kind, reason = base.split(": ", 1)
+        return f"{kind} · {reason}" if reason in CONTROL_REASONS + PUBLIC_NOTES else kind
+    if base not in PUBLIC_NOTES and base not in FIXED_NOTES and base not in UNAVAILABLE_NOTES:
+        return DEFAULT_NOTE[tone]
+    return f"{base} / {suffix}" if suffix in CONTROL_REASONS else base
+
+
+def photons_section(frame):
+    """Report training eligibility or campaign measurement on this second."""
+    def panel(badge, tone, label, value=None, unit=""):
+        row = {"label": label, "value": str(value) if type(value) is int else "---"}
+        if unit:
+            row["unit"] = unit
+        return {"title": "PHOTONS", "badge": "● " + badge, "tone": tone, "rows": [row]}
+
+    if not frame.get("photons_live"):
+        return panel("NO FEED", "idle", "MODE")
+
+    mode = frame.get("photons_mode")
+    gate = frame.get("photons_gate")
+    status = frame.get("photons_cal_status")
+    pairs = frame.get("photons_pairs")
+    revision = frame.get("lap_revision")
+    rev = f" · REV {revision}" if type(revision) is int else ""
+    if mode not in ("AUTO", "FROZEN"):
+        return panel("MODE UNKNOWN", "idle", "NOR14", pairs, "pairs")
+
+    training = mode == "AUTO"
+    if status == "FAULT":
+        prefix = "TRAINING" if training else "NON-TRAINING"
+        return panel(prefix + " · FAULT", "red", "CALIBRATION FAULT", pairs, "pairs")
+    if training:
+        if gate == "DWELL":
+            required = frame.get("photons_required_s")
+            unit = f"of {required} s" if type(required) is int else "s"
+            return panel("TRAINING · WAIT", "amber", "PARKED DWELL", frame.get("photons_dwell_s"), unit)
+        if gate != "LEARNING":
+            tone = "red" if gate in ("STORAGE_ERROR", "NO_SITE", "PAIRS", "HEALTH") else "amber"
+            return panel("TRAINING · HOLD", tone, TRAINING_HOLDS.get(gate, "GATE CLOSED"), pairs, "pairs")
+        if frame.get("lap_reason") == "NO_ACCEPTED_RACES":
+            return panel("TRAINING · HOLD", "red", "NO ACCEPTED LAPS", pairs, "pairs")
+        # A missing LOW or unusable threshold can leave HIGH1 eligible.
+        if status in ("ADC", "THRESHOLD"):
+            return panel("TRAINING · PARTIAL", "amber", "HIGH1 ONLY", pairs, "pairs")
+        return panel("TRAINING · ACTIVE", "green", "NOR14-Q" + rev, pairs, "pairs")
+
+    # The science gate always says SCIENCE. Only the canonical LAP tells
+    # us whether a measurement survived. A FIXED fallback is still timed.
+    if frame.get("lap_source") == "UNAVAILABLE" or frame.get("lap_1s") is None:
+        reason = LAP_HOLDS.get(frame.get("lap_reason"), "NO LAP")
+        return panel("NON-TRAINING · HOLD", "red", reason, pairs, "pairs")
+    return panel("NON-TRAINING · LIVE", "green", "FROZEN" + rev, pairs, "pairs")
+
+
+def display_model(frame):
     """Project snapshot(cache) into ordered sections; never copy a raw subtree."""
     def row(label, value, unit="", *, emphasis=False, gap=False):
         text = "---" if value is None else str(value)
-        if public and not MEASUREMENT.fullmatch(text):
+        if not MEASUREMENT.fullmatch(text):
             text = "---"
         item = {"label": label, "value": text}
         if unit:
@@ -39,8 +122,11 @@ def display_model(frame, *, public=False):
             window = run.get(window_key)
             if window in ("60-SEC", "10-MIN", "1-HOUR", "---"):
                 label += " · " + window
-        elif not public and run.get("name"):
-            label += " · " + run["name"]
+        elif run.get("name"):
+            # STATS v1 titles are printable, 96 characters, with no markup
+            # or middle dot. Apply the same title rules on the Pi.
+            name = "".join(c if c.isprintable() and c not in "<>&·" else "-" for c in run["name"])
+            label = f"{label} - {name}"[:96]
         return label
 
     facts = {"title": "", "rows": [
@@ -54,9 +140,7 @@ def display_model(frame, *, public=False):
     tone = frame.get("norm_tone", "idle")
     if tone not in DEFAULT_NOTE:
         tone = "idle"
-    note = frame.get("norm_advisory") or "NO DATA"
-    if public and note not in PUBLIC_NOTES:
-        note = DEFAULT_NOTE[tone]
+    note = _norm_note(frame.get("norm_advisory") or "NO DATA", tone)
 
     run = frame.get("lantern") or {}
     lantern = {
@@ -90,6 +174,6 @@ def display_model(frame, *, public=False):
     missing = [name for name in ("CLOCKS", "PHOTONS") if not frame.get(name.lower() + "_live")]
     return {
         "version": 1,
-        "sections": [facts, lantern, tempest],
+        "sections": [facts, photons_section(frame), lantern, tempest],
         "status": " + ".join(missing) + " FEED UNAVAILABLE" if missing else "",
     }

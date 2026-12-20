@@ -75,7 +75,7 @@ def font(size):
 
 
 def draw(screen, model):
-    """Facts across the top, one column per titled section below."""
+    """Facts across the top. Keep PHOTONS and LANTERN in the left lane."""
     screen.fill("black")
     width, height = screen.get_size()
 
@@ -101,15 +101,27 @@ def draw(screen, model):
         text(reading(row), center, 46, cell - 16, 24)
     pygame.draw.line(screen, RULE, (0, 69), (width, 69))
 
+    # STATS can be upgraded independently of the dashboard. The PHOTONS
+    # strip occupies the first two lines above LANTERN when present.
+    photons = columns.pop(0) if columns and columns[0]["title"] == "PHOTONS" else None
     for i, column in enumerate(columns):
         span = width // len(columns)
         left, right = span * i + 14, span * (i + 1) - 14
         if i:
             pygame.draw.line(screen, RULE, (left - 14, 69), (left - 14, height - 35))
-        text(column["title"], (left + right) // 2, 94, right - left, 24, LABEL)
         y = 116
+        if i == 0 and photons:
+            badge = text(photons["badge"], right, 86, right - left - 100, 20,
+                         TONES.get(photons["tone"], "#cccccc"), "right")
+            text(photons["title"], left, 86, badge.left - left - 8, 19, LABEL, "left")
+            detail = photons["rows"][0]
+            value = text(reading(detail), right, 109, span // 2, 19, GREEN, "right")
+            text(detail["label"], left, 109, value.left - left - 8, 19, GREEN, "left")
+            pygame.draw.line(screen, RULE, (left, 125), (right, 125))
+            y += 56
+        text(column["title"], (left + right) // 2, y - 22, right - left, 24, LABEL)
         if column.get("badge"):
-            text(column["badge"], (left + right) // 2, 129, right - left, 20,
+            text(column["badge"], (left + right) // 2, y + 13, right - left, 20,
                  TONES.get(column.get("tone"), "#cccccc"))
             y += 32
         rows = column["rows"]

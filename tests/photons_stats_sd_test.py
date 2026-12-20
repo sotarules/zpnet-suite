@@ -70,7 +70,8 @@ def main():
     stale = snapshot(cache)
     assert all(stale[key] is None for key in ("lap_1h", "lap_sd_60s_ps", "drv200_v"))
 
-    facts, lantern, tempest = display_model(frame)["sections"]
+    facts, mode, lantern, tempest = display_model(frame)["sections"]
+    assert mode["title"] == "PHOTONS" and mode["badge"] == "● MODE UNKNOWN"
     assert all(row["label"] != "SD · 60-SEC" for row in facts["rows"])
     assert lantern["badge"] == "NORM: ● " + frame["norm_advisory"]
     rows = lantern["rows"]
@@ -81,7 +82,9 @@ def main():
     assert rows[4]["unit"] == "ps"
     assert [i for i, row in enumerate(rows) if row.get("emphasis")] == [0, 3, 5]
     assert [i for i, row in enumerate(tempest["rows"]) if row.get("emphasis")] == [0, 3, 4, 7]
-    assert display_model(stale)["sections"][1]["rows"][4]["value"] == "---"
+    _, mode, lantern, _ = display_model(stale)["sections"]
+    assert mode["badge"] == "● NO FEED"
+    assert lantern["rows"][4]["value"] == "---"
     html = (ROOT / "zpnet/stats/index.html").read_text()
     assert "/display.json" in html and ".textContent" in html and "/stats.json" not in html
     print("STATS: normalized LAP, 1-HOUR delta, 60-SEC SD, stale feed and layout PASS")

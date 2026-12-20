@@ -1,5 +1,6 @@
 """zt photons_metrics_alpha_test — offline PHOTONS race table and layout checks."""
 import copy
+import json
 import math
 from pathlib import Path
 import sys
@@ -11,7 +12,7 @@ if __name__ == "__main__":
 
 with patch("threading.Thread.start"):
     from zpnet.metrics import core, photons_alpha, readout_blocks as metrics
-    from zpnet.stats import core as stats
+    from zpnet.stats import core as stats, publisher
     from zpnet.processes.photons import nor12r
 
 
@@ -176,6 +177,69 @@ class AlphaMetrics(unittest.TestCase):
             self.assertIn("+0.125000 REV != PIN", metrics.photons_campaigns_readout()[-1])
             self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-5:],
                              ["5,130.250000", "NOR14-Q", "1/0/2", "6/0/4", "5/8/7"])
+
+    def test_stats_training_gate_is_independent_of_lap_source_and_last_campaign(self):
+        row = self.q_publication(30, "FIXED", "NO_COVERAGE")
+        last = row.pop("campaign")
+        cal = row["nor14_calibration"]
+        cal.update(mode="AUTO", gate=dict(reason="DWELL", dwell_s=80, required_s=300))
+        with patch.object(stats.last_tempest, "get", return_value=None), \
+                patch.object(stats.last_lantern, "get", return_value=last):
+            def read(age=0):
+                cache = unittest.mock.Mock()
+                cache.age_s.side_effect = {"PHOTONS": age, "CLOCKS": None}.get
+                cache.get.return_value = row
+                frame = stats.snapshot(cache)
+                model = stats.display_model(frame)
+                self.assertEqual(json.loads(publisher.public_frame(frame)), model)
+                _, panel, lap, _ = model["sections"]
+                self.assertEqual(lap["title"], "LAST LANTERN - Night")
+                return panel, lap["badge"]
+
+            panel, norm = read()
+            self.assertEqual(panel["badge"], "● TRAINING · WAIT")
+            self.assertEqual(panel["rows"][0], dict(label="PARKED DWELL", value="80", unit="of 300 s"))
+            self.assertEqual(norm, "NORM: ● FIXED 0.33 NO_COVERAGE")
+            cal["gate"].update(reason="LEARNING", pending=True)
+            panel, same_norm = read()
+            self.assertEqual(norm, same_norm)
+            self.assertEqual(panel["badge"], "● TRAINING · ACTIVE")
+            self.assertEqual(panel["rows"][0], dict(label="NOR14-Q · REV 201", value="850", unit="pairs"))
+            cal.update(status="THRESHOLD")
+            self.assertEqual(read()[0]["badge"], "● TRAINING · PARTIAL")
+            for gate, reason in (("MOVING", "MOVING"), ("AWAY", "OFF SITE"), ("PAIRS", "PAIR LOSS"),
+                                 ("STALE_FIX", "STALE GNSS FIX"), ("STORAGE_ERROR", "STORAGE ERROR"),
+                                 ("HEALTH", "RACE HEALTH"), ("ADC", "VOLTAGE MISSING")):
+                cal["gate"]["reason"] = gate
+                panel, _ = read()
+                self.assertEqual((panel["badge"], panel["rows"][0]["label"]), ("● TRAINING · HOLD", reason))
+            cal.update(status="FAULT", error="PRIVATE")
+            self.assertEqual(read()[0]["badge"], "● TRAINING · FAULT")
+            panel, norm = read(5)
+            self.assertEqual((panel["badge"], norm), ("● NO FEED", "NORM: ● NO DATA"))
+            self.assertEqual(panel["rows"][0]["value"], "---")
+
+    def test_stats_frozen_campaign_reports_measurement_holds(self):
+        cache = unittest.mock.Mock()
+        cache.age_s.side_effect = {"PHOTONS": 0, "CLOCKS": None}.get
+        with patch.object(stats.last_tempest, "get", return_value=None):
+            for source, reason in (("APPLIED", "APPLIED"), ("CLAMPED", "CLAMPED"),
+                                   ("INTERPOLATED", "INTERPOLATED"), ("FIXED", "WARMUP"),
+                                   ("UNAVAILABLE", "NO_PAIRS")):
+                row = self.q_publication(30, source, reason)
+                row["nor14_calibration"].update(mode="FROZEN", gate={"reason": "SCIENCE"})
+                cache.get.return_value = row
+                frame = stats.snapshot(cache)
+                panel = stats.photons_section(frame)
+                self.assertEqual(panel, json.loads(publisher.public_frame(frame))["sections"][1])
+                if source == "UNAVAILABLE":
+                    self.assertEqual(panel["badge"], "● NON-TRAINING · HOLD")
+                    self.assertEqual(panel["rows"][0]["label"], "NO PAIRS")
+                else:
+                    self.assertEqual(panel["badge"], "● NON-TRAINING · LIVE")
+                    self.assertEqual(panel["rows"][0]["label"], "FROZEN · REV 201")
+            row["nor14_calibration"].update(status="FAULT", revision=None)
+            self.assertEqual(stats.photons_section(stats.snapshot(cache))["badge"], "● NON-TRAINING · FAULT")
 
     def test_q_stats_compares_sources_and_bookends(self):
         class Cache:
