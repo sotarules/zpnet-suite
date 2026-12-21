@@ -74,6 +74,21 @@ class TrainingPanel(unittest.TestCase):
         self.assertNotIn("LEARNING", text)
         self.assertEqual(self.row["nor12r"]["raw_ns"], 5150.)
 
+    def test_pooled_panel_has_one_curve_per_predictor(self):
+        for part, entries in ((self.info["model"], [node(q=.365), node(q=.370)]),
+                              (self.info["model"]["high1"], [node(high1_mv=362)])):
+            part["curves"] = {cal.POOLED: entries}
+        for c in (self.c, self.c["high1"]):
+            c.update(direction=cal.POOLED, asc_fraction=None)
+        for width in (80, 120, 210):
+            text = self.screen(width)
+            self.assertIn("All visits combined", text)
+            self.assertIn("Mean wF", text)
+            self.assertIn("0.310000", text)
+            for label in ("Rising", "Falling", "Up - down", "active direction"):
+                self.assertNotIn(label, text)
+            self.assertEqual(text.count("Mean wF"), 2)
+
     def test_live_gaps_and_direction_blend(self):
         curves = self.info["model"]["curves"]
         curves["ASC"] = [node(q=.365), node(q=.370)]

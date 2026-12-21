@@ -175,7 +175,7 @@ def _timing(lap, width):
     return lines
 
 
-_LEGS = {"ASC": "Rising", "DESC": "Falling"}
+_LEGS = {"ASC": "Rising", "DESC": "Falling", "ALL": "Learned"}
 
 
 class Grid:
@@ -190,7 +190,8 @@ class Grid:
         self.scale = round(1 / step)
         self.points = {leg: {round(node[key] * self.scale): node for node in nodes}
                        for leg, nodes in model["curves"].items()}
-        self.levels = self.points["ASC"].keys() | self.points["DESC"].keys()
+        self.pooled = "ALL" in self.points
+        self.levels = set().union(*(nodes.keys() for nodes in self.points.values()))
         self.bracket = ()
         if self.value is not None:
             pos = round(self.value * self.scale, 10)
@@ -200,6 +201,8 @@ class Grid:
         return format(k / self.scale, ".3f" if self.is_q else ".0f")
 
     def active(self, leg):
+        if self.pooled:
+            return True
         mix = self.data.get("asc_fraction")
         return (mix > 0 if leg == "ASC" else mix < 1) if mix is not None else self.data["direction"] == leg
 
@@ -207,7 +210,7 @@ class Grid:
         value = _num(self.value, ".6f" if self.is_q else ".3f")
         if not self.is_q:
             value += " mV"
-        trend = _LEGS.get(self.data["direction"], "Steady")
+        trend = "" if self.pooled else "  " + _LEGS.get(self.data["direction"], "Steady")
         mix = self.data.get("asc_fraction")
         if mix is not None and 0 < mix < 1:
             trend += f" (blend {mix:.0%} rising)"
@@ -216,7 +219,8 @@ class Grid:
             detail = f"{detail}  Weight {_num(self.data['fall_weight'])}"
         elif detail == "NO_COVERAGE":
             missing = []
-            for leg, title in _LEGS.items():
+            for leg in self.points:
+                title = _LEGS[leg]
                 holes = [self.level(k) for k in self.bracket if k not in self.points[leg]]
                 if holes and self.active(leg):
                     missing.append((" and ".join(holes) if mix in (0, 1, None)
@@ -227,12 +231,13 @@ class Grid:
                 detail = _REASONS[detail]
         else:
             detail = _REASONS.get(detail, detail)
-        return PanelLine(("title", f"{self.name:<5}  {value}  {trend}   "),
+        return PanelLine(("title", f"{self.name:<5}  {value}{trend}   "),
                          ("many" if self.data["status"] == "APPLIED" else "once", detail))
 
     def coverage(self, width):
         if not self.levels:
-            return ["No visits yet. A pass through a new level adds a weight."]
+            return ["No visits yet. A visit near or through a level adds a weight." if self.pooled
+                    else "No visits yet. A pass through a new level adds a weight."]
         # Keep the complete measured domain, even when it takes multiple lines.
         lo, hi = min(self.levels), max(self.levels)
         summary = width >= 112
@@ -242,9 +247,10 @@ class Grid:
         result = []
         for start in range(lo, hi + 1, stride):
             stop = min(start + stride - 1, hi)
-            for leg, title in _LEGS.items():
+            for leg in self.points:
+                title = _LEGS[leg]
                 nodes = self.points[leg]
-                label = ("> " if self.active(leg) else "  ") + title
+                label = title if self.pooled else ("> " if self.active(leg) else "  ") + title
                 parts = [("title" if self.active(leg) else None,
                           f"{label:<10}{self.level(start):>5}  ")]
                 for k in range(start, stop + 1):
@@ -285,6 +291,18 @@ class Grid:
         name = "q" if self.is_q else "mV"
         level_width, gap_width = (8, 2) if full else (7, 1)
         space = " " * gap_width
+        if self.pooled:
+            lines = [_title(f"{name:>{level_width}} {group(heading='Mean wF')}")]
+            center = round(self.value * self.scale)
+            center = min(self.scale - 3, max(3, center)) if self.is_q else max(3, center)
+            for k in range(center - 3, center + 4):
+                node = self.points["ALL"].get(k)
+                mark = k in self.bracket
+                role = ("many" if node else "warning") if mark else (None if node else "dim")
+                lines.append(PanelLine(("active" if mark else None,
+                    f"{'>' if mark else ' '}{self.level(k):>{level_width-1}}"),
+                    (role, " " + group(node))))
+            return lines
         lines = [_title(f"{name:>{level_width}} {group(heading='Rising')}"
                         f"{space}{group(heading='Falling')}{space}{'Up - down':>9}")]
         center = round(self.value * self.scale)
@@ -293,7 +311,7 @@ class Grid:
         else:
             center = max(3, center)
         for k in range(center - 3, center + 4):
-            a, b = (self.points[d].get(k) for d in _LEGS)
+            a, b = (self.points[d].get(k) for d in ("ASC", "DESC"))
             gap = f"{a['weight']['mean'] - b['weight']['mean']:+.6f}" if a and b else "-"
             mark = k in self.bracket
             def role(leg, node):
@@ -350,13 +368,16 @@ def _visits(grids):
                for k, node in curve.items() if node.get("last_wf") is not None and node.get("last_sequence") is not None]
     if not records:
         return ["No saved sequence details for individual visits yet."]
+    pooled = all(g.pooled for g in grids)
     rows = [_title("LAST VISIT PER LEVEL    Highest saved sequences first"),
+            "Sequence  Signal   Level     Old mean      Visit   New mean    Count" if pooled else
             "Sequence  Signal   Level     Trend      Old mean      Visit   New mean    Count"]
     for seq, name, leg, level, node in sorted(records, key=lambda r: r[0], reverse=True)[:4]:
         n, mean = node["weight"]["n"], node["weight"]["mean"]
         visit = node["last_wf"]
         previous = (mean * n - visit) / (n - 1) if n > 1 else None
-        rows.append(f"{seq:>8}  {name:<6} {level:>7}     {_LEGS[leg]:<7}  "
+        trend = "" if pooled else f"{_LEGS[leg]:<7}  "
+        rows.append(f"{seq:>8}  {name:<6} {level:>7}     {trend}"
                     f"{_num(previous):>10} {visit:10.6f} {mean:10.6f} {n:8}")
     return rows
 
@@ -397,9 +418,11 @@ def render(row, stale, cache, width=120):
         model = info["model"]
         grids = [Grid("q", c, model, model["q_settings"]["step_q"]),
                  Grid("HIGH1", h, model["high1"], model["high1"]["step_mv"])]
-        lines.extend([_title("SIGNAL COVERAGE    A visit is one pass through a level during training."),
+        pooled = all(g.pooled for g in grids)
+        lines.extend([_title("SIGNAL COVERAGE    All visits combined, regardless of trend." if pooled else
+                            "SIGNAL COVERAGE    A visit is one pass through a level during training."),
                       PanelLine(("dim", ". unseen   "), ("once", "o once   "), ("repeat", "+ 2-4 visits   "),
-                                ("many", "# 5+ visits   "), ("title", "> active direction")), ""])
+                                ("many", "# 5+ visits   "), ("title", "> current level" if pooled else "> active direction")), ""])
         position = ("Threshold position within the pulse" if c["q"] is None
                     else f"Trigger at {c['q']:.1%} of the pulse height")
         for grid, description in zip(grids, (position, "Top of the pulse (comparison only)")):

@@ -297,7 +297,7 @@ def replay_q(source, seed=.33):
             raw = ph['race']['flight_ns']
             row = dict(row, nor12r=nor12r.raw_result(dict(sequence=seq, measurement=dict(raw_flight_ns=raw))))
         if run is None:
-            model = cal.initial('q', row, seed)
+            model = cal.initial('q', row, seed, pooled=ph['stats']['acquisition_id'] == QFI4_ACQUISITION_ID)
             run = cal.Run('LEARN', 'Replay', model, row)
             first = seq
         if (run.campaign != identity or run.epoch != cal.epoch(row)
@@ -323,7 +323,8 @@ def replay_q(source, seed=.33):
           f"gaps {gaps}  seed {seed}  revision {info['revision']}")
     print(f"{model['settings']['edge_schema']}  MOD {model['settings']['pulse_ns']} ns")
     print('Exploratory estimates before each update. No held-out validation or saved changes.')
-    print(f'q = ({cal.THRESHOLD_MV:g} mV - LOW1) / (HIGH1 - LOW1). ASC and DESC follow each index independently.')
+    print(f'q = ({cal.THRESHOLD_MV:g} mV - LOW1) / (HIGH1 - LOW1). ' +
+          ('All visits pooled.' if model['schema'] == cal.POOLED_SCHEMA else 'ASC and DESC follow each index independently.'))
     counts = info['received_seconds']
     print(f"Prediction seconds  {prediction_counts(counts)}  Blocks {info['blocks']}")
     print(f"Excluded seconds  q ADC {counts.get('ADC', 0)}  q THRESHOLD {counts.get('THRESHOLD', 0)}  "
@@ -372,17 +373,21 @@ def score_fields(d):
 def print_quality(model):
     from zpnet.processes.photons import nor14_calibration as cal
 
-    print('Coefficient history by direction. Repeat counts cells with two or more visits.')
+    pooled = cal.POOLED in model['curves']
+    if pooled and model.get('pooled_from_revision') is not None:
+        print(f"Pooled from directional revision {model['pooled_from_revision']}; prior visit error scores start fresh.")
+    print('Pooled coefficient history. Repeat counts cells with two or more visits.' if pooled else
+          'Coefficient history by direction. Repeat counts cells with two or more visits.')
     print(f'INTERPOLATED spans up to {cal.MAX_MISSING} missing levels between learned weights. Holes remain until visited.')
-    print(f'CLAMPED holds the nearest endpoint for up to {cal.MAX_CLAMP_STEPS} steps outside the range for that direction'
+    print(f'CLAMPED holds the nearest endpoint for up to {cal.MAX_CLAMP_STEPS} steps outside the trained range' + ('' if pooled else ' for that direction') +
           f' (q {cal.MAX_CLAMP_STEPS/cal.Q.scale:.3f}, HIGH1 {cal.MAX_CLAMP_STEPS/cal.HIGH1.scale:g} mV).')
     print('SD and SE are medians for repeat cells. Visit RMS scores the mean in force before each recorded revisit.')
-    print(f"{'Index':8} {'Dir':5} {'Min':>8} {'Max':>8} {'Holes':>6} {'Cells':>6} {'Repeat':>7}"
+    direction_heading = "" if pooled else f" {'Dir':5}"
+    print(f"{'Index':8}{direction_heading} {'Min':>8} {'Max':>8} {'Holes':>6} {'Cells':>6} {'Repeat':>7}"
           f" {'Visits':>8} {'wF SD':>10} {'wF SE':>10}"
           f" {'Scored':>8} {'Visit RMS ps':>13}")
     for label, item, axis in (('q', model, cal.Q), ('HIGH1 mV', model['high1'], cal.HIGH1)):
-        for leg in axis.legs:
-            nodes = item['curves'][leg]
+        for leg, nodes in item['curves'].items():
             positions = [n[axis.coordinate] for n in nodes]
             lo, hi = min(positions, default=None), max(positions, default=None)
             holes = round((hi-lo)*axis.scale)+1-len(nodes) if nodes else 0
@@ -392,7 +397,8 @@ def print_quality(model):
             count = sum(d['n'] for d in errors)
             rms = math.sqrt(sum(map(sum_squares, errors))/count) if count else None
             medians = [st.median(w[k] for w in repeated) if repeated else None for k in ('sd','se')]
-            print(f"{label:8} {leg:5} {fmt(lo):>8} {fmt(hi):>8} {holes:6} {len(nodes):6} {len(repeated):7} {visits:8}"
+            direction = "" if pooled else f" {leg:5}"
+            print(f"{label:8}{direction} {fmt(lo):>8} {fmt(hi):>8} {holes:6} {len(nodes):6} {len(repeated):7} {visits:8}"
                   f" {fmt(medians[0],6):>10} {fmt(medians[1],6):>10} {count:8} {fmt(rms,2):>13}")
 
 
@@ -408,20 +414,27 @@ def print_coefficients(model):
                 f"{fmt(w['sd'], 6):>8} {fmt(w['se'], 6):>8}")
 
     print_quality(model)
-    print('\nASC and DESC wF are Welford means. Last shows the latest individual visit for comparison.')
+    pooled = cal.POOLED in model['curves']
+    print('\nPooled wF is the Welford mean of all visits. Last shows the latest individual visit.' if pooled else
+          '\nASC and DESC wF are Welford means. Last shows the latest individual visit for comparison.')
     print('Sample SD uses all visits. SE = SD/sqrt(visits) assumes independent visits and applies to the mean.')
-    print('n/a = insufficient visits.  --- = missing direction, unrecorded last visit or unavailable difference.')
+    print('n/a = insufficient visits.  --- = unknown last visit after pooling.' if pooled else
+          'n/a = insufficient visits.  --- = missing direction, unrecorded last visit or unavailable difference.')
     for name, curves, axis, digits in (('q', model['curves'], cal.Q, 3),
                                        ('HIGH1 mV', model['high1']['curves'], cal.HIGH1, 1)):
         by_index = defaultdict(dict)
-        for leg in axis.legs:
-            for node in curves[leg]:
+        for leg, entries in curves.items():
+            for node in entries:
                 by_index[node[axis.coordinate]][leg] = node
-        print(f'{name:>9}' + ''.join(f'  {leg:>5} wF visits     Last       SD       SE' for leg in axis.legs)
+        print(f'{name:>9}   Mean wF visits     Last       SD       SE' if pooled else
+              f'{name:>9}' + ''.join(f'  {leg:>5} wF visits     Last       SD       SE' for leg in axis.legs)
               + '  ASC-DESC mean  ASC-DESC last')
         if not by_index:
             print('  No learned nodes yet.')
         for value, nodes in sorted(by_index.items()):
+            if pooled:
+                print(f'{value:9.{digits}f}{cells(nodes[cal.POOLED])}')
+                continue
             asc, desc = nodes.get('ASC'), nodes.get('DESC')
             last_gap = mean_gap = '---'
             if asc and desc:
@@ -431,22 +444,23 @@ def print_coefficients(model):
             print(f'{value:9.{digits}f}{cells(asc)}{cells(desc)}{mean_gap:>15}{last_gap:>15}')
 
         # Keep lookup estimates out of the measured rows, including holes on both legs.
-        for leg in axis.legs:
-            curve = {str(round(n[axis.coordinate] * axis.scale)): n for n in curves[leg]}
+        for leg, entries in curves.items():
+            direction = '' if pooled else ' ' + leg
+            curve = {str(round(n[axis.coordinate] * axis.scale)): n for n in entries}
             keys = sorted(map(int, curve))
             if not keys:
                 continue
             for k, side, step in ((keys[0], 'below', -1), (keys[-1], 'above', 1)):
                 limit = (k + step * cal.MAX_CLAMP_STEPS) / axis.scale
                 wf = cal.current_weight(curve[str(k)])
-                print(f'  CLAMPED {name} {leg} {side} {k/axis.scale:.{digits}f}'
+                print(f'  CLAMPED {name}{direction} {side} {k/axis.scale:.{digits}f}'
                       f' through {limit:.{digits}f}  wF {wf:.6f}')
             for a, b in zip(keys, keys[1:]):
                 if 1 < b - a <= cal.MAX_MISSING + 1:
                     for k in range(a + 1, b):
                         x = k / axis.scale
                         wf = cal.interpolate(curve, x, axis.scale)
-                        print(f'  INTERPOLATED {name} {leg} {x:.{digits}f}  wF {wf:.6f}'
+                        print(f'  INTERPOLATED {name}{direction} {x:.{digits}f}  wF {wf:.6f}'
                               f'  between {a/axis.scale:.{digits}f} and {b/axis.scale:.{digits}f}')
 
 
@@ -513,7 +527,8 @@ def live_status():
         print(f"Latest predictions at revision {latest['revision']}")
         for label, item, key, digits in (('q', latest, 'q', 6),
                                          ('HIGH1 mV', latest['high1'], 'high1_mv', 3)):
-            print(f"{label:8} {fmt(item.get(key), digits):>9}  {item['direction']:6}  {item['status']:14}"
+            direction = "" if item.get("direction") == "ALL" else f"  {item['direction']:6}"
+            print(f"{label:8} {fmt(item.get(key), digits):>9}{direction}  {item['status']:14}"
                   f"  wF {fmt(item.get('fall_weight'),6):>8}  LAP {fmt(item.get('lap_ns'),6):>12} ns")
     if info.get('model'):
         print()

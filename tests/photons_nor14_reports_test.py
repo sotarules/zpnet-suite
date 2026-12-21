@@ -186,6 +186,20 @@ class Reports(unittest.TestCase):
                                   "CLAMPED HIGH1 mV ASC below 359.0 through 355.0  wF 0.300000",
                                   "CLAMPED HIGH1 mV ASC above 361.0 through 365.0  wF 0.300000"])
 
+    def test_pooled_report(self):
+        def node(key, value):
+            return {key: value, "weight": dict(n=3, mean=.33, sd=.002, se=.001)}
+        model = dict(curves={cal.POOLED: [node("q", .27), node("q", .28)]},
+                     high1=dict(curves={cal.POOLED: [node("high1_mv", 370)]}))
+        with redirect_stdout(StringIO()) as out:
+            report.print_coefficients(model)
+        text = out.getvalue()
+        self.assertIn("Pooled coefficient history", text)
+        self.assertIn("INTERPOLATED q 0.275", text)
+        self.assertIn("CLAMPED HIGH1 mV below 370.0", text)
+        self.assertNotIn("ASC", text)
+        self.assertNotIn("DESC", text)
+
     def test_prior_mean_quality(self):
         def node(q, n, bias, sd):
             return dict(q=q, weight=dict(n=n+1, sd=.003, se=.002),

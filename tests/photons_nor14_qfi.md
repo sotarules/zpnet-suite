@@ -133,3 +133,46 @@ Expect 500 ns. If the old volatile observer is disabled, run
 `tc photons nor14 enable=1`. Confirm ClosedQH1 and its saved revision
 with `zt photons_nor14`. No database rollback is required. Leave both
 profiles in place. A later QFI deployment resumes its own saved revision.
+
+### Direction-independent calibration (V6)
+
+On startup, the current `ClosedQH1FI` V5 revision is automatically pooled into
+one V6 revision. For each q or HIGH1 grid key, Welford counts, means and M2 are
+combined exactly, including the difference between the two original means.
+The LAP/RAW reference, seed, acquisition and DAC settings remain unchanged.
+Historical directional revisions (including `ClosedQH1`) remain immutable;
+existing named campaigns continue to use their original model and lookup
+semantics. The automatic migration is transactional and is not repeated on
+subsequent restarts. There is no reset or operator command required.
+
+Directional visit error histories do not describe pooled predictions, so
+these scores start empty in V6; the preceding revision retains the originals.
+For a key learned in both directions, the latest individual visit is unknown
+(sequence counters may restart), so Last is blank until the next visit.
+A one-sided key retains its last visit. The pooled mean, count, SD and SE
+still contain every saved visit.
+
+Current-second q and HIGH1 predictions use their single curve immediately,
+without directional warmup, reversal detection or crossfade. APPLIED,
+INTERPOLATED (up to four missing internal nodes), CLAMPED (four steps beyond
+an endpoint), FIXED 0.33 and UNAVAILABLE retain their existing meanings.
+The legacy direction field is ALL for V6, solely for publication compatibility.
+
+Training continues to require the existing Peninsula dwell, clean contiguous
+60-second blocks and a subsequent clean holdback minute. A visit is an exact
+grid crossing between adjacent minute means (within the previous maximum
+step), or a minute measured within one tenth of one grid step of its centre.
+A node rearms after a half-step departure, so an extended hold cannot inflate
+its count. Near-centre admission approximates the grid value; verify the
+residuals and pooled SD before field use. SE is nominal: visits can be
+correlated. Pooled calibration does not establish that hysteresis is absent.
+
+The N panel, `zt photons_nor14`, `--coefficients ClosedQH1FI` and
+`zt photons_nor14_alpha --live 10` show the pooled tables or predictions.
+Historical directional snapshots retain their original representation.
+QFI stationary replay uses the pooled learner; old R500 replay stays
+directional.
+
+After deploying, restart PHOTONS and the Metrics client. Do not run
+`nor14_cal_reset` unless a new physical calibration is actually intended.
+Prefer deploying between campaigns. The producer firmware is unchanged.

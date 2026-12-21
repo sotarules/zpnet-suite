@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import threading
+from types import SimpleNamespace
+import uuid
 
 from zpnet.processes.photons import nor14_calibration as cal
 from zpnet.processes.photons.nor14_site import evidence
@@ -104,6 +106,14 @@ class Automatic:
             model = self.store.load(cal.DEFAULT_PROFILE, create=True)
             if model and model["seed"] != DEFAULT_SEED:
                 raise ValueError(f"{cal.DEFAULT_PROFILE} requires seed 0.33")
+            if model and model["schema"] == cal.Q_SCHEMA:
+                pooled = cal.pool_model(model)
+                run = SimpleNamespace(profile=cal.DEFAULT_PROFILE, token=uuid.uuid4().hex,
+                                      mode="MIGRATION", campaign=[None, 0, None])
+                self.store.record(run, pooled, dict(session=run.token, profile=run.profile,
+                    mode=run.mode, revision=pooled["revision"], pooled_from_revision=model["revision"]),
+                    detail=0, changed=True)
+                model = pooled
             self.loaded, self.error = model, None
         except Exception as exc:
             self.error = str(exc)
@@ -135,6 +145,10 @@ class Automatic:
                     del self.pins[next(iter(self.pins))]
             pin = dict(profile=cal.DEFAULT_PROFILE, revision=revision, seed=DEFAULT_SEED,
                        policy=cal.POLICY)
+            if not revision:
+                # A zero pin has no stored schema. Mark newly created ones
+                # so old zero pins still recover their original behavior.
+                pin["calibration_schema"] = cal.POOLED_SCHEMA
             if self.error:
                 pin["error"] = self.error
             return pin
@@ -184,13 +198,14 @@ class Automatic:
             if not (self.active and self.active.mode == "FROZEN"
                     and self.active.campaign == cal.campaign_key(row)
                     and self.active.snapshot[0]["revision"] == revision):
-                model = model or cal.initial("q", row, DEFAULT_SEED)
+                model = model or cal.initial("q", row, DEFAULT_SEED,
+                    pooled=campaign["nor14_pin"].get("calibration_schema") == cal.POOLED_SCHEMA)
                 self.active = cal.Run("FROZEN", cal.DEFAULT_PROFILE, model, row)
         else:
             if self.error:
                 raise ValueError(self.error)
             if self.ambient is None:
-                model = self.loaded or cal.initial("q", row, DEFAULT_SEED)
+                model = self.loaded or cal.initial("q", row, DEFAULT_SEED, pooled=True)
                 self.ambient = cal.Run("AUTO", cal.DEFAULT_PROFILE, model, row)
             if self.active is not self.ambient:
                 self.active = self.ambient
@@ -262,10 +277,10 @@ class Automatic:
                 self.fault = row["nor14_calibration"] = dict(
                     session=None, campaign=cal.campaign_key(row),
                     mode="FROZEN" if science else "AUTO", profile=cal.DEFAULT_PROFILE,
-                    schema=cal.Q_SCHEMA, policy=cal.POLICY, seed=DEFAULT_SEED, revision=None,
-                    gate=self.gate, status=status, direction="STEADY", sensor="q",
+                    schema=cal.POOLED_SCHEMA, policy=cal.POLICY, seed=DEFAULT_SEED, revision=None,
+                    gate=self.gate, status=status, direction=cal.POOLED, sensor="q",
                     error=str(exc), fixed_ns=fixed.get("lap_ns"), q=None, lap_ns=None,
-                    fall_weight=None, high1=dict(status=status, direction="STEADY",
+                    fall_weight=None, high1=dict(status=status, direction=cal.POOLED,
                     high1_mv=None, lap_ns=None, fall_weight=None))
 
     def _discard(self):
@@ -322,7 +337,7 @@ class Automatic:
 
             # Rebind to the actual acquisition/DAC witness at the command
             # boundary. Do not copy the old reference, curves or Welford sums.
-            model = cal.initial("q", row, DEFAULT_SEED)
+            model = cal.initial("q", row, DEFAULT_SEED, pooled=True)
             old = self.store.load(cal.DEFAULT_PROFILE, create=True)
             previous = old["revision"] if old else 0
             model["revision"] = previous + 1

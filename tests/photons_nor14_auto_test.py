@@ -80,8 +80,8 @@ class AutomaticTest(unittest.TestCase):
         for t in (30.1, 30.2, 30.3, 30.4):
             self.feed(60, t)
         saved = self.store.load(cal.DEFAULT_PROFILE)
-        self.assertTrue(saved["curves"]["ASC"])
-        self.assertTrue(saved["high1"]["curves"]["DESC"])
+        self.assertTrue(saved["curves"][cal.POOLED])
+        self.assertTrue(saved["high1"]["curves"][cal.POOLED])
         self.assertEqual(saved["reference"], first["reference"])
         self.svc.close()
         self.boot()
@@ -131,11 +131,11 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.gate(), "NO_SITE")
         self.assertEqual(self.svc.info(None)["revision"], 0)
 
-    def save_profile(self, revision, q_weight, high_weight):
+    def save_profile(self, revision, q_weight, high_weight, *, pooled=True):
         # Make the last visit distinctly different from the mean on both
         # sides of each interpolation interval.
         self.store.load(cal.DEFAULT_PROFILE, create=True)
-        model = cal.initial("q", row(1), .33)
+        model = cal.initial("q", row(1), .33, pooled=pooled)
         model.update(revision=revision, reference=dict(lap_ns=5126.8, raw_ns=5140., sequence=1))
         for part, leg, keys, mean in ((model, "ASC", (55, 56), q_weight),
                                      (model["high1"], "DESC", (378, 379), high_weight)):
@@ -143,12 +143,88 @@ class AutomaticTest(unittest.TestCase):
                 w = cal.moments()
                 cal.add(w, mean-.05)
                 cal.add(w, mean+.05)
-                part["curves"][leg][str(k)] = dict(weight=w, last_wf=mean+.05,
+                part["curves"][cal.POOLED if pooled else leg][str(k)] = dict(weight=w, last_wf=mean+.05,
                     error_ps=cal.moments(), last_sequence=2, last_campaign="NOR14Cal1")
         run = SimpleNamespace(profile=cal.DEFAULT_PROFILE, token=str(revision),
                               campaign=["NOR14Cal1", 143, "old"], mode="LEARN")
         self.store.record(run, model, {}, 2, True)
         return model
+
+    def test_pool_migration_preserves_history_and_pinned_revision(self):
+        import statistics
+        old = self.save_profile(7, .34, .36, pooled=False)
+        # Asymmetric populations in both predictors; the between-direction
+        # term is essential to obtain the original sample SD.
+        for part, leg, key, values in (
+                (old, "DESC", "55", [.30, .32, .33]),
+                (old["high1"], "ASC", "379", [.31, .33, .34])):
+            w = cal.moments()
+            for value in values:
+                cal.add(w, value)
+            part["curves"][leg][key] = dict(weight=w, error_ps=cal.moments(),
+                last_wf=values[-1], last_sequence=1, last_campaign="Earlier")
+        with self.database() as db:
+            db.execute("UPDATE photons_nor14_calibration SET model=%s WHERE revision=7",
+                       (json.dumps(old),))
+        self.boot()
+        latest = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(latest["revision"], 8)
+        self.assertEqual(latest["pooled_from_revision"], 7)
+        self.assertEqual(latest["reference"], old["reference"])
+        self.assertEqual(latest["settings"], old["settings"])
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 7), old)
+        for part, key, values in ((latest, "55", [.29, .39, .30, .32, .33]),
+                                  (latest["high1"], "379", [.31, .41, .31, .33, .34])):
+            self.assertEqual(set(part["curves"]), {cal.POOLED})
+            node = part["curves"][cal.POOLED][key]
+            w = node["weight"]
+            self.assertEqual(w["n"], len(values))
+            self.assertAlmostEqual(w["mean"], statistics.mean(values))
+            self.assertAlmostEqual(cal.sd(w), statistics.stdev(values))
+            self.assertIsNone(node["last_wf"])
+            self.assertEqual(node["mean_error_ps"]["n"], 0)
+        self.assertEqual(latest["curves"][cal.POOLED]["56"],
+                         dict(old["curves"]["ASC"]["56"], mean_error_ps=cal.moments()))
+        # Even the first covered second can apply a pooled estimate.
+        c = self.feed(1, 30.165)["nor14_calibration"]
+        self.assertEqual((c["direction"], c["status"], c["high1"]["status"]),
+                         (cal.POOLED, "APPLIED", "APPLIED"))
+        self.svc.close()
+        self.boot()
+        self.assertEqual(self.svc.pin()["revision"], 8)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), latest)
+        old_pin = dict(profile=cal.DEFAULT_PROFILE, revision=7, seed=.33, policy=cal.POLICY)
+        self.svc.restore_pin(old_pin)
+        self.feed(60, pin=old_pin)
+        c = self.feed(120, 30.165, pin=old_pin)["nor14_calibration"]
+        self.assertEqual((c["revision"], c["status"]), (7, "APPLIED"))
+        self.assertAlmostEqual(c["fall_weight"], .34)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 7), old)
+
+    def test_failed_migration_is_not_a_partial_revision(self):
+        old = self.save_profile(3, .34, .36, pooled=False)
+        with patch.object(cal.Store, "record", side_effect=RuntimeError("offline")):
+            with self.assertLogs(level="ERROR"):
+                self.boot()
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), old)
+        self.assertEqual(self.svc.info()["error"], "offline")
+        self.svc.close()
+        self.boot()
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE)["revision"], 4)
+
+    def test_pooled_visits_rearm_without_direction_and_ignore_a_hold(self):
+        for axis, centre in ((cal.Q, 55), (cal.HIGH1, 375)):
+            traversal = cal.PooledTraversal(axis)
+            def visit(x):
+                return list(traversal.crossings((x / axis.scale, 5140., 5100.)))
+            self.assertEqual(visit(centre), [(cal.POOLED, str(centre), 5140., 5100.)])
+            for _ in range(20):
+                self.assertEqual(visit(centre), [])
+                self.assertEqual(visit(centre + .2), [])
+            self.assertEqual(visit(centre + .75), [])
+            self.assertEqual(visit(centre), [(cal.POOLED, str(centre), 5140., 5100.)])
+            self.assertEqual(visit(centre - .75), [])
+            self.assertEqual(visit(centre), [(cal.POOLED, str(centre), 5140., 5100.)])
 
     def test_ambient_visits_extend_saved_moments(self):
         old = self.save_profile(1, .34, .36)
@@ -157,10 +233,10 @@ class AutomaticTest(unittest.TestCase):
         self.feed(180, 30.165)
         model = self.store.load(cal.DEFAULT_PROFILE)
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 1), old)
-        self.assertEqual(model["schema"], cal.Q_SCHEMA)
+        self.assertEqual(model["schema"], cal.POOLED_SCHEMA)
         self.assertEqual(model["reference"], old["reference"])
-        for node, prior in ((model["curves"]["ASC"]["55"], .34),
-                            (model["high1"]["curves"]["DESC"]["379"], .36)):
+        for node, prior in ((model["curves"][cal.POOLED]["55"], .34),
+                            (model["high1"]["curves"][cal.POOLED]["379"], .36)):
             self.assertEqual(node["weight"]["n"], 3)
             self.assertAlmostEqual(node["weight"]["mean"], (2 * prior + node["last_wf"]) / 3)
             self.assertEqual(node["mean_error_ps"]["n"], 1)
@@ -298,7 +374,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertIsNone(blank["reference"])
         self.assertEqual(blank["trained_on"], [])
         for axis in (blank, blank["high1"]):
-            self.assertEqual(axis["curves"], dict(ASC={}, DESC={}))
+            self.assertEqual(axis["curves"], {cal.POOLED: {}})
         self.assertEqual(self.store.report(receipt["session"])["reset_from_revision"], 7)
 
         for x in [last, *backlog]:
@@ -306,7 +382,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), blank)
         x = self.feed(1, 30.2)
         self.assertEqual(self.gate(), "DWELL")
-        self.assertEqual(x["nor14_calibration"]["status"], "WARMUP")
+        self.assertEqual(x["nor14_calibration"]["status"], "NO_COVERAGE")
         self.assertEqual(x["nor14_alpha"]["fall_weight"], .33)
 
         # The empty revision survives a restart, and an archived science pin
@@ -326,10 +402,10 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 7), old)
         self.feed(180, 30.365)
         trained = self.store.load(cal.DEFAULT_PROFILE)
-        self.assertTrue(trained["curves"]["ASC"])
-        self.assertTrue(trained["high1"]["curves"]["DESC"])
+        self.assertTrue(trained["curves"][cal.POOLED])
+        self.assertTrue(trained["high1"]["curves"][cal.POOLED])
         for axis in (trained, trained["high1"]):
-            for node in axis["curves"]["ASC" if axis is trained else "DESC"].values():
+            for node in axis["curves"][cal.POOLED].values():
                 self.assertEqual(node["weight"]["n"], 1)
 
     def test_reset_storage_failure_leaves_old_run_and_held_minute(self):
@@ -375,7 +451,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(receipt["revision"], 4)
         self.assertEqual(new["settings"]["dac"], 46000)
         self.assertIsNone(new["reference"])
-        self.assertEqual(new["curves"], dict(ASC={}, DESC={}))
+        self.assertEqual(new["curves"], {cal.POOLED: {}})
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 3), old)
 
     def test_reset_command_uses_raw_witness_and_blocks_campaign_boundaries(self):

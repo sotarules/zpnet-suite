@@ -72,7 +72,7 @@ class Production(unittest.TestCase):
         first = self.publish(1)
         lap = first["nor12r"]
         self.assertEqual((lap["model"], lap["source"], lap["reason"], lap["fall_weight"]),
-                         ("NOR14-QFI", "FIXED", "WARMUP", .33))
+                         ("NOR14-QFI", "CLAMPED", "CLAMPED", .33))
         self.assertAlmostEqual(lap["lap_ns"], 5126.8)
         self.assertEqual((lap["n"], lap["raw_ns"]), (800, 5150.))
         self.publish(59)
@@ -93,8 +93,8 @@ class Production(unittest.TestCase):
     def test_pinned_interpolation_is_separate_from_fixed_and_applied_only(self):
         # Use the full four-hole allowance for q and a one-hole HIGH1 gap.
         model = self.rig.svc.loaded
-        q = model["curves"]["ASC"]
-        high = model["high1"]["curves"]["DESC"]
+        q = model["curves"]["ALL"]
+        high = model["high1"]["curves"]["ALL"]
         q["60"] = q.pop("56")
         q["60"]["weight"]["mean"] = .28
         high["380"] = high.pop("379")
@@ -124,7 +124,7 @@ class Production(unittest.TestCase):
 
     def test_pinned_clamps_use_endpoint_means_and_stay_out_of_applied_only(self):
         model = self.rig.svc.loaded
-        model["curves"]["ASC"]["56"]["weight"]["mean"] = .31
+        model["curves"]["ALL"]["56"]["weight"]["mean"] = .31
         self.publish(60)
         self.publish(30, 30.165)
         self.start()
@@ -203,7 +203,7 @@ class Production(unittest.TestCase):
         model = self.rig.store.load("ClosedQH1FI")
         self.assertGreater(model["revision"], 201)
         self.assertEqual(model["reference"]["raw_ns"], 5140.)
-        self.assertEqual(model["curves"]["ASC"]["55"]["weight"]["n"], 3)
+        self.assertEqual(model["curves"]["ALL"]["55"]["weight"]["n"], 3)
         self.assertEqual(x["nor12r"]["revision"], model["revision"])
         self.assertEqual(x["nor12r"]["source"], "APPLIED")
         self.assertNotAlmostEqual(x["nor12r"]["fall_weight"], .33)

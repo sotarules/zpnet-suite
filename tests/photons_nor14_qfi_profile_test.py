@@ -47,8 +47,8 @@ class ProfileIsolation(unittest.TestCase):
         self.rig.feed(419)
         before = svc.info()["model"]
         self.assertIsNone(before["reference"])
-        self.assertFalse(before["curves"]["ASC"])
-        self.assertFalse(before["high1"]["curves"]["DESC"])
+        self.assertFalse(before["curves"][cal.POOLED])
+        self.assertFalse(before["high1"]["curves"][cal.POOLED])
         self.rig.feed(1)
         first = self.store.load("ClosedQH1FI", 1)
         self.assertEqual(first["settings"]["acquisition_id"], QFI4_ACQUISITION_ID)
@@ -58,7 +58,7 @@ class ProfileIsolation(unittest.TestCase):
         self.rig.feed(180, 30.165)
         trained = self.store.load("ClosedQH1FI")
         for part, leg, k in ((trained, "ASC", "55"), (trained["high1"], "DESC", "379")):
-            self.assertEqual(part["curves"][leg][k]["weight"]["n"], 1)
+            self.assertEqual(part["curves"][cal.POOLED][k]["weight"]["n"], 1)
         svc.close()
         self.rig.boot()
         self.assertEqual(self.rig.svc.loaded, trained)

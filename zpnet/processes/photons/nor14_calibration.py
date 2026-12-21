@@ -1,4 +1,4 @@
-"""Directional calibration for NOR14-QFI and its HIGH1 comparison.
+"""Pooled calibration for NOR14-QFI and its HIGH1 comparison.
 
 The live path reads one immutable snapshot. The persistence owner offers
 committed seconds to the learner. Only the calibration worker writes models.
@@ -24,7 +24,9 @@ DUAL_SCHEMA = "PI_PHOTONS_NOR14_CAL_V2"
 Q_MEAN_SCHEMA = "PI_PHOTONS_NOR14_CAL_V3"
 Q_LAST_SCHEMA = "PI_PHOTONS_NOR14_CAL_V4"
 Q_SCHEMA = "PI_PHOTONS_NOR14_CAL_V5"
-Q_SCHEMAS = (Q_MEAN_SCHEMA, Q_LAST_SCHEMA, Q_SCHEMA)
+POOLED_SCHEMA = "PI_PHOTONS_NOR14_CAL_V6"
+Q_SCHEMAS = (Q_MEAN_SCHEMA, Q_LAST_SCHEMA, Q_SCHEMA, POOLED_SCHEMA)
+POOLED = "ALL"
 BRACKET_PROFILE = "ClosedQH1"
 DEFAULT_PROFILE = "ClosedQH1FI"
 POLICY = "WELFORD_MEAN"
@@ -63,6 +65,44 @@ def add(m, x):
     d = x - m["mean"]
     m["mean"] += d / m["n"]
     m["m2"] += d * (x - m["mean"])
+
+
+def merge_moments(a, b):
+    """Parallel Welford merge, including the between-population variance."""
+    if not a["n"]:
+        return b.copy()
+    if not b["n"]:
+        return a.copy()
+    n = a["n"] + b["n"]
+    delta = b["mean"] - a["mean"]
+    return dict(n=n, mean=a["mean"] + delta * b["n"] / n,
+                m2=a["m2"] + b["m2"] + delta**2 * a["n"] * b["n"] / n)
+
+
+def pool_model(model):
+    """Create a successor revision. Never reinterpret a pinned directional model."""
+    if model["schema"] != Q_SCHEMA:
+        raise ValueError("expected a V5 calibration to pool")
+    result = copy.deepcopy(model)
+    result.update(schema=POOLED_SCHEMA, revision=model["revision"] + 1,
+                  pooled_from_revision=model["revision"])
+    for part in (result, result["high1"]):
+        asc, desc = (part["curves"][d] for d in Q.legs)
+        nodes = {}
+        for key in asc.keys() | desc.keys():
+            a, b = asc.get(key), desc.get(key)
+            node = copy.deepcopy(a or b)
+            if a and b:
+                node["weight"] = merge_moments(a["weight"], b["weight"])
+                # Sequences can restart. The chronology of these two last
+                # visits cannot be recovered from the moments alone.
+                node.update(last_wf=None, last_sequence=None, last_campaign=None)
+            # Directional prediction errors are not errors of the pooled
+            # estimator. The preceding immutable revision retains them.
+            node.update(error_ps=moments(), mean_error_ps=moments())
+            nodes[key] = node
+        part["curves"] = {POOLED: nodes}
+    return result
 
 
 def sd(m):
@@ -108,8 +148,9 @@ def _check_capture(profile, model):
         return
     # Even a renamed copy of a bracket model must never seed the FI reference.
     s = model["settings"]
-    if (model["schema"], s.get("acquisition_id"), s.get("edge_schema"), s.get("pulse_ns")) != (
-            Q_SCHEMA, QFI4_ACQUISITION_ID, nor14_alpha.QFI_SCHEMA, nor14_alpha.QFI_PULSE_NS):
+    if (model["schema"] not in (Q_SCHEMA, POOLED_SCHEMA)
+            or (s.get("acquisition_id"), s.get("edge_schema"), s.get("pulse_ns")) != (
+                QFI4_ACQUISITION_ID, nor14_alpha.QFI_SCHEMA, nor14_alpha.QFI_PULSE_NS)):
         raise ValueError(f"{DEFAULT_PROFILE} requires QFI4 falling interrupts and a 4000 ns pulse")
 
 
@@ -127,13 +168,14 @@ def _q_settings():
                 max_step_q=Q.max_step, window_seconds=SECONDS)
 
 
-def initial(sensor, row, seed):
+def initial(sensor, row, seed, *, pooled=False):
     if sensor != "q":
         raise ValueError("NOR14 calibration requires sensor=q")
-    return dict(schema=Q_SCHEMA, sensor=sensor, q_settings=_q_settings(),
+    legs = (POOLED,) if pooled else Q.legs
+    return dict(schema=POOLED_SCHEMA if pooled else Q_SCHEMA, sensor=sensor, q_settings=_q_settings(),
                 settings=configuration(row), seed=seed, revision=0, reference=None,
-                trained_on=[], curves={d: {} for d in Q.legs},
-                high1=dict(_voltage_settings(), curves={d: {} for d in HIGH1.legs}))
+                trained_on=[], curves={d: {} for d in legs},
+                high1=dict(_voltage_settings(), curves={d: {} for d in legs}))
 
 
 class Direction:
@@ -238,6 +280,40 @@ class Traversal:
                         yield leg, key, r, f
 
 
+class PooledTraversal:
+    """One visit per passage through a level, independent of travel direction.
+
+    Use exact crossings of contiguous minute means. Also admit a minute
+    measured within one tenth of a grid step of its centre, once per
+    occupancy. A half-step departure rearms the node; a hold does not.
+    """
+    def __init__(self, axis):
+        self.axis = axis
+        self.previous = None
+        self.seen = set()
+
+    def crossings(self, block):
+        old, self.previous = self.previous, block
+        x = round(block[0] * self.axis.scale, 10)
+        prev = round(old[0] * self.axis.scale, 10) if old else x
+        self.seen = {k for k in self.seen if abs(k - prev) < .5}
+        visits = {}
+        if old and 0 < round(abs(x - prev), 10) <= self.axis.max_step * self.axis.scale:
+            lo, hi = sorted((prev, x))
+            for k in range(math.ceil(lo), math.floor(hi) + 1):
+                if k != prev:
+                    fraction = (k - prev) / (x - prev)
+                    visits[k] = tuple(a + fraction * (b - a)
+                                      for a, b in zip(old[1:], block[1:]))
+        nearest = round(x)
+        if abs(x - nearest) <= .1 and (self.axis != Q or 0 < nearest < Q.scale):
+            visits.setdefault(nearest, block[1:])
+        for key, (rise, fall) in visits.items():
+            if key not in self.seen:
+                self.seen.add(key)
+                yield POOLED, str(key), rise, fall
+
+
 def _fit(curves, traversal, block, campaign, sequence, target):
     """Score the prior mean before admitting this visit to either statistic."""
     changed, rejected = False, 0
@@ -285,7 +361,8 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
         rejected += skipped
     if changed:
         # Only a new committed revision changes schema. Pinned V3 stays intact.
-        model["schema"] = Q_SCHEMA
+        if model["schema"] != POOLED_SCHEMA:
+            model["schema"] = Q_SCHEMA
         if campaign not in model["trained_on"]:
             model["trained_on"].append(campaign)
         model["revision"] += 1
@@ -351,6 +428,9 @@ class Store:
         elif (model["sensor"] not in ("pd", "rtd") or
               model["schema"] != (DUAL_SCHEMA if "high1" in model else SCHEMA)):
             raise ValueError("incompatible calibration schema")
+        if model["schema"] == POOLED_SCHEMA and any(set(part["curves"]) != {POOLED}
+                                                       for part in (model, model["high1"])):
+            raise ValueError("incompatible pooled calibration curves")
         if "high1" in model and any(model["high1"][k] != v for k, v in _voltage_settings().items()):
             raise ValueError("incompatible HIGH1 grid settings")
         return model
@@ -414,6 +494,16 @@ class Lookup:
             self.trend.leg, self.mix = image["leg"], image["mix"]
 
     def select(self, model, c, value):
+        if POOLED in model["curves"]:
+            c[self.axis.coordinate] = value
+            c["direction"] = POOLED  # compatibility witness, not a selector
+            curve = model["curves"][POOLED]
+            status, weight = _estimate(curve, value, self.axis.scale)
+            if status == "APPLIED":
+                node = curve[str(round(value * self.axis.scale))]
+                spread = weight_stats(node["weight"])
+                c.update(weight_sd=spread["sd"], weight_se=spread["se"])
+            return status, weight
         self.values.append(value)
         up, down = self.axis.legs
         # Index the current second. Only the direction uses a trailing mean.
@@ -530,8 +620,9 @@ class Run:
         self.token = uuid.uuid4().hex
         self.last = self.latest = self.error = None
         self.reset_live()
-        self.traversal = Traversal(Q)
-        self.voltage_traversal = Traversal(HIGH1)
+        self.traversal_type = PooledTraversal if model["schema"] == POOLED_SCHEMA else Traversal
+        self.traversal = self.traversal_type(Q)
+        self.voltage_traversal = self.traversal_type(HIGH1)
         self.voltage_coverage = {}
         self.common = Comparison()
         self.common_seconds = Comparison()
@@ -558,13 +649,15 @@ class Run:
         p = row["nor14_alpha"]
         c = {k: report[k] for k in ("mode", "profile", "session", "revision",
                                    "scored", "blocks", "bias_ps", "sd_ps")}
-        c.update(schema=Q_SCHEMA, source_schema=model["schema"], sensor=model["sensor"], direction="STEADY",
+        pooled = model["schema"] == POOLED_SCHEMA
+        c.update(schema=POOLED_SCHEMA if pooled else Q_SCHEMA, source_schema=model["schema"],
+                 sensor=model["sensor"], direction=POOLED if pooled else "STEADY",
                  q=None, threshold_mv=THRESHOLD_MV, low1_mv=None, weight_sd=None, weight_se=None,
                  segment=self.segment, fall_weight=None, lap_ns=None, policy=POLICY,
                  status="FAULT", fixed_ns=p["lap_ns"], seed=model["seed"], **_counts(model))
         c["comparison"] = report["comparison"]
         c["matched_seconds"] = report["comparison_seconds"]["n"]
-        h = c["high1"] = dict(status="FAULT", raw_mv=None, high1_mv=None, direction="STEADY",
+        h = c["high1"] = dict(status="FAULT", raw_mv=None, high1_mv=None, direction=POOLED if pooled else "STEADY",
                               fall_weight=None, lap_ns=None, weight_sd=None, weight_se=None,
                               **_counts(model["high1"]))
         row["nor14_calibration"] = c
@@ -671,9 +764,9 @@ class Run:
                 gap = (old.get("through_sequence") != here[1] - SECONDS or
                        old.get("segment") != here[0])
                 if gap or None in q:
-                    self.traversal = Traversal(Q)
+                    self.traversal = self.traversal_type(Q)
                 if gap:
-                    self.voltage_traversal = Traversal(HIGH1)
+                    self.voltage_traversal = self.traversal_type(HIGH1)
                 rise, fall = fmean(r), fmean(f)
                 # Mean of per-second ratios, never a ratio of rolling means.
                 block = (fmean(q), rise, fall) if None not in q else None

@@ -62,7 +62,8 @@ def prediction(index, state, result, digits=3, *, canonical=False):
     weight = f"{result['fall_weight']:.6f}" if available else "-"
     lap = ns(result["lap_ns"] if available else None)
     width = 29 if canonical else 12
-    return f"{reading:>8} {state['direction']:6} {weight:>8} {lap:>13} {status:<{width}}"
+    direction = "" if state.get("direction") == "ALL" else f" {state['direction']:6}"
+    return f"{reading:>8}{direction} {weight:>8} {lap:>13} {status:<{width}}"
 
 
 def watch(stream, count, override):
@@ -92,16 +93,18 @@ def watch(stream, count, override):
         canonical = is_q and model in nor12r.Q_MODELS
         if high or is_q:
             gate = cal.get("gate")
-            if heading != (cal.get("session"), cal["mode"], model):
-                heading = (cal.get("session"), cal["mode"], model)
+            pooled = cal.get("direction") == "ALL"
+            if heading != (cal.get("session"), cal["mode"], model, pooled):
+                heading = (cal.get("session"), cal["mode"], model, pooled)
+                direction = "" if pooled else " dir   "
                 sensor = "q" if is_q else cal["sensor"].upper() + " C"
                 primary = f"{model} LAP" if canonical else "q lap" if is_q else "TEMP lap"
                 status = f"{'source/reason':29}" if canonical else f"{'status':12}"
                 note = "FIXED uses wF 0.33." if canonical else "Lookup values and predictions only."
                 print(f"PI {cal['mode']} {cal['profile']}   {note} Laps in ns.")
                 print(f"{'seq':>7} {'rev':>5} {'pairs/input':>11} {'RAW':>12} | "
-                      f"{sensor:>8} dir          wF {primary:>13} {status} | "
-                      "HIGH1 mV dir          wF     HIGH1 lap status" +
+                      f"{sensor:>8}{direction}       wF {primary:>13} {status} | "
+                      f"HIGH1 mV{direction}       wF     HIGH1 lap status" +
                       ("       | Learning" if gate else ""))
             first = prediction(cal["q"] if is_q else cal["temperature_c"], cal,
                                row["nor12r"] if canonical else p, 6 if is_q else 3, canonical=canonical)
