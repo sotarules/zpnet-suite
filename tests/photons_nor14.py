@@ -1,4 +1,4 @@
-"""Read-only NOR14-Q campaign reports and paired-edge characterization.
+"""Read-only NOR14-QFI and historical NOR14-Q campaign reports.
 
     zt photons_nor14 --self-test
     zt photons_nor14 --live 10
@@ -12,6 +12,7 @@
     zt photons_nor14
     zt photons_nor14 --status
     zt photons_nor14 --coefficients
+    zt photons_nor14 --coefficients ClosedQH1FI
     zt photons_nor14 --coefficients ClosedQH1
 
 Campaign reports show recorded LAP sources before thermal exclusions.
@@ -31,6 +32,7 @@ import csv
 from itertools import islice
 import json
 import math
+from pathlib import Path
 import socket
 import statistics as st
 import sys
@@ -40,10 +42,15 @@ if __package__:
     from . import photons_sd_analyzer as sd
 else:
     import photons_sd_analyzer as sd
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from zpnet.processes.photons import nor12r, nor14_alpha as alpha
+from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID
 
-SCHEMA = 'NOR14_GPIO_BRACKET_V1'
-LOSS = ('low_first', 'timeout', 'wide', 'tx_outlier')
+CAPTURES = {
+    schema: (acq, pulse, nor12r.Q_MODEL if acq == QFI4_ACQUISITION_ID else nor12r.LEGACY_Q_MODEL, losses)
+    for acq, (schema, pulse, losses) in alpha.PROTOCOLS.items()
+}
 PREDICTIONS = ('APPLIED', 'INTERPOLATED', 'CLAMPED')
 MODELS = {'RAW': 'raw_ns', 'NOR14-A': 'nor14_a_ns',
           'NOR14-B': 'nor14_b_ns', 'NOR14-C': 'nor14_c_ns'}
@@ -130,8 +137,8 @@ def fmt(v, digits=3):
 def moments(b):
     """Exact centered integer numerators. F2 uses half cycles, M uses quarter cycles."""
     n, cps = b['n'], b['cps']
-    if not n or cps <= 0 or not (0 <= b['short_n'] <= n):
-        raise ValueError('invalid NOR14 count, phase count or DWT rate')
+    if n <= 0 or cps <= 0 or b['schema'] not in CAPTURES:
+        raise ValueError('invalid NOR14 count, capture or DWT rate')
     k = 1e9 / cps
     r, f, tx = b['r'], b['f2'], b['tx']
     rx = f - 2*r + 2*tx
@@ -146,20 +153,29 @@ def moments(b):
     def sigma(numerator, units=1):
         return k / units * math.sqrt(numerator / (n*(n-1))) if n > 1 else None
 
+    stats = dict(rise_ns=k*r/n, fall_ns=k*f/(2*n), mid_ns=k*(2*r+f)/(4*n),
+                 diff_ns=k*(f-2*r)/(2*n), tx_ns=k*tx/n, rx_ns=k*rx/(2*n),
+                 rise_sd_ns=sigma(vr), fall_sd_ns=sigma(vf, 2),
+                 mid_sd_ns=sigma(4*vr+vf+4*cov, 4), diff_sd_ns=sigma(4*vr+vf-4*cov, 2),
+                 tx_sd_ns=sigma(vt), rx_sd_ns=sigma(vw, 2),
+                 corr_rf=cov/math.sqrt(vr*vf) if vr and vf else None,
+                 rx_min_ns=k*b['rx2_min']/2, rx_max_ns=k*b['rx2_max']/2)
+    if b['schema'] == alpha.QFI_SCHEMA:
+        # QFI retains the half-cycle wire units, with integer-cycle timestamps.
+        if (f % 2 or b['ff4'] % 4 or b['rf2'] % 2 or b['rx2_sq'] % 4
+                or b['rx2_min'] % 2 or b['rx2_max'] % 2
+                or not 2400*n <= tx <= 2464*n or not 3600 <= b['rx2_min'] <= b['rx2_max'] <= 6000):
+            raise ValueError('inconsistent QFI4 interrupt timestamps or pulse widths')
+        return stats
     a = b['short_n']
+    if not 0 <= a <= n:
+        raise ValueError('invalid polling phase count')
     short_diff = b['short_rx2'] - 2*b['short_tx']
     # Two interleaved polling schedules. Watch for a *changing* difference.
     phase = None
     if 0 < a < n:
         phase = k/2 * (short_diff/a - (f-2*r-short_diff)/(n-a))
-    return dict(rise_ns=k*r/n, fall_ns=k*f/(2*n), mid_ns=k*(2*r+f)/(4*n),
-                diff_ns=k*(f-2*r)/(2*n), tx_ns=k*tx/n, rx_ns=k*rx/(2*n),
-                rise_sd_ns=sigma(vr), fall_sd_ns=sigma(vf, 2),
-                mid_sd_ns=sigma(4*vr+vf+4*cov, 4), diff_sd_ns=sigma(4*vr+vf-4*cov, 2),
-                tx_sd_ns=sigma(vt), rx_sd_ns=sigma(vw, 2),
-                corr_rf=cov/math.sqrt(vr*vf) if vr and vf else None,
-                bracket_ns=k*b['span']/n, max_bracket_ns=k*b['span_max'],
-                rx_min_ns=k*b['rx2_min']/2, rx_max_ns=k*b['rx2_max']/2,
+    return dict(stats, bracket_ns=k*b['span']/n, max_bracket_ns=k*b['span_max'],
                 short_n=a, phase_gap_ns=phase)
 
 
@@ -167,7 +183,8 @@ def live(count):
     """Observe the ordinary tap only. No RPC or per-race traffic."""
     total = Counter()
     prior = None
-    print(' seq  pairs/input   R ns      F ns      M ns     TX ns   RX ns   bracket ns  LOW_FIRST TIMEOUT WIDE TX_OUT')
+    schema = None
+    diff_min, diff_max = math.inf, -math.inf
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(8)
         sock.connect('/tmp/zpnet_pubsub_tap.sock')
@@ -186,10 +203,21 @@ def live(count):
                 f = msg['payload']
                 ph, seq = f['photons'], f['sequence']
                 b = ph.get('nor14')
-                if not b or b.get('schema') != SCHEMA or not b['enabled']:
+                if not b or b.get('schema') not in CAPTURES or not b['enabled']:
                     raise ValueError('NOR14 absent or off. Check firmware and tc photons nor14')
-                if ph['race']['pulse_ns'] != 500 or ph['race']['pulse_changes_this_fragment']:
-                    raise ValueError('expected a fixed 500 ns pulse')
+                acq, pulse, model, losses = CAPTURES[b['schema']]
+                if (ph['stats']['acquisition_id'] != acq or ph['race']['pulse_ns'] != pulse
+                        or ph['race']['pulse_changes_this_fragment'] or b['population'] != alpha.POPULATION):
+                    raise ValueError(f'expected {model} acquisition with a fixed {pulse} ns pulse')
+                if schema is None:
+                    schema = b['schema']
+                    extra = 'diff_ns' if schema == alpha.QFI_SCHEMA else 'bracket_ns'
+                    label = 'F-R ns' if schema == alpha.QFI_SCHEMA else 'bracket ns'
+                    print(f'{model}  {schema}  MOD {pulse} ns  TX and RX are software intervals.')
+                    print(f'    seq pairs/input      R ns      F ns      M ns     TX ns     RX ns {label:>10}' +
+                          ''.join(f' {key:>8}' for key in losses))
+                elif b['schema'] != schema:
+                    raise ValueError('NOR14 acquisition changed during observation')
                 if prior is not None and seq != prior+1:
                     raise ValueError(f'fragment gap {prior} to {seq}')
                 prior = seq
@@ -197,17 +225,26 @@ def live(count):
                     print(f'{seq} transition skipped')
                     continue
                 deadline = time.monotonic()+8
-                if b['n'] + sum(b[k] for k in LOSS) > b['input']:
+                if (b['n'] + sum(b[k] for k in losses) > b['input']
+                        or b['input'] != ph['core']['input_count'] or b['cps'] != ph['core']['dwt_cycles_per_second']):
                     raise ValueError(f'inconsistent counts in fragment {seq}')
                 stats = moments(b) if b['n'] else {}
-                print(f"{seq:5} {b['n']:5}/{b['input']:<5}" +
+                if stats:
+                    diff_min = min(diff_min, stats['diff_ns'])
+                    diff_max = max(diff_max, stats['diff_ns'])
+                print(f"{seq:7} {b['n']:5}/{b['input']:<5}" +
                       ''.join(f'{fmt(stats.get(x)):>10}' for x in
-                              ('rise_ns','fall_ns','mid_ns','tx_ns','rx_ns','bracket_ns')) +
-                      ''.join(f'{b[x]:8}' for x in LOSS), flush=True)
-                total.update({key:b[key] for key in ('n','input',*LOSS)})
+                              ('rise_ns','fall_ns','mid_ns','tx_ns','rx_ns')) +
+                      f' {fmt(stats.get(extra)):>10}' +
+                      ''.join(f' {b[x]:{max(8,len(x))}}' for x in losses), flush=True)
+                total.update({key:b[key] for key in ('n','input',*losses)})
                 count -= 1
-    print(f"Paired {total['n']:,}/{total['input']:,} pre-CORE returns. "
-          "RX and bracket are software observations.")
+    print(f"Paired {total['n']:,}/{total['input']:,} pre-CORE returns.",
+          *(f'{key}={total[key]:,}' for key in losses))
+    if total['n'] and schema == alpha.QFI_SCHEMA:
+        from zpnet.processes.photons.nor14_calibration import MIN_SEPARATION_NS
+        print(f"One-second F-R means {diff_min:+.3f} .. {diff_max:+.3f} ns. "
+              f"Training requires |F-R| >= {MIN_SEPARATION_NS:g} ns at the reference and each fit.")
     if total['n'] < total['input']:
         print(f"Pair yield {100*total['n']/total['input']:.3f}%. Inspect missing pairs before a long run.")
     return 0 if total['n'] else 1
@@ -234,7 +271,7 @@ def prediction_counts(counts):
 
 def replay_q(source, seed=.33):
     """One chronological pass with live q and HIGH1 crossings and scoring."""
-    from zpnet.processes.photons import nor12r, nor14_alpha, nor14_calibration as cal
+    from zpnet.processes.photons import nor14_calibration as cal
 
     class MemoryOnly:
         @staticmethod
@@ -250,7 +287,11 @@ def replay_q(source, seed=.33):
             raise ValueError(f'incomplete PHOTONS campaign at sequence {seq}')
         if row['campaign'].get('final'):
             continue
-        if row['nor12r']['model'] == nor12r.Q_MODEL:
+        if row['nor12r']['model'] in nor12r.Q_MODELS:
+            acq = ph['stats']['acquisition_id']
+            expected = nor12r.Q_MODEL if acq == QFI4_ACQUISITION_ID else nor12r.LEGACY_Q_MODEL
+            if row['nor12r']['model'] != expected:
+                raise ValueError(f'Pi LAP and acquisition disagree at sequence {seq}')
             # A fresh replay begins at the original firmware observation.
             # The recorded weight source does not train the replay.
             raw = ph['race']['flight_ns']
@@ -268,7 +309,7 @@ def replay_q(source, seed=.33):
                 raise ValueError(f'out-of-order sequence or update at {seq}')
             gaps += (seq, update) != (previous[0]+1, previous[1]+1)
         previous = seq, update
-        row['nor14_alpha'] = nor14_alpha.preview(ph, seed)
+        row['nor14_alpha'] = alpha.preview(ph, seed)
         run.decorate(row)
         batch = run.collect(row)
         if batch:
@@ -280,6 +321,7 @@ def replay_q(source, seed=.33):
     info = run.info()
     print(f"Stationary replay  {run.campaign[0]} #{run.campaign[1]}  seq {first}..{previous[0]}  "
           f"gaps {gaps}  seed {seed}  revision {info['revision']}")
+    print(f"{model['settings']['edge_schema']}  MOD {model['settings']['pulse_ns']} ns")
     print('Exploratory estimates before each update. No held-out validation or saved changes.')
     print(f'q = ({cal.THRESHOLD_MV:g} mV - LOW1) / (HIGH1 - LOW1). ASC and DESC follow each index independently.')
     counts = info['received_seconds']
@@ -455,9 +497,9 @@ def live_status():
               f"speed {fmt(gate.get('speed_mph'),2)} mph  dwell {gate['dwell_s']}/{gate['required_s']} s  "
               f"minute pending {'yes' if gate['pending'] else 'no'}")
     lap = info.get('lap') or {}
-    if lap.get('model') == 'NOR14-Q':
+    if lap.get('model') in nor12r.Q_MODELS:
         reason = '' if lap['source'] in PREDICTIONS else f" ({lap['reason']})"
-        print(f"NOR14-Q  seq {lap['sequence']}  revision {lap['revision']}  {lap['source']}{reason}"
+        print(f"{lap['model']}  seq {lap['sequence']}  revision {lap['revision']}  {lap['source']}{reason}"
               f"  wF {fmt(lap['fall_weight'],6)}  LAP {fmt(lap['lap_ns'],6)} ns  RAW {fmt(lap['raw_ns'],6)} ns")
         hour = lap.get('lap_buckets', {}).get('60_min')
         if hour:
@@ -504,23 +546,24 @@ def exclusion(row):
     b = row['edge']
     if row['report_schema'] != 'PHOTONS_V1' or not b:
         return 'no_nor14'
-    if b['schema'] != SCHEMA or b['population'] != 'POST_SEED_PRE_CORE':
+    if b['schema'] not in CAPTURES or b['population'] != alpha.POPULATION:
         return 'other_population'
+    acq, pulse, model, losses = CAPTURES[b['schema']]
     if not b['enabled'] or b['changes']:
         return 'mode_transition_or_off'
     if (row['snapshot'] != 'true' or int(row['period']) != 1_000_000_000 or
             any(row[k] is None for k in ('campaign_id','sequence','upd','reset','acq'))):
         return 'incomplete_identity_or_cadence'
-    if (int(row['acq']) != 0x52353030 or row['model'] != 'RAW_FLIGHT_V1'
-            or row['pi_model'] not in ('RAW', 'NOR14-Q') or sd.num(row['adjustment']) != 0
+    if (int(row['acq']) != acq or row['model'] != 'RAW_FLIGHT_V1'
+            or row['pi_model'] not in ('RAW', model) or sd.num(row['adjustment']) != 0
             or (row['pi_model'] == 'RAW' and sd.num(row['pi_adjustment']) != 0)):
-        return 'not_raw500'
-    if int(row['pulse']) != 500 or int(row['changes']):
+        return 'acquisition_or_model_mismatch'
+    if int(row['pulse']) != pulse or int(row['changes']):
         return 'pulse_change'
     if row['dac_state'] != 'CONFIGURED' or row['dac'] != '45875':
         return 'not_fixed_drive'
     if (b['input'] != int(row['inp']) or b['cps'] != int(row['cps']) or
-            b['n'] + sum(b[x] for x in LOSS) > b['input']):
+            b['n'] + sum(b[x] for x in losses) > b['input']):
         raise ValueError(f"inconsistent NOR14 counts or DWT scale at id {row['id']}")
     if not b['n']:
         return 'no_pairs'
@@ -533,7 +576,9 @@ def decode(row, weight):
     high, low = sd.num(row['high']), sd.num(row['low'])
     raw = sd.num(row['raw'])
     input_mean = sd.num(row['input_mean'])
+    losses = CAPTURES[b['schema']][3]
     result = dict(id=row['id'], db_ts=str(row['ts']), campaign=row['name'],
+                  capture=b['schema'], pulse_ns=int(row['pulse']),
                   campaign_id=row['campaign_id'], sequence=int(row['sequence']), update=int(row['upd']),
                   reset=row['reset'], cadence=row['cadence'], high_delay_ns=row['target'],
                   dac_code=row['dac'], dac_mode=row['dac_mode'], dac_writes=row['writes'],
@@ -547,7 +592,7 @@ def decode(row, weight):
                   high1_lap_ns=sd.num(row.get('high1_lap_ns')),
                   pairing_shift_ns=p['rise_ns']-input_mean if input_mean is not None else None,
                   paired_minus_raw_ns=p['rise_ns']-raw if raw is not None else None,
-                  **{x:b[x] for x in LOSS}, **p,
+                  **{x:b[x] for x in losses}, **p,
                   rtd_c=temperature(row,'rtd'), pd_c=temperature(row,'pd'),
                   outside_c=sd.num(row['outside']), altitude_m=sd.num(row['altitude']),
                   high_n=row['high_n'], low_n=row['low_n'], high_mv=high, low_mv=low,
@@ -578,7 +623,7 @@ def add_models(x, args):
 
 
 def regime(x):
-    return tuple(x[k] for k in ('campaign','campaign_id','lap_model','lap_revision','reset','cadence','high_delay_ns',
+    return tuple(x[k] for k in ('campaign','campaign_id','capture','lap_model','lap_revision','reset','cadence','high_delay_ns',
                                  'dac_code','dac_mode','dac_writes'))
 
 
@@ -694,24 +739,30 @@ def summary(rows, args):
           f"  reset {first['reset']}  cadence {first['cadence']}/s  HIGH_DELAY {first['high_delay_ns']} ns"
           f"  DAC {first['dac_code']} ({first['dac_mode']}, writes={first['dac_writes']})")
     print(f'{len(rows):,} seconds, {gaps} gaps, {n:,}/{total:,} pairs ({100*n/total:.3f}%)')
-    dropped = {key:sum(column(rows,key)) for key in LOSS}
+    print(f"{first['capture']}  MOD {first['pulse_ns']} ns")
+    losses = CAPTURES[first['capture']][3]
+    dropped = {key:sum(column(rows,key)) for key in losses}
     print('Unpaired:', *[f'{k}={v:,}' for k,v in dropped.items()],
           f'other/seed={total-n-sum(dropped.values()):,}')
+    polling = ('bracket_ns', 'phase_gap_ns') if first['capture'] == alpha.BRACKET_SCHEMA else ()
     for key in ('rtd_c','pd_c','high_mv','low_mv','swing_mv','yield_pct',
-                'tx_ns','rx_ns','bracket_ns','phase_gap_ns','pairing_shift_ns','paired_minus_raw_ns'):
+                'tx_ns','rx_ns',*polling,'pairing_shift_ns','paired_minus_raw_ns'):
         vals = column(rows,key)
         if vals:
             print(f'{key:22} mean {st.fmean(vals):10.4f}  range {min(vals):10.4f} .. {max(vals):10.4f}'
                   f'  seconds={len(vals)}')
         else:
             print(f'{key:22} unavailable')
-    print(f"Max bracket including wide rejects {max(column(rows,'max_bracket_ns')):.3f} ns."
-          f"  Minimum pairs/second {min(column(rows,'pairs')):,}.")
+    if polling:
+        print(f"Max bracket including wide rejects {max(column(rows,'max_bracket_ns')):.3f} ns.")
+    else:
+        print(f"RX interrupt widths {min(column(rows,'rx_min_ns')):.3f} .. {max(column(rows,'rx_max_ns')):.3f} ns.")
+    print(f"Minimum pairs/second {min(column(rows,'pairs')):,}.")
     print('Median within-second SD (ns):', *[
         f"{k}={fmt(st.median(v))}" for k in ('rise','fall','mid','diff')
         if (v := column(rows,k+'_sd_ns'))])
     metrics = ['rise_ns','fall_ns','mid_ns','diff_ns','raw_ns','pairing_shift_ns','paired_minus_raw_ns',
-               'tx_ns','rx_ns','bracket_ns','phase_gap_ns']
+               'tx_ns','rx_ns',*polling]
     if not args.compare and args.fall_weight is not None:
         print(f'Fixed offline comparison: F weight {args.fall_weight:g}, R weight {1-args.fall_weight:g}')
         metrics.insert(3, 'candidate_ns')
@@ -808,12 +859,16 @@ def noise_report(rows):
           f"  seq {first['sequence']}..{last['sequence']}"
           f"  {sum(column(rows,'pairs')):,}/{sum(column(rows,'inputs')):,} pairs")
     print('SD of nonoverlapping block means in ps, including drift. Complete blocks only.')
-    print('iid_mid_ps assumes independent seconds. Phase gap requires both polling groups.')
-    print('sec blocks   rise_ps   fall_ps    mid_ps  iid_mid_ps   phase_gap_ps')
+    qfi = first['capture'] == alpha.QFI_SCHEMA
+    print(f"{first['capture']}  MOD {first['pulse_ns']} ns. iid_mid_ps assumes independent seconds.")
+    if not qfi:
+        print('Phase gap requires both polling groups.')
+    print('sec blocks   rise_ps   fall_ps    mid_ps  iid_mid_ps' +
+          ('         F-R_ps' if qfi else '   phase_gap_ps'))
     base = noise_scatter(rows, 'mid_ns', 1)
     for width in (1, 2, 5, 10, 30, 60, 120):
         r, f, m, gap = (noise_scatter(rows, k, width) for k in
-                       ('rise_ns', 'fall_ns', 'mid_ns', 'phase_gap_ns'))
+                       ('rise_ns', 'fall_ns', 'mid_ns', 'diff_ns' if qfi else 'phase_gap_ns'))
         print(f'{width:3} {len(rows)//width:6} {fmt(r,2):>9} {fmt(f,2):>9} {fmt(m,2):>9}'
               f' {base/math.sqrt(width):11.2f} {fmt(gap,2):>14}')
 
@@ -859,8 +914,8 @@ class PublishedLaps:
         n = self.samples[key]
         return fmt(self.total_fs[key] / (n * 1_000_000) if n else None, 6)
 
-    def report(self, campaign, revision, out):
-        print(f"Recorded NOR14-Q  #{campaign}  revision {revision}  before diagnostic cuts", file=out)
+    def report(self, model, campaign, revision, out):
+        print(f"Recorded {model}  #{campaign}  revision {revision}  before diagnostic cuts", file=out)
         print(f"Seconds  APPLIED {self.sources['APPLIED']}  INTERPOLATED {self.sources['INTERPOLATED']}"
               f"  CLAMPED {self.sources['CLAMPED']}  FIXED 0.33 {self.sources['FIXED']}"
               f"  UNAVAILABLE {self.sources['UNAVAILABLE']}", file=out)
@@ -882,7 +937,7 @@ class PublishedLaps:
 
 
 def analyze(source, args):
-    groups, excluded, all_counts = [], Counter(), Counter()
+    groups, excluded, all_counts = [], Counter(), defaultdict(Counter)
     published = defaultdict(PublishedLaps)
     previous = None
     out = sys.stderr if args.csv else sys.stdout
@@ -891,11 +946,12 @@ def analyze(source, args):
         hi = args.seq_end if args.seq_end is not None else 'latest'
         print(f'Requested sequence {lo}..{hi} inclusive. Counts cover this selection only.', file=out)
     for row in source:
-        if row['pi_model'] == 'NOR14-Q':
-            published[row['campaign_id'], row['lap_revision']].observe(row)
+        if row['pi_model'] in nor12r.Q_MODELS:
+            published[row['pi_model'], row['campaign_id'], row['lap_revision']].observe(row)
         b = row['edge']
-        if b and b.get('schema') == SCHEMA:
-            all_counts.update({k:b[k] for k in ('input','n',*LOSS)})
+        if b and b.get('schema') in CAPTURES:
+            losses = CAPTURES[b['schema']][3]
+            all_counts[b['schema']].update({k:b[k] for k in ('input','n',*losses)})
         reason = exclusion(row)
         if reason:
             excluded[reason] += 1
@@ -920,22 +976,24 @@ def analyze(source, args):
         groups[-1].append(x)
 
     groups = [g for g in groups if g]
-    for (campaign, revision), laps in published.items():
-        laps.report(campaign, revision, out)
-    print('NOR14 read-only. All recorded NOR14 seconds including transitions:', dict(all_counts), file=out)
+    for (model, campaign, revision), laps in published.items():
+        laps.report(model, campaign, revision, out)
+    for schema, totals in all_counts.items():
+        print(f'{schema} including transitions:', dict(totals), file=out)
     print('Excluded rows:', dict(excluded), file=out)
     if not groups:
         print('No usable rows in this selection. Check the campaign, sequence bounds and exclusions.', file=sys.stderr)
         return 1
     if args.csv:
-        writer = csv.DictWriter(sys.stdout, fieldnames=['segment', *groups[0][0].keys()])
+        fields = dict.fromkeys(k for group in groups for k in group[0])
+        writer = csv.DictWriter(sys.stdout, fieldnames=['segment', *fields])
         writer.writeheader()
         for i,group in enumerate(groups,1):
             writer.writerows(dict(segment=i, **row) for row in group)
         return 0
     print('R and F are relative to their respective MOD writes. M=(R+F)/2. Diff=F-R=RX-TX.')
     print('POST_SEED_PRE_CORE pairs only. RAW is the separate published leading population.')
-    print('Different capture paths can add offsets. Inspect phase gap, yield and bracket drift.')
+    print('Different capture paths can add offsets. Compare yield, F-R and timing drift within each capture.')
     print('Pairing shift compares R to all pre-CORE inputs. Paired minus RAW includes any CORE cut.')
     print('No edge weight fitted. A common thermal delay in both edges survives averaging.')
     if args.compare:
@@ -1000,7 +1058,7 @@ def comparison_test(row):
 
 def self_test():
     # Two returns with opposite motion and one-cycle TX variation.
-    b = dict(schema=SCHEMA, population='POST_SEED_PRE_CORE', enabled=1, changes=0,
+    b = dict(schema=alpha.BRACKET_SCHEMA, population='POST_SEED_PRE_CORE', enabled=1, changes=0,
              input=2, n=2, cps=600000000, low_first=0, timeout=0, wide=0, tx_outlier=0,
              r=6100, f2=11800, rr=3000**2+3100**2, ff4=6000**2+5800**2,
              rf2=3000*6000+3100*5800, tx=601, tx_sq=300**2+301**2,
@@ -1093,7 +1151,9 @@ def self_test():
         raise AssertionError('short noise baseline accepted')
 
     def message(seq, **changes):
-        ph = dict(race=dict(pulse_ns=500,pulse_changes_this_fragment=0), nor14=dict(b,**changes))
+        ph = dict(race=dict(pulse_ns=500,pulse_changes_this_fragment=0), nor14=dict(b,**changes),
+                  stats=dict(acquisition_id=RAW500_ACQUISITION_ID))
+        ph['core'] = dict(input_count=ph['nor14']['input'], dwt_cycles_per_second=b['cps'])
         payload = dict(sequence=seq, photons=ph)
         return (json.dumps(dict(type='publish',topic='PHOTONS_FRAGMENT',payload=payload))+'\n').encode()
 
@@ -1122,7 +1182,7 @@ def main(argv):
     mode.add_argument('--live',type=int,metavar='N',help='observe N fragments on the Pi tap')
     mode.add_argument('--self-test',action='store_true')
     mode.add_argument('--coefficients', nargs='?', const='', metavar='PROFILE',
-                      help='show saved means, visits, SD, SE and ASC-DESC gaps (default ClosedQH1)')
+                      help='show saved means, visits, SD, SE and ASC-DESC gaps (default ClosedQH1FI)')
     mode.add_argument('--status', action='store_true',
                       help='explain automatic learning, live predictions and matched errors')
     mode.add_argument('--csv',action='store_true',help='emit unblocked one-second rows to stdout')

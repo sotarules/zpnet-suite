@@ -1250,7 +1250,11 @@ struct interrupt_photodiode_diag_t {
 
   uint32_t start_count = 0;
   uint32_t stop_count = 0;
-  uint32_t irq_count = 0;
+  uint32_t irq_count = 0; // Retain the leading-edge population for existing reports.
+  uint32_t fall_irq_count = 0;
+  uint32_t fall_missing_count = 0;
+  uint32_t fall_delayed_count = 0;
+  uint32_t last_fall_entry_dwt_raw = 0;
   uint32_t callback_count = 0;
   uint32_t callback_missing_count = 0;
   uint32_t inactive_edge_count = 0;
@@ -1368,15 +1372,16 @@ void interrupt_photodiode_service_pending(void);
 // capture_begin and end. Masked pending status is cleared at the next launch.
 // CLOCKS and Priority 32 remain enabled. Nested/unpaired boundaries trap.
 void interrupt_photodiode_boundary_begin(void);
-void interrupt_photodiode_boundary_capture_begin(void);
+void interrupt_photodiode_boundary_capture_begin(bool observe_tail = false);
 void interrupt_photodiode_boundary_end(void);
 
 // One candidate per launch, admitted in foreground AFTER raw capture. Foreground
 // may arm only inside the existing detector boundary, after old packets drain.
 // Bounds are inclusive elapsed DWT cycles: 0 < minimum <= maximum < 2^31.
 // Foreground alone owns the launch/window and acknowledges a consumed permit.
-// The ISR never reads partially assembled launch state. It masks the GPIO
-// source after the first edge, bounding both queue use and interrupt load.
+// The ISR never reads partially assembled launch state. A cadence QFI rise
+// reserves the packet for exactly one falling IRQ. Missing/late falls preserve
+// that same raw rise. Other launches close the gate after the first rise.
 // EARLY (including prelaunch) or LATE rejects that shot; an in-window first
 // edge consumes the permit. No second edge is selected to replace a rejection.
 // Extra edges while masked are not individually counted as SPURIOUS. Existing
@@ -1384,7 +1389,7 @@ void interrupt_photodiode_boundary_end(void);
 // science. The queue overflow integrity trap remains, but ordinary input bursts
 // cannot fill the queue: every rearm requires draining the preceding capture.
 static constexpr const char* INTERRUPT_PHOTODIODE_CAPTURE_POLICY =
-    "FIRST_EDGE_PER_LAUNCH_V1";
+    "FIRST_RISE_OPTIONAL_FALL_IRQ_V2";
 // The pre-write sample brackets MOD HIGH with the original launch timestamp.
 // It is a launch-quality witness, not a corrected optical launch coordinate.
 // The provisional budget admits the observed three-cycle normal bracket with
@@ -1401,8 +1406,7 @@ void interrupt_photodiode_arm_window(uint32_t launch_dwt,
                                      uint32_t minimum_cycles,
                                      uint32_t maximum_cycles,
                                      uint32_t before_mod_high_dwt,
-                                     interrupt_photodiode_launch_kind_t launch_kind,
-                                     bool observe_tail = false);
+                                     interrupt_photodiode_launch_kind_t launch_kind);
 
 static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_GUARD_NS = 5000U;
 static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_LAUNCH_BUDGET_NS = 1000U;

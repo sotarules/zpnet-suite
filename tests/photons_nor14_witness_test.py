@@ -1,4 +1,4 @@
-"""zt photons_nor14_witness_test — offline NOR14-Q and independent RAW checks."""
+"""zt photons_nor14_witness_test — offline NOR14-QFI, NOR14-Q and RAW checks."""
 from contextlib import redirect_stdout
 import io
 import json
@@ -14,12 +14,17 @@ from tests import photons_voltage_witness as witness
 from tests.photons_raw500_test import observation
 from zpnet.processes.photons import nor12r
 from zpnet.processes.photons.lap_scatter import LapScatter
+from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID
 
 
-def records():
+def records(*, qfi=False):
     history, counts = LapScatter(), {}
     for seq in range(1, 63):
         row = observation(seq, 800, counts, 475)
+        ph = row['photons']
+        acq = QFI4_ACQUISITION_ID if qfi else RAW500_ACQUISITION_ID
+        ph['stats']['acquisition_id'] = row['measurement']['acquisition_id'] = acq
+        ph['race']['pulse_ns'] = 4000 if qfi else 500
         # Paired n deliberately differs from the firmware accepted population.
         n = 799 if seq % 2 else 800
         # Any learned source can happen to equal the fixed fallback.
@@ -29,9 +34,15 @@ def records():
             reason = 'INTERPOLATED'
         elif seq == 62:
             reason = 'CLAMPED'
-        row['photons']['nor14'] = dict(population='POST_SEED_PRE_CORE', n=n,
-                                       r=3084*n, f2=6120*n, cps=600_000_000)
-        pd = row['photons']['pd_out']
+        ph['core']['input_count'] = 800
+        ph['nor14'] = dict(population='POST_SEED_PRE_CORE', n=n, input=800, enabled=1, changes=0,
+                           r=3084*n, f2=6120*n, cps=600_000_000, tx_outlier=0)
+        if qfi:
+            ph['nor14'].update(schema='NOR14_GPIO_FALL_IRQ_V1', missing_fall=800-n,
+                               delayed_fall=0, width_outlier=0)
+        else:
+            ph['nor14'].update(schema='NOR14_GPIO_BRACKET_V1', timeout=800-n, low_first=0, wide=0)
+        pd = ph['pd_out']
         low = pd['low1_mv']
         lap = 5140 - 40*w
         row['nor12r'] = nor12r.raw_result(row)
@@ -39,15 +50,33 @@ def records():
                                   population='POST_SEED_PRE_CORE')
         row['nor14_calibration'] = dict(status='HEALTH' if seq == 3 else reason, seed=.33,
                                        fall_weight=w, fixed_ns=5126.8, lap_ns=lap, revision=201,
-                                       policy='WELFORD_MEAN', profile='ClosedQH1', direction='ASC',
+                                       policy='WELFORD_MEAN', profile='ClosedQH1FI' if qfi else 'ClosedQH1',
+                                       direction='ASC',
                                        q=(270 - low) / (pd['high1_mv'] - low))
-        pi = row['nor12r'] = nor12r.q_result(row)
+        pi = row['nor12r'] = nor12r.q_result(row, model='NOR14-QFI' if qfi else 'NOR14-Q')
         history.ingest(row)
         pi['lap_buckets'] = history.corrected_buckets(row)
         yield seq, None, row
 
 
 class Witness(unittest.TestCase):
+    def test_qfi_closure_and_provenance(self):
+        data = list(records(qfi=True))
+        with patch.object(witness, 'database_rows', return_value=reversed(data)), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(witness.main(['witness', '--require-nor14qfi', '--jsonl']), 0)
+        summary = json.loads(out.getvalue().splitlines()[-1])
+        self.assertEqual((summary['nor14qfi_60s_checked'], summary['nor14q_60s_checked']), (3, 0))
+        _, _, row = data[0]
+        ph, pi = row['photons'], row['nor12r']
+        for item, changes in ((pi, dict(model='NOR14-Q')), (pi, dict(profile='ClosedQH1')),
+                              (ph['race'], dict(pulse_ns=500)), (ph['nor14'], dict(delayed_fall=1)),
+                              (ph['nor14'], dict(schema='NOR14_GPIO_BRACKET_V1')),
+                              (ph['nor14'], dict(f2=ph['nor14']['f2']+1))):
+            with patch.dict(item, changes), self.assertRaises(ValueError):
+                witness.parse_row(1, None, row)
+        with patch.object(witness, 'database_rows', return_value=records()), redirect_stdout(io.StringIO()):
+            self.assertEqual(witness.main(['witness', '--require-nor14qfi']), 2)
+
     def test_q_and_raw_per_second(self):
         seq, _, row = next(records())
         obs = witness.parse_row(seq, None, row)

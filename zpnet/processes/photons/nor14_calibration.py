@@ -1,4 +1,4 @@
-"""Directional calibration for NOR14-Q and its HIGH1 comparison.
+"""Directional calibration for NOR14-QFI and its HIGH1 comparison.
 
 The live path reads one immutable snapshot. The persistence owner offers
 committed seconds to the learner. Only the calibration worker writes models.
@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 from zpnet.processes.photons import nor14_alpha
 from zpnet.shared.photons_voltage import (
-    RAW500_ACQUISITION_ID, NOR11_MODEL, fragment_high1, photons_race_health,
+    QFI4_ACQUISITION_ID, NOR11_MODEL, fragment_high1, photons_race_health,
     NOR12_THRESHOLD_MV as THRESHOLD_MV, pd_low_statistics,
 )
 
@@ -25,7 +25,8 @@ Q_MEAN_SCHEMA = "PI_PHOTONS_NOR14_CAL_V3"
 Q_LAST_SCHEMA = "PI_PHOTONS_NOR14_CAL_V4"
 Q_SCHEMA = "PI_PHOTONS_NOR14_CAL_V5"
 Q_SCHEMAS = (Q_MEAN_SCHEMA, Q_LAST_SCHEMA, Q_SCHEMA)
-DEFAULT_PROFILE = "ClosedQH1"
+BRACKET_PROFILE = "ClosedQH1"
+DEFAULT_PROFILE = "ClosedQH1FI"
 POLICY = "WELFORD_MEAN"
 SECONDS = 60
 GRID = 10                    # V1/V2 archival temperature grid
@@ -85,15 +86,31 @@ def current_weight(node):
 
 
 def configuration(row):
+    """Bind each reference and both curves to one physical capture path."""
     ph, dac = row["photons"], row["laser_dac"]
-    if (ph["stats"]["acquisition_id"] != RAW500_ACQUISITION_ID
+    acquisition = ph["stats"]["acquisition_id"]
+    protocol = nor14_alpha.PROTOCOLS.get(acquisition)
+    edge = ph.get("nor14")  # Absent when disabled, preview reports OFF.
+    if (not protocol or ph["race"]["pulse_ns"] != protocol[1]
+            or (edge is not None and edge["schema"] != protocol[0])
             or ph["voltage_normalization"]["model_id"] != NOR11_MODEL
             or row["nor12r"]["model"] != "RAW" or row["nor12r"]["adjustment_ns"] != 0
             or dac["state"] != "CONFIGURED" or dac["commanded_code"] is None):
-        raise ValueError("expected RAW500 and configured DAC")
-    return dict(cadence=ph["race"]["applied_laps_per_second"],
+        raise ValueError("expected matching NOR14 acquisition, pulse, RAW and configured DAC")
+    return dict(acquisition_id=acquisition, edge_schema=protocol[0], pulse_ns=protocol[1],
+                cadence=ph["race"]["applied_laps_per_second"],
                 delay_ns=ph["pd_out"]["high_delay_target_ns"],
                 dac=dac["commanded_code"], drive=dac["mode"])
+
+
+def _check_capture(profile, model):
+    if profile != DEFAULT_PROFILE:
+        return
+    # Even a renamed copy of a bracket model must never seed the FI reference.
+    s = model["settings"]
+    if (model["schema"], s.get("acquisition_id"), s.get("edge_schema"), s.get("pulse_ns")) != (
+            Q_SCHEMA, QFI4_ACQUISITION_ID, nor14_alpha.QFI_SCHEMA, nor14_alpha.QFI_PULSE_NS):
+        raise ValueError(f"{DEFAULT_PROFILE} requires QFI4 falling interrupts and a 4000 ns pulse")
 
 
 def campaign_key(row):
@@ -326,6 +343,7 @@ class Store:
                 return None
             raise ValueError("unknown profile or revision")
         model = row[0]
+        _check_capture(profile, model)
         if model["schema"] in Q_SCHEMAS:
             if (model["sensor"] != "q" or "high1" not in model
                     or model.get("q_settings") != _q_settings()):
@@ -346,6 +364,9 @@ class Store:
         return row[0]
 
     def record(self, run, model, report, detail=None, changed=False):
+        if run.profile == BRACKET_PROFILE:
+            raise ValueError(f"{BRACKET_PROFILE} is read-only")
+        _check_capture(run.profile, model)
         # A stale concurrent writer conflicts on the immutable next revision.
         with self.database() as conn:
             if changed:
@@ -499,6 +520,7 @@ class Comparison:
 
 class Run:
     def __init__(self, mode, profile, model, row):
+        _check_capture(profile, model)
         self.mode, self.profile = mode, profile
         self.campaign, self.epoch = campaign_key(row), epoch(row)
         if mode == "AUTO":

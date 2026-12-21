@@ -3,7 +3,7 @@ import json
 import math
 
 from zpnet.shared.photons_voltage import (
-    H10T_MODEL, NOR11_MODEL, Q355_MODEL, photons_race_health as _photons_race_health,
+    H10T_MODEL, NOR11_MODEL, Q355_MODEL, Q_MODELS, photons_race_health as _photons_race_health,
 )
 
 CLOCKS_RECOVERY_CONFIG_KEY = "CLOCKS_RECOVERY"
@@ -119,7 +119,7 @@ def advisory(payload):
     # The controller's FIXED describes laser drive. Only the Pi LAP
     # publication identifies the weight source.
     result = payload.get("nor12r") or {}
-    if result.get("model") == "NOR14-Q":
+    if result.get("model") in Q_MODELS:
         source = result["source"]
         if source == "APPLIED":
             tone, label = "green", "APPLIED"

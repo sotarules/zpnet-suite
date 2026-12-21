@@ -29,7 +29,7 @@ def observe(state, update, source="APPLIED", value=5130., pairs=100, raw=5140., 
         row["measurement"] = dict(raw_flight_ns=flight)
         lap = row["nor12r"] = nor12r.raw_result(row)
     else:
-        lap = row["nor12r"] = dict(schema=nor12r.Q_SCHEMA, model="NOR14-Q", revision=revision,
+        lap = row["nor12r"] = dict(schema=nor12r.Q_SCHEMA, model=nor12r.Q_MODEL, revision=revision,
                                    source=source, n=pairs, lap_ns=value, raw_ns=raw)
     row["lap_scatter"] = state.ingest(row)
     lap["lap_buckets"] = state.corrected_buckets(row)

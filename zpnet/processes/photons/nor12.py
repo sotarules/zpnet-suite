@@ -1,4 +1,4 @@
-"""R500 fixed drive. NOR12 rolling optics are diagnostic only."""
+"""QFI4 fixed drive. NOR12 rolling optics are diagnostic only."""
 import logging
 import math
 import os
@@ -8,7 +8,7 @@ from collections import deque
 
 from zpnet.processes.photons.laser_dac import CODE_SCALE, REFERENCE_V, STARTUP_DAC_V, requested_code
 from zpnet.shared.photons_voltage import (
-    RAW500_ACQUISITION_ID, NOR11_MODEL, NOR12_GAIN_MV_PER_V, NOR12_SECONDS, NOR12_THRESHOLD_MV,
+    QFI4_ACQUISITION_ID, NOR11_MODEL, NOR12_GAIN_MV_PER_V, NOR12_SECONDS, NOR12_THRESHOLD_MV,
     photons_race_health,
 )
 
@@ -223,7 +223,7 @@ class Nor12Servo:
         data = row["photons"]
         stats, race = data["stats"], data["race"]
         w = data["voltage_normalization"]
-        if (stats["acquisition_id"] != RAW500_ACQUISITION_ID or w["model_id"] != NOR11_MODEL
+        if (stats["acquisition_id"] != QFI4_ACQUISITION_ID or w["model_id"] != NOR11_MODEL
                 or w["adjustment_ns"] != 0
                 or not w["raw_flight_ns"] == w["published_flight_ns"] == race["flight_ns"]):
             self.fault("NOT RAW", seq)

@@ -13,6 +13,7 @@ from zpnet.shared.photons_advisory import (
     advisory, nor12_control, q_revision_note, recovery_status, PHOTONS_RECOVERY_CONFIG_KEY,
 )
 
+from zpnet.shared.photons_voltage import Q_MODELS
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
@@ -120,7 +121,7 @@ def lantern_snapshot(photons):
     pin = field(campaign, "nor14_pin", "revision")
     start_rev = field(campaign, "nor14_start", "applied_revision")
     end_rev = field(bookend, "applied_revision")
-    note = q_revision_note(pin, start_rev, end_rev) if campaign.get("lap_model") == "NOR14-Q" else None
+    note = q_revision_note(pin, start_rev, end_rev) if campaign.get("lap_model") in Q_MODELS else None
     applied = None
     if type(start_rev) is int and start_rev == end_rev and pin in (None, start_rev):
         applied = difference(field(campaign, "nor14_start", "applied_mean_lap_ns"),
@@ -175,7 +176,7 @@ def snapshot(cache):
     residual = field(photons, "nor12r")
     lap = residual["lap_ns"] if residual else flight.get("mean")
     adjustment = residual["adjustment_ns"] if residual else normalization.get("adjustment_ns")
-    q = field(residual, "model") == "NOR14-Q"
+    q = field(residual, "model") in Q_MODELS
     calibration = field(photons, "nor14_calibration")
     high = field(calibration, "high1")
     gate = field(calibration, "gate")

@@ -19,14 +19,14 @@ from zpnet.processes.photons import nor14_calibration as cal
 def snapshot():
     x = row(182347)
     del x["campaign"]
-    run = cal.Run("AUTO", "ClosedQH1", cal.initial("q", x, .33), x)
+    run = cal.Run("AUTO", "ClosedQH1FI", cal.initial("q", x, .33), x)
     run.decorate(x)
     c = x["nor14_calibration"]
     c.update(status="NO_COVERAGE", q=.365406, direction="DESC", asc_fraction=0.,
              gate=dict(site="Peninsula", distance_m=62.1, speed_mph=0., reason="LEARNING",
                        pending=True, dwell_s=300, required_s=300))
     c["high1"].update(status="NO_COVERAGE", high1_mv=362.022, direction="ASC", asc_fraction=1.)
-    x["nor12r"] = dict(model="NOR14-Q", lap_ns=5128.966764, source="FIXED",
+    x["nor12r"] = dict(model="NOR14-QFI", lap_ns=5128.966764, source="FIXED",
                       reason=c["status"], fall_weight=.33)
     return x, run.info()
 
@@ -166,7 +166,8 @@ class TrainingPanel(unittest.TestCase):
             if not i:
                 self.assertIn("3.00           -        3.00           -", self.screen())
         text = self.screen()
-        self.assertIn("4.00        1.41        4.12        2.00", text)
+        self.assertIn("NOR14-QFI   ClosedQH1FI", text)
+        self.assertIn("NOR14-QFI           4.00        1.41        4.12        2.00", text)
         self.assertNotIn("Full minutes", text)
         self.c["comparison"] = scores.summary()
         self.assertIn("Full minutes", self.screen())

@@ -23,7 +23,7 @@ START = dict(profile="Closed", campaign="Field", mode="learn", sensor="q", stati
 
 
 def row(seq, temp=30., name="Field", shift=0.):
-    x = observation(seq)
+    x = observation(seq, qfi=True)
     x["campaign"].update(campaign=name, started_at="2026-12-18T01:00:00Z", final=False)
     ph = x["photons"]
     ph["race"].update(applied_laps_per_second=1000, missed_this_fragment=0)
@@ -31,7 +31,8 @@ def row(seq, temp=30., name="Field", shift=0.):
     ph["pd_out"]["high_delay_target_ns"] = 4700
     ph["core"]["input_count"] = n = 800
     r, f = 5140 + 4 * (temp - 30) + shift, 5100 - 6 * (temp - 30) + shift
-    ph["nor14"].update(n=n, input=n, timeout=0, r=round(r * n * .6), f2=round(f * n * 1.2))
+    ph["nor14"].update(n=n, input=n, missing_fall=0,
+                       r=round(r * n * .6), f2=2 * round(f * n * .6))
     x["nor12r"].update(raw_ns=r, lap_ns=r, adjustment_ns=0.)
     x["nor14_alpha"] = nor14_alpha.preview(ph, .33)
     pd = dict(status="OK", raw_temperature_c=temp, age_ms=25, source=core.OPTICAL_TEMPERATURE_SOURCE)

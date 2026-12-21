@@ -67,7 +67,7 @@ from zpnet.shared.photons_advisory import (
 )
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
-    NOR12_SECONDS,
+    NOR12_SECONDS, Q_MODELS,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -1987,7 +1987,7 @@ def _photons_producer_lap_buckets(payload: dict | None, *, historical: bool = Fa
             raise ValueError(f"PHOTONS {key} bucket must be an object")
         n = _to_int(item.get("sample_count"))
         value = _to_float(item.get(field))
-        if ((root.get("nor12r") or {}).get("model") == "NOR14-Q"
+        if ((root.get("nor12r") or {}).get("model") in Q_MODELS
                 and n == 0 and item.get(field) is None):
             # Empty Q buckets still carry the count of unavailable seconds.
             values[key] = None
@@ -2203,9 +2203,12 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     if payloads:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
         controlled = bool(nor12_control(payloads[-1]))
-        schema = (payloads[-1].get("nor12r") or {}).get("schema")
+        # Q and QFI have the same schema but different edge sources and profiles.
+        last_lap = payloads[-1].get("nor12r") or {}
+        schema, lap_model = last_lap.get("schema"), last_lap.get("model")
         while (start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model
                and (payloads[start - 1].get("nor12r") or {}).get("schema") == schema
+               and (payloads[start - 1].get("nor12r") or {}).get("model") == lap_model
                and bool(nor12_control(payloads[start - 1])) == controlled):
             start -= 1
     rows = []
@@ -2220,7 +2223,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             raise ValueError("PHOTONS cadence-cell seconds are missing")
         n = stats["n"]
         result = current.get("nor12r")
-        q = (result or {}).get("model") == "NOR14-Q"
+        q = (result or {}).get("model") in Q_MODELS
         witness_only = q or (result or {}).get("model") == "RAW"
         normalization = current["photons"]["voltage_normalization"]
         if not witness_only:
@@ -2286,7 +2289,7 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
     """Use the producer's published LAP population and scatter."""
     keys = ("1_sec", *PPB_BUCKET_KEYS)
     fields = [("LAP N", "n", ",d"), ("SD PS", "sd_ps", ",.3f"), ("SE PS", "se_ps", ",.3f")]
-    if (payload.get("nor12r") or {}).get("model") == "NOR14-Q":
+    if (payload.get("nor12r") or {}).get("model") in Q_MODELS:
         fields.append(("FIXED N", "fixed_seconds", ",d"))
         fields.append(("INTERP N", "interpolated_seconds", ",d"))
         fields.append(("CLAMP N", "clamped_seconds", ",d"))
@@ -2300,7 +2303,7 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
             value = window.get(field, 0 if legacy else None)
             cells.append(_fmt(value, spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH))
         lines.append(f"{label:<8} " + " ".join(cells))
-    if (payload.get("nor12r") or {}).get("model") == "NOR14-Q":
+    if (payload.get("nor12r") or {}).get("model") in Q_MODELS:
         pin = ((payload.get("campaign") or {}).get("nor14_pin") or {}).get("revision")
         warnings = {}
         for key, heading in zip(PPB_BUCKET_KEYS, ("60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")):
@@ -2484,7 +2487,7 @@ def photons_detail_readout() -> list[str]:
     tone, note = ("idle", "STALE") if _PHOTONS_LIVE_TAP.stale() else advisory(live)
     line = NormalizationLine(line, tone, note)
     raw = normalization == "RAW"
-    q = normalization == "NOR14-Q"
+    q = normalization in Q_MODELS
     lines = [line, "", _photons_summary_header("Q SEC" if q else "RAW SEC" if raw else "SEC"),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"])]
     if not (raw or q):
@@ -2529,9 +2532,9 @@ def photons_detail_readout() -> list[str]:
         lap_heading = label if reading == "LIVE" else f"{reading} LAP"
         if reading != "LIVE" and window == "60_min":
             lap_heading += f" {label}"
-        if q and not campaign and footer.get("lap_model") != "NOR14-Q":
+        if q and not campaign and footer.get("lap_model") != normalization:
             lap_heading += " " + (footer.get("lap_model") or "LEGACY")
-        if footer.get("lap_model") == "NOR14-Q":
+        if footer.get("lap_model") in Q_MODELS:
             bookend = (residual["lap_buckets"].get(window) if campaign and not campaign.get("final")
                        else footer.get("nor14_end"))
             note = _q_bookend_note(footer, bookend)
@@ -2540,7 +2543,7 @@ def photons_detail_readout() -> list[str]:
         table = [("CAMP", "START LAP", "START ALT", lap_heading,
                   "DELTA LAP", f"{reading} ALT", "CAMP MEAN", "DELTA ALT"),
                  (footer["campaign"], start, start_alt, lap, delta, altitude, mean, delta_alt)]
-        if footer.get("lap_model") == "NOR14-Q":
+        if footer.get("lap_model") in Q_MODELS:
             table[0] += ("START FIX/INTERP/CLAMP", reading + " FIX/INTERP/CLAMP", "CAMP FIX/INTERP/CLAMP")
             table[1] += _q_campaign_counts(footer, bookend)
         lines.extend(["", *_campaign_table_lines(table, 1, separator="    ")])
@@ -2571,8 +2574,8 @@ def photons_campaigns_readout() -> list[str]:
         return lines + ["", "NO LANTERN CAMPAIGNS"]
     table = [("CAMPAIGN", "SEC", "START WIN", "START LAP", "START ALT", "END LAP", "END ALT",
               "DELTA LAP", "DELTA ALT", "CAMP LAP")]
-    show_model = any(r.get("lap_model") == "NOR14-Q" for r in rows) or any(
-        frame["campaign"].get("lap_model") == "NOR14-Q" for frame in observations.values())
+    show_model = any(r.get("lap_model") in Q_MODELS for r in rows) or any(
+        frame["campaign"].get("lap_model") in Q_MODELS for frame in observations.values())
     if show_model:
         table[0] += ("MODEL", "START FIX/INTERP/CLAMP", "END FIX/INTERP/CLAMP", "CAMP FIX/INTERP/CLAMP")
     for row in rows:
@@ -2605,7 +2608,7 @@ def photons_campaigns_readout() -> list[str]:
                        else _photons_producer_lap_buckets(frame)[window])
                 end_alt = (frame.get("gnss") or {}).get("altitude_m")
                 mean = _campaign_mean_lap(campaign)
-                if campaign.get("lap_model") == "NOR14-Q":
+                if campaign.get("lap_model") in Q_MODELS:
                     model = campaign["lap_model"]
                     bookend = (campaign.get("nor14_end") if final
                                else frame["nor12r"]["lap_buckets"].get(window))

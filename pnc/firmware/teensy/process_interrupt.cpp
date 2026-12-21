@@ -114,6 +114,7 @@ static constexpr uint32_t PHOTODIODE_GPIO2_HIGH_HALF_MASK = 0xFFFF0000UL;
 static constexpr uint32_t PHOTODIODE_GPIO2_ICR2_SHIFT =
     (PHOTODIODE_GPIO2_BIT - 16U) * 2U;
 static constexpr uint32_t PHOTODIODE_GPIO_RISING_ICR = 2U;
+static constexpr uint32_t PHOTODIODE_GPIO_FALLING_ICR = 3U;
 
 #if !defined(ARDUINO_TEENSY41)
 #error "PHOTODIODE GPIO2 priority isolation requires Teensy 4.1 pin 34"
@@ -551,7 +552,7 @@ static constexpr uint32_t PHOTODIODE_RAW_CAPACITY = 64U;
 static_assert((PHOTODIODE_RAW_CAPACITY & (PHOTODIODE_RAW_CAPACITY - 1U)) == 0U,
               "photodiode raw capacity must be a power of two");
 enum class photodiode_capture_kind_t : uint8_t { PHYSICAL, SYNTHETIC };
-// Clear before each launch. Only arm after cadence MOD LOW, never for WAVE or PULSE.
+// Selected under the detector boundary before MOD HIGH. WAVE/PULSE remain rising-only.
 static volatile bool g_photodiode_observe_tail = false;
 struct photodiode_raw_packet_t {
   nor14_tail_t tail;
@@ -569,6 +570,24 @@ static photodiode_raw_packet_t g_photodiode_raw[PHOTODIODE_RAW_CAPACITY];
 static uint32_t g_photodiode_raw_head = 0U; // producer release-publishes
 static uint32_t g_photodiode_raw_tail = 0U; // consumer release-publishes
 static uint32_t g_photodiode_raw_overflow_count = 0U; // producer only
+
+// One launch can reserve one producer slot. While it is private, head is
+// unchanged and entry_dwt immutable. A second GPIO interrupt completes that
+// same slot. Foreground may finish it without a fall only with this IRQ off.
+// Foreground owns launch boundaries, so no subsequent shot can reuse the slot
+// between a foreground deadline check and its guarded recheck.
+static photodiode_raw_packet_t* g_photodiode_fall = nullptr;
+static inline photodiode_raw_packet_t* photodiode_pending_fall() {
+  return __atomic_load_n(&g_photodiode_fall, __ATOMIC_ACQUIRE);
+}
+
+static inline bool photodiode_fall_expired() {
+  const auto* packet = photodiode_pending_fall();
+  return packet && (uint32_t)(ARM_DWT_CYCCNT - packet->entry_dwt) > NOR14_RX_MAX;
+}
+
+static void photodiode_finish_fall(nor14_tail_t tail);
+
 static bool g_photodiode_service_running = false; // foreground only
 static bool g_photodiode_boundary_open = false; // foreground only
 static bool g_photodiode_boundary_capturing = false; // foreground only
@@ -683,12 +702,14 @@ static void photodiode_early_trace_close_window(void) {
 }
 
 // Caller excludes the detector producer through its acquisition boundary or
-// existing subscription-lifecycle guard. Withdrawal never edits ISR custody.
+// existing subscription-lifecycle guard. Do not leave a private rise on STOP.
 static void photodiode_window_withdraw(void) {
   // Source masking is separate from NVIC custody: no launch means no detector
   // interrupt traffic, including during boot, STOP, or recovery/report work.
   GPIO2_IMR &= ~PHOTODIODE_GPIO2_MASK;
   __asm__ volatile ("dsb" ::: "memory");
+  if (photodiode_pending_fall()) photodiode_finish_fall({nor14_result_t::MISSING});
+  g_photodiode_observe_tail = false;
   photodiode_early_trace_close_window();
   const uint32_t consumed =
       __atomic_load_n(&g_photodiode_window_consumed, __ATOMIC_ACQUIRE);
@@ -3056,9 +3077,13 @@ bool interrupt_timepop_action_arm_write(uint32_t counter, int64_t target_gnss_ns
   last.context.rounding_ns = rounding;
   last.context.write = true;
   g_timepop_action_state = timepop_action_state_t::WRITE_ARMED;
-  // A P0 preemption can straddle the gate write. Keep ownership of a raced
-  // transfer but never leave a missed match armed for the next revolution.
-  if (raced) action_dma_retire(false);
+  // A P0 preemption can straddle the gate write. Disarm immediately so a
+  // missed match cannot fire next revolution. Keep WRITE_ARMED custody until
+  // take/cancel: the bounded DMA drain must never run while MOD is HIGH.
+  if (raced) {
+    ch.DMA = 0;
+    (void)ch.DMA;
+  }
   return true;
 }
 
@@ -3136,7 +3161,8 @@ bool interrupt_timepop_action_arm_dwt(uint32_t target_dwt,
 bool interrupt_timepop_action_cancel(void) {
   timepop_action_require_foreground();
   if (g_timepop_action_state == timepop_action_state_t::WRITE_ARMED) {
-    action_dma_retire(true);
+    // A closed gate in WRITE_ARMED means the deadline already raced.
+    action_dma_retire(IMXRT_TMR1.CH[QTIMER1_ACTION_CH].DMA != 0U);
     return g_timepop_action_diag.last.outcome == timepop_action_outcome_t::CANCELLED;
   }
   const uint32_t prior = interrupt_priority0_guard_enter();
@@ -3157,7 +3183,8 @@ bool interrupt_timepop_action_cancel(void) {
 bool interrupt_timepop_action_take(timepop_action_result_t* out) {
   timepop_action_require_foreground();
   if (g_timepop_action_state == timepop_action_state_t::WRITE_ARMED) {
-    if (!action_write.complete() && !action_write.error() && !action_refill.error())
+    if (IMXRT_TMR1.CH[QTIMER1_ACTION_CH].DMA != 0U &&
+        !action_write.complete() && !action_write.error() && !action_refill.error())
       return false;
     action_dma_retire(false);
   }
@@ -4332,16 +4359,14 @@ static void interrupt_delay_publish_blocker(
   latch->seq++;
 }
 
-template<class AfterPending>
 static inline interrupt_arrival_capture_t interrupt_delay_capture_entry_impl(
-    interrupt_execution_source_t source, bool pd_pending, AfterPending after_pending) {
+    interrupt_execution_source_t source, bool pd_pending) {
   // Assign every scalar explicitly: this path is the first handful of
   // instructions in the ISR and must not invite compiler-generated memset.
   interrupt_arrival_capture_t capture;
   capture.spinidle_running = g_timepop_idle_witness_running;
   capture.spinidle_shadow_dwt = g_timepop_idle_witness_shadow_dwt;
   capture.pending_mask_at_entry = interrupt_delay_arrival_pending_mask(pd_pending);
-  after_pending();
   capture.blocker = interrupt_execution_source_t::NONE;
   capture.blocker_exit_dwt = 0U;
   capture.blocker_wall_cycles = 0U;
@@ -4387,7 +4412,7 @@ static inline interrupt_arrival_capture_t interrupt_delay_capture_entry_impl(
 
 static interrupt_arrival_capture_t interrupt_delay_capture_entry_fast(
     interrupt_execution_source_t source) {
-  return interrupt_delay_capture_entry_impl(source, false, []() {});
+  return interrupt_delay_capture_entry_impl(source, false);
 }
 
 static void interrupt_delay_note_isr_exit(
@@ -4722,13 +4747,18 @@ static void interrupt_priority_verify_live(void) {
 }
 
 static bool photodiode_gpio2_route_readback_all_match(void) {
-  const uint32_t icr =
-      (GPIO2_ICR2 >> PHOTODIODE_GPIO2_ICR2_SHIFT) & 0x3U;
+  // The detector can switch sense during a report. Retry once across a
+  // transition instead of masking it during the pulse.
+  auto sense_matches = []() {
+    const uint32_t expected = photodiode_pending_fall()
+        ? PHOTODIODE_GPIO_FALLING_ICR : PHOTODIODE_GPIO_RISING_ICR;
+    return ((GPIO2_ICR2 >> PHOTODIODE_GPIO2_ICR2_SHIFT) & 0x3U) == expected;
+  };
   return (IOMUXC_GPR_GPR27 & PHOTODIODE_GPIO2_MASK) == 0U &&
       ((*portConfigRegister(PHOTODIODE_EDGE_PIN)) & 0xFU) == 5U &&
       (GPIO2_GDIR & PHOTODIODE_GPIO2_MASK) == 0U &&
       (GPIO2_EDGE_SEL & PHOTODIODE_GPIO2_MASK) == 0U &&
-      icr == PHOTODIODE_GPIO_RISING_ICR &&
+      (sense_matches() || sense_matches()) &&
       // Pin 34's IMR bit is a one-shot acquisition gate, not route identity.
       (GPIO2_IMR & PHOTODIODE_GPIO2_HIGH_HALF_MASK &
        ~PHOTODIODE_GPIO2_MASK) == 0U &&
@@ -4751,7 +4781,12 @@ static bool photodiode_guard_enter(void) {
 
 static void photodiode_guard_exit(bool enabled) {
   dmb_barrier();
-  if (enabled) NVIC_ENABLE_IRQ(PHOTODIODE_IRQ);
+  if (enabled) {
+    // A fall held pending across a diagnostic snapshot has no prompt entry.
+    if (photodiode_pending_fall() && interrupt_photodiode_gpio2_pending())
+      photodiode_finish_fall({nor14_result_t::DELAYED});
+    NVIC_ENABLE_IRQ(PHOTODIODE_IRQ);
+  }
 }
 
 // Foreground-only counters; boundary clears never impersonate detector callbacks.
@@ -4782,7 +4817,7 @@ void interrupt_photodiode_boundary_begin(void) {
   __asm__ volatile ("dsb" ::: "memory");
 }
 
-void interrupt_photodiode_boundary_capture_begin(void) {
+void interrupt_photodiode_boundary_capture_begin(bool observe_tail) {
   if (interrupt_ipsr() != 0U || interrupt_primask() != 0U ||
       !g_photodiode_boundary_open || g_photodiode_boundary_capturing ||
       g_photodiode_service_running || !g_photodiode_subscription.active ||
@@ -4800,8 +4835,8 @@ void interrupt_photodiode_boundary_capture_begin(void) {
   __asm__ volatile ("dsb" ::: "memory");
   // Establish the prelaunch interval before enabling capture. Its edges must
   // not expire the new window merely because unsigned launch subtraction wraps.
-  // Never extend an unexpected prelaunch or MOD-HIGH interrupt for NOR14.
-  g_photodiode_observe_tail = false;
+  // The return can precede arm_window. Choose the source while still masked.
+  g_photodiode_observe_tail = observe_tail;
   g_photodiode_capture_start_dwt = ARM_DWT_CYCCNT;
   g_photodiode_boundary_capturing = true;
   dmb_barrier();
@@ -4816,8 +4851,7 @@ void interrupt_photodiode_arm_window(uint32_t launch_dwt,
                                      uint32_t minimum_cycles,
                                      uint32_t maximum_cycles,
                                      uint32_t before_mod_high_dwt,
-                                     interrupt_photodiode_launch_kind_t launch_kind,
-                                     bool observe_tail) {
+                                     interrupt_photodiode_launch_kind_t launch_kind) {
   if (interrupt_ipsr() != 0U || !g_photodiode_boundary_open ||
       !g_photodiode_boundary_capturing ||
       minimum_cycles == 0U || minimum_cycles > maximum_cycles ||
@@ -4842,7 +4876,6 @@ void interrupt_photodiode_arm_window(uint32_t launch_dwt,
   g_photodiode_window = {launch_dwt, minimum_cycles, maximum_cycles,
                          before_mod_high_dwt, launch_kind, sequence,
                          g_photodiode_capture_start_dwt};
-  g_photodiode_observe_tail = observe_tail;
   __atomic_store_n(&g_photodiode_window_published, consumed + 1U,
                    __ATOMIC_RELEASE);
 }
@@ -4852,9 +4885,8 @@ void interrupt_photodiode_boundary_end(void) {
       g_photodiode_service_running) __builtin_trap();
   g_photodiode_boundary_open = false;
   g_photodiode_boundary_capturing = false;
-  // Re-enable NVIC custody without reopening the source gate. If a return has
-  // already been captured, IMR stays masked until the next launch. Otherwise
-  // preserve the still-armed source and any pending first return.
+  // Preserve the source gate exactly as left by capture: rising still
+  // armed, a private rise awaiting its fall, or closed until next launch.
   dmb_barrier();
   NVIC_ENABLE_IRQ(PHOTODIODE_IRQ);
 }
@@ -6341,10 +6373,34 @@ void process_interrupt_gpio6789_irq(uint32_t isr_entry_dwt_raw) {
       interrupt_execution_source_t::PPS, isr_entry_dwt_raw, arrival);
 }
 
+// Exclusive GPIO2[16:31] vector. Switch only pin 34, with its source masked.
+// Discard stale peripheral and NVIC indications before exposing either sense.
+static inline void photodiode_select_edge(uint32_t icr) {
+  GPIO2_ICR2 = (GPIO2_ICR2 & ~(0x3U << PHOTODIODE_GPIO2_ICR2_SHIFT)) |
+      (icr << PHOTODIODE_GPIO2_ICR2_SHIFT);
+  GPIO2_ISR = PHOTODIODE_GPIO2_MASK;
+  __asm__ volatile ("dsb" ::: "memory");
+  NVIC_CLEAR_PENDING(PHOTODIODE_IRQ);
+  __asm__ volatile ("dsb" ::: "memory");
+}
+
+// Called only at priority 0 or with the detector IRQ excluded. The slot stays
+// private until we have either a second IRQ timestamp or an explicit loss.
+static void photodiode_finish_fall(nor14_tail_t tail) {
+  GPIO2_IMR &= ~PHOTODIODE_GPIO2_MASK;
+  photodiode_select_edge(PHOTODIODE_GPIO_RISING_ICR);
+  auto& diag = g_photodiode_subscription.diag;
+  if (tail.result == nor14_result_t::MISSING) ++diag.fall_missing_count;
+  if (tail.result == nor14_result_t::DELAYED) ++diag.fall_delayed_count;
+  photodiode_pending_fall()->tail = tail;
+  __atomic_store_n(&g_photodiode_fall, nullptr, __ATOMIC_RELEASE);
+  const uint32_t head = __atomic_load_n(&g_photodiode_raw_head, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_photodiode_raw_head, head + 1U, __ATOMIC_RELEASE);
+}
+
 static void photodiode_raw_push(uint32_t entry_dwt,
                                 const interrupt_arrival_capture_t& arrival,
-                                photodiode_capture_kind_t kind,
-                                nor14_tail_t tail_observation = {}) {
+                                photodiode_capture_kind_t kind) {
   // Physical or serialized synthetic first edge. Close the source before any
   // queue work: at most one raw packet can exist between acquisition boundaries,
   // regardless of foreground delays or detector chatter. Keep the timestamp
@@ -6363,7 +6419,7 @@ static void photodiode_raw_push(uint32_t entry_dwt,
     __builtin_trap(); // loss of captured evidence is a system integrity failure
   }
   auto& packet = g_photodiode_raw[head & (PHOTODIODE_RAW_CAPACITY - 1U)];
-  packet.tail = tail_observation;
+  packet.tail = {};
   packet.entry_dwt = entry_dwt;
   packet.irq_count = g_photodiode_subscription.diag.irq_count;
   packet.arrival = arrival;
@@ -6373,40 +6429,31 @@ static void photodiode_raw_push(uint32_t entry_dwt,
   packet.primask = interrupt_primask();
   packet.ipsr = interrupt_ipsr();
   packet.kind = kind;
+  if (kind == photodiode_capture_kind_t::PHYSICAL && g_photodiode_observe_tail) {
+    __atomic_store_n(&g_photodiode_fall, &packet, __ATOMIC_RELEASE);
+    photodiode_select_edge(PHOTODIODE_GPIO_FALLING_ICR);
+    // Check HIGH once after changing sense. Never time a fall with a pin read
+    // or let a pulse already over acquire a later pulse's trailing edge.
+    if (!interrupt_photodiode_level_high()) {
+      photodiode_finish_fall({nor14_result_t::DELAYED});
+      return;
+    }
+    GPIO2_IMR |= PHOTODIODE_GPIO2_MASK;
+    __asm__ volatile ("dsb" ::: "memory");
+    return;
+  }
   __atomic_store_n(&g_photodiode_raw_head, head + 1U, __ATOMIC_RELEASE);
 }
 
-// Keep the leading timestamp, arrival evidence, and first-edge gate intact.
-// At 500 ns a second full GPIO interrupt could be serviced only after the
-// first returns. Instead bracket the same pulse in this bounded P0 visit.
-// Stagger the polling loop across launches to reduce fixed-phase sampling.
-// No changes to MOD timing, CH1 scheduling, ADC registers or interrupt sense.
-static __attribute__((noinline)) nor14_tail_t photodiode_observe_tail(uint32_t entry) {
-  static uint32_t phase = 0;
-  phase = (phase + 5U) & 7U;
-  const uint32_t offset = phase;
-  for (uint32_t i = offset; i; --i) __asm__ volatile ("nop");
-  auto tail = nor14_observe(entry, []() { return ARM_DWT_CYCCNT; },
-                             []() { return (GPIO2_PSR & PHOTODIODE_GPIO2_MASK) != 0U; });
-  tail.phase = offset;
-  return tail;
-}
-
 static void photodiode_gpio2_isr(void) {
+  // Both timestamps use the same instruction before any polarity dispatch.
   const uint32_t isr_entry_dwt_raw = ARM_DWT_CYCCNT;
   const uint32_t status =
       GPIO2_ISR & GPIO2_IMR & PHOTODIODE_GPIO2_HIGH_HALF_MASK;
-  // Reuse the asserted pin status. Sample pending sources and SpinIdle at
-  // entry. The blocker latch and lower-priority contexts cannot advance
-  // during this P0 visit, so they can be read after the short observation.
   const bool pd_pending = (status & PHOTODIODE_GPIO2_MASK) != 0U;
-  nor14_tail_t tail{};
   const interrupt_arrival_capture_t arrival_capture =
       interrupt_delay_capture_entry_impl(interrupt_execution_source_t::PHOTODIODE,
-          pd_pending, [&]() {
-            if (pd_pending && g_photodiode_observe_tail)
-              tail = photodiode_observe_tail(isr_entry_dwt_raw);
-          });
+                                         pd_pending);
   interrupt_isr_diag_enter(
       g_interrupt_priority_runtime.photodiode, isr_entry_dwt_raw);
   interrupt_note_science_preemption(
@@ -6416,11 +6463,30 @@ static void photodiode_gpio2_isr(void) {
   // NVIC delivery can outlive GPIO status cleared at an acquisition boundary.
   // An empty entry carries no edge: leave GPIO untouched and complete the ISR
   // bookkeeping below. A later edge remains pending for its own capture.
-  if ((status & PHOTODIODE_GPIO2_MASK) != 0U) {
-    GPIO2_ISR = PHOTODIODE_GPIO2_MASK;
-    dmb_barrier();
-    photodiode_raw_push(isr_entry_dwt_raw, arrival_capture,
-                        photodiode_capture_kind_t::PHYSICAL, tail);
+  if (pd_pending) {
+    if (const auto* rise = photodiode_pending_fall()) {
+      auto& diag = g_photodiode_subscription.diag;
+      ++diag.fall_irq_count;
+      diag.last_fall_entry_dwt_raw = isr_entry_dwt_raw;
+      const uint32_t width = isr_entry_dwt_raw - rise->entry_dwt;
+      // A peer pending-at-exit witness means the falling ISR had to wait.
+      // Never rewrite the original rising arrival or feed the falling event
+      // to the leading-edge classifier's SpinIdle baseline.
+      const bool blocked = arrival_capture.blocker != interrupt_execution_source_t::NONE &&
+          (uint32_t)(isr_entry_dwt_raw - arrival_capture.blocker_exit_dwt) <=
+              INTERRUPT_DELAY_TAILCHAIN_MAX_GAP_CYCLES;
+      if (width > NOR14_RX_MAX)
+        photodiode_finish_fall({nor14_result_t::MISSING});
+      else if (blocked || interrupt_photodiode_level_high())
+        photodiode_finish_fall({nor14_result_t::DELAYED});
+      else
+        photodiode_finish_fall({nor14_result_t::IRQ, width});
+    } else {
+      GPIO2_ISR = PHOTODIODE_GPIO2_MASK;
+      dmb_barrier();
+      photodiode_raw_push(isr_entry_dwt_raw, arrival_capture,
+                          photodiode_capture_kind_t::PHYSICAL);
+    }
   }
   const bool preempted_after_entry =
       g_interrupt_priority_runtime.photodiode.preempted_during_current_entry;
@@ -6436,9 +6502,14 @@ static void photodiode_gpio2_isr(void) {
   if (diag.last_isr_wall_cycles > diag.max_isr_wall_cycles)
     diag.max_isr_wall_cycles = diag.last_isr_wall_cycles;
   if (preempted_after_entry) diag.preempted_after_entry_count++;
-  // Quiet admission reserves this complete physical ISR residence. Enforce its
-  // premise at the tail, including the optional bounded falling observation.
-  if ((status & PHOTODIODE_GPIO2_MASK) != 0U &&
+  // An edge pending before the rising ISR exits could only tail-chain.
+  // Give up this fall if the rise service reaches the valid width window.
+  if (pd_pending && photodiode_pending_fall() &&
+      (interrupt_photodiode_gpio2_pending() ||
+       (uint32_t)(ARM_DWT_CYCCNT - isr_entry_dwt_raw) >= NOR14_RX_MIN))
+    photodiode_finish_fall({nor14_result_t::DELAYED});
+  // Enforce the physical ISR residence assumed by quiet admission.
+  if (pd_pending &&
       (uint32_t)(ARM_DWT_CYCCNT - isr_entry_dwt_raw) >=
           photons_pd_out_isr_budget_cycles()) __builtin_trap();
 }
@@ -6633,7 +6704,8 @@ uint32_t interrupt_recover_publication_custody_reset_count(void) {
 // ============================================================================
 
 static bool photodiode_foreground_ready(void*) {
-  return __atomic_load_n(&g_photodiode_raw_head, __ATOMIC_ACQUIRE) !=
+  return photodiode_fall_expired() ||
+      __atomic_load_n(&g_photodiode_raw_head, __ATOMIC_ACQUIRE) !=
       __atomic_load_n(&g_photodiode_raw_tail, __ATOMIC_RELAXED);
 }
 
@@ -6869,6 +6941,17 @@ void interrupt_photodiode_service_pending(void) {
       interrupt_primask() != 0U || g_photodiode_service_running ||
       g_photodiode_boundary_capturing) __builtin_trap();
   g_photodiode_service_running = true;
+  // A boundary always drains the preceding rise, even if interrupted by a STOP.
+  // Normal foreground work never waits for the second interrupt or disables
+  // the detector during an on-time pulse.
+  if (g_photodiode_boundary_open) {
+    // boundary_begin already owns the disabled detector vector.
+    if (photodiode_pending_fall()) photodiode_finish_fall({nor14_result_t::MISSING});
+  } else if (photodiode_fall_expired()) {
+    const bool prior = photodiode_guard_enter();
+    if (photodiode_pending_fall()) photodiode_finish_fall({nor14_result_t::MISSING});
+    photodiode_guard_exit(prior);
+  }
   const uint32_t stop = __atomic_load_n(&g_photodiode_raw_head, __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&g_photodiode_raw_tail, __ATOMIC_RELAXED);
   if ((uint32_t)(stop - tail) > PHOTODIODE_RAW_CAPACITY) __builtin_trap();
@@ -6891,7 +6974,7 @@ void interrupt_photodiode_service_pending(void) {
 void process_interrupt_photodiode_gpio_irq(uint32_t isr_entry_dwt_raw) {
   // Test injection must serialize with the sole physical producer.
   const bool prior = photodiode_guard_enter();
-  if ((GPIO2_IMR & PHOTODIODE_GPIO2_MASK) != 0U) {
+  if (!photodiode_pending_fall() && (GPIO2_IMR & PHOTODIODE_GPIO2_MASK) != 0U) {
     photodiode_raw_push(isr_entry_dwt_raw, interrupt_arrival_capture_t{},
                         photodiode_capture_kind_t::SYNTHETIC);
   }
@@ -7776,6 +7859,8 @@ FLASHMEM void process_interrupt_init(void) {
   g_photodiode_subscription.diag.lane = PHOTODIODE_DESCRIPTOR.lane;
   g_photodiode_subscription.diag.source_pin = (uint32_t)PHOTODIODE_EDGE_PIN;
   g_photodiode_subscription.diag.isr_entry_to_edge_correction_cycles = 0;
+  g_photodiode_fall = nullptr;
+  g_photodiode_observe_tail = false;
   g_photodiode_raw_head = 0U;
   g_photodiode_raw_tail = 0U;
   g_photodiode_window = photodiode_window_t{};
@@ -8111,6 +8196,10 @@ static FLASHMEM void add_photodiode_report(Payload& payload,
   add_u32("start_count", diag.start_count);
   add_u32("stop_count", diag.stop_count);
   add_u32("irq_count", diag.irq_count);
+  add_u32("fall_irq_count", diag.fall_irq_count);
+  add_u32("fall_missing_count", diag.fall_missing_count);
+  add_u32("fall_delayed_count", diag.fall_delayed_count);
+  add_u32("last_fall_entry_dwt_raw", diag.last_fall_entry_dwt_raw);
   add_u32("callback_count", diag.callback_count);
   add_u32("callback_missing_count", diag.callback_missing_count);
   add_u32("inactive_edge_count", diag.inactive_edge_count);

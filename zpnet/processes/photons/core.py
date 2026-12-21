@@ -1,7 +1,7 @@
-"""PHOTONS R500: rising-edge timing at fixed drive, without normalization.
+"""PHOTONS QFI4 paired interrupt timing at fixed drive.
 
 The Teensy owns physical races, admission, GNSS projection, campaign boundaries
-and RAW means. HIGH1/LOW1 and their derivatives are only observations.
+and RAW means. The Pi applies NOR14-QFI to the paired population.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from zpnet.shared.temperature_monitor import (
     TemperatureTarget, live_temperature, new_campaign_temperature, next_campaign_temperature,
 )
 from zpnet.shared.photons_voltage import (
-    NOR11_ACQUISITION_ID, NOR11_MODEL, RAW500_ACQUISITION_ID,
+    NOR11_ACQUISITION_ID, NOR11_MODEL, QFI4_ACQUISITION_ID,
     voltage_coefficients, voltage_coefficient_fields,
     pd_sample_moments as _pd_sample_moments, pd_low_statistics as _pd_low_statistics,
 )
@@ -59,7 +59,7 @@ _laser_dac = LaserDac()  # Pi SMBus2; construction performs no hardware I/O.
 
 # Wire identities, not a model selector. The producer stays RAW.
 ACTIVE_LAP_MODEL = NOR11_MODEL
-ACQUISITION_ID = RAW500_ACQUISITION_ID
+ACQUISITION_ID = QFI4_ACQUISITION_ID
 PHOTONS_MEASUREMENT_SCHEMA = "PI_PHOTONS_MEASUREMENT_V1"
 THERMAL_SENSOR_PATHS = {
     "pi": (("environment", "pi"), "PI.I2C1.BME280.0x76"),
@@ -1809,7 +1809,7 @@ class AnalysisState:
         """Admit all populations before allowing any live actuator operation."""
         phase = "nor12r_" if "nor12" in row else ""
         if row["photons"]["stats"]["acquisition_id"] == NOR11_ACQUISITION_ID:
-            # Historical long-pulse replay only, never a live R500 fallback.
+            # Historical long-pulse replay only, never a live QFI4 fallback.
             campaign = row.get("campaign")
             legacy = campaign and campaign.get("lap_model") != nor12r.B_MODEL
             row["nor12r"] = nor12r.result(row) if legacy else nor12r.fixed_result(row)
@@ -1835,7 +1835,7 @@ class AnalysisState:
         calibration.apply(row)
         campaign = row.get("campaign")
         if campaign is None or campaign.get("lap_model") == nor12r.Q_MODEL:
-            # A live R500 row owns one population. Discard the provisional
+            # A live QFI4 row owns one population. Discard the provisional
             # admission, including RAW scatter, before counting these pairs.
             self._restore_populations(saved)
             row["nor12r"] = nor12r.q_result(row)
@@ -11159,7 +11159,7 @@ def cmd_start(args: Optional[dict]) -> dict:
     except Exception as exc:
         return {"success": False, "message": str(exc)}
 
-    # Preserve the R500 acquisition check. Optical coverage is reported
+    # Preserve the QFI4 acquisition check. Optical coverage is reported
     # separately and cannot prevent collecting a RAW control measurement.
     latest_lap = latest_photons.get("nor12r", {})
     if latest_lap.get("schema") == nor12r.Q_SCHEMA:
@@ -11889,7 +11889,7 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
         race_flight = race.get("flight_ns")
         race_flight = race_flight if isinstance(race_flight, dict) else {}
         lap = report.get("nor12r") or {}
-        q = payload.get("lap_model") == nor12r.Q_MODEL
+        q = payload.get("lap_model") in nor12r.Q_MODELS
         latest_mean = instrument_stats.get("mean_lap_ns")
         if q:
             total = (lap.get("lap_buckets") or {}).get("total") or {}
@@ -11919,7 +11919,7 @@ def cmd_list_campaigns(args: Optional[dict]) -> Dict[str, Any]:
                     "raw_mean_lap_ns": report["campaign_stats"].get("mean_lap_ns"),
                 } if "nor12r" in report else {}),
                 **({
-                    "lap_model": nor12r.Q_MODEL,
+                    "lap_model": payload["lap_model"],
                     "nor14_pin": payload.get("nor14_pin"),
                     "nor14_population": payload.get("nor14_population"),
                     "nor14_start": payload.get("nor14_start"),

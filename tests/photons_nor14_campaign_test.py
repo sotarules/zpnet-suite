@@ -16,7 +16,7 @@ from zpnet.processes.photons.lap_scatter import LapScatter
 class Campaign(unittest.TestCase):
     def setUp(self):
         self.owner = dict(campaign="Drive", campaign_id=7, started_at="UTC", start_after_sequence=1,
-                          nor14_pin=dict(profile="ClosedQH1", revision=201, policy="WELFORD_MEAN", seed=.33),
+                          nor14_pin=dict(profile="ClosedQH1FI", revision=201, policy="WELFORD_MEAN", seed=.33),
                           lap_bookend_window="60_min", lap_model=nor12r.Q_MODEL)
         self.scatter = LapScatter()
         self.counts = {}
@@ -102,6 +102,22 @@ class Campaign(unittest.TestCase):
         self.assertEqual(listed["latest_raw_mean_lap_ns"], 5150.)
         self.assertEqual(listed["raw_mean_lap_ns"], 5150.)
         self.assertEqual(listed["nor14_population"], pop)
+
+    def test_archived_r500_campaign_keeps_its_model_and_paired_mean(self):
+        archived = dict(lap_model="NOR14-Q", nor14_pin=dict(profile="ClosedQH1", revision=201),
+                        report=dict(instrument_stats=dict(mean_lap_ns=5150.),
+                                    campaign_stats=dict(mean_lap_ns=5149.),
+                                    nor12r=dict(model="NOR14-Q", source="APPLIED",
+                                                lap_buckets=dict(total=dict(mean_lap_ns=5131.)))))
+        with patch.object(core, "open_db") as db:
+            cur = db.return_value.__enter__.return_value.cursor.return_value
+            cur.fetchall.return_value = [dict(id=6, campaign_type="LANTERN", campaign="Previous",
+                                              active=False, payload=archived)]
+            listed, = core.cmd_list_campaigns({})["payload"]["campaigns"]
+        self.assertEqual(listed["lap_model"], "NOR14-Q")
+        self.assertEqual(listed["nor14_pin"], archived["nor14_pin"])
+        self.assertEqual(listed["latest_mean_lap_ns"], 5131.)
+        self.assertEqual(listed["latest_raw_mean_lap_ns"], 5150.)
 
     def test_legacy_hot_cut_and_empty_pair_population(self):
         first = observation(1, 800, self.counts)

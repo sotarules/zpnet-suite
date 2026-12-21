@@ -22,6 +22,7 @@ def test_cold_start():
 #include "config.h"
 #include "process_interrupt.h"
 #define F_CPU_ACTUAL DWT_EXPECTED_PER_PPS
+static uint32_t ARM_DWT_CYCCNT = 0;
 static uint32_t interrupt_ipsr() { return 0; }
 static bool photodiode_guard_enter() { return false; }
 static void photodiode_guard_exit(bool) {}

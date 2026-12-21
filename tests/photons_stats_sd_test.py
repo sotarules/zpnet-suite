@@ -14,6 +14,7 @@ if __name__ == "__main__":
 
 from zpnet.shared import display_format as display
 from zpnet.shared.photons_advisory import advisory, nor12_control
+from zpnet.shared.photons_voltage import Q_MODELS
 from zpnet.stats.display import display_model
 
 
@@ -22,7 +23,7 @@ def main():
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name != "main"]
     ns = {"math": math, "FEED_MAX_AGE_S": 4.0,
-          "advisory": advisory, "nor12_control": nor12_control,
+          "Q_MODELS": Q_MODELS, "advisory": advisory, "nor12_control": nor12_control,
           "_recovery": (1., "NOMINAL"), "time": SimpleNamespace(monotonic=lambda: 2.),
           "optical_summary": display.optical_summary, "optical_fan_text": display.optical_fan_text,
           "optical_heater_text": display.optical_heater_text, "photons_model_label": display.photons_model_label,

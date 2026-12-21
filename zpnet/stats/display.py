@@ -2,6 +2,8 @@
 
 import re
 
+from zpnet.shared.photons_voltage import Q_MODELS
+
 
 # Local and public viewers share one projection. Campaign names are visible,
 # but publish only known diagnostic codes, never exception text.
@@ -90,7 +92,9 @@ def photons_section(frame):
         # A missing LOW or unusable threshold can leave HIGH1 eligible.
         if status in ("ADC", "THRESHOLD"):
             return panel("TRAINING · PARTIAL", "amber", "HIGH1 ONLY", pairs, "pairs")
-        return panel("TRAINING · ACTIVE", "green", "NOR14-Q" + rev, pairs, "pairs")
+        model = frame.get("lap_model")
+        label = model if model in Q_MODELS else "NOR14"
+        return panel("TRAINING · ACTIVE", "green", label + rev, pairs, "pairs")
 
     # The science gate always says SCIENCE. Only the canonical LAP tells
     # us whether a measurement survived. A FIXED fallback is still timed.

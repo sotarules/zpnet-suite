@@ -34,9 +34,10 @@ static constexpr uint64_t NS_PER_MICROSECOND = 1000ULL;
 // Every allowed cadence leaves the complete receive horizon and HIGH capture
 // residence before the next launch. A late return must never become evidence
 // for a later shot. Keep the default 1000/s cadence for either fiber spool.
-// Short-pulse scope run: 300 nominal MOD HIGH cycles at 600 MHz. This is
-// neither the returned pulse width nor the receive window.
-static constexpr uint64_t PHOTONS_RACE_PULSE_NS = 500ULL;
+// QFI4: 2400 nominal MOD HIGH cycles at 600 MHz. An independent falling
+// interrupt may follow the last admitted rise by up to 5 us.
+static constexpr uint64_t PHOTONS_RACE_PULSE_NS = 4000ULL;
+static constexpr uint32_t PHOTONS_FALL_WINDOW_NS = 5000U;
 static constexpr uint32_t PHOTONS_RECEIVE_MIN_NS = 4000U;
 static constexpr uint32_t PHOTONS_RECEIVE_MAX_NS = 200000U;
 // Conservative HIGH capture residence, also reserved by CLOCKS quiet admission.
@@ -48,10 +49,10 @@ static constexpr uint32_t PHOTONS_PD_OUT_ISR_BUDGET_NS = 35000U;
 static constexpr uint32_t PHOTONS_DEFAULT_LAPS_PER_SECOND = 1000U;
 static constexpr uint32_t PHOTONS_MIN_LAPS_PER_SECOND = 1U;
 // The extra nanosecond makes the minimum cadence strictly longer than the
-// receive-plus-ADC horizon (4255/s with the current commissioning bounds).
+// receive, falling IRQ and ADC horizon (4166/s with these bounds).
 static constexpr uint32_t PHOTONS_MAX_LAPS_PER_SECOND = (uint32_t)(
     NS_PER_SECOND / ((uint64_t)PHOTONS_RECEIVE_MAX_NS +
-                     PHOTONS_PD_OUT_ISR_BUDGET_NS + 1ULL));
+                     PHOTONS_FALL_WINDOW_NS + PHOTONS_PD_OUT_ISR_BUDGET_NS + 1ULL));
 
 // --------------------------------------------------------------
 // 10 MHz clock constants
@@ -167,8 +168,8 @@ static const int LASER_MOD_PIN      = 35;
 static const int PHOTODIODE_EDGE_PIN = 34;
 static const int PHOTODIODE_ANALOG_PIN = 40; // A16; PD200T PD OUT
 // GNSS delay from MOD HIGH to the CH1 request. The ADC samples later.
-// The 1 km spool sweep with a 500 ns MOD pulse placed the HIGH1 plateau
-// between 4600 and 4800 ns. Repeat the sweep if the optical path changes.
+// Retain the 1 km spool's leading-edge setting. Verify the HIGH1 plateau
+// on QFI4 before interpreting fits. The request is armed during MOD HIGH.
 static constexpr uint32_t PHOTONS_PD_OUT_HIGH_DELAY_NS = 4700U;
 // A timed-out ADC conversion loses only that voltage witness, never a LAP.
 // Retain the conservative Priority-0 reservation until new residence is measured.

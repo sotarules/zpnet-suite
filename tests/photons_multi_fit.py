@@ -21,7 +21,7 @@ from collections import defaultdict
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
 from zpnet.shared.photons_voltage import (
-    HIGH1_VOLTAGE_SOURCE, NOR11_MODEL, RAW500_ACQUISITION_ID, VOLTAGE_MODELS,
+    HIGH1_VOLTAGE_SOURCE, NOR11_MODEL, RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID, VOLTAGE_MODELS,
     fragment_high1, voltage_adjustment,
 )
 
@@ -62,10 +62,10 @@ def observation(ident, p):
         model = norm['model_id']
         if model not in VOLTAGE_MODELS:
             raise ValueError(f'{ident}: unknown voltage model {model}')
-        # R500 preserves the firmware RAW witness alongside the Pi NOR14-Q LAP.
+        # R500 and QFI4 preserve the firmware RAW witness alongside the Pi LAP.
         acquisition = int(f['stats']['acquisition_id'])
         if acquisition != VOLTAGE_MODELS[model][0] and not (
-                model == NOR11_MODEL and acquisition == RAW500_ACQUISITION_ID):
+                model == NOR11_MODEL and acquisition in (RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID)):
             raise ValueError(f'{ident}: voltage model/acquisition identity mismatch')
     if source == HIGH1_VOLTAGE_SOURCE:
         high1 = fragment_high1(norm, pd)

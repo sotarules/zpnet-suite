@@ -7,6 +7,7 @@
     zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor13b
     zt photons_voltage_witness --rows 120 --show 12 --fast --require-raw
     zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor14q
+    zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor14qfi
 
 Reads latest persisted LANTERN/PHOTONS_V1 campaign_detail rows, including
 campaign-less observations. Does not listen to PUBSUB, invoke firmware RPC,
@@ -19,7 +20,7 @@ NOR10 records its lagged synthetic input and the fraction of warming correction 
 NOR11 publishes the measured LAP and records HIGH1 as telemetry.
 NOR12 records a Pi DAC decision beside that same unchanged RAW witness.
 NOR12R and NOR13-B record their Pi corrections separately from RAW timing.
-R500 preserves RAW. NOR14-Q combines measured pairs using the recorded
+R500 and QFI4 preserve RAW. NOR14-Q and NOR14-QFI combine measured pairs using the recorded
 coefficient. INTERPOLATED bridges missing levels. CLAMPED holds the nearest
 learned endpoint for up to four grid steps. FIXED marks the 0.33 fallback.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
@@ -45,19 +46,22 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from zpnet.processes.photons import nor14_alpha as alpha
+from zpnet.processes.photons.nor12r import Q_SCHEMA
+from zpnet.processes.photons.nor14_calibration import DEFAULT_PROFILE
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
-VERSION = '2026-12-20.2'
+VERSION = '2026-12-21.1'
 NOR12R_SCHEMA = 'PI_PHOTONS_NOR12R_V1'
 NOR13B_SCHEMA = 'PI_PHOTONS_NOR13B_V1'
 RAW_SCHEMA = 'PI_PHOTONS_RAW_V1'
-Q_SCHEMA = 'PI_PHOTONS_NOR14Q_V1'
 Q_LEARNED = ('APPLIED', 'INTERPOLATED', 'CLAMPED')
 Q_SOURCES = (*Q_LEARNED, 'FIXED', 'UNAVAILABLE')
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
-    H10T_MODEL, h10t_terms, check_h10t_cut, RAW500_ACQUISITION_ID,
+    H10T_MODEL, h10t_terms, check_h10t_cut, RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID,
+    Q_MODEL, LEGACY_Q_MODEL, Q_MODELS,
     NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
     Q355_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
     fragment_high1, pd_low_statistics, voltage_adjustment, voltage_application, voltage_local_slope,
@@ -131,11 +135,14 @@ class Observation:
     nor12: dict | None = None
     nor12r: dict | None = None
     raw_60s_ns: float | None = None
+    acquisition_id: int | None = None
 
     @property
     def pi_model(self):
         if self.nor12r is not None:
-            return {RAW_SCHEMA: 'RAW', Q_SCHEMA: 'NOR14-Q', NOR13B_SCHEMA: 'NOR13-B',
+            if self.nor12r['schema'] == Q_SCHEMA:
+                return self.nor12r['model']
+            return {RAW_SCHEMA: 'RAW', NOR13B_SCHEMA: 'NOR13-B',
                     NOR12R_SCHEMA: 'NOR12R'}[self.nor12r['schema']]
 
     @property
@@ -166,6 +173,8 @@ def arguments(argv):
                           help='require unchanged Pi RAW and an unmixed 500 ns pulse setting on every row')
     required.add_argument('--require-nor14q', action='store_true',
                           help='require NOR14-Q on every row and at least one paired LAP')
+    required.add_argument('--require-nor14qfi', action='store_true',
+                          help='require QFI4, 4000 ns, falling IRQ and ClosedQH1FI on every row and at least one paired LAP')
     add_read_arguments(p)
     args = p.parse_args(argv[1:])
     validate_read_arguments(p, args)
@@ -284,35 +293,54 @@ def check_nor13b(payload, raw, result, d):
 
 def check_nor14q(photons, raw, result):
     """Reconstruct LAP with the recorded weight without refitting history."""
-    if result['model'] != 'NOR14-Q' or result['raw_ns'] != (raw['mean'] if raw['n'] else None):
-        raise ValueError('NOR14-Q model or independent RAW mismatch')
+    qfi = photons['stats']['acquisition_id'] == QFI4_ACQUISITION_ID
+    model = Q_MODEL if qfi else LEGACY_Q_MODEL
+    if result['model'] != model or result['raw_ns'] != (raw['mean'] if raw['n'] else None):
+        raise ValueError(f'{model} model or independent RAW mismatch')
+    if qfi != (result['profile'] == DEFAULT_PROFILE):
+        raise ValueError(f'{model} profile mismatch')
     source = result['source']
     if source == 'UNAVAILABLE':
         if result['n'] or any(result[k] is not None
                               for k in ('lap_ns', 'fall_weight', 'adjustment_ns', 'normalized_flight_ns')):
-            raise ValueError('unavailable NOR14-Q carries a LAP')
+            raise ValueError(f'unavailable {model} carries a LAP')
         return
-    w = finite(result['fall_weight'], 'NOR14-Q wF')
+    if qfi:
+        check_qfi_capture(photons)
+    w = finite(result['fall_weight'], f'{model} wF')
     if source == 'FIXED':
         if w != .33 or result['reason'] not in ('WARMUP', 'NO_DIRECTION', 'NO_COVERAGE', 'ADC', 'THRESHOLD'):
-            raise ValueError('NOR14-Q fixed fallback must use 0.33 with a recorded reason')
+            raise ValueError(f'{model} fixed fallback must use 0.33 with a recorded reason')
     elif source not in Q_LEARNED or result['reason'] != source or not 0 <= w <= 1:
-        raise ValueError('unexpected NOR14-Q source or weight')
+        raise ValueError(f'unexpected {model} source or weight')
     if result['reason'] not in ('ADC', 'THRESHOLD'):
         pd = photons['pd_out']
         low, high = pd['low1_mv'], pd['high1_mv']
         if not (pd_low_statistics(pd)['count'] and low < 270 < high):
-            raise ValueError('NOR14-Q requires an observed threshold crossing')
-        expect_close(result['q'], (270 - low) / (high - low), 'NOR14-Q threshold fraction', 1e-9)
+            raise ValueError(f'{model} requires an observed threshold crossing')
+        expect_close(result['q'], (270 - low) / (high - low), f'{model} threshold fraction', 1e-9)
     edge = photons['nor14']
     n = edge['n']
     if (not raw['n'] or not n or result['n'] != n or edge['cps'] != photons['core']['dwt_cycles_per_second']
             or edge['population'] != 'POST_SEED_PRE_CORE' or result['normalized_flight_ns']['n'] != n):
-        raise ValueError('NOR14-Q pair population disagrees with firmware')
+        raise ValueError(f'{model} pair population disagrees with firmware')
     lap = ((1 - w) * edge['r'] + w * edge['f2'] / 2) * 1e9 / (n * edge['cps'])
-    expect_close(result['lap_ns'], lap, 'NOR14-Q paired LAP', 1e-9)
-    expect_close(result['normalized_flight_ns']['mean'], lap, 'NOR14-Q paired mean', 1e-9)
-    expect_close(result['adjustment_ns'], lap - raw['mean'], 'NOR14-Q offset from RAW', 1e-9)
+    expect_close(result['lap_ns'], lap, f'{model} paired LAP', 1e-9)
+    expect_close(result['normalized_flight_ns']['mean'], lap, f'{model} paired mean', 1e-9)
+    expect_close(result['adjustment_ns'], lap - raw['mean'], f'{model} offset from RAW', 1e-9)
+
+
+def check_qfi_capture(photons):
+    edge = photons.get('nor14')
+    race = photons['race']
+    if (not edge or edge['schema'] != alpha.QFI_SCHEMA or edge['population'] != alpha.POPULATION
+            or edge['enabled'] != 1 or edge['changes'] or race['pulse_ns'] != alpha.QFI_PULSE_NS
+            or race['pulse_changes_this_fragment']):
+        raise ValueError('NOR14-QFI pulse or capture mismatch')
+    losses = [edge[key] for key in alpha.QFI_LOSSES]
+    if (edge['f2'] % 2 or min(losses) < 0 or edge['n'] + sum(losses) > edge['input']
+            or edge['input'] != photons['core']['input_count']):
+        raise ValueError('NOR14-QFI interrupt pair or loss accounting mismatch')
 
 
 def check_nor12r(payload, raw):
@@ -326,8 +354,8 @@ def check_nor12r(payload, raw):
             or type(d['enabled']) is not bool or not isinstance(d['status'], str)):
         raise ValueError('Pi result or controller decision identity mismatch')
     stats = payload['photons']['stats']
-    if (result['schema'] in (RAW_SCHEMA, Q_SCHEMA)) != (stats['acquisition_id'] == RAW500_ACQUISITION_ID):
-        raise ValueError('Pi policy and R500 acquisition epoch disagree')
+    if (result['schema'] in (RAW_SCHEMA, Q_SCHEMA)) != (stats['acquisition_id'] in alpha.PROTOCOLS):
+        raise ValueError('Pi policy and acquisition epoch disagree')
     if result['schema'] == Q_SCHEMA:
         return check_nor14q(payload['photons'], raw, result)
     if result['schema'] == RAW_SCHEMA:
@@ -402,9 +430,9 @@ def parse_row(row_id, campaign, payload):
     stats = photons['stats']
     measurement = payload['measurement']
     policy = payload['normalization']
-    raw500 = fw['model_id'] == NOR11_MODEL and stats['acquisition_id'] == RAW500_ACQUISITION_ID
-    if raw500:
-        acquisition_id = RAW500_ACQUISITION_ID
+    paired_epoch = fw['model_id'] == NOR11_MODEL and stats['acquisition_id'] in alpha.PROTOCOLS
+    if paired_epoch:
+        acquisition_id = stats['acquisition_id']
     if int(stats['acquisition_id']) != acquisition_id or int(measurement['acquisition_id']) != acquisition_id:
         raise ValueError('Teensy/Pi acquisition epoch mismatch')
     if measurement['authority'] != 'TEENSY.PHOTONS':
@@ -426,7 +454,7 @@ def parse_row(row_id, campaign, payload):
     if adc_n != int(fw['adc_sample_count']):
         raise ValueError('voltage witness ADC N differs from PD OUT sample N')
     ref = finite(fw['reference_mv'], 'reference_mv')
-    voltage = None if raw500 and not adc_n else finite(fw['high_mv'], 'high_mv')
+    voltage = None if paired_epoch and not adc_n else finite(fw['high_mv'], 'high_mv')
     slope = voltage_local_slope(fw, ref if voltage is None else voltage)
     adjustment = finite(fw['adjustment_ns'], 'adjustment_ns')
     # The current-fragment ADC population stays an independent acquisition
@@ -506,7 +534,7 @@ def parse_row(row_id, campaign, payload):
                 or measurement['normalized_flight_ns'] is not None):
             raise ValueError('empty NOR-H fragment carries a correction or normalized measurement')
         return None
-    if adc_n == 0 and not raw500:
+    if adc_n == 0 and not paired_epoch:
         raise ValueError('accepted race population has no ADC voltage evidence')
     if measurement['status'] != expected_status:
         raise ValueError('accepted flight population status disagrees with its strategy')
@@ -525,7 +553,7 @@ def parse_row(row_id, campaign, payload):
     terms = h10t_terms(voltage, fw['temperature_c']) if thermal else (None, None)
     return Observation(
         id=row_id, sequence=int(payload['sequence']), reset=int(stats['reset_count']),
-        campaign=campaign, model=str(fw['model_id']), voltage_mv=voltage,
+        acquisition_id=acquisition_id, campaign=campaign, model=str(fw['model_id']), voltage_mv=voltage,
         applied_temperature_c=(float(fw['temperature_c']) if thermal or fw['model_id'] in THERMAL_MODELS else None),
         temperature_age_ms=fw['temperature_age_ms'] if thermal else None,
         temperature_sequence=fw['temperature_sequence'] if thermal else None,
@@ -605,7 +633,7 @@ def summary(rows):
             'lap_range_ns': [min(laps), max(laps)] if laps else None,
             'between_fragment_sd_ps': sd(laps) * 1000 if laps else None,
         }
-        if rows[0].pi_model == 'NOR14-Q':
+        if rows[0].pi_model in Q_MODELS:
             info['nor12r']['seconds'] = {
                 source: sum(r.nor12r['source'] == source for r in rows)
                 for source in Q_SOURCES}
@@ -617,6 +645,7 @@ def split_epochs(rows):
     for row in rows:
         if (not groups or row.sequence != groups[-1][-1].sequence + 1
                 or row.reset != groups[-1][-1].reset
+                or row.acquisition_id != groups[-1][-1].acquisition_id
                 or row.servo_mode != groups[-1][-1].servo_mode
                 or row.pi_model != groups[-1][-1].pi_model
                 or row.model != groups[-1][-1].model
@@ -628,14 +657,15 @@ def split_epochs(rows):
 
 def check_q_minute(minute, bucket):
     """Recompute both pair-weighted populations from observed single seconds."""
+    model = minute[0].pi_model
     if bucket['span_seconds'] != 60 or bucket['missing_seconds']:
-        raise ValueError('NOR14-Q 60-SEC time span mismatch')
+        raise ValueError(f'{model} 60-SEC time span mismatch')
     for source in Q_SOURCES:
         label = source.lower()
         key = label + '_seconds'
         count = bucket.get(key, 0) if source in ('INTERPOLATED', 'CLAMPED') else bucket[key]
         if count != sum(r.nor12r['source'] == source for r in minute):
-            raise ValueError(f'NOR14-Q 60-SEC {label} count mismatch')
+            raise ValueError(f'{model} 60-SEC {label} count mismatch')
     for prefix in ('', 'applied_'):
         laps = [r.nor12r for r in minute
                 if r.nor12r['n'] and (not prefix or r.nor12r['source'] == 'APPLIED')]
@@ -643,14 +673,14 @@ def check_q_minute(minute, bucket):
         total = sum(p['n'] * round(p['lap_ns'] * 1_000_000) for p in laps)
         mean = bucket[prefix + 'mean_lap_ns']
         if bucket[prefix + 'sample_count'] != n or (not n and mean is not None):
-            raise ValueError(f'NOR14-Q 60-SEC {prefix}pair count mismatch')
+            raise ValueError(f'{model} 60-SEC {prefix}pair count mismatch')
         if n:
-            expect_close(mean, total / (n * 1_000_000), 'NOR14-Q 60-SEC ' + prefix + 'paired LAP', 1e-9)
+            expect_close(mean, total / (n * 1_000_000), f'{model} 60-SEC ' + prefix + 'paired LAP', 1e-9)
 
 
 def check_nor12r_windows(rows, failures):
     """Independently sum complete observed minutes, not producer prefix rings."""
-    checked = {'NOR12R': 0, 'NOR13-B': 0, 'RAW': 0, 'NOR14-Q': 0}
+    checked = dict.fromkeys(('NOR12R', 'NOR13-B', 'RAW', *Q_MODELS), 0)
     for group in split_epochs(rows):
         model = group[0].pi_model
         if not model:
@@ -659,11 +689,11 @@ def check_nor12r_windows(rows, failures):
             minute = group[end-60:end]
             last = minute[-1]
             bucket = last.nor12r['lap_buckets'].get('60_sec')
-            if model == 'NOR14-Q':
+            if model in Q_MODELS:
                 try:
                     check_q_minute(minute, bucket)
                 except (KeyError, TypeError, ValueError) as exc:
-                    failures.append((last.id, f'NOR14-Q 60-SEC bucket error: {exc}'))
+                    failures.append((last.id, f'{model} 60-SEC bucket error: {exc}'))
                 else:
                     checked[model] += 1
                 continue
@@ -697,7 +727,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
-    print('R500 preserves firmware RAW. NOR14-Q uses paired edges. INTERPOLATED bridges missing levels. '
+    print('R500 (NOR14-Q) and QFI4 (NOR14-QFI) preserve firmware RAW and use paired edges. INTERPOLATED bridges missing levels. '
           'CLAMPED holds the nearest endpoint for up to four grid steps. FIXED uses 0.33.')
     print('Historical NOR13-B: Pi LAP = RAW + 39.89854 * (MID - 270) / (HIGH5 - LOW5) at fixed drive.')
     print('RAW, ADJUSTMENT and PUBLISHED below are firmware values, before any Pi correction.')
@@ -711,6 +741,8 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(f'Rows: checked={len(rows)}; older/unmodeled/empty={older}; H10T NO_FRESH_PD={no_pd}; closure_errors={len(failures)}')
     if getattr(args, 'require_raw', False) and rows and not failures:
         print('R500: unchanged 500 ns MOD setting verified (not a measured optical width).')
+    if getattr(args, 'require_nor14qfi', False) and rows and not failures:
+        print('QFI4 verified. 4000 ns MOD setting, falling interrupt source and ClosedQH1FI profile.')
     for ident, why in failures[:20]:
         print(f'  FAIL id={ident}: {why}')
     if len(failures) > 20:
@@ -741,8 +773,8 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
             tested = '' if r['adjusted'] else ' (nonzero correction not exercised)'
             if r['model'] == 'RAW':
                 print(f'  Pi RAW: unchanged={r["admitted"]}/{len(group)}; HIGH1 is diagnostic only')
-            elif r['model'] == 'NOR14-Q':
-                print('  Pi NOR14-Q seconds  ' + ' '.join(f'{k}={v}' for k, v in r['seconds'].items()))
+            elif r['model'] in Q_MODELS:
+                print(f"  Pi {r['model']} seconds  " + ' '.join(f'{k}={v}' for k, v in r['seconds'].items()))
             elif r['model'] == 'NOR13-B':
                 print(f'  Pi NOR13-B: admitted={r["admitted"]}/{len(group)} adjusted={r["adjusted"]}{tested}')
             else:
@@ -825,7 +857,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
                 fit_label += f' {r.pi_model}'
                 if r.pi_model == 'NOR12R':
                     fit_label += f' w={r.nor12r["weight"]:.4f}'
-                if r.pi_model == 'NOR14-Q':
+                if r.pi_model in Q_MODELS:
                     fit_label += ' ' + r.nor12r['source']
                     if r.nor12r['source'] != r.nor12r['reason']:
                         fit_label += ' ' + r.nor12r['reason']
@@ -851,9 +883,10 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     if any(r.pi_model == 'RAW' for r in rows):
         print(f'  Pi RAW: zero adjustment, unchanged LAP and buckets; '
               f'complete 60-SEC windows verified={(checked_windows or {}).get("RAW", 0)}.')
-    if any(r.pi_model == 'NOR14-Q' for r in rows):
-        print(f'  Pi NOR14-Q paired windows verified (all and applied-only) '
-              f'{(checked_windows or {}).get("NOR14-Q", 0)}.')
+    for model in Q_MODELS:
+        if any(r.pi_model == model for r in rows):
+            print(f'  Pi {model} paired windows verified (all and applied-only) '
+                  f'{(checked_windows or {}).get(model, 0)}.')
     for model in ('NOR12R', 'NOR13-B'):
         if any(r.pi_model == model for r in rows):
             print(f'  Pi {model}: checked gating and RAW + signed addition = LAP per admitted row; '
@@ -869,6 +902,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
 
 def main(argv):
     args = arguments(argv)
+    required_q = Q_MODEL if args.require_nor14qfi else LEGACY_Q_MODEL if args.require_nor14q else None
     records = []
     failures = []
     older = 0
@@ -881,11 +915,15 @@ def main(argv):
                     raise ValueError('missing required NOR12R result')
                 if args.require_nor13b and pi.get('schema') != NOR13B_SCHEMA:
                     raise ValueError('missing required NOR13-B result')
-                if args.require_nor14q and pi.get('schema') != Q_SCHEMA:
-                    raise ValueError('missing required NOR14-Q result')
+                if required_q and (pi.get('schema') != Q_SCHEMA or pi.get('model') != required_q):
+                    raise ValueError(f'missing required {required_q} result')
+                if args.require_nor14qfi and pi['source'] == 'UNAVAILABLE':
+                    # The ordinary historical report also permits OFF seconds.
+                    check_qfi_capture(payload['photons'])
                 if args.require_raw:
                     race = payload['photons']['race']
                     if (pi.get('schema') != RAW_SCHEMA or race['pulse_ns'] != 500
+                            or payload['photons']['stats']['acquisition_id'] != RAW500_ACQUISITION_ID
                             or race['pulse_changes_this_fragment'] != 0):
                         raise ValueError('expected Pi RAW with unchanged 500 ns setting')
                 observed = parse_row(row_id, campaign, payload)
@@ -909,8 +947,8 @@ def main(argv):
     failures.reverse()
     if args.require_nor13b and records and not any(r.nor12r['lap_ns'] is not None for r in records):
         failures.append((records[-1].id, 'no admitted NOR13-B LAP'))
-    if args.require_nor14q and records and not any(r.nor12r['lap_ns'] is not None for r in records):
-        failures.append((records[-1].id, 'no admitted NOR14-Q LAP'))
+    if required_q and records and not any(r.nor12r['lap_ns'] is not None for r in records):
+        failures.append((records[-1].id, f'no admitted {required_q} LAP'))
     checked_windows = check_nor12r_windows(records, failures)
     if args.jsonl:
         for r in records:
@@ -920,7 +958,8 @@ def main(argv):
         print(json.dumps({'kind': 'summary', 'checked': len(records), 'older': older, 'h10t_no_pd': no_pd,
                           'nor12r_60s_checked': checked_windows['NOR12R'],
                           'nor13b_60s_checked': checked_windows['NOR13-B'],
-                          'nor14q_60s_checked': checked_windows['NOR14-Q'],
+                          'nor14q_60s_checked': checked_windows[LEGACY_Q_MODEL],
+                          'nor14qfi_60s_checked': checked_windows[Q_MODEL],
                           'raw_60s_checked': checked_windows['RAW'],
                           'errors': [{'id': rid, 'reason': reason} for rid, reason in failures]}, separators=(',', ':')))
     else:

@@ -74,7 +74,7 @@ int main() {
   g_photons_custody_lap_count = 100;
   g_photons_custody_total_lap_gnss_ns = 10000;
 
-  assert(PHOTONS_ACQUISITION_ID == 0x52353030UL);
+  assert(PHOTONS_ACQUISITION_ID == 0x51464934UL);
   assert(!strcmp(PHOTONS_LAP_MODEL, "RAW_FLIGHT_V1"));
   assert(!strcmp(PHOTONS_LAP_APPLICATION, "RAW_PASSTHROUGH"));
 

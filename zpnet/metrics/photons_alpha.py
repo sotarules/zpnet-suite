@@ -1,5 +1,7 @@
-"""Display canonical NOR14-Q races and earlier preview publications."""
+"""Display NOR14-QFI, NOR14-Q and earlier preview publications."""
 import math
+
+from zpnet.shared.photons_voltage import Q_MODELS
 
 
 def sample(payload):
@@ -29,7 +31,7 @@ def sample(payload):
 
 def publication_key(payload):
     """Identify repeat deliveries of the same PHOTONS observation."""
-    if (payload.get("nor12r") or {}).get("model") != "NOR14-Q" and "fall_weight" not in sample(payload):
+    if (payload.get("nor12r") or {}).get("model") not in Q_MODELS and "fall_weight" not in sample(payload):
         return None
     stats = (payload.get("photons") or {}).get("stats") or {}
     key = (payload.get("sequence"), stats.get("update_count"),
@@ -81,7 +83,7 @@ def table(rows, width):
 
 def _q_table(rows, width):
     """Always take LAP, weight and source from the same canonical publication."""
-    layout = (("SEC", -8), ("NOR14-Q", width), ("RAW LAP", width), ("q wF", 8),
+    layout = (("SEC", -8), (rows[-1]["canonical_q"]["model"], width), ("RAW LAP", width), ("q wF", 8),
               ("SOURCE", -29), ("PAIRS/IN", 9), ("HEALTH", -16), ("HIGH1 wF", 8),
               ("HIGH1 LAP", width), ("HIGH1 SOURCE", -12),
               ("RISE", width), ("FALL", width), ("MID", width))

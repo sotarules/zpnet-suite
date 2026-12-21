@@ -74,12 +74,12 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.gate(), "LEARNING")
         self.assertEqual(self.svc.info(None)["revision"], 0)
         self.feed(3)
-        first = self.store.load("ClosedQH1")
+        first = self.store.load(cal.DEFAULT_PROFILE)
         self.assertEqual(first["revision"], 1)
         # q rises and HIGH1 falls. Both learn by crossing adjacent nodes.
         for t in (30.1, 30.2, 30.3, 30.4):
             self.feed(60, t)
-        saved = self.store.load("ClosedQH1")
+        saved = self.store.load(cal.DEFAULT_PROFILE)
         self.assertTrue(saved["curves"]["ASC"])
         self.assertTrue(saved["high1"]["curves"]["DESC"])
         self.assertEqual(saved["reference"], first["reference"])
@@ -88,7 +88,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.svc.pin()["revision"], saved["revision"])
         self.feed(1)
         self.assertEqual(self.gate(), "DWELL")
-        self.assertEqual(self.store.load("ClosedQH1"), saved)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
 
     def test_interruption_discards_pending_minute_and_restarts_dwell(self):
         self.boot()
@@ -105,7 +105,7 @@ class AutomaticTest(unittest.TestCase):
                 self.assertEqual(self.gate(), "DWELL")
                 self.assertEqual(self.svc.info(None)["revision"], 0)
         self.svc.close()
-        self.assertIsNone(self.store.load("ClosedQH1", create=True))
+        self.assertIsNone(self.store.load(cal.DEFAULT_PROFILE, create=True))
 
     def test_recovered_rows_cannot_train(self):
         self.boot()
@@ -121,7 +121,7 @@ class AutomaticTest(unittest.TestCase):
             self.commit(x)
         self.assertEqual(self.gate(), "DWELL")
         self.assertEqual(self.svc.info(None)["revision"], 0)
-        self.assertIsNone(self.store.load("ClosedQH1", create=True))
+        self.assertIsNone(self.store.load(cal.DEFAULT_PROFILE, create=True))
 
     def test_no_site(self):
         with self.conn:
@@ -132,12 +132,11 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.svc.info(None)["revision"], 0)
 
     def save_profile(self, revision, q_weight, high_weight):
-        # Old V4 snapshots used the last crossing. Make it distinctly different
-        # from the mean, on both sides of each interpolation interval.
-        self.store.load("ClosedQH1", create=True)
+        # Make the last visit distinctly different from the mean on both
+        # sides of each interpolation interval.
+        self.store.load(cal.DEFAULT_PROFILE, create=True)
         model = cal.initial("q", row(1), .33)
-        model.update(schema="PI_PHOTONS_NOR14_CAL_V4", revision=revision,
-                     reference=dict(lap_ns=5126.8, raw_ns=5140., sequence=1))
+        model.update(revision=revision, reference=dict(lap_ns=5126.8, raw_ns=5140., sequence=1))
         for part, leg, keys, mean in ((model, "ASC", (55, 56), q_weight),
                                      (model["high1"], "DESC", (378, 379), high_weight)):
             for k in keys:
@@ -146,7 +145,7 @@ class AutomaticTest(unittest.TestCase):
                 cal.add(w, mean+.05)
                 part["curves"][leg][str(k)] = dict(weight=w, last_wf=mean+.05,
                     error_ps=cal.moments(), last_sequence=2, last_campaign="NOR14Cal1")
-        run = SimpleNamespace(profile="ClosedQH1", token=str(revision),
+        run = SimpleNamespace(profile=cal.DEFAULT_PROFILE, token=str(revision),
                               campaign=["NOR14Cal1", 143, "old"], mode="LEARN")
         self.store.record(run, model, {}, 2, True)
         return model
@@ -156,8 +155,8 @@ class AutomaticTest(unittest.TestCase):
         self.boot()
         self.feed(421)
         self.feed(180, 30.165)
-        model = self.store.load("ClosedQH1")
-        self.assertEqual(self.store.load("ClosedQH1", 1), old)
+        model = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 1), old)
         self.assertEqual(model["schema"], cal.Q_SCHEMA)
         self.assertEqual(model["reference"], old["reference"])
         for node, prior in ((model["curves"]["ASC"]["55"], .34),
@@ -184,7 +183,7 @@ class AutomaticTest(unittest.TestCase):
             self.assertTrue(first["success"], first)
             master = json.loads(cur.execute.call_args.args[1][-1])
             self.assertEqual(first["payload"]["nor14_pin"], master["nor14_pin"])
-            self.assertEqual(first["payload"]["lap_model"], "NOR14-Q")
+            self.assertEqual(first["payload"]["lap_model"], "NOR14-QFI")
             self.assertEqual(master["nor14_pin"]["revision"], 1)
             self.assertTrue(core.cmd_start(dict(campaign="Summit"))["success"])
             self.assertEqual(core._closing_campaigns[0]["nor14_pin"], master["nor14_pin"])
@@ -229,7 +228,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.gate(), "STORAGE_ERROR")
         self.assertEqual(self.svc.info()["error"], "offline")
         self.assertAlmostEqual(x["nor14_alpha"]["fall_weight"], .34)
-        self.assertEqual(self.store.load("ClosedQH1"), saved)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
 
     def test_campaign_discards_held_minute(self):
         self.boot()
@@ -245,7 +244,7 @@ class AutomaticTest(unittest.TestCase):
         self.feed(1, pin=pin, final=True)
         self.feed(400)
         self.assertEqual(self.gate(), "LEARNING")
-        self.assertIsNone(self.store.load("ClosedQH1", create=True))
+        self.assertIsNone(self.store.load(cal.DEFAULT_PROFILE, create=True))
 
     def test_revision_zero_keeps_seed_after_restart(self):
         self.boot()
@@ -276,7 +275,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertTrue(self.svc.info(None)["error"])
         self.assertEqual(x["nor14_alpha"]["fall_weight"], missing["seed"])
         self.assertNotEqual(x["nor14_calibration"]["status"], "APPLIED")
-        self.assertEqual(self.store.load("ClosedQH1")["revision"], 2)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE)["revision"], 2)
 
     def test_campaign_uses_pinned_means_through_restart_and_final(self):
         self.save_profile(1, .34, .36)
@@ -307,7 +306,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.gate(), "SCIENCE")
         self.feed(1)
         self.assertEqual(self.gate(), "DWELL")
-        self.assertEqual(self.store.load("ClosedQH1"), newest)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), newest)
 
 
 if __name__ == "__main__":

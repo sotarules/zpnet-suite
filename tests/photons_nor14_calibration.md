@@ -1,5 +1,9 @@
 # NOR14 automatic calibration
 
+> **Historical R500 instructions.** These notes describe the 500 ns
+> acquisition. For 4 µs falling interrupts, the fresh `ClosedQH1FI`
+> profile and rollback, see [NOR14-QFI commissioning](photons_nor14_qfi.md).
+
 PHOTONS loads `ClosedQH1` from PostgreSQL at startup. It applies the q
 calibration to the production NOR14-Q LAP and evaluates HIGH1 alongside it.
 Both use the Welford mean at each directional grid point. The Pi preserves

@@ -17,7 +17,7 @@ import sys
 from datetime import timezone
 
 from zpnet.shared.db import open_db
-from zpnet.shared.photons_voltage import NOR_H_WINDOWS
+from zpnet.shared.photons_voltage import NOR_H_WINDOWS, Q_MODELS
 
 
 # Each field comes from the canonical PHOTONS_V1 campaign_detail.payload.
@@ -142,7 +142,7 @@ def run(campaign, before, after):
         # The historical 435 mV trigger would flag the entire NOR-H fit interval.
         show = (rel % 10 == 0 or -5 <= rel <= 5
                 or (lap1 is not None and lap1 > 5155.0)
-                or (row['lap_model'] not in ('RAW', 'NOR14-Q') and row['model_id'] not in NOR_H_WINDOWS
+                or (row['lap_model'] not in ('RAW', *Q_MODELS) and row['model_id'] not in NOR_H_WINDOWS
                     and high1 is not None and high1 < 435.0))
         if not show:
             continue
@@ -151,7 +151,7 @@ def run(campaign, before, after):
                 else None)
         source = row['lap_model'] or 'firmware'
         interpolated = clamped = '---'
-        if source == 'NOR14-Q':
+        if source in Q_MODELS:
             span = row['window_span']
             interpolated = row['window_interpolated'] or '0'
             clamped = row['window_clamped'] or '0'
@@ -166,12 +166,14 @@ def run(campaign, before, after):
               f' {display(row["dac"], 4):>7s}'
               f' {str(span) if span is not None else "---":>9s}  {row["window_applied"] or "---":>10}'
               f'  {interpolated:>15}  {clamped:>10}  {row["window_fixed"] or "---":>8}  {source}')
-    if predecessor and payload.get('lap_model') == 'NOR14-Q' and predecessor['lap_model'] != 'NOR14-Q':
-        print('\nNOR14-Q has no prior Q bookend at this model transition. START LAP should be absent.')
+    model = payload.get('lap_model')
+    if predecessor and model in Q_MODELS and predecessor['lap_model'] != model:
+        print(f'\n{model} has no prior bookend at this model transition. START LAP should be absent.')
     else:
         print(f'\nREADOUT: Boundary {label} should match stored START LAP.')
-    if any(row['lap_model'] == 'NOR14-Q' for row in rows):
-        print(f'NOR14-Q {label} LAP counts direct coverage, interpolated gaps, clamped endpoints and fixed 0.33 fallback separately.')
+    paired = [m for m in Q_MODELS if any(row['lap_model'] == m for row in rows)]
+    if paired:
+        print(f"{'/'.join(paired)} {label} LAP counts direct coverage, interpolated gaps, clamped endpoints and fixed 0.33 fallback separately.")
     elif any(row['lap_model'] == 'RAW' for row in rows):
         print('R500 publishes RAW. HIGH1 is a short-pulse observation, not a plateau or timing test.')
     elif any(row['model_id'] in NOR_H_WINDOWS for row in rows):

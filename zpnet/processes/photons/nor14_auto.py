@@ -17,8 +17,22 @@ DWELL_SECONDS = 300
 DEFAULT_SEED = .33
 
 
+def _pinned_revision(pin):
+    # Revision numbers (including zero) are local to the acquisition profile.
+    if not pin or (pin["profile"], pin["seed"], pin["policy"]) != (
+            cal.DEFAULT_PROFILE, DEFAULT_SEED, cal.POLICY):
+        raise ValueError("missing or incompatible NOR14 campaign pin")
+    if pin.get("error"):
+        raise ValueError(pin["error"])
+    revision = pin["revision"]
+    if type(revision) is not int or revision < 0:
+        raise ValueError("invalid NOR14 campaign revision")
+    return revision
+
+
 def _lookup_owner(row, offset=0):
     return dict(campaign=cal.campaign_key(row), pin=dict(row["campaign"]["nor14_pin"]),
+                acquisition_id=row["photons"]["stats"]["acquisition_id"],
                 epoch=list(cal.epoch(row)), sequence=row["sequence"] + offset,
                 update=row["photons"]["stats"]["update_count"] + offset)
 
@@ -82,12 +96,12 @@ class Automatic:
         """Load once after SYSTEM is ready and before campaign recovery."""
         try:
             model = self.store.load(cal.DEFAULT_PROFILE, create=True)
-            if model and (model["schema"] not in cal.Q_SCHEMAS or model["seed"] != DEFAULT_SEED):
-                raise ValueError("ClosedQH1 requires q, HIGH1 and seed 0.33")
+            if model and model["seed"] != DEFAULT_SEED:
+                raise ValueError(f"{cal.DEFAULT_PROFILE} requires seed 0.33")
             self.loaded, self.error = model, None
         except Exception as exc:
             self.error = str(exc)
-            logging.exception("[photons/nor14] cannot load ClosedQH1")
+            logging.exception("[photons/nor14] cannot load %s", cal.DEFAULT_PROFILE)
         try:
             with self.store.database() as conn:
                 rows = conn.execute("SELECT payload FROM locations WHERE lower(location)=lower(%s)",
@@ -122,10 +136,10 @@ class Automatic:
     def restore_pin(self, pin):
         """Recovery may read an earlier revision. Never replace it with latest."""
         try:
-            revision = pin["revision"]
+            revision = _pinned_revision(pin)
             if revision and revision not in self.pins:
                 model = self.store.load(cal.DEFAULT_PROFILE, revision)
-                if model["revision"] != revision or model["schema"] not in cal.Q_SCHEMAS:
+                if model["revision"] != revision or model["seed"] != DEFAULT_SEED:
                     raise ValueError("incompatible pinned revision")
                 self.pins[revision] = model
         except Exception:
@@ -157,15 +171,9 @@ class Automatic:
         previous = self.active
         campaign = row.get("campaign")
         if campaign is not None:
-            pin = campaign.get("nor14_pin")
-            if not pin or (pin["profile"], pin["seed"], pin["policy"]) != (
-                    cal.DEFAULT_PROFILE, DEFAULT_SEED, cal.POLICY):
-                raise ValueError("missing or incompatible NOR14 campaign pin")
-            if pin.get("error"):
-                raise ValueError(pin["error"])
-            revision = pin["revision"]
+            revision = _pinned_revision(campaign.get("nor14_pin"))
             model = self.pins.get(revision)
-            if revision and (not model or model["seed"] != DEFAULT_SEED):
+            if revision and not model:
                 raise ValueError(f"unavailable pinned NOR14 revision {revision}")
             if not (self.active and self.active.mode == "FROZEN"
                     and self.active.campaign == cal.campaign_key(row)
@@ -184,8 +192,12 @@ class Automatic:
                 self.active.last = None
         run = self.active
         model = run.snapshot[0]
-        if cal.configuration(row) != model["settings"]:
-            raise ValueError("acquisition or DAC differs from ClosedQH1")
+        settings = cal.configuration(row)
+        if settings != model["settings"]:
+            raise ValueError(
+                f"acquisition or DAC differs from {cal.DEFAULT_PROFILE}: "
+                f"expected={model['settings']!r}, observed={settings!r}"
+            )
         if cal.epoch(row) != run.epoch:
             run.reset_live()
             run.epoch = cal.epoch(row)
@@ -206,7 +218,14 @@ class Automatic:
         science = row.get("campaign") is not None
         with self.lock:
             image, self.lookup_image = self.lookup_image, None
+            # NOR12 runs before calibration, but laser_dac is the ingress
+            # witness. The arming row can therefore still say MANUAL.
+            drive_startup = (row["laser_dac"]["mode"] == "MANUAL"
+                             and (row.get("nor12") or {}).get("status")
+                             in ("WAITING", "WARMUP", "SETTLING"))
             try:
+                if drive_startup:
+                    raise RuntimeError("Awaiting NOR12 DAC ownership at fragment ingress")
                 run = self._select(row)
                 if image and science and image["owner"] == _lookup_owner(row, -1):
                     run.primary.restore(image["q"])
@@ -233,16 +252,18 @@ class Automatic:
                 # Incompatible settings and unavailable pins have no authority
                 # over RAW or the seed preview. Never switch to a newer model.
                 self.active = None
-                self.gate = self.parking.check(row, self.site, "SCIENCE" if science else "HOLD")
+                status = "STARTUP" if drive_startup else "FAULT"
+                hold = "SCIENCE" if science else ("STARTUP" if drive_startup else "HOLD")
+                self.gate = self.parking.check(row, self.site, hold)
                 self.gate["error"] = str(exc)
                 row["nor14_alpha"] = fixed
                 self.fault = row["nor14_calibration"] = dict(
                     session=None, campaign=cal.campaign_key(row),
                     mode="FROZEN" if science else "AUTO", profile=cal.DEFAULT_PROFILE,
                     schema=cal.Q_SCHEMA, policy=cal.POLICY, seed=DEFAULT_SEED, revision=None,
-                    gate=self.gate, status="FAULT", direction="STEADY", sensor="q",
+                    gate=self.gate, status=status, direction="STEADY", sensor="q",
                     error=str(exc), fixed_ns=fixed.get("lap_ns"), q=None, lap_ns=None,
-                    fall_weight=None, high1=dict(status="FAULT", direction="STEADY",
+                    fall_weight=None, high1=dict(status=status, direction="STEADY",
                     high1_mv=None, lap_ns=None, fall_weight=None))
 
     def _discard(self):

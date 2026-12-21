@@ -1,5 +1,9 @@
 # LANTERN NOR14 stationary heat cycle
 
+> **Historical R500 instructions.** These notes describe the 500 ns
+> acquisition. For 4 µs falling interrupts, the fresh `ClosedQH1FI`
+> profile and rollback, see [NOR14-QFI commissioning](photons_nor14_qfi.md).
+
 The question is whether a 50/50 average of the two edge times rejects the
 temperature-dependent movement seen in the leading LAP. Start with no fitted
 weight. Keep RAW R500 as the published measurement for the whole experiment.

@@ -72,7 +72,7 @@ class Production(unittest.TestCase):
         first = self.publish(1)
         lap = first["nor12r"]
         self.assertEqual((lap["model"], lap["source"], lap["reason"], lap["fall_weight"]),
-                         ("NOR14-Q", "FIXED", "WARMUP", .33))
+                         ("NOR14-QFI", "FIXED", "WARMUP", .33))
         self.assertAlmostEqual(lap["lap_ns"], 5126.8)
         self.assertEqual((lap["n"], lap["raw_ns"]), (800, 5150.))
         self.publish(59)
@@ -200,7 +200,7 @@ class Production(unittest.TestCase):
     def test_parked_learning_keeps_raw_reference(self):
         self.publish(421)
         x = self.publish(180, 30.165)
-        model = self.rig.store.load("ClosedQH1")
+        model = self.rig.store.load("ClosedQH1FI")
         self.assertGreater(model["revision"], 201)
         self.assertEqual(model["reference"]["raw_ns"], 5140.)
         self.assertEqual(model["curves"]["ASC"]["55"]["weight"]["n"], 3)

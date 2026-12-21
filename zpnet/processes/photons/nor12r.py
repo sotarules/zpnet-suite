@@ -1,16 +1,17 @@
 """Pi-only LAP translations. The existing nor12r JSON slot is versioned by schema.
 
-The receiver and CORE keep their RAW witness. NOR14-Q owns the Pi LAP on
-R500. Preserve the earlier models for archived data and open campaigns.
+The receiver and CORE keep their RAW witness. NOR14-QFI owns the Pi LAP on
+QFI4. Preserve the earlier models for archived data and open campaigns.
 """
 import math
 
-from zpnet.shared.photons_voltage import NOR12_SECONDS, NOR12_THRESHOLD_MV
+from zpnet.shared.photons_voltage import (
+    LEGACY_Q_MODEL, NOR12_SECONDS, NOR12_THRESHOLD_MV, Q_MODEL, Q_MODELS,
+)
 
 RAW_SCHEMA = "PI_PHOTONS_RAW_V1"
 RAW_MODEL = "RAW"
 Q_SCHEMA = "PI_PHOTONS_NOR14Q_V1"
-Q_MODEL = "NOR14-Q"
 
 
 def raw_result(row):
@@ -27,7 +28,7 @@ def raw_result(row):
 _FIXED_REASONS = {"WARMUP", "NO_DIRECTION", "NO_COVERAGE", "ADC", "THRESHOLD"}
 
 
-def q_result(row):
+def q_result(row, *, model=Q_MODEL):
     """Publish exactly the pair mean selected at this fragment's live boundary.
 
     The calibrated weight can itself equal the seed. Classify by the lookup
@@ -52,11 +53,11 @@ def q_result(row):
         weight = cal["seed"] if source == "FIXED" else cal["fall_weight"]
         lap = cal["fixed_ns"] if source == "FIXED" else cal["lap_ns"]
         if (lap is None or weight != edge["fall_weight"] or lap != edge["lap_ns"]):
-            raise ValueError("NOR14-Q LAP and paired-edge decision disagree")
+            raise ValueError(f"{model} LAP and paired-edge decision disagree")
         n = edge["n"]
         # The retained-CORE extrema and scatter do not describe these pairs.
         flight = dict(n=n, mean=lap)
-    return dict(schema=Q_SCHEMA, sequence=row["sequence"], model=Q_MODEL,
+    return dict(schema=Q_SCHEMA, sequence=row["sequence"], model=model,
                 source=source, reason=reason, profile=cal["profile"], revision=cal["revision"],
                 policy=cal["policy"], q=cal["q"], direction=cal["direction"],
                 fall_weight=weight, population=edge["population"], n=n,

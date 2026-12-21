@@ -1,5 +1,9 @@
 # NOR14-Q production LAP
 
+> **Historical R500 instructions.** These notes describe the 500 ns
+> acquisition. For 4 µs falling interrupts, the fresh `ClosedQH1FI`
+> profile and rollback, see [NOR14-QFI commissioning](photons_nor14_qfi.md).
+
 PHOTONS uses the paired returns for the instrument LAP and for new LANTERN
 campaigns. The Pi publishes the decision in the existing `nor12r` slot,
 with schema `PI_PHOTONS_NOR14Q_V1` and model `NOR14-Q`. Laser drive,

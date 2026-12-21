@@ -14,6 +14,7 @@ if __name__ == "__main__":
 from tests import photons_nor14 as report, photons_nor14_alpha as tap
 from tests.photons_nor14_alpha_test import observation
 from zpnet.processes.photons import nor12r, nor14_alpha as alpha, nor14_calibration as cal
+from zpnet.shared.photons_voltage import QFI4_ACQUISITION_ID
 
 
 class Reports(unittest.TestCase):
@@ -73,11 +74,11 @@ class Reports(unittest.TestCase):
                       "APPLIED 120 s  INTERPOLATED 0 s  CLAMPED 0 s  FIXED 0.33 20 s  unavailable 4 s  missing 1 s",
                       "APPLIED only 5130.010000 ns  applied revision MIXED"):
             self.assertIn(field, out.getvalue())
-        lap.update(source="CLAMPED", reason="CLAMPED", fall_weight=.315)
+        lap.update(model="NOR14-QFI", source="CLAMPED", reason="CLAMPED", fall_weight=.315)
         hour.update(interpolated_seconds=2, clamped_seconds=18, fixed_seconds=0)
         with patch("zpnet.processes.processes.send_command", return_value=result), redirect_stdout(StringIO()) as out:
             self.assertEqual(report.live_status(), 0)
-        self.assertIn("revision 6  CLAMPED  wF 0.315000", out.getvalue())
+        self.assertIn("NOR14-QFI  seq 500  revision 6  CLAMPED  wF 0.315000", out.getvalue())
         self.assertIn("INTERPOLATED 2 s  CLAMPED 18 s  FIXED 0.33 0 s", out.getvalue())
 
     def test_campaign_coverage_and_csv(self):
@@ -122,6 +123,49 @@ class Reports(unittest.TestCase):
         tally.observe(dict(fixed, lap_n="6"))
         self.assertEqual(tally.means("LAP"), "5129.250000")
         self.assertEqual(tally.means("APPLIED"), "5130.000000")
+
+        # A model change must not pool equal revision numbers or invent a polling phase.
+        fi = dict(row, sequence=2, upd="2", edge=observation(qfi=True)["photons"]["nor14"],
+                  pi_model="NOR14-QFI", acq=str(QFI4_ACQUISITION_ID), pulse="4000")
+        with patch.object(report.sd, "scan", return_value=(x for x in [row, fi])), \
+                redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            self.assertEqual(report.main(["zt", "Test", "--csv"]), 0)
+        legacy, irq = list(csv.DictReader(StringIO(out.getvalue())))
+        self.assertNotEqual(legacy["segment"], irq["segment"])
+        self.assertEqual((legacy["missing_fall"], irq["missing_fall"]), ("", "1"))
+        self.assertEqual((irq["phase_gap_ns"], irq["bracket_ns"]), ("", ""))
+        self.assertIn("Recorded NOR14-Q  #7", err.getvalue())
+        self.assertIn("Recorded NOR14-QFI  #7", err.getvalue())
+        self.assertIsNotNone(report.exclusion(dict(fi, pulse="500")))
+        self.assertIsNotNone(report.exclusion(dict(fi, pi_model="NOR14-Q")))
+        with patch.object(report.sd, "scan", return_value=(x for x in [fi])), redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.main(["zt", "Test"]), 0)
+        self.assertIn("RX interrupt widths", out.getvalue())
+        self.assertNotIn("bracket", out.getvalue())
+        self.assertNotIn("phase", out.getvalue())
+
+    def test_qfi_live_and_noise(self):
+        row = observation(qfi=True)
+        msg = dict(type="publish", topic="PHOTONS_FRAGMENT", payload=row)
+        with patch.object(report.socket, "socket") as socket, redirect_stdout(StringIO()) as out:
+            tap = socket.return_value.__enter__.return_value
+            tap.makefile.return_value = BytesIO(json.dumps(msg).encode())
+            self.assertEqual(report.live(1), 0)
+        for field in ("NOR14-QFI", "MOD 4000 ns", "F-R ns", "Paired 2/4",
+                      "missing_fall=1", "delayed_fall=0", "width_outlier=0"):
+            self.assertIn(field, out.getvalue())
+        edge = row["photons"]["nor14"]
+        sample = dict(report.moments(edge), campaign="Parked", campaign_id=1, pairs=2, inputs=4,
+                      sequence=1, capture=edge["schema"], pulse_ns=4000)
+        self.assertAlmostEqual(sample["rx_ns"] - sample["tx_ns"], sample["diff_ns"])
+        with redirect_stdout(StringIO()) as noise:
+            report.noise_report([sample, dict(sample, sequence=2)])
+        self.assertIn("F-R_ps", noise.getvalue())
+        for s in (out, noise):
+            self.assertNotIn("phase", s.getvalue().lower())
+            self.assertNotIn("bracket", s.getvalue().lower())
+        with self.assertRaises(ValueError):
+            report.moments(dict(edge, rx2_min=3598))
 
     def test_report_separates_estimates_from_learned_means(self):
         def node(x):
@@ -201,11 +245,11 @@ class Reports(unittest.TestCase):
 
     def test_canonical_tap(self):
         def message(seq, source, reason):
-            row = observation(seq)
+            row = observation(seq, qfi=True)
             if source == "UNAVAILABLE":
                 del row["photons"]["nor14"]
             p = row["nor14_alpha"] = alpha.preview(row["photons"], .33)
-            row["nor14_calibration"] = dict(mode="FROZEN", sensor="q", session="S", profile="ClosedQH1",
+            row["nor14_calibration"] = dict(mode="FROZEN", sensor="q", session="S", profile="ClosedQH1FI",
                                            revision=5, direction="ASC", q=.275, status=reason,
                                            policy="WELFORD_MEAN", fall_weight=.33, seed=.33,
                                            lap_ns=p["lap_ns"], fixed_ns=p["lap_ns"])
@@ -232,7 +276,7 @@ class Reports(unittest.TestCase):
             row["nor14_calibration"]["high1"]["lap_ns"] += 1
             with self.assertRaisesRegex(ValueError, "HIGH1 disagrees"):
                 tap.sample(row, None)
-        self.assertIn("NOR14-Q LAP", header)
+        self.assertIn("NOR14-QFI LAP", header)
         self.assertIn("APPLIED", applied)
         self.assertIn("0.330000", fixed)
         self.assertIn("FIXED/NO_DIRECTION", fixed)
@@ -240,7 +284,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(header.rindex("|"), unavailable.rindex("|"))
         row = rows[1]["payload"]
         row["nor12r"]["lap_ns"] = row["nor12r"]["raw_ns"]
-        with self.assertRaisesRegex(ValueError, "NOR14-Q disagrees"):
+        with self.assertRaisesRegex(ValueError, "NOR14-QFI disagrees"):
             tap.sample(row, None)
 
 

@@ -1,0 +1,135 @@
+# NOR14-QFI commissioning and rollback
+
+This change pairs two GPIO interrupts from a single optical shot. It changes
+the Teensy firmware and the Pi software together. Use the 600 MHz Teensy 4.1
+build. The normal cadence remains 1,000 opportunities/s. At that cadence the
+nominal MOD high fraction goes from 0.05% to 0.4%. The quiet reservation
+includes another 5 µs for the falling edge, limiting cadence to 4,166/s.
+The standalone scope PULSE still defaults to 500 ns.
+
+## Before changing the instrument
+
+1. Finish any named campaign and wait for its final row. Confirm STOPPED.
+   A reflash interrupts any open campaign. The acquisition change starts new
+   instrument windows. Save the old firmware image and matching Pi revision.
+2. Keep the enclosure, drive and comparator settings unchanged. At Peninsula,
+   collect a baseline with the receiver thermally settled. Record coverage,
+   pair yield, drift and scatter. Save the old coefficient report.
+
+```sh
+zt photons_nor14
+zt photons_nor14 --live 30
+zt photons_nor14 --coefficients ClosedQH1 > ClosedQH1-before.txt
+```
+
+3. Apply the complete patch at the repository root. The following tests are
+   offline. The build command compiles the firmware without flashing.
+
+```sh
+zt photons_nor14_fi_irq_test
+zt photons_nor14_host_test
+zt photons_pd_out_host_test
+zt photons_nor14_qfi_profile_test
+zt photons_nor14_auto_test
+zt photons_nor14_production_test
+zt photons_nor14_witness_test
+make -C pnc/firmware/teensy build CPU=600 CLEAN=1
+```
+
+4. Deploy the matching Pi code and firmware in the same maintenance window
+   using the usual flash-teensy workflow. Restart the Pi consumers of PHOTONS,
+   including Metrics and STATS. The Pi and Teensy must agree on QFI4
+   (0x51464934) before starting a fresh acquisition. No calibration import,
+   table reset or manual enable is needed on QFI4.
+
+## First checks at Peninsula
+
+```sh
+tc photons nor14
+tc interrupt report_photodiode | grep -E 'photodiode_(irq_count|fall_|callback_count|gpio2_route)'
+zt photons_nor14 --live 30
+zt photons_nor14_alpha --live 10
+zt photons_nor14
+```
+
+* Expect enabled 1, pulse_ns 4000, high_delay_ns 4700 and a completed
+  NOR14_GPIO_FALL_IRQ_V1 fragment. Both interrupt counts should advance.
+  The callback remains once per admitted rise. Pin 34 switches from rising
+  to falling sense for that launch, then returns to rising sense. Missing
+  falls leave the leading RAW witness independent. They never form a pair
+  with the next shot. Timestamps are DWT reads at ISR entry, so differential
+  interrupt latency still matters.
+* Verify MOD on pin 35 and TTL OUT on pin 34 with the scope. Check the actual
+  high width, separation of the two returned edges and return to idle. Verify
+  HIGH1 against PD OUT. CH1 is armed during MOD HIGH. Its 4.7 µs request
+  offset is relative to MOD HIGH and the ADC samples later. Check for a
+  representative high plateau, LOW1 below 270 mV and HIGH1 above it.
+* Inspect pair yield and missing_fall, delayed_fall, width_outlier and
+  tx_outlier. At 600 MHz the accepted TX span is 2,400–2,464 cycles and
+  RX is 1,800–3,000 cycles. Inspect PHOTONS race health, launch rejections
+  and changes in high_arm_miss_total, high_dma_miss_total and high_timeout_total
+  alongside the pre-change baseline. A few unpaired seed races can occur.
+  Investigate persistent losses or degraded RAW before judging the curve.
+
+After at least 120 complete QFI seconds have been stored, verify the database
+rows and paired windows. This checks the recorded measurements and arithmetic.
+It cannot establish physical edge timing.
+
+```sh
+zt photons_voltage_witness --rows 120 --show 5 --fast --require-nor14qfi
+zt photons_nor14 --coefficients ClosedQH1 > ClosedQH1-after.txt
+diff -u ClosedQH1-before.txt ClosedQH1-after.txt
+```
+
+If the old learner committed visits between saving the first report and
+stopping the old build, compare the final old revision instead.
+
+## Learning and acceptance
+
+For the same set of pairs, R is RX rise minus MOD rise and F is RX fall
+minus MOD fall. Firmware uses each shot's measured MOD duration. The Pi
+computes q = (270 − LOW1) / (HIGH1 − LOW1) with voltages in mV, then
+LAP = R + wF × (F − R). The falling weight is dimensionless. HIGH1
+is a separate comparison on the same pairs.
+
+ClosedQH1FI starts at revision 0 on first use. Expect FIXED 0.33 until
+coverage develops. A healthy paired LAP can be fixed even during warmup.
+A failed pair measurement remains unavailable. Leave the instrument parked
+at Peninsula with no named campaign. Allow 300 s of qualifying dwell and
+two complete eligible minutes for the first held minute to commit. The
+first accepted reference uses the new paired data. Grid crossings then
+populate the q and HIGH1 directional means. Only after the first saved
+revision will the new coefficient report be available.
+
+```sh
+zt photons_nor14
+zt photons_nor14 --coefficients ClosedQH1FI
+```
+
+For each crossing the required weight is (reference − R) / (F − R).
+Inspect F − R across the signal range. The learner requires at least
+1 ns absolute separation at the reference and each fit. It rejects
+weights outside [0, 1]. Near-zero separation can amplify noise even
+before a fit fails. Smaller weights and a flatter curve are hypotheses.
+Welford means, directional lookup, four-hole interpolation, four-step
+endpoint clamping and frozen named campaigns retain their existing rules.
+
+Compare matched parked seconds and full minutes over similar temperature
+and q ranges, using the same coverage classes. Check scatter, drift, repeat
+visits, rejected fits and usable pair fraction. The FI reference has its
+own zero point. A change in absolute LAP between builds alone cannot
+establish better precision. Both pulse width and capture method changed.
+
+## Back out
+
+Finish any named campaign and confirm STOPPED. Restore the original
+Pi software and its matching R500 firmware together. For an otherwise
+unchanged checkout with this patch still applied, from the repo root use
+`git apply --reverse --check NOR14-QFI.patch` followed by
+`git apply --reverse NOR14-QFI.patch` before rebuilding and reflashing.
+If the patch has been committed, revert its dedicated commit instead.
+Restart the consumers. Check the old firmware with `tc photons nor14`.
+Expect 500 ns. If the old volatile observer is disabled, run
+`tc photons nor14 enable=1`. Confirm ClosedQH1 and its saved revision
+with `zt photons_nor14`. No database rollback is required. Leave both
+profiles in place. A later QFI deployment resumes its own saved revision.

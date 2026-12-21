@@ -68,9 +68,9 @@
 //     warmup and reference learning. PULSE and WAVE retain a one-cycle minimum.
 //     Acquisition uses F_CPU_ACTUAL. Science retains GNSS projection and
 //     delay classification after capture.
-//   • Priority 0 captures the first edge per launch, including while MOD is HIGH,
-//     then masks the detector GPIO source until the next launch. Foreground
-//     admits that edge only if in-window. An early/late first edge rejects the
+//   • Priority 0 captures the first rise per launch, including while MOD is HIGH.
+//     For QFI4 it then captures at most one fall on the same pin. Only the
+//     rise is a RAW return. An early/late first edge rejects the
 //     shot; additional masked edges are not individually counted. Science/delay
 //     classification also stays in foreground. No optical processing executes
 //     at Priority 32;
@@ -106,7 +106,7 @@
 //                           with no statistics/campaign reset or catch-up pulse burst.
 //                           Disabled/stopped instruments stay stopped. Accepted throughput
 //                           can be lower because of foreground work, quiet guards and rejects.
-//   • NOR14 [enable=0|1]   — volatile 500 ns cadence trailing-edge observation.
+//   • NOR14 [enable=0|1]   — 4 us cadence falling IRQ (on at 600 MHz boot).
 //   • HIGH_DELAY [ns=N]   — inspect/set volatile CH1 request delay from MOD HIGH.
 //                           4000..6000 GNSS ns, step 100. Takes effect at a fragment
 //                           boundary; never changes the pulse or a LAP.
@@ -135,7 +135,7 @@
 //                           Reply reports interval_ns, width_ns and output_level=LOW.
 //   • WAVEOFF             — cancel the commissioning wave and force pin 35 LOW/idle.
 //   • PULSE [ns=N]        — one active-high DRV200 MOD pulse. MOD must be LOW before
-//                           the shot and returns LOW afterward. Default: PHOTONS_RACE_PULSE_NS.
+//                           the shot and returns LOW afterward. Default 500 ns.
 //                           N is any positive uint64 integer; no policy duration cap.
 //                           Uses F_CPU_ACTUAL and DWT polling with interrupts enabled;
 //                           foreground remains occupied until MOD returns LOW. Long waits

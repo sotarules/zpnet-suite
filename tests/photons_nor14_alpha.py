@@ -1,4 +1,4 @@
-"""Watch NOR14-Q, RAW and HIGH1 on the read-only PHOTONS tap.
+"""Watch NOR14-QFI, historical NOR14-Q, RAW and HIGH1 on the read-only tap.
 
 zt photons_nor14_alpha --live 10
 zt photons_nor14_alpha --live 10 --fall-weight 0.33
@@ -19,6 +19,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from zpnet.processes.photons import nor12r, nor14_alpha as alpha
+from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID
 
 PREDICTIONS = ("APPLIED", "INTERPOLATED", "CLAMPED")
 
@@ -32,10 +33,13 @@ def sample(row, override):
     if recorded != expected:
         raise ValueError(f"NOR14-alpha disagrees with paired moments at {row['sequence']}")
     lap = row["nor12r"]
-    if lap.get("model") == nor12r.Q_MODEL:
-        canonical = nor12r.q_result(row)
+    if lap.get("model") in nor12r.Q_MODELS:
+        acquisition = RAW500_ACQUISITION_ID if lap["model"] == nor12r.LEGACY_Q_MODEL else QFI4_ACQUISITION_ID
+        if row["photons"]["stats"]["acquisition_id"] != acquisition:
+            raise ValueError(f"{lap['model']} acquisition mismatch at {row['sequence']}")
+        canonical = nor12r.q_result(row, model=lap["model"])
         if any(lap[key] != value for key, value in canonical.items()):
-            raise ValueError(f"NOR14-Q disagrees with paired moments or source at {row['sequence']}")
+            raise ValueError(f"{lap['model']} disagrees with paired moments or source at {row['sequence']}")
     high = (row.get("nor14_calibration") or {}).get("high1")
     if high and high["status"] in PREDICTIONS:
         predicted = alpha.preview(row["photons"], high["fall_weight"])
@@ -58,7 +62,7 @@ def prediction(index, state, result, digits=3, *, canonical=False):
     weight = f"{result['fall_weight']:.6f}" if available else "-"
     lap = ns(result["lap_ns"] if available else None)
     width = 29 if canonical else 12
-    return f"{reading:>8} {state['direction']:6} {weight:>8} {lap} {status:<{width}}"
+    return f"{reading:>8} {state['direction']:6} {weight:>8} {lap:>13} {status:<{width}}"
 
 
 def watch(stream, count, override):
@@ -84,19 +88,20 @@ def watch(stream, count, override):
         cal = row.get("nor14_calibration") if source == "PI" else None
         high = cal.get("high1") if cal else None
         is_q = cal and cal.get("sensor") == "q"
-        canonical = is_q and row["nor12r"].get("model") == nor12r.Q_MODEL
+        model = row["nor12r"].get("model")
+        canonical = is_q and model in nor12r.Q_MODELS
         if high or is_q:
             gate = cal.get("gate")
-            if heading != (cal.get("session"), cal["mode"], canonical):
-                heading = (cal.get("session"), cal["mode"], canonical)
+            if heading != (cal.get("session"), cal["mode"], model):
+                heading = (cal.get("session"), cal["mode"], model)
                 sensor = "q" if is_q else cal["sensor"].upper() + " C"
-                primary = "NOR14-Q LAP" if canonical else "q lap" if is_q else "TEMP lap"
+                primary = f"{model} LAP" if canonical else "q lap" if is_q else "TEMP lap"
                 status = f"{'source/reason':29}" if canonical else f"{'status':12}"
                 note = "FIXED uses wF 0.33." if canonical else "Lookup values and predictions only."
                 print(f"PI {cal['mode']} {cal['profile']}   {note} Laps in ns.")
                 print(f"{'seq':>7} {'rev':>5} {'pairs/input':>11} {'RAW':>12} | "
-                      f"{sensor:>8} dir          wF {primary:>12} {status} | "
-                      "HIGH1 mV dir          wF    HIGH1 lap status" +
+                      f"{sensor:>8} dir          wF {primary:>13} {status} | "
+                      "HIGH1 mV dir          wF     HIGH1 lap status" +
                       ("       | Learning" if gate else ""))
             first = prediction(cal["q"] if is_q else cal["temperature_c"], cal,
                                row["nor12r"] if canonical else p, 6 if is_q else 3, canonical=canonical)

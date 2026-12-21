@@ -12,7 +12,8 @@ static constexpr uint32_t second = VCLOCK_COUNTS_PER_SECOND;
 static constexpr uint32_t heartbeat = VCLOCK_INTERVAL_COUNTS;
 static constexpr uint32_t cycles_per_tick = DWT_EXPECTED_PER_PPS / second;
 static constexpr uint32_t acquisition = std::max(cycles(PHOTONS_RACE_PULSE_NS),
-    cycles(PHOTONS_RECEIVE_MAX_NS) + cycles(PHOTONS_PD_OUT_ISR_BUDGET_NS));
+    cycles(PHOTONS_RECEIVE_MAX_NS) + cycles(PHOTONS_FALL_WINDOW_NS) +
+    cycles(PHOTONS_PD_OUT_ISR_BUDGET_NS));
 static constexpr uint32_t guard = cycles(INTERRUPT_PHOTONS_QUIET_GUARD_NS);
 static constexpr uint32_t launch = cycles(INTERRUPT_PHOTONS_QUIET_LAUNCH_BUDGET_NS);
 
@@ -22,7 +23,7 @@ static bool blocks(uint32_t next_second, uint32_t armed, uint32_t now) {
 }
 
 static void check_second(uint32_t edge) {
-  // Default horizon: 200 us receive + 35 us ADC + 5 us guard + 1 us launch.
+  // Default horizon: 200 us receive + 5 us fall + 35 us ADC + 5 us guard + 1 us launch.
   // Allow one additional tick before the edge for the unknown sub-tick phase.
   const uint32_t before = (acquisition + guard + launch) / cycles_per_tick + 1U;
   const uint32_t after = guard / cycles_per_tick;

@@ -1,4 +1,4 @@
-"""LANTERN CH1 ADC timing survey. Run alone, with 500 ns pulses already running.
+"""LANTERN CH1 ADC timing survey. Run alone, with 4000 ns pulses already running.
 
     zt photons_ch1_sweep --self-test
     zt photons_ch1_sweep --sweep
@@ -42,9 +42,9 @@ def fragments(stream):
         ph = frame['photons']
         pd, race = ph['pd_out'], ph['race']
         if (pd['acquisition'] != 'HIGH1_QT1_CH1_DMA' or pd['adc_bits'] != 12 or
-                ph['fragment_period_ns'] != 1_000_000_000 or race['pulse_ns'] != 500 or
+                ph['fragment_period_ns'] != 1_000_000_000 or race['pulse_ns'] != 4000 or
                 race['pulse_changes_this_fragment']):
-            raise RuntimeError('Expected CH1 DMA, 1-second fragments and unchanged 500 ns MOD')
+            raise RuntimeError('Expected CH1 DMA, 1-second fragments and unchanged 4000 ns MOD')
         yield frame['sequence'], pd
 
 
@@ -116,7 +116,7 @@ def self_test():
                   high_sum_counts=i*400, high_sum_squares_counts=i*400**2, low_sum_counts=500, adc_bits=12,
                   acquisition='HIGH1_QT1_CH1_DMA', **{f'high_{k}_total': i for k in LOSSES})
         ph = dict(pd_out=pd, fragment_period_ns=1_000_000_000,
-                  race=dict(pulse_ns=500, pulse_changes_this_fragment=0))
+                  race=dict(pulse_ns=4000, pulse_changes_this_fragment=0))
         return json.dumps(dict(type='publish', topic='PHOTONS_FRAGMENT',
                                payload=dict(sequence=i, photons=ph))) + '\n'
 

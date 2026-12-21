@@ -4,6 +4,8 @@ import threading
 import time
 from itertools import zip_longest
 
+from zpnet.shared.photons_voltage import Q_MODELS
+
 
 class PanelLine(str):
     """Keep text (including the map key) readable without terminal colors."""
@@ -140,8 +142,8 @@ def _status(c, campaign):
 
 
 def _timing(lap, width):
-    if lap.get("model") != "NOR14-Q":
-        return [f"Timing model   {lap.get('model') or 'Unavailable'}   /   No NOR14-Q timing for this observation."]
+    if lap.get("model") not in Q_MODELS:
+        return [f"Timing model   {lap.get('model') or 'Unavailable'}   /   No paired LAP for this observation."]
     source = lap["source"]
     if source == "APPLIED":
         role, label = "many", f"APPLIED  Using learned weight {_num(lap['fall_weight'])}"
@@ -304,14 +306,14 @@ class Grid:
         return lines
 
 
-def _scores(title, scores):
+def _scores(title, scores, model):
     n = scores["n"]
     span = scores.get("span_h")
     duration = f" over {span * 60:.1f} min" if span is not None else ""
     lines = [_title(f"{title}   {n:,} matches{duration}")]
     columns = ("Bias", "Spread", "RMS error", "Drift / h")
     lines.append(f"{'Method':<12}" + "".join(f"{s:>12}" for s in columns))
-    for label, key in (("NOR14-Q", "q_ps"), ("HIGH1", "high1_ps"), ("Fixed 0.33", "fixed_ps"), ("RAW", "raw_ps")):
+    for label, key in ((model, "q_ps"), ("HIGH1", "high1_ps"), ("Fixed 0.33", "fixed_ps"), ("RAW", "raw_ps")):
         d = scores[key]
         mean, sd = d["mean"], d["sd"]
         rms = math.sqrt(mean**2 + (n-1)/n * (sd or 0.)**2)
@@ -320,7 +322,7 @@ def _scores(title, scores):
     return lines
 
 
-def _comparison(c, info, width):
+def _comparison(c, info, width, model):
     lines = [_title("TIMING STABILITY  Parked matches (APPLIED, INTERPOLATED, CLAMPED) / picoseconds")]
     if c["mode"] == "FROZEN":
         return lines + ["Scoring pauses during a campaign. Changes on the road can be real."]
@@ -328,9 +330,9 @@ def _comparison(c, info, width):
     seconds = info["comparison_seconds"] if info and info["blocks"] == c["blocks"] else None
     tables = []
     if minutes["n"]:
-        tables.append(_scores("Full minutes", minutes))
+        tables.append(_scores("Full minutes", minutes, model))
     if seconds and seconds["n"]:
-        tables.append(_scores("Single seconds", seconds))
+        tables.append(_scores("Single seconds", seconds, model))
     if not tables and c.get("matched_seconds"):
         lines.append(f"{c['matched_seconds']} matched seconds. Loading the scores.")
     elif not tables:
@@ -370,7 +372,9 @@ def render(row, stale, cache, width=120):
 
     gate, h = c["gate"], c["high1"]
     frozen = c["mode"] == "FROZEN"
-    banner = (f"NOR14   TRAINING    {c['profile']}   "
+    lap_model = row["nor12r"].get("model")
+    predictor = lap_model if lap_model in Q_MODELS else "q"
+    banner = (f"NOR14   TRAINING    {predictor}   {c['profile']}   "
               f"{'Pinned rev' if frozen else 'Rev'} {_num(c['revision'], 'd')}   Seq {row['sequence']}")
     if len(banner) + 17 <= width:
         banner += "    PgUp / PgDn"
@@ -406,7 +410,7 @@ def render(row, stale, cache, width=120):
     else:
         lines.extend([f"q   {_num(c['q'])}  {c['status']}    HIGH1   {_num(h['high1_mv'], '.3f')} mV  {h['status']}", ""])
 
-    lines.extend(_comparison(c, info, width))
+    lines.extend(_comparison(c, info, width, predictor))
     if not info:
         return lines
 

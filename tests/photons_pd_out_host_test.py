@@ -94,11 +94,12 @@ HARNESS = r'''
 static constexpr uint32_t cycles_for_ns(uint32_t ns) {
   return (uint64_t(F_CPU_ACTUAL) * ns + 999999999ULL) / 1000000000ULL;
 }
-static_assert(PHOTONS_RACE_PULSE_NS == 500 && cycles_for_ns(PHOTONS_RACE_PULSE_NS) == 300);
+static_assert(PHOTONS_RACE_PULSE_NS == 4000 && cycles_for_ns(PHOTONS_RACE_PULSE_NS) == 2400);
 static constexpr uint32_t late_service = cycles_for_ns(PHOTONS_PD_OUT_CONVERSION_TIMEOUT_NS)
                                          + conversion_cycles;
 static constexpr int64_t gnss_epoch_ns = 3987201000000017LL;
-static constexpr uint32_t delay_ns = 5100;
+static constexpr uint32_t delay_ns = PHOTONS_PD_OUT_HIGH_DELAY_NS;
+static_assert(delay_ns == 4700);
 static uint32_t launch, target, arms, takes, cancels;
 static bool anchored = true, late_arm, dma_off, occupied, hide_done;
 static auto outcome = timepop_action_outcome_t::NONE;

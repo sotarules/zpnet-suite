@@ -35,6 +35,7 @@ def function(tree, name):
 
 
 def isolate(tree, names, namespace):
+    namespace["Q_MODELS"] = voltage.Q_MODELS
     nodes = [function(tree, name) for name in names]
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     module = ast.fix_missing_locations(ast.Module(body=[future, *nodes], type_ignores=[]))

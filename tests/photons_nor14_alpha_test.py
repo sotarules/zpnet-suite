@@ -15,27 +15,63 @@ if __name__ == "__main__":
 from tests import photons_nor14, photons_nor14_alpha as tap
 from tests.photons_high1_restore_test import current_row
 from zpnet.processes.photons import core, nor14_alpha as alpha
+from zpnet.shared.photons_voltage import QFI4_ACQUISITION_ID, RAW500_ACQUISITION_ID
 
 
-def observation(seq=1):
+def observation(seq=1, *, qfi=False):
     row = current_row(seq, 2, race_cycles=3090)
     ph = row["photons"]
-    # Two pairs, one timeout and one seed. The paired rise differs from RAW.
+    # Two pairs, one missing fall and one seed. The paired rise differs from RAW.
+    ph["stats"]["acquisition_id"] = QFI4_ACQUISITION_ID if qfi else RAW500_ACQUISITION_ID
+    ph["race"]["pulse_ns"] = 4000 if qfi else 500
     ph["core"]["input_count"] = 4
     ph.update(snapshot_ok=True, fragment_period_ns=1_000_000_000)
     ph["nor14"] = dict(
-        schema="NOR14_GPIO_BRACKET_V1", population="POST_SEED_PRE_CORE",
-        enabled=1, changes=0, input=4, n=2, cps=600_000_000,
-        low_first=0, timeout=1, wide=0, tx_outlier=0,
+        population="POST_SEED_PRE_CORE", enabled=1, changes=0, input=4, n=2,
+        cps=600_000_000, tx_outlier=0,
         r=6100, f2=11800, rr=3000**2 + 3100**2, ff4=6000**2 + 5800**2,
-        rf2=3000*6000 + 3100*5800, tx=601, tx_sq=300**2 + 301**2,
-        rx2_sq=600**2 + 202**2, rx2_min=202, rx2_max=600,
-        span=24, span_max=12, short_n=1, short_rx2=600, short_tx=300)
+        rf2=3000*6000 + 3100*5800)
+    if qfi:
+        ph["nor14"].update(schema="NOR14_GPIO_FALL_IRQ_V1",
+            missing_fall=1, delayed_fall=0, width_outlier=0,
+            tx=4801, tx_sq=2400**2 + 2401**2,
+            rx2_sq=4800**2 + 4402**2, rx2_min=4402, rx2_max=4800)
+    else:
+        ph["nor14"].update(schema="NOR14_GPIO_BRACKET_V1",
+            low_first=0, timeout=1, wide=0, tx=601, tx_sq=300**2 + 301**2,
+            rx2_sq=600**2 + 202**2, rx2_min=202, rx2_max=600,
+            span=24, span_max=12, short_n=1, short_rx2=600, short_tx=300)
     row["nor12r"] = dict(raw_ns=5150., model="RAW", lap_ns=5150.)
     return row
 
 
 class Alpha(unittest.TestCase):
+    def test_falling_irq_uses_both_mod_references_once(self):
+        ph = observation(qfi=True)["photons"]
+        for w in (0., .33, .5, 1.):
+            p = alpha.preview(ph, w)
+            self.assertEqual((p["status"], p["n"], p["input"]), ("OK", 2, 4))
+            self.assertAlmostEqual(p["rise_ns"], 3050 / .6)
+            self.assertAlmostEqual(p["fall_ns"], 2950 / .6)
+            self.assertAlmostEqual(p["lap_ns"], (3050 - w * 100) / .6)
+
+    def test_qfi_rejects_wrong_source_and_loss_accounting(self):
+        for section, key, value in (("race", "pulse_ns", 500),
+                                    ("stats", "acquisition_id", RAW500_ACQUISITION_ID),
+                                    ("nor14", "schema", alpha.BRACKET_SCHEMA)):
+            ph = observation(qfi=True)["photons"]
+            ph[section][key] = value
+            self.assertEqual(alpha.preview(ph)["status"], "UNSUPPORTED")
+        for field in ("missing_fall", "delayed_fall", "width_outlier", "tx_outlier", "f2"):
+            ph = observation(qfi=True)["photons"]
+            ph["nor14"][field] = 3
+            self.assertEqual(alpha.preview(ph)["status"], "INCONSISTENT")
+        ph = observation(qfi=True)["photons"]
+        ph["nor14"].update(n=0, r=0, f2=0, missing_fall=4)
+        self.assertEqual(alpha.preview(ph)["status"], "NO_PAIRS")
+        ph["nor14"]["changes"] = 1
+        self.assertEqual(alpha.preview(ph)["status"], "TRANSITION")
+
     def test_exact_paired_mean_and_weights(self):
         ph = observation()["photons"]
         original = copy.deepcopy(ph)
@@ -107,7 +143,7 @@ class Alpha(unittest.TestCase):
                 _validate_photons_fragment=lambda f: (f["sequence"], f["sequence"], None, f["photons"]),
                 _ppb_checkpoint_runtime=None, _ppb_checkpoint_ingest=lambda stats: {}), \
                 patch.object(core._laser_dac, "snapshot", return_value={}):
-            first, second, third = (observation(i) for i in (1, 2, 3))
+            first, second, third = (observation(i, qfi=True) for i in (1, 2, 3))
             del third["photons"]["nor14"]["f2"]
             core.on_photons_fragment(first)
             self.assertNotIn("_pi_alpha_fall_weight", first)

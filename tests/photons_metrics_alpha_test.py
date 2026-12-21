@@ -51,17 +51,18 @@ def publication(seq):
 class AlphaMetrics(unittest.TestCase):
     def q_publication(self, seq, source="APPLIED", reason="APPLIED"):
         row = publication(seq)
+        row["photons"]["stats"]["acquisition_id"] = 0x51464934
         row["photons"]["stats"]["lap_buckets"] = {"60_min": dict(sample_count=800, mean_lap_ns=5141.)}
         high = dict(status="APPLIED", lap_ns=5129.125, fall_weight=.35)
         predicted = source in ("APPLIED", "INTERPOLATED", "CLAMPED")
         row["nor14_calibration"] = dict(sensor="q", status=reason, high1=high, q=.315, direction="ASC",
-                                       policy="WELFORD_MEAN", seed=.33, fixed_ns=5130., profile="ClosedQH1",
+                                       policy="WELFORD_MEAN", seed=.33, fixed_ns=5130., profile="ClosedQH1FI",
                                        revision=201, fall_weight=.33 if predicted else None,
                                        lap_ns=5130. if predicted else None)
         # q can also predict .33. Only the published source identifies a fallback.
         bucket = dict(mean_lap_ns=5130.25, applied_mean_lap_ns=5130.125, applied_revision=201,
                       sample_count=51000, fixed_seconds=3)
-        row["campaign"].update(campaign_id=1, lap_model="NOR14-Q", mean_lap_ns=5130.5, start_lap_ns=5130.,
+        row["campaign"].update(campaign_id=1, lap_model="NOR14-QFI", mean_lap_ns=5130.5, start_lap_ns=5130.,
                                nor14_pin=dict(revision=201),
                                nor14_start=dict(applied_mean_lap_ns=5130.0625, fixed_seconds=1,
                                                 applied_revision=201),
@@ -84,7 +85,7 @@ class AlphaMetrics(unittest.TestCase):
                 patch.object(metrics._PHOTONS_READ_MODEL, "get", return_value=(None, None, "NOMINAL")), \
                 patch.object(metrics._PHOTONS_LIVE_TAP, "stale", return_value=False):
             lines = metrics.photons_detail_readout()
-            self.assertIn("NORMALIZATION: NOR14-Q", lines[0])
+            self.assertIn("NORMALIZATION: NOR14-QFI", lines[0])
             self.assertIn("FIXED 0.33 NO_COVERAGE", lines[0])
             self.assertEqual(lines[0].tone, "amber")
             self.assertEqual(lines[3].split()[1:5], ["5,130.000000", "---", "---", "5,130.250000"])
@@ -97,7 +98,7 @@ class AlphaMetrics(unittest.TestCase):
                              ["25", "5,130.000000", "5,141.000000", "0.330000", "FIXED",
                               "NO_COVERAGE", "850/851", "NOMINAL", "0.350000", "5,129.125000"])
             header = next(s for s in lines if s.startswith("SEC "))
-            self.assertIn("NOR14-Q", header)
+            self.assertIn("NOR14-QFI", header)
             self.assertNotIn("PREVIEW", header)
             self.assertEqual(header.index("SOURCE"), lines[-4].index("FIXED"))
             self.assertEqual(len(header), len(lines[-4]))
@@ -125,6 +126,21 @@ class AlphaMetrics(unittest.TestCase):
             past = dict(rows[-1].pop("campaign"), lap_model="RAW", final=True, end_lap_ns=5140.)
             with patch.object(metrics.last_lantern, "get", return_value=past):
                 self.assertIn("1-HOUR RAW", metrics.photons_detail_readout()[-2])
+
+    def test_qfi_and_original_q_have_separate_race_tables(self):
+        previous = self.q_publication(1)
+        previous["photons"]["stats"]["acquisition_id"] = 0x52353030
+        previous["nor12r"].update(model="NOR14-Q", profile="ClosedQH1")
+        previous["nor14_calibration"]["profile"] = "ClosedQH1"
+        previous["campaign"]["lap_model"] = "NOR14-Q"
+        current = self.q_publication(2)
+        # Both acquisitions use the same Pi schema and independent revision numbers.
+        for first, last in ((previous, current), (current, previous)):
+            rows = metrics._photons_rolling_rows([first, last])
+            header, race = photons_alpha.table(rows, 14)
+            self.assertEqual(header.split()[1], last["nor12r"]["model"])
+            self.assertEqual(race.split()[0], str(last["sequence"]))
+            self.assertEqual(metrics.advisory(last), ("green", "APPLIED"))
 
     def test_interpolated_races_keep_independent_sources(self):
         q = self.q_publication(1, "INTERPOLATED", "INTERPOLATED")
@@ -161,13 +177,13 @@ class AlphaMetrics(unittest.TestCase):
         live["nor12r"]["lap_buckets"]["60_min"].update(interpolated_seconds=7, clamped_seconds=9)
         live["campaign"]["nor14_population"]["clamped_seconds"] = 6
         master = dict(id=1, campaign="Night", active=True, lap_bookend_window="60_min",
-                      lap_model="NOR14-Q", seconds=10, start_lap_ns=5130., end_lap_ns=5130.125,
+                      lap_model="NOR14-QFI", seconds=10, start_lap_ns=5130., end_lap_ns=5130.125,
                       mean_lap_ns=5130.25, start_fixed=1, end_fixed=6, fixed_seconds=5, interpolated_seconds=8,
                       start_clamped=2, end_clamped=4, clamped_seconds=7)
         with patch.object(metrics, "_get_photons_rolling_payloads", return_value=[live]), \
                 patch.object(metrics._PHOTONS_READ_MODEL, "get", return_value=([master], None, "NOMINAL")):
             self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-5:],
-                             ["5,130.500000", "NOR14-Q", "1/0/0", "3/7/9", "2/0/6"])
+                             ["5,130.500000", "NOR14-QFI", "1/0/0", "3/7/9", "2/0/6"])
             live["nor12r"]["lap_buckets"]["60_min"]["applied_revision"] = 200
             self.assertIn("+0.250000 MIXED REV", metrics.photons_campaigns_readout()[-1])
             live["campaign"].update(final=True, end_lap_ns=5130.5, nor14_end=dict(fixed_seconds=4))
@@ -176,7 +192,7 @@ class AlphaMetrics(unittest.TestCase):
             master.update(active=False, seconds=12, revision_note="REV != PIN")
             self.assertIn("+0.125000 REV != PIN", metrics.photons_campaigns_readout()[-1])
             self.assertEqual(metrics.photons_campaigns_readout()[-1].split()[-5:],
-                             ["5,130.250000", "NOR14-Q", "1/0/2", "6/0/4", "5/8/7"])
+                             ["5,130.250000", "NOR14-QFI", "1/0/2", "6/0/4", "5/8/7"])
 
     def test_stats_training_gate_is_independent_of_lap_source_and_last_campaign(self):
         row = self.q_publication(30, "FIXED", "NO_COVERAGE")
@@ -204,7 +220,7 @@ class AlphaMetrics(unittest.TestCase):
             panel, same_norm = read()
             self.assertEqual(norm, same_norm)
             self.assertEqual(panel["badge"], "● TRAINING · ACTIVE")
-            self.assertEqual(panel["rows"][0], dict(label="NOR14-Q · REV 201", value="850", unit="pairs"))
+            self.assertEqual(panel["rows"][0], dict(label="NOR14-QFI · REV 201", value="850", unit="pairs"))
             cal.update(status="THRESHOLD")
             self.assertEqual(read()[0]["badge"], "● TRAINING · PARTIAL")
             for gate, reason in (("MOVING", "MOVING"), ("AWAY", "OFF SITE"), ("PAIRS", "PAIR LOSS"),
@@ -255,7 +271,7 @@ class AlphaMetrics(unittest.TestCase):
                                          ("UNAVAILABLE", "NO_PAIRS", "red")):
                 cache.row = self.q_publication(11, source, reason)
                 result = stats.snapshot(cache)
-                self.assertEqual(result["lap_model"], "NOR14-Q")
+                self.assertEqual(result["lap_model"], "NOR14-QFI")
                 self.assertEqual(result["lap_source"], source)
                 self.assertEqual(result["lap_reason"], reason)
                 self.assertEqual(result["norm_tone"], tone)

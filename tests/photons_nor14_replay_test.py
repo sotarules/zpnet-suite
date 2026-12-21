@@ -12,6 +12,7 @@ if __name__ == "__main__":
 
 from tests import photons_nor14 as report
 from tests import photons_nor14_calibration_test as fixtures
+from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID
 
 
 def rows():
@@ -56,8 +57,8 @@ class Replay(unittest.TestCase):
             scan.assert_not_called()
             setup, query = db.execute.call_args_list
             self.assertEqual(setup.args, ("SET TRANSACTION READ ONLY",))
-            self.assertEqual(query.args[1], ("ClosedQH1",))
-        self.assertIn("ClosedQH1  revision 7", out.getvalue())
+            self.assertEqual(query.args[1], ("ClosedQH1FI",))
+        self.assertIn("ClosedQH1FI  revision 7", out.getvalue())
         self.assertIn("CLAMPED q ASC below 0.270 through 0.250  wF 0.310000", out.getvalue())
         self.assertIn("CLAMPED HIGH1 mV DESC above 378.0 through 382.0  wF 0.340000", out.getvalue())
         self.assertEqual(out.getvalue().count("ASC-DESC mean"), 2)
@@ -72,6 +73,8 @@ class Replay(unittest.TestCase):
         cal = fixtures.cal
         model = cal.initial("q", fixtures.row(1), .33)
         model.update(schema=cal.Q_MEAN_SCHEMA, revision=3)
+        model["settings"].update(acquisition_id=RAW500_ACQUISITION_ID, pulse_ns=500)
+        del model["settings"]["edge_schema"]
         model["curves"]["DESC"]["55"] = dict(weight=dict(n=2, mean=.34, m2=.0002),
             error_ps=cal.moments(), last_campaign="Field", last_sequence=180)
         with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
@@ -122,7 +125,7 @@ class Replay(unittest.TestCase):
             for row in projected():
                 pi = row["nor12r"]
                 row["photons"]["race"]["flight_ns"]["mean"] = pi["raw_ns"]
-                pi.update(model="NOR14-Q", adjustment_ns=-12., lap_ns=pi["raw_ns"]-12.,
+                pi.update(model="NOR14-QFI", adjustment_ns=-12., lap_ns=pi["raw_ns"]-12.,
                           source=("APPLIED", "INTERPOLATED", "CLAMPED", "FIXED")[row["sequence"] % 4])
                 yield row
 
@@ -131,6 +134,21 @@ class Replay(unittest.TestCase):
             new = report.replay_q(canonical())
         for k in ("revision", "scores", "comparison", "comparison_seconds"):
             self.assertEqual(old[k], new[k])
+
+    def test_historical_capture_replay(self):
+        data = list(islice(projected(), 120))
+        for row in data:
+            ph = row["photons"]
+            ph["race"].update(pulse_ns=500)
+            ph["stats"]["acquisition_id"] = RAW500_ACQUISITION_ID
+            ph["nor14"].update(schema="NOR14_GPIO_BRACKET_V1", low_first=0, timeout=0, wide=0)
+            row["nor12r"]["model"] = "NOR14-Q"
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.replay_q(data)["blocks"], 2)
+        self.assertIn("NOR14_GPIO_BRACKET_V1  MOD 500 ns", out.getvalue())
+        data[0]["nor12r"]["model"] = "NOR14-QFI"
+        with self.assertRaisesRegex(ValueError, "acquisition disagree"):
+            report.replay_q(data)
 
     def test_alias_and_options(self):
         out = StringIO()

@@ -15,6 +15,7 @@ from tests.photons_high1_restore_test import current_row
 from tests.photons_nor12r_test import buckets
 from tests.photons_nor13b_test import publish
 from zpnet.processes.photons import core
+from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID
 
 
 def observation(seq, n, counts, code=None):
@@ -87,6 +88,11 @@ class Raw500(unittest.TestCase):
             for seq in range(1, 62):
                 row = observation(seq, 810+seq%2, counts)
                 publish(analysis, row)
+                # Replay an archived R500 RAW record, independent of the live QFI4 setting.
+                row["photons"]["stats"]["acquisition_id"] = RAW500_ACQUISITION_ID
+                row["photons"]["race"]["pulse_ns"] = 500
+                row["measurement"]["acquisition_id"] = RAW500_ACQUISITION_ID
+                row["measurement"]["acquisition_signature"] = core.acquisition_signature(row)
                 records.append((seq, None, row))
 
         def check(expected, *args):

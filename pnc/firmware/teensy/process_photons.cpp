@@ -40,8 +40,8 @@
 static constexpr uint64_t PHOTONS_FRAGMENT_PERIOD_NS = 1000000000ULL;
 static constexpr uint64_t PHOTONS_NS_PER_SECOND = 1000000000ULL;
 
-// New physical epoch: do not restore long-pulse flight history into this run.
-static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x52353030UL; // R500
+// New physical epoch. Recovery must never mix R500 and QFI4 history.
+static constexpr uint32_t PHOTONS_ACQUISITION_ID = 0x51464934UL; // QFI4
 static constexpr const char* PHOTONS_LAP_MODEL = "RAW_FLIGHT_V1";
 static constexpr const char* PHOTONS_LAP_APPLICATION = "RAW_PASSTHROUGH";
 
@@ -100,7 +100,8 @@ static constexpr uint32_t PHOTONS_RECOVERY_CHUNK_MAX_ENDPOINTS = 4U;
 // ADC on pin 20. DRV200 bias current and hardware enable are local controls.
 
 static constexpr Double PHOTONS_LASER_EMIT_THRESHOLD_V = 0.75_D;
-static constexpr uint64_t PHOTONS_PULSE_DEFAULT_NS = PHOTONS_RACE_PULSE_NS;
+// A standalone PULSE remains a short scope probe. Only cadence uses QFI4.
+static constexpr uint64_t PHOTONS_PULSE_DEFAULT_NS = 500ULL;
 
 // Laser cadence is independent of detector arrivals and campaign recording.
 // Commissioning parameters live together in config.h. They describe the
@@ -120,15 +121,19 @@ static_assert(PHOTONS_RACE_PULSE_NS > 0ULL &&
               "PHOTONS pulse must fit the minimum cadence interval");
 // Every admitted cadence must finish the complete receive horizon and HIGH
 // capture residence before the next launch; the default remains 1000/s.
-static_assert((uint64_t)PHOTONS_RECEIVE_MAX_NS + PHOTONS_PD_OUT_ISR_BUDGET_NS <
-                  PHOTONS_CADENCE_MIN_NS,
+static_assert((uint64_t)PHOTONS_RECEIVE_MAX_NS + PHOTONS_FALL_WINDOW_NS +
+                  PHOTONS_PD_OUT_ISR_BUDGET_NS < PHOTONS_CADENCE_MIN_NS,
               "PHOTONS cadence must fit the full receive and ADC horizon");
 static constexpr uint32_t PHOTONS_RACE_HOLDOFF_NS = 0U; // retired wire field
 static bool g_photons_cadence_running = false;
-// Optional dual-edge characterization, off at boot. Only foreground edge
-// delivery updates these moments. Fragment custody freezes them once per cut.
-static_assert(DWT_EXPECTED_PER_PPS == 600000000U && PHOTONS_RACE_PULSE_NS == 500ULL,
-              "NOR14 requires the R500 / 600 MHz timing profile");
+// Only foreground edge delivery updates the joint moments. Fragment
+// custody freezes them once per cut, separately from RAW.
+static_assert(DWT_EXPECTED_PER_PPS == 600000000U &&
+              PHOTONS_RACE_PULSE_NS * DWT_EXPECTED_PER_PPS ==
+                  NOR14_TX_MIN * PHOTONS_NS_PER_SECOND &&
+              (uint64_t)PHOTONS_FALL_WINDOW_NS * DWT_EXPECTED_PER_PPS ==
+                  NOR14_RX_MAX * PHOTONS_NS_PER_SECOND,
+              "NOR14-QFI requires the 4 us / 600 MHz timing profile");
 static photons_nor14_t g_nor14{};
 static uint32_t g_nor14_enabled = 0;
 static uint32_t g_high_delay_ns = PHOTONS_PD_OUT_HIGH_DELAY_NS;
@@ -616,10 +621,8 @@ static void photons_arm_receive_window(uint32_t launch_dwt,
   // A configured cadence shorter than the acquisition interval cannot admit a return.
   // Leave this shot's permit closed; ordinary closure will account it as MISSED.
   if (lower <= upper) {
-    const bool observe_tail = launch_kind == interrupt_photodiode_launch_kind_t::CADENCE &&
-        g_nor14_enabled && g_photons_applied_pulse_ns == 500ULL;
     interrupt_photodiode_arm_window(launch_dwt, lower, upper,
-                                    before_mod_high_dwt, launch_kind, observe_tail);
+                                    before_mod_high_dwt, launch_kind);
   }
 }
 
@@ -2704,17 +2707,22 @@ static void photons_race_seed_observe(uint32_t raw_cycles) {
 
 // Physical first-edge capture opens before MOD HIGH. The ISR queues the DWT
 // timestamp; only foreground delivery needs the shot and window metadata.
-// Keep bookkeeping out of the short pulse. Priority 0 can still preempt it.
+// Priority 0 can preempt the pulse. Capture its actual length for each pair.
 static uint32_t photons_race_launch_pulse(uint32_t& before_mod_high_dwt,
                                           uint32_t& tx_cycles) {
   if (digitalRead(LASER_MOD_PIN) != LOW) __builtin_trap();
-  // One additional DWT read; keep MOD HIGH and the science timestamp adjacent.
-  interrupt_photodiode_boundary_capture_begin();
+  // Install the edge policy before opening the detector. Even an early
+  // return during MOD HIGH must see this shot's policy.
+  const bool qfi_width = g_photons_applied_pulse_ns == PHOTONS_RACE_PULSE_NS;
+  interrupt_photodiode_boundary_capture_begin(qfi_width && g_nor14_enabled);
   const uint32_t before_high = ARM_DWT_CYCCNT;
   digitalWriteFast(LASER_MOD_PIN, HIGH);
   const uint32_t launch_dwt = ARM_DWT_CYCCNT;
-  // Keep the pulse-width load out of the measured GPIO write bracket.
+  // CH1 needs 2 us of lead. Arm the DMA request during a 4 us pulse,
+  // still relative to the MOD HIGH timestamp. Do not wait for the ADC.
+  // Short commissioning shots retain their post-LOW arm point.
   __asm__ volatile ("" ::: "memory");
+  if (qfi_width) photons_pd_out_arm_high(launch_dwt, g_high_delay_ns);
   while ((uint32_t)(ARM_DWT_CYCCNT - launch_dwt) < g_photons_race_pulse_cycles) {}
   digitalWriteFast(LASER_MOD_PIN, LOW);
   tx_cycles = ARM_DWT_CYCCNT - launch_dwt;
@@ -2906,10 +2914,10 @@ static void photons_cadence_service(void*) {
   const uint32_t prior_basepri = interrupt_photons_launch_guard_enter();
   const uint32_t receive_cycles =
       photons_receive_upper_cycles(g_photons_cadence_cycles - 1U);
-  // Reserve the complete receive-plus-ADC residence for CLOCKS avoidance;
+  // Reserve through the latest permitted fall plus the ADC residence;
   // the extra reservation does not widen science acceptance.
   const uint32_t receive_and_adc_cycles =
-      receive_cycles + photons_pd_out_isr_budget_cycles();
+      receive_cycles + NOR14_RX_MAX + photons_pd_out_isr_budget_cycles();
   const uint32_t acquisition_cycles = receive_and_adc_cycles > g_photons_race_pulse_cycles
       ? receive_and_adc_cycles : g_photons_race_pulse_cycles;
   const uint32_t blockers = interrupt_photons_quiet_blockers(
@@ -2938,9 +2946,8 @@ static void photons_cadence_service(void*) {
   photons_arm_receive_window(launch_dwt, g_photons_cadence_cycles - 1U,
       before_mod_high_dwt, interrupt_photodiode_launch_kind_t::CADENCE);
   interrupt_photons_launch_guard_allow_qtimer1(prior_basepri);
-  // MOD already LOW; GPIO capture is open. Never wait for HIGH or condition
-  // the shot on arming. A preemption here can cost the ADC witness only.
-  photons_pd_out_arm_high(launch_dwt, g_high_delay_ns);
+  if (g_photons_applied_pulse_ns != PHOTONS_RACE_PULSE_NS)
+    photons_pd_out_arm_high(launch_dwt, g_high_delay_ns);
   g_photons_cadence_anchor_dwt = launch_dwt;
   g_photons_cadence_launches_since_start++;
   g_photons_laser_launch_count++;
@@ -4281,24 +4288,24 @@ static FLASHMEM Payload cmd_report_envelope(const Payload& /*args*/) {
 
 
 // Use the existing scratch arena. add_object copies before scratch reuse.
-// No subobject in ordinary R500 operation, including on historical rows.
+// Omit the subobject only for an entirely disabled fragment.
 static FLASHMEM void photons_payload_add_nor14(Payload& parent,
                                               const photons_fragment_snapshot_t& f) {
   const auto& b = f.nor14;
-  if (!b.enabled && !b.changes && !b.n && !b.low_first && !b.timeout &&
-      !b.tx_outlier && !b.wide) return;
+  if (!b.enabled && !b.changes && !b.n && !b.missing_fall && !b.delayed_fall &&
+      !b.tx_outlier && !b.width_outlier) return;
   auto& store = g_photons_serialization_store;
   Payload p(Payload::StorageMode::FIXED, store.population, sizeof(store.population));
-  p.add("schema", "NOR14_GPIO_BRACKET_V1");
+  p.add("schema", "NOR14_GPIO_FALL_IRQ_V1");
   p.add("population", "POST_SEED_PRE_CORE");
   p.add("enabled", b.enabled);
   p.add("changes", b.changes);
   p.add("cps", f.core.dwt_cycles_per_second);
   p.add("input", f.core.input_count);
   p.add("n", b.n);
-  p.add("low_first", b.low_first);
-  p.add("timeout", b.timeout);
-  p.add("wide", b.wide);
+  p.add("missing_fall", b.missing_fall);
+  p.add("delayed_fall", b.delayed_fall);
+  p.add("width_outlier", b.width_outlier);
   p.add("tx_outlier", b.tx_outlier);
   p.add("r", b.r);
   p.add("f2", b.f2);
@@ -4308,11 +4315,6 @@ static FLASHMEM void photons_payload_add_nor14(Payload& parent,
   p.add("tx", b.tx);
   p.add("tx_sq", b.tx_sq);
   p.add("rx2_sq", b.rx2_sq);
-  p.add("short_n", b.short_n);
-  p.add("short_rx2", b.short_rx2);
-  p.add("short_tx", b.short_tx);
-  p.add("span", b.span);
-  p.add("span_max", b.span_max);
   p.add("rx2_min", b.rx2_min);
   p.add("rx2_max", b.rx2_max);
   parent.add_object("nor14", p);
@@ -5494,6 +5496,7 @@ FLASHMEM void process_photons_init(void) {
   photons_laser_initialize_hardware();
   analogReadResolution(12);
   photons_pd_out_init();
+  g_nor14_enabled = F_CPU_ACTUAL == DWT_EXPECTED_PER_PPS;
 
   interrupt_photodiode_subscription_t subscription{};
   subscription.on_edge = photons_on_photodiode_edge;
@@ -6024,15 +6027,23 @@ static void photons_recovery_install_science_state(
 }
 
 
+// Commissioning may shorten live pulses. Do not release a QFI4 recovery
+// while that override is active or waiting at the next cadence boundary.
+static bool photons_recovery_acquisition_matches(const Payload& args) {
+  uint32_t acquisition_id = 0U;
+  return args.tryGetUInt("acquisition_id", acquisition_id) &&
+      acquisition_id == PHOTONS_ACQUISITION_ID &&
+      g_photons_requested_pulse_ns == PHOTONS_RACE_PULSE_NS &&
+      g_photons_applied_pulse_ns == PHOTONS_RACE_PULSE_NS;
+}
+
 static FLASHMEM Payload cmd_recovery_commit(const Payload& args) {
   const photons_foreground_custody_t custody(
       photons_foreground_owner_t::COMMAND);
   if (!g_photons_enabled) return photons_disabled_reject("RECOVERY_COMMIT");
-  uint32_t acquisition_id = 0U;
-  if (!args.tryGetUInt("acquisition_id", acquisition_id) ||
-      acquisition_id != PHOTONS_ACQUISITION_ID) {
+  if (!photons_recovery_acquisition_matches(args)) {
     return photons_recovery_reject("acquisition_mismatch",
-        "Matching PHOTONS acquisition identity required before releasing measurement");
+        "PHOTONS recovery requires QFI4 and a 4000 ns pulse");
   }
 
   photons_recovery_protocol_t& protocol = g_photons_recovery_protocol;
@@ -6318,11 +6329,9 @@ static FLASHMEM Payload cmd_recovery_cold_start(const Payload& args) {
   const photons_foreground_custody_t custody(
       photons_foreground_owner_t::COMMAND);
   if (!g_photons_enabled) return photons_disabled_reject("RECOVERY_COLD_START");
-  uint32_t acquisition_id = 0U;
-  if (!args.tryGetUInt("acquisition_id", acquisition_id) ||
-      acquisition_id != PHOTONS_ACQUISITION_ID) {
+  if (!photons_recovery_acquisition_matches(args)) {
     return photons_recovery_reject("acquisition_mismatch",
-        "Matching PHOTONS acquisition identity required before releasing measurement");
+        "PHOTONS recovery requires QFI4 and a 4000 ns pulse");
   }
 
   if (g_photons_recovery.publication_started ||
@@ -7310,7 +7319,8 @@ static void photons_cadence_report(Payload& p) {
   p.add("laser_quiet_guard_before_ns", INTERRUPT_PHOTONS_QUIET_GUARD_NS);
   p.add("laser_quiet_guard_after_ns", INTERRUPT_PHOTONS_QUIET_GUARD_NS);
   p.add("laser_quiet_launch_budget_ns", INTERRUPT_PHOTONS_QUIET_LAUNCH_BUDGET_NS);
-  p.add("laser_quiet_acquisition_max_ns", PHOTONS_RECEIVE_MAX_NS);
+  p.add("laser_quiet_acquisition_max_ns", PHOTONS_RECEIVE_MAX_NS +
+      PHOTONS_FALL_WINDOW_NS + PHOTONS_PD_OUT_ISR_BUDGET_NS);
   p.add("laser_quiet_last_blocker_mask", g_photons_quiet_last_blocker_mask);
   p.add("laser_quiet_pps_skipped_count", g_photons_quiet_pps_count);
   p.add("laser_quiet_vclock_skipped_count", g_photons_quiet_vclock_count);
@@ -7340,7 +7350,7 @@ static FLASHMEM Payload cmd_nor14(const Payload& args) {
     }
   }
   out.add("enabled", g_nor14_enabled);
-  out.add("scope", "VOLATILE_CADENCE_500NS_ONLY");
+  out.add("scope", "VOLATILE_CADENCE_4000NS_ONLY");
   out.add("pulse_ns", g_photons_applied_pulse_ns);
   out.add("high_delay_ns", g_high_delay_ns);
   const auto& last = photons_report_fragment_snapshot();
