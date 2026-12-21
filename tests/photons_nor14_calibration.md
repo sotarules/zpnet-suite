@@ -104,6 +104,30 @@ Q and RAW. When the car is back at Peninsula the parking checks run again.
 A change to GNSS availability affects learning eligibility. Predictions
 can still apply away from Peninsula wherever their own grids have coverage.
 
+## Operator recalibration
+
+After a physical change such as receiver wiring, finish any named campaign
+and wait for the final row. With usable QFI pairs and settled DAC ownership:
+
+    pc photons nor14_cal_reset
+    zt photons_nor14
+    zt photons_nor14 --coefficients ClosedQH1FI
+
+The reset appends a new empty revision of ClosedQH1FI and returns the prior
+and new revision numbers. It clears both directional tables, their reference,
+session comparisons, held minute, and direction history. Reference acquisition
+and learning still require 300 seconds of continuous qualifying parking and
+two complete minutes. The seed remains 0.33.
+
+The reset does not delete previous snapshots, the legacy ClosedQH1 profile,
+or instrument/campaign statistics. Inspect the prior revision with
+`pc photons nor14_cal_info profile=ClosedQH1FI revision=N`.
+Rolling instrument windows retain earlier LAPs until they age out.
+The reset revision uses source_detail_id zero because no detail row was
+fitted; its session report records the preceding revision and observed
+sequence. If a calibration write is already in flight, retry shortly.
+This command requires no firmware change or PHOTONS restart after deployment.
+
 ## Reading the reports
 
     zt photons_nor14 --coefficients ClosedQH1

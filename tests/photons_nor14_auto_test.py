@@ -277,6 +277,127 @@ class AutomaticTest(unittest.TestCase):
         self.assertNotEqual(x["nor14_calibration"]["status"], "APPLIED")
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE)["revision"], 2)
 
+    def test_reset_is_durable_and_restarts_both_learners(self):
+        old = self.save_profile(7, .34, .36)
+        self.boot()
+        last = self.feed(419)
+        self.assertTrue(self.svc.info()["gate"]["pending"])
+        old_session = self.svc.ambient.token
+        old_pin = self.svc.pin()
+        backlog = [self.feed(1, commit=False) for _ in range(70)]
+
+        receipt = self.svc.reset(backlog[-1])
+        self.assertEqual((receipt["previous_revision"], receipt["revision"]), (7, 8))
+        self.assertNotEqual(receipt["session"], old_session)
+        self.assertEqual(self.svc.info()["blocks"], 0)
+        self.assertFalse(self.svc.info()["gate"]["pending"])
+        self.assertEqual(self.svc.info()["gate"]["dwell_s"], 0)
+        self.assertEqual(self.svc.pin()["revision"], 8)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 7), old)
+        blank = self.store.load(cal.DEFAULT_PROFILE, 8)
+        self.assertIsNone(blank["reference"])
+        self.assertEqual(blank["trained_on"], [])
+        for axis in (blank, blank["high1"]):
+            self.assertEqual(axis["curves"], dict(ASC={}, DESC={}))
+        self.assertEqual(self.store.report(receipt["session"])["reset_from_revision"], 7)
+
+        for x in [last, *backlog]:
+            self.commit(x)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), blank)
+        x = self.feed(1, 30.2)
+        self.assertEqual(self.gate(), "DWELL")
+        self.assertEqual(x["nor14_calibration"]["status"], "WARMUP")
+        self.assertEqual(x["nor14_alpha"]["fall_weight"], .33)
+
+        # The empty revision survives a restart, and an archived science pin
+        # still resolves exactly to its original model.
+        self.svc.close()
+        self.boot()
+        self.assertEqual(self.svc.pin()["revision"], 8)
+        self.svc.restore_pin(old_pin)
+        self.feed(60, pin=old_pin)
+        self.assertEqual(self.svc.info()["revision"], 7)
+        self.feed(421, 30.2)
+        new = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(new["revision"], 9)
+        self.assertIsNotNone(new["reference"])
+        self.assertNotEqual(new["reference"]["lap_ns"], old["reference"]["lap_ns"])
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 8), blank)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 7), old)
+        self.feed(180, 30.365)
+        trained = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertTrue(trained["curves"]["ASC"])
+        self.assertTrue(trained["high1"]["curves"]["DESC"])
+        for axis in (trained, trained["high1"]):
+            for node in axis["curves"]["ASC" if axis is trained else "DESC"].values():
+                self.assertEqual(node["weight"]["n"], 1)
+
+    def test_reset_storage_failure_leaves_old_run_and_held_minute(self):
+        old = self.save_profile(3, .34, .36)
+        self.boot()
+        x = self.feed(419)
+        run, held = self.svc.ambient, self.svc.held
+        with patch.object(self.svc.store, "record", side_effect=RuntimeError("offline")):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                self.svc.reset(x)
+        self.assertIs(self.svc.ambient, run)
+        self.assertIs(self.svc.held, held)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), old)
+
+    def test_reset_refuses_inflight_write_or_campaign(self):
+        from concurrent.futures import Future
+        self.save_profile(3, .34, .36)
+        self.boot()
+        x = self.feed(1)
+        self.svc.pending = Future()
+        with self.assertRaisesRegex(ValueError, "write in progress"):
+            self.svc.reset(x)
+        self.svc.pending.set_result(None)
+        x = self.feed(1, pin=self.svc.pin())
+        with self.assertRaisesRegex(ValueError, "campaign-free"):
+            self.svc.reset(x)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE)["revision"], 3)
+
+    def test_reset_can_rebind_changed_dac_without_importing_old_weights(self):
+        old = self.save_profile(3, .34, .36)
+        self.boot()
+        x = self.feed(1)
+        x["laser_dac"]["commanded_code"] = 46000
+        x["laser_dac"]["mode"] = "MANUAL"
+        x["nor12"] = dict(status="WARMUP")
+        with self.assertRaisesRegex(ValueError, "stable DAC ownership"):
+            self.svc.reset(x)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), old)
+        x["laser_dac"]["mode"] = "NOR12"
+        x["nor12"]["status"] = "HOLD"
+        receipt = self.svc.reset(x)
+        new = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(receipt["revision"], 4)
+        self.assertEqual(new["settings"]["dac"], 46000)
+        self.assertIsNone(new["reference"])
+        self.assertEqual(new["curves"], dict(ASC={}, DESC={}))
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 3), old)
+
+    def test_reset_command_uses_raw_witness_and_blocks_campaign_boundaries(self):
+        self.save_profile(3, .34, .36)
+        self.boot()
+        x = self.feed(1)
+        x["measurement"] = dict(raw_flight_ns=dict(n=800, mean=x["nor12r"]["raw_ns"]))
+        x["nor12r"] = core.nor12r.q_result(x)
+        with patch.multiple(core, _calibration=self.svc, _active_campaign=None,
+                            _closing_campaigns=[], _campaign_control_gate=lambda action: None,
+                            _latest_canonical_photons_snapshot=lambda: dict(x)):
+            cmd = core.COMMANDS["NOR14_CAL_RESET"]
+            self.assertFalse(cmd(dict(profile="other"))["success"])
+            for active, closing in (({"campaign": "Field"}, []), (None, [{"campaign": "Field"}])):
+                core._active_campaign, core._closing_campaigns = active, closing
+                self.assertFalse(cmd({})["success"])
+            core._active_campaign, core._closing_campaigns = None, []
+            reply = cmd({})
+            self.assertTrue(reply["success"], reply)
+            self.assertEqual(reply["payload"]["revision"], 4)
+        self.assertIsNone(self.store.load(cal.DEFAULT_PROFILE)["reference"])
+
     def test_campaign_uses_pinned_means_through_restart_and_final(self):
         self.save_profile(1, .34, .36)
         self.boot()

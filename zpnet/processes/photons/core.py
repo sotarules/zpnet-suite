@@ -13376,6 +13376,29 @@ def cmd_nor14_cal_info(args: Optional[dict]) -> Dict[str, Any]:
         return dict(success=False, message=str(exc))
 
 
+def cmd_nor14_cal_reset(args: Optional[dict]) -> Dict[str, Any]:
+    """Reset only ambient NOR14 learning, preserving immutable revisions."""
+    if args:
+        return dict(success=False, message="NOR14_CAL_RESET takes no arguments")
+    busy = _campaign_control_gate("NOR14_CAL_RESET")
+    if busy is not None:
+        return busy
+    try:
+        row = _latest_canonical_photons_snapshot()
+        # Stored canonical LAP may already be normalized. Calibration binds
+        # against the original measurement, just as it does in finish_live.
+        row["nor12r"] = nor12r.raw_result(row)
+        with _campaign_lock:
+            if _active_campaign is not None or _closing_campaigns:
+                return dict(success=False,
+                            message="NOR14_CAL_RESET requires no active or closing LANTERN campaign")
+            payload = _calibration.reset(row)
+        logging.info("[photons/nor14] operator calibration reset %s", payload)
+        return dict(success=True, message="NOR14 calibration reset", payload=payload)
+    except Exception as exc:
+        return dict(success=False, message=str(exc))
+
+
 def cmd_dac_info(_: Optional[dict]) -> Dict[str, Any]:
     with _nor12.lock:
         try:
@@ -13538,6 +13561,7 @@ COMMANDS = {
     "NOR12_INFO": cmd_nor12_info,
     "NOR14_ALPHA_INFO": cmd_nor14_alpha_info,
     "NOR14_CAL_INFO": cmd_nor14_cal_info,
+    "NOR14_CAL_RESET": cmd_nor14_cal_reset,
     "SET_DAC": cmd_set_dac,
     "DAC_INFO": cmd_dac_info,
     "ENABLE": cmd_enable,

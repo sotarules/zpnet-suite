@@ -30,6 +30,12 @@ def _pinned_revision(pin):
     return revision
 
 
+def _drive_startup(row):
+    # NOR12 runs before calibration, but laser_dac is the ingress witness.
+    return (row["laser_dac"]["mode"] == "MANUAL"
+            and (row.get("nor12") or {}).get("status") in ("WAITING", "WARMUP", "SETTLING"))
+
+
 def _lookup_owner(row, offset=0):
     return dict(campaign=cal.campaign_key(row), pin=dict(row["campaign"]["nor14_pin"]),
                 acquisition_id=row["photons"]["stats"]["acquisition_id"],
@@ -218,11 +224,7 @@ class Automatic:
         science = row.get("campaign") is not None
         with self.lock:
             image, self.lookup_image = self.lookup_image, None
-            # NOR12 runs before calibration, but laser_dac is the ingress
-            # witness. The arming row can therefore still say MANUAL.
-            drive_startup = (row["laser_dac"]["mode"] == "MANUAL"
-                             and (row.get("nor12") or {}).get("status")
-                             in ("WAITING", "WARMUP", "SETTLING"))
+            drive_startup = _drive_startup(row)
             try:
                 if drive_startup:
                     raise RuntimeError("Awaiting NOR12 DAC ownership at fragment ingress")
@@ -301,6 +303,47 @@ class Automatic:
                 run.error = str(exc)
                 self._discard()
                 logging.exception("[photons/nor14] calibration paused after detail commit")
+
+    def reset(self, row):
+        """Operator boundary: append an empty revision, retain every prior model.
+
+        Unlike normal live prediction, this explicit maintenance command holds
+        the calibration lock through its durable commit. No learner can be
+        submitted or campaign pin captured during the cut.
+        """
+        with self.lock:
+            if self.closed or row.get("campaign") is not None:
+                raise ValueError("NOR14 reset requires campaign-free live PHOTONS")
+            if self.pending and not self.pending.done():
+                raise ValueError("NOR14 calibration write in progress; retry shortly")
+            if (_drive_startup(row) or row["nor14_alpha"]["status"] != "OK"
+                    or row["nor12r"]["raw_ns"] is None):
+                raise ValueError("Wait for stable DAC ownership and usable paired RAW LAPs")
+
+            # Rebind to the actual acquisition/DAC witness at the command
+            # boundary. Do not copy the old reference, curves or Welford sums.
+            model = cal.initial("q", row, DEFAULT_SEED)
+            old = self.store.load(cal.DEFAULT_PROFILE, create=True)
+            previous = old["revision"] if old else 0
+            model["revision"] = previous + 1
+            run = cal.Run("AUTO", cal.DEFAULT_PROFILE, model, row)
+            report = run.snapshot[1]
+            report.update(reset_from_revision=previous, reset_observed_sequence=row["sequence"])
+            # This revision is an operator action, not a fit from a detail row.
+            # Zero is reserved for that provenance in the calibration table.
+            self.store.record(run, model, report, detail=0, changed=True)
+
+            # Only after durable commit. Queued pre-reset rows have different
+            # session tokens and cannot enter the fresh learner.
+            self._discard()
+            self.pending = self.last_detail = self.lookup_image = None
+            self.loaded = model
+            self.ambient = self.active = run
+            self.error = self.fault = None
+            self.gate = self.parking.check({}, self.site, "WAITING_FOR_PHOTONS")
+            return dict(profile=run.profile, previous_revision=previous,
+                        revision=model["revision"], session=run.token,
+                        reference=None, seed=model["seed"], gate=self.gate.copy())
 
     def info(self, args=None):
         if args:
