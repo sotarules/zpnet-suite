@@ -82,26 +82,27 @@ def table(rows, width):
 
 
 def _q_table(rows, width):
-    """Always take LAP, weight and source from the same canonical publication."""
-    layout = (("SEC", -8), (rows[-1]["canonical_q"]["model"], width), ("RAW LAP", width), ("q wF", 8),
-              ("SOURCE", -29), ("PAIRS/IN", 9), ("HEALTH", -16), ("HIGH1 wF", 8),
-              ("HIGH1 LAP", width), ("HIGH1 SOURCE", -12),
-              ("RISE", width), ("FALL", width), ("MID", width))
+    """Show each second's original decision, with all time terms in ns."""
+    layout = (("LAP", width), ("RL (ns)", 12), ("FL (ns)", 12), ("D=FL-RL", 10),
+              ("q", 8), ("wF", 11), ("wF*D", 10), ("b (ns)", 9),
+              ("ADJ=wF*D+b", 10), ("PAIRS/IN", 9), ("RAW LAP", width))
 
-    def line(values):
-        return "  ".join(v.ljust(-w) if w < 0 else v.rjust(w) for v, (_, w) in zip(values, layout))
+    def line(second, *values):
+        return f"{second:<8} " + "  ".join(v.rjust(w) for v, (_, w) in zip(values, layout))
 
-    yield line(label for label, _ in layout)
+    yield line("SEC", *(label for label, _ in layout))
     for row in rows:
         lap = row["canonical_q"]
         point = row["alpha"]
-        high = (row.get("calibration") or {}).get("high1", {})
+        rise, fall = point.get("rise_ns"), point.get("fall_ns")
+        delta = fall - rise if point["status"] == "OK" else None
+        weight = lap["fall_weight"]
+        offset = lap.get("b_ns", 0.) if lap["lap_ns"] is not None else None
+        weighted = delta * weight if delta is not None and weight is not None else None
+        # The published adjustment_ns is relative to RAW, which can differ from RL.
+        adjustment = weighted + offset if weighted is not None else None
         pairs = f"{point['n']}/{point['input']}" if "n" in point else "---"
-        source = lap.get("application", lap["source"])
-        if source not in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
-            source += " " + lap["reason"]
-        yield line((str(row["second"]), _value(lap["lap_ns"], ",.6f"), _value(row["raw_mean"], ",.6f"),
-                    _value(lap["fall_weight"]), source, pairs, row["health"],
-                    _value(high.get("fall_weight")), _value(high.get("lap_ns"), ",.6f"),
-                    high.get("application") or high.get("status", "---"),
-                    *(_value(point.get(k), ",.6f") for k in ("rise_ns", "fall_ns", "mid_ns"))))
+        yield line(row["second"], _value(lap["lap_ns"], ",.6f"), _value(rise, ",.6f"),
+                   _value(fall, ",.6f"), _value(delta, "+.6f"), _value(lap["q"]), _value(weight, ".9f"),
+                   _value(weighted, "+.6f"), _value(offset, "+.6f"), _value(adjustment, "+.6f"),
+                   pairs, _value(row["raw_mean"], ",.6f"))

@@ -88,7 +88,8 @@ class AlphaMetrics(unittest.TestCase):
                 patch.object(metrics._PHOTONS_LIVE_TAP, "stale", return_value=False):
             lines = metrics.photons_detail_readout()
             self.assertEqual(metrics.advisory(row), ("green", "APPLIED"))
-            self.assertEqual(lines[-4].count("APPLIED"), 2)
+            self.assertNotIn("APPLIED", lines[-4])
+            self.assertNotIn("HIGH1", "\n".join(lines))
             self.assertNotRegex("\n".join(lines), r"FIXED|INTERP|CLAMP|PROV|BRIDGE")
             self.assertEqual(row["nor12r"]["source"], "INTERPOLATED")
 
@@ -108,14 +109,16 @@ class AlphaMetrics(unittest.TestCase):
             self.assertIn("+0.250000", lines[-1])
             self.assertEqual(lines[9].split()[:6], ["CLAMP", "N", "---", "---", "---", "0"])
             self.assertEqual(lines[-1].split()[-3:], ["1/0/0/0", "3/0/0/0", "2/0/0/0"])
-            self.assertEqual(lines[-5].split()[3:5], ["0.330000", "APPLIED"])
-            self.assertEqual(lines[-4].split()[:10],
-                             ["25", "5,130.000000", "5,141.000000", "0.330000", "FIXED",
-                              "NO_COVERAGE", "850/851", "NOMINAL", "0.350000", "5,129.125000"])
+            self.assertEqual(lines[-4].split(),
+                             ["25", "5,130.000000", "5,142.000000", "5,105.636364", "-36.363636",
+                              "0.315000", "0.330000000", "-12.000000", "+0.000000", "-12.000000",
+                              "850/851", "5,141.000000"])
             header = next(s for s in lines if s.startswith("SEC "))
-            self.assertIn("NOR14-QFI", header)
-            self.assertNotIn("PREVIEW", header)
-            self.assertEqual(header.index("SOURCE"), lines[-4].index("FIXED"))
+            end = lines[2].index("1-SEC") + len("1-SEC")
+            self.assertEqual(header[:end].split(), ["SEC", "LAP"])
+            self.assertTrue(header[:end].endswith("LAP"))
+            self.assertEqual(lines[-4][:end], lines[3][:end])
+            self.assertNotRegex(header, r"HEALTH|SOURCE|REV|NOR14|PREVIEW")
             self.assertEqual(len(header), len(lines[-4]))
             for height in range(16, len(lines)):
                 visible = core._photons_visible_lines(lines, height)
@@ -136,11 +139,33 @@ class AlphaMetrics(unittest.TestCase):
             rows.append(self.q_publication(26, "UNAVAILABLE", "NO_PAIRS"))
             lines = metrics.photons_detail_readout()
             self.assertEqual(lines[3].split()[1:], ["---"] * 6)
-            self.assertEqual(lines[-4].split()[:6], ["26", "---", "5,141.000000", "---", "UNAVAILABLE", "NO_PAIRS"])
+            self.assertEqual(lines[-4].split(),
+                             ["26", "---", "---", "---", "---", "0.315000", "---", "---", "---", "---",
+                              "0/851", "5,141.000000"])
             self.assertNotIn("+0.250000", lines[-1])
             past = dict(rows[-1].pop("campaign"), lap_model="RAW", final=True, end_lap_ns=5140.)
             with patch.object(metrics.last_lantern, "get", return_value=past):
                 self.assertIn("1-HOUR RAW", metrics.photons_detail_readout()[-2])
+
+    def test_q_calculator_uses_published_inputs_per_second(self):
+        def sample(seq, q, weight, b):
+            row = self.q_publication(seq)
+            edge = 5142. + 4. * weight
+            row["nor14_alpha"].update(fall_ns=5146., mid_ns=5144., fall_weight=weight, lap_ns=edge)
+            row["nor14_calibration"].update(q=q, fall_weight=weight, b_ns=b, lap_ns=edge + b, revision=200 + seq)
+            row["nor12r"] = nor12r.q_result(row)
+            return row
+
+        rows = [sample(1, .347123, .25, -.125), sample(2, .330012, 0., -.35154)]
+        header, first, second = photons_alpha.table(metrics._photons_rolling_rows(rows), 14)
+        self.assertEqual(" ".join(header.split()),
+                         "SEC LAP RL (ns) FL (ns) D=FL-RL q wF wF*D b (ns) ADJ=wF*D+b PAIRS/IN RAW LAP")
+        self.assertEqual(first.split()[1:10],
+                         ["5,142.875000", "5,142.000000", "5,146.000000", "+4.000000", "0.347123",
+                          "0.250000000", "+1.000000", "-0.125000", "+0.875000"])
+        self.assertEqual(second.split()[1:10],
+                         ["5,141.648460", "5,142.000000", "5,146.000000", "+4.000000", "0.330012",
+                          "0.000000000", "+0.000000", "-0.351540", "-0.351540"])
 
     def test_qfi_and_original_q_have_separate_race_tables(self):
         previous = self.q_publication(1)
@@ -153,7 +178,7 @@ class AlphaMetrics(unittest.TestCase):
         for first, last in ((previous, current), (current, previous)):
             rows = metrics._photons_rolling_rows([first, last])
             header, race = photons_alpha.table(rows, 14)
-            self.assertEqual(header.split()[1], last["nor12r"]["model"])
+            self.assertEqual(rows[0]["canonical_q"]["model"], last["nor12r"]["model"])
             self.assertEqual(race.split()[0], str(last["sequence"]))
             self.assertEqual(metrics.advisory(last), ("green", "APPLIED"))
 
@@ -162,11 +187,7 @@ class AlphaMetrics(unittest.TestCase):
         high = self.q_publication(2, "FIXED", "NO_COVERAGE")
         high["nor14_calibration"]["high1"]["status"] = "INTERPOLATED"
         header, first, second = photons_alpha.table(metrics._photons_rolling_rows([q, high]), 14)
-        self.assertEqual(first.count("INTERPOLATED"), 1)
-        self.assertEqual(first.index("INTERPOLATED"), header.index("SOURCE"))
-        self.assertEqual(first.index("APPLIED"), header.index("HIGH1 SOURCE"))
-        self.assertIn("FIXED NO_COVERAGE", second)
-        self.assertEqual(second.index("INTERPOLATED"), header.index("HIGH1 SOURCE"))
+        self.assertNotRegex(first + second, r"APPLIED|INTERPOLATED|FIXED|NO_COVERAGE")
         self.assertEqual(len(header), len(second))
         q["lap_scatter"]["windows"]["60_min"]["interpolated_seconds"] = 12
         self.assertEqual(metrics._photons_lap_scatter_lines(q)[-3].split()[:6],
@@ -177,11 +198,7 @@ class AlphaMetrics(unittest.TestCase):
         high = self.q_publication(2, "INTERPOLATED", "INTERPOLATED")
         high["nor14_calibration"]["high1"]["status"] = "CLAMPED"
         header, first, second = photons_alpha.table(metrics._photons_rolling_rows([q, high]), 14)
-        self.assertEqual(first.count("CLAMPED"), 1)
-        self.assertEqual(first.index("CLAMPED"), header.index("SOURCE"))
-        self.assertEqual(first.index("APPLIED"), header.index("HIGH1 SOURCE"))
-        self.assertEqual(second.index("INTERPOLATED"), header.index("SOURCE"))
-        self.assertEqual(second.index("CLAMPED"), header.index("HIGH1 SOURCE"))
+        self.assertNotRegex(first + second, r"APPLIED|CLAMPED|INTERPOLATED")
         self.assertEqual(metrics.advisory(q), ("amber", "CLAMPED"))
         q["lap_scatter"]["windows"]["60_min"].update(interpolated_seconds=7, clamped_seconds=12)
         lines = metrics._photons_lap_scatter_lines(q)
@@ -194,11 +211,7 @@ class AlphaMetrics(unittest.TestCase):
             del row["campaign"]
         high["nor14_calibration"]["high1"]["status"] = "PROVISIONAL"
         header, first, second = photons_alpha.table(metrics._photons_rolling_rows([q, high]), 14)
-        self.assertEqual(first.count("PROVISIONAL"), 1)
-        self.assertEqual(first.index("PROVISIONAL"), header.index("SOURCE"))
-        self.assertEqual(first.index("APPLIED"), header.index("HIGH1 SOURCE"))
-        self.assertEqual(second.index("APPLIED"), header.index("SOURCE"))
-        self.assertEqual(second.index("PROVISIONAL"), header.index("HIGH1 SOURCE"))
+        self.assertNotRegex(first + second, r"APPLIED|PROVISIONAL")
         self.assertEqual(metrics.advisory(q), ("amber", "PROVISIONAL"))
         q["lap_scatter"]["windows"]["60_min"].update(provisional_seconds=9)
         lines = metrics._photons_lap_scatter_lines(q)

@@ -39,7 +39,6 @@ from dataclasses import dataclass
 from typing import Callable
 
 from zpnet.shared.logger import setup_logging
-from zpnet.shared.photons_voltage import Q_MODELS
 from zpnet.metrics.nor14 import PanelLine, WeightPage
 from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, RtdTemperatureWarning, status_header
 
@@ -84,11 +83,10 @@ def _photons_visible_lines(lines: list[str], body_height: int) -> list[str]:
         columns = line.split()
         if len(columns) < 2 or columns[0] != "SEC":
             continue
-        paired = columns[1] in Q_MODELS
-        if not paired and columns[1] != "LAP" and columns[1:3] != ["RAW", "LAP"]:
+        if columns[1] != "LAP" and columns[1:3] != ["RAW", "LAP"]:
             continue
         head, tail = lines[:index], lines[index + 1:]
-        if (paired or columns[1] == "RAW") and len(head) + 2 > body_height:
+        if "PAIRS/IN" in columns and len(head) + 2 > body_height:
             # Shorten the live tail before sacrificing any section. On
             # very short terminals omit whole lower-priority sections,
             # retaining one blank line between the remaining sections.

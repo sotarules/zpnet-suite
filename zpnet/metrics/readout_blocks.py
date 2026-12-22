@@ -1162,9 +1162,10 @@ def photons_temperature_block(snapshot: dict, *, clocks=False) -> list[str]:
 
     pd_out = _path_get(snapshot, "photons.pd_out", {})
     if not clocks:
-        lines.extend(["", f"{'mV':<8} {columns}",
-                      period_row("HIGH1", pd_out.get("high1_mv"), "high1", "mean_mv", 3),
-                      period_row("LOW1", pd_out.get("low1_mv"), "low1", "mean_mv", 3),
+        lines.extend(["", f"{'mV':<8} {columns}"])
+        if (snapshot.get("nor12r") or {}).get("model") not in Q_MODELS:
+            lines.append(period_row("HIGH1", pd_out.get("high1_mv"), "high1", "mean_mv", 3))
+        lines.extend([period_row("LOW1", pd_out.get("low1_mv"), "low1", "mean_mv", 3),
                       "", f"{'BARO hPa':<8} {columns}"])
         for key, label in probes:
             reading = environment.get(key) or {}
