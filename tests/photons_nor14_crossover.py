@@ -172,6 +172,7 @@ def compare(rows, model, cuts=CUTS, horizon=None, detail=False, *, study_factory
         if n > last:
             continue
         if not sample.follows(previous):
+            run = n
             pending.clear()
             batch.clear()
             trial.reset()
@@ -179,7 +180,8 @@ def compare(rows, model, cuts=CUTS, horizon=None, detail=False, *, study_factory
         pending.append(sample)
         if len(pending) > MINUTE:
             s = pending.popleft()
-            batch.append((s.q, s.rise_ns, s.fall_ns, None, None, None, s.high1_mv, None))
+            # Keep run boundaries in an unused replay field for training averages.
+            batch.append((s.q, s.rise_ns, s.fall_ns, run, None, None, s.high1_mv, None))
             first = not released
             if len(batch) == MINUTE or (not first and len(batch) % STEP == 0):
                 trial.release(batch, s, first)
