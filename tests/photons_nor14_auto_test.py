@@ -231,6 +231,48 @@ class AutomaticTest(unittest.TestCase):
         self.store.record(run, model, {}, 2, True)
         return model
 
+    def test_released_residuals_use_original_predictions_once(self):
+        from statistics import mean, stdev
+
+        old = self.save_profile(1, .34, .36)
+        old.update(b_evidence=cal.nor14_offsets.empty(), offsets_ns={"66": -.1, "67": -.1})
+        old["high1"]["offsets_ns"] = {}
+        with self.database() as db:
+            db.execute("UPDATE photons_nor14_calibration SET model=%s", (json.dumps(old),))
+        self.boot()
+        self.feed(300)
+        points = [self.feed(1, 31., shift=i/100.)["nor14_calibration"] for i in range(60)]
+        self.assertAlmostEqual(points[0]["b_ns"], -.1)
+        predicted = [p["lap_ns"] for p in points]
+        self.feed(9, 31.)
+        self.assertNotIn("q_residual_ps", self.svc.info()["model"])
+        self.feed(1, 31.)
+        self.assertEqual(self.svc.info()["model"]["q_residual_ps"]["67"]["n"], 10)
+        self.feed(50, 31.)
+        recorded = self.svc.info()["model"]["q_residual_ps"]
+        errors = [(lap-old["reference"]["lap_ns"])*1000 for lap in predicted]
+        self.assertEqual(recorded["67"]["n"], 60)
+        self.assertAlmostEqual(recorded["67"]["mean"], mean(errors))
+        self.assertAlmostEqual(recorded["67"]["sd"], stdev(errors))
+        pin = self.svc.pin()
+        self.svc.close()
+        self.boot()
+        self.svc.restore_pin(pin)
+        self.feed(130, 30.5, pin=pin, shift=2.)
+        self.assertEqual(self.svc.info()["model"]["q_residual_ps"], recorded)
+        self.assertNotIn("q_residual_ps", self.store.load(cal.DEFAULT_PROFILE, 1))
+
+    def test_residual_sd_includes_offset_and_requires_two_predictions(self):
+        model = dict(reference=dict(lap_ns=100.))
+        def point(q, lap):
+            return (q, 100., 100., 100., 100., lap, 364., 100.)
+        cal.score_residuals(model, [point(.331, 99.875), point(None, 100.), point(.34, None)])
+        self.assertEqual(set(model["q_residual_ps"]), {"66"})
+        m = model["q_residual_ps"]["66"]
+        self.assertIsNone(cal.sd(m))
+        cal.score_residuals(model, [point(.329, 100.125)])
+        self.assertAlmostEqual(cal.sd(m), 125 * 2**.5)
+
     def test_discovery_then_precision_preserves_saved_visits(self):
         old = self.save_profile(1, .34, .36)
         self.boot()

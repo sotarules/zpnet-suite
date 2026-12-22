@@ -2673,8 +2673,8 @@ def nor14_readout(width=120) -> list[str]:
     return nor14.render(_PHOTONS_LIVE_TAP.latest(), _PHOTONS_LIVE_TAP.stale(), _TRAINING, width)
 
 
-def normalization_readout(page, height, move) -> list[str]:
-    return page.render(_PHOTONS_LIVE_TAP.latest(), _PHOTONS_LIVE_TAP.stale(), _TRAINING, height, move)
+def normalization_readout(page, height, move, width=120) -> list[str]:
+    return page.render(_PHOTONS_LIVE_TAP.latest(), _PHOTONS_LIVE_TAP.stale(), _TRAINING, height, move, width)
 
 
 READOUTS = [

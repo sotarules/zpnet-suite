@@ -75,7 +75,7 @@ class TrainingPanel(unittest.TestCase):
         self.assertEqual(self.row["nor12r"]["raw_ns"], 5150.)
         weights = nor14.WeightPage().render(self.row, False, self.cache, 20)
         self.assertIn("Rev 201   FROZEN", weights[0])
-        self.assertTrue(any(s.split()[-6:] == ["0.280", "0.330000", "2", "0.070711", "REPEATED", "0"] for s in weights))
+        self.assertTrue(any(s.split()[-9:] == ["0.280", "0.330000", "2", "0.070711", "REPEATED", "0", "0", "-", "-"] for s in weights))
 
     def test_pooled_panel_has_one_curve_per_predictor(self):
         for part, entries in ((self.info["model"], [node(q=.365), node(q=.370)]),
@@ -129,6 +129,48 @@ class TrainingPanel(unittest.TestCase):
         self.row["nor12r"].update(source="APPLIED", fall_weight=.31)
         new = page.render(self.row, False, self.cache, 10)
         self.assertEqual(new[6].split(), [">", "0.365", "0.310000", "2", "0.014142"])
+
+    def test_live_and_per_node_offsets(self):
+        self.c.update(lookup="CONTINUOUS_V1", seed=.33, q=.331)
+        self.info["model"].update(curves={"ALL": [node(q=.330)]}, offsets_ns={"66": -.1})
+        self.row["nor12r"].update(source="APPLIED", b_ns=-.08)
+        lines = nor14.WeightPage().render(self.row, False, self.cache, 10)
+        self.assertIn("b -80.00 ps", lines[1])
+        self.assertIn("b ps", lines[3])
+        self.assertIn("Evidence", lines[3])
+        self.assertIn("Residual SD (ps)", lines[3])
+        self.assertNotIn("Quality", lines[3])
+        self.assertIn("Residual N", lines[3])
+        self.assertIn("Residual Mean (ps)", lines[3])
+        self.assertEqual(lines[6].split()[-4:], ["-100.00", "0", "-", "-"])
+        self.assertEqual(lines[6].spans[0][2], "active")
+        self.info["model"]["q_residual_ps"] = {"66": dict(n=2, mean=-5., sd=123.456)}
+        lines = nor14.WeightPage().render(self.row, False, self.cache, 10)
+        self.assertEqual(lines[6].split()[-4:], ["-100.00", "2", "-5.00", "123.46"])
+        self.info["model"]["q_residual_ps"]["67"] = dict(n=1, mean=12.34, sd=None)
+        lines = nor14.WeightPage().render(self.row, False, self.cache, 10, width=79)
+        self.assertIn("Res N", lines[3])
+        self.assertEqual(lines[6].split()[-3:], ["2", "-5.00", "123.46"])
+        self.assertEqual(lines[7].split()[-3:], ["1", "+12.34", "-"])
+        self.assertLessEqual(max(map(len, lines)), 79)
+
+    def test_cell_colors_follow_evidence(self):
+        self.c.update(lookup="CONTINUOUS_V1", seed=.33, q=.330)
+        model = self.info["model"]
+        single = node(q=.325)
+        single["weight"].update(n=1, sd=None)
+        model.update(curves={"ALL": [single, node(q=.330)]}, provisional=[
+            dict(q=.340, current_wf=0., sum_dd=20., seconds=75),
+            dict(q=.345, current_wf=.3, sum_dd=2., seconds=1),
+            dict(q=.350, current_wf=.4)])
+        def colors():
+            lines = nor14.WeightPage().render(self.row, False, self.cache, 21)
+            return {line.split()[-5]: line.spans[-1][2] for line in lines[4:-1]}
+        self.assertEqual(colors(), dict(REPEATED="repeat", SINGLE="repeat", DIRECT="repeat",
+                                        LEGACY="warning", WEAK="warning", ENDPOINT="estimate",
+                                        BRIDGE="estimate"))
+        model.update(curves={"ALL": []}, provisional=[])
+        self.assertEqual(colors(), {"PRIOR": "dim"})
 
     def test_weights_stay_put_through_growth_and_refresh(self):
         page = nor14.WeightPage()

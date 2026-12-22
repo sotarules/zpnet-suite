@@ -1,6 +1,7 @@
-"""Preview missing q and HIGH1 provisional coefficients from retained AUTO runs.
+"""Preview provisional coefficients or filled crossover offsets from retained AUTO runs.
 
     zt photons_nor14_backfill
+    zt photons_nor14_backfill --offsets
     zt photons_nor14_backfill --apply TOKEN
 """
 import argparse
@@ -36,6 +37,16 @@ def show(result):
     else:
         print("No new revision needed.")
     print(f"Target LAP {result['target_ns']:.9f} ns   Precision statistics unchanged")
+    if result.get("kind") == "OFFSETS":
+        print(f"Filled offsets   {result['released']} released seconds including {result['live']} live")
+        for name, axis in (("q", cal.Q), ("high1", cal.HIGH1)):
+            print(f"{axis.coordinate:>10}       b ps")
+            for key, b in sorted(result[name].items(), key=lambda pair: int(pair[0])):
+                print(f"{int(key)/axis.scale:10.3f} {1000*b:+10.2f}")
+        if state == "PREVIEW":
+            print("Apply includes later releases and refits against the latest weights.")
+            print(f"zt photons_nor14_backfill --apply {result['token']}")
+        return
     print(f"LEARNING seconds {result['seconds']}   runs {result['runs']}   "
           f"released slices {result['slices']}   "
           f"details {result['first_detail_id']} through {result['last_detail_id']}")
@@ -62,14 +73,16 @@ def show(result):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--apply", metavar="TOKEN", help="save a preview issued by PHOTONS")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--offsets", action="store_true", help="preview activation of filled offsets")
+    action.add_argument("--apply", metavar="TOKEN", help="save a preview issued by PHOTONS")
     args = parser.parse_args(argv[1:])
     try:
         if args.apply is not None:
             result = request({"apply": args.apply})
         else:
             print("Scanning retained learning data for a read-only preview...", flush=True)
-            result = request({})
+            result = request({"offsets": 1} if args.offsets else {})
             while result["state"] == "SCANNING":
                 time.sleep(1)
                 result = request({"status": result["token"]})

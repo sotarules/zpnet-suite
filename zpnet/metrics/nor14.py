@@ -149,12 +149,21 @@ def _status(c, campaign):
     return PanelLine((role, "PAUSED     "), (None, message + _parked(g)))
 
 
+# Evidence describes the origin of the estimate, independently of its spread.
+_EVIDENCE_ROLE = {
+    "REPEATED": "repeat", "SINGLE": "repeat", "DIRECT": "repeat",
+    "WEAK": "warning", "LEGACY": "warning",
+    "BRIDGE": "estimate", "ENDPOINT": "estimate", "PRIOR": "dim",
+}
+
+
 def _timing(lap, width):
     if lap.get("model") not in Q_MODELS:
         return [f"Timing model   {lap.get('model') or 'Unavailable'}   /   No paired LAP for this observation."]
     source = lap["source"]
     if lap.get("application"):
-        role, label = "many", f"APPLIED  Weight {_num(lap['fall_weight'])}   Quality {lap['quality']}"
+        role = _EVIDENCE_ROLE[lap["quality"]]
+        label = f"APPLIED  Weight {_num(lap['fall_weight'])}   Evidence {lap['quality']}"
     elif source == "APPLIED":
         role, label = "many", f"APPLIED  Using learned weight {_num(lap['fall_weight'])}"
     elif source == "PROVISIONAL":
@@ -242,7 +251,7 @@ class Grid:
             trend += f" (blend {mix:.0%} rising)"
         detail = self.data["status"]
         if self.data.get("application"):
-            detail = f"APPLIED  Weight {_num(self.data['fall_weight'])}   Quality {self.data['quality']}"
+            detail = f"APPLIED  Weight {_num(self.data['fall_weight'])}   Evidence {self.data['quality']}"
         elif detail in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
             detail = f"{detail}  Weight {_num(self.data['fall_weight'])}"
         elif detail == "NO_COVERAGE":
@@ -259,8 +268,10 @@ class Grid:
                 detail = _REASONS[detail]
         else:
             detail = _REASONS.get(detail, detail)
-        return PanelLine(("title", f"{self.name:<5}  {value}{trend}   "),
-                         ("many" if self.data["status"] == "APPLIED" else "once", detail))
+        role = "many" if self.data["status"] == "APPLIED" else "once"
+        if self.data.get("application"):
+            role = _EVIDENCE_ROLE[self.data["quality"]]
+        return PanelLine(("title", f"{self.name:<5}  {value}{trend}   "), (role, detail))
 
     def coverage(self, width):
         if not self.levels:
@@ -333,11 +344,12 @@ class Grid:
                     estimate, _, grade = self.estimate(k)
                 role = ("many" if node else "warning") if mark else (None if node else "dim")
                 label = "  PROVISIONAL" if estimate is not None else ""
+                role = "warning" if label else role
                 if self.surface:
-                    label = "  " + grade
+                    role, label = _EVIDENCE_ROLE[grade], "  " + grade
                 lines.append(PanelLine(("active" if mark else None,
                     f"{'>' if mark else ' '}{self.level(k):>{level_width-1}}"),
-                    ("warning" if label else role, " " + group(node, provisional=estimate) + label)))
+                    (role, " " + group(node, provisional=estimate) + label)))
             return lines
         lines = [_title(f"{name:>{level_width}} {group(heading='Rising')}"
                         f"{space}{group(heading='Falling')}{space}{'Up - down':>9}")]
@@ -378,7 +390,7 @@ class WeightPage:
         first = min(last, max(1, origin + self.page * step))
         return range(first, first + count)
 
-    def render(self, row, stale, cache, height, move=0):
+    def render(self, row, stale, cache, height, move=0, width=120):
         title = _title("NORMALIZATION")
         if not row or stale:
             return [title, "Waiting for live PHOTONS data."]
@@ -436,6 +448,8 @@ class WeightPage:
             if lap.get("model") in Q_MODELS:
                 state = lap.get("application", lap["source"])
                 now += f"   {state}   wF {_num(lap['fall_weight'])}"
+                if "b_ns" in lap:
+                    now += f"   b {1000*lap['b_ns']:+.2f} ps"
             if live is not None and live not in window:
                 now += "   (PgUp to q)" if live < window.start else "   (PgDn to q)"
         if not window:
@@ -443,7 +457,24 @@ class WeightPage:
 
         heading = _title(f"{'q':>7}  {'Coefficient':>11}  {'Visits':>9}  {'SD':>10}")
         if grid.surface:
-            heading = _title(str(heading) + "  Quality       Fast s")
+            offsets = "offsets_ns" in model
+            residuals = model.get("q_residual_ps", {})
+
+            compact = width < (109 if offsets else 99)
+
+            def columns(w, visits, spread, evidence, seconds, b, count, bias, residual):
+                if compact:
+                    return (f" {w:>8} {visits:>4} {spread:>8} {evidence:<8} {seconds:>5}"
+                            + (f" {b:>8}" if offsets else "")
+                            + f" {count:>6} {bias:>8} {residual:>8}")
+                return (f" {w:>11} {visits:>6} {spread:>9} {evidence:<8} {seconds:>6}"
+                        + (f" {b:>9}" if offsets else "")
+                        + f" {count:>10} {bias:>18} {residual:>16}")
+
+            headers = (("wF", "V", "wF SD", "Evidence", "Fast", "b ps", "Res N", "Mean ps", "SD ps")
+                       if compact else ("Coefficient", "Visits", "wF SD", "Evidence", "Fast s", "b ps",
+                                        "Residual N", "Residual Mean (ps)", "Residual SD (ps)"))
+            heading = _title(f"{'q':>7}" + columns(*headers))
         lines = [banner, now, coverage, heading]
         for k in window:
             weight = nodes[k]["weight"] if k in nodes else None
@@ -456,12 +487,20 @@ class WeightPage:
                 value, _, grade = grid.estimate(k)
                 mean = _num(value)
                 seconds = grid.surface.nodes.get(k, {}).get("seconds", 0)
-                label = f"  {grade:<10} {seconds:8,}"
+                role = _EVIDENCE_ROLE[grade]
+                b = f"{1000*model['offsets_ns'].get(str(k), 0.):+.2f}" if offsets else ""
+                cell = residuals.get(str(k), {})
+                count = cell.get("n", 0)
+                bias = _num(cell.get("mean"), "+.2f")
+                residual = _num(cell.get("sd"), ".2f")
+                body = columns(mean, n, sd, grade, seconds, b, count, bias, residual)
+            else:
+                body = f"  {mean:>11}  {n:>9,}  {sd:>10}{label}"
             mark = k == live
             lines.append(PanelLine(("active" if mark else role, f"{'>' if mark else ' '}{grid.level(k):>6}"),
-                                   (role, f"  {mean:>11}  {n:>9,}  {sd:>10}{label}")))
+                                   (role, body)))
         if grid.surface:
-            lines.append(_title("PgUp/PgDn  Home center  N details   Fast s = direct seconds   SD = precision visits"))
+            lines.append(_title("PgUp/PgDn  Home center  N details  wF SD 2+ visits  Residual SD 2+ AUTO s"))
             return lines
         lines.append(_title("PgUp/PgDn   Home center   N details   > nearest q   SD = spread (2+ visits)"))
         return lines

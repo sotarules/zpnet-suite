@@ -145,6 +145,7 @@ def _main(stdscr: curses.window) -> None:
 
     curses.init_pair(3, curses.COLOR_YELLOW, -1)
     curses.init_pair(4, curses.COLOR_RED, -1)
+    curses.init_pair(5, curses.COLOR_CYAN, -1)
     COLOR_WARNING = curses.color_pair(3)
     COLOR_NORMAL = curses.color_pair(1)
     COLOR_HEADER = curses.color_pair(2) | curses.A_BOLD
@@ -152,7 +153,7 @@ def _main(stdscr: curses.window) -> None:
         "title": COLOR_HEADER, "dim": curses.color_pair(2) | curses.A_DIM,
         "once": COLOR_WARNING, "repeat": COLOR_NORMAL, "many": COLOR_NORMAL | curses.A_BOLD,
         "active": COLOR_HEADER | curses.A_REVERSE, "warning": COLOR_WARNING | curses.A_BOLD,
-        "error": curses.color_pair(4) | curses.A_BOLD,
+        "error": curses.color_pair(4) | curses.A_BOLD, "estimate": curses.color_pair(5),
     }
 
     # ---------------------------------------------------------
@@ -235,7 +236,8 @@ def _main(stdscr: curses.window) -> None:
 
         try:
             if readout_name == "NORMALIZATION":
-                lines = readout.render(weights, stdscr.getmaxyx()[0] - 2, navigation.get(key, 0))
+                rows, cols = stdscr.getmaxyx()
+                lines = readout.render(weights, rows - 2, navigation.get(key, 0), cols - 1)
             elif readout_name == "NOR14":
                 lines = readout.render(max(1, stdscr.getmaxyx()[1] - 1))
             else:

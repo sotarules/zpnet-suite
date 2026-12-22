@@ -43,7 +43,7 @@ def sample(row, override):
     high = (row.get("nor14_calibration") or {}).get("high1")
     if high and high["status"] in PREDICTIONS:
         predicted = alpha.preview(row["photons"], high["fall_weight"])
-        if predicted["status"] != "OK" or high["lap_ns"] != predicted["lap_ns"]:
+        if predicted["status"] != "OK" or high["lap_ns"] != predicted["lap_ns"] + high.get("b_ns", 0.):
             raise ValueError(f"HIGH1 disagrees with paired moments at {row['sequence']}")
     return "PI", recorded
 

@@ -52,7 +52,7 @@ def q_result(row, *, model=Q_MODEL):
     if source != "UNAVAILABLE":
         weight = cal["seed"] if source == "FIXED" else cal["fall_weight"]
         lap = cal["fixed_ns"] if source == "FIXED" else cal["lap_ns"]
-        if (lap is None or weight != edge["fall_weight"] or lap != edge["lap_ns"]):
+        if (lap is None or weight != edge["fall_weight"] or lap != edge["lap_ns"] + cal.get("b_ns", 0.)):
             raise ValueError(f"{model} LAP and paired-edge decision disagree")
         n = edge["n"]
         # The retained-CORE extrema and scatter do not describe these pairs.
@@ -63,6 +63,7 @@ def q_result(row, *, model=Q_MODEL):
                    if lap is not None and cal.get("application") else {}),
                 profile=cal["profile"], revision=cal["revision"],
                 policy=cal["policy"], q=cal["q"], direction=cal["direction"],
+                **({"b_ns": cal["b_ns"]} if lap is not None and "b_ns" in cal else {}),
                 fall_weight=weight, population=edge["population"], n=n,
                 raw_ns=raw, lap_ns=lap, adjustment_ns=lap - raw if lap is not None else None,
                 normalized_flight_ns=flight)

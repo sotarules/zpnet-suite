@@ -327,6 +327,8 @@ def check_nor14q(photons, raw, result):
             or edge['population'] != 'POST_SEED_PRE_CORE' or result['normalized_flight_ns']['n'] != n):
         raise ValueError(f'{model} pair population disagrees with firmware')
     lap = ((1 - w) * edge['r'] + w * edge['f2'] / 2) * 1e9 / (n * edge['cps'])
+    if qfi and source != 'FIXED':
+        lap += finite(result.get('b_ns', 0.), 'NOR14-QFI b')
     expect_close(result['lap_ns'], lap, f'{model} paired LAP', 1e-9)
     expect_close(result['normalized_flight_ns']['mean'], lap, f'{model} paired mean', 1e-9)
     expect_close(result['adjustment_ns'], lap - raw['mean'], f'{model} offset from RAW', 1e-9)

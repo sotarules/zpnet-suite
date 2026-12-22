@@ -76,8 +76,10 @@ def photons_section(frame):
                 rows.append({"label": "q", "value": reading("lap_q")})
             else:
                 row.update(label="q · " + label, value=reading("lap_q"))
-            rows.extend([{"label": "wF · " + grade, "value": reading("lap_weight")},
-                         {"label": "NEAREST CELL SD", "value": reading("lap_weight_sd")}])
+            rows.append({"label": "wF · " + grade, "value": reading("lap_weight")})
+            if frame.get("lap_b_ps") is not None:
+                rows.append({"label": "b", "value": reading("lap_b_ps"), "unit": "ps"})
+            rows.append({"label": "NEAREST CELL SD", "value": reading("lap_weight_sd")})
         return {"title": "PHOTONS", "badge": "● " + badge, "tone": tone, "rows": rows}
 
     if not frame.get("photons_live"):

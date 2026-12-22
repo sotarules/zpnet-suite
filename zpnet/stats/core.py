@@ -211,6 +211,7 @@ def snapshot(cache):
         "photons_pairs": field(photons, "nor14_alpha", "n"),
         "lap_q": number(field(residual, "q"), ".6f"),
         "lap_quality": field(residual, "quality"),
+        "lap_b_ps": number(1000*residual["b_ns"], "+.2f") if q and "b_ns" in residual else None,
         "lap_weight_sd": number(field(calibration, "weight_sd"), ".6f") if q else None,
         "norm_advisory": note, "norm_tone": tone,
         "lap_model": (residual.get("model", "NOR12R") if residual else "NOR12 (RAW)" if nor12_control(photons)

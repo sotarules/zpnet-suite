@@ -6,7 +6,7 @@ import json
 from statistics import fmean
 from typing import NamedTuple
 
-from zpnet.processes.photons import nor14_calibration as cal
+from zpnet.processes.photons import nor14_calibration as cal, nor14_offsets as offsets
 
 
 class Sample(NamedTuple):
@@ -88,10 +88,18 @@ def preview(database, model, token):
         return replay(archived(db, model), model, token)
 
 
-def replay(rows, model, token):
+def preview_offsets(database, model, token, session, shadow):
+    with database() as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        rows = (s for s in archived(db, model) if s.session != session)
+        return replay(rows, model, token, shadow=shadow)
+
+
+def replay(rows, model, token, *, shadow=None):
     draft = copy.deepcopy(model)
     pending = deque()
-    previous = None
+    evidence = offsets.empty()
+    first = previous = None
     seconds = runs = slices = 0
     for s in rows:
         if not seconds:
@@ -107,14 +115,21 @@ def replay(rows, model, token):
             cut = [pending.popleft() for _ in range(cal.DISCOVERY_SECONDS)]
             # Match Run.collect's tuple. Discovery reads only q, R, F and HIGH1.
             batch = [(v.q, v.rise_ns, v.fall_ns, None, None, None, v.high1_mv, None) for v in cut]
-            discovery.observe(draft, (s.segment, cut[-1].sequence), batch)
+            if shadow is None:
+                discovery.observe(draft, (s.segment, cut[-1].sequence), batch)
+            else:
+                offsets.accumulate(evidence, model, batch, cal.Q.scale)
             slices += 1
-    if not slices:
+    if not slices and not (shadow and shadow["seconds"]):
         raise ValueError("No released NOR14 discovery slices.")
     result = dict(state="PREVIEW", token=token, profile=cal.DEFAULT_PROFILE,
                   revision=model["revision"], result_revision=None,
                   target_ns=model["reference"]["lap_ns"], seconds=seconds, runs=runs,
-                  slices=slices, first_detail_id=first, last_detail_id=previous.detail)
+                  slices=slices, first_detail_id=first, last_detail_id=previous.detail if previous else None)
+    if shadow is not None:
+        result.update(kind="OFFSETS", history=evidence)
+        install_offsets(draft, result, shadow)
+        return result
     for axis in ("q", "high1"):
         old, new = (model, draft) if axis == "q" else (model[axis], draft[axis])
         result[axis] = {k: v for k, v in new.get("provisional", {}).items()
@@ -122,10 +137,23 @@ def replay(rows, model, token):
     return result
 
 
-def merge(current, plan):
+def install_offsets(model, result, shadow):
+    model["b_evidence"] = offsets.combine(result["history"], shadow)
+    offsets.refresh(model, cal.MAX_MISSING)
+    result.update(released=model["b_evidence"]["seconds"], live=shadow["seconds"],
+                  q=model["offsets_ns"], high1=model["high1"]["offsets_ns"])
+
+
+def merge(current, plan, shadow=None):
     """Preserve anything learned live since the preview, even a new provisional."""
     model = copy.deepcopy(current)
     receipt = dict(plan, preview_revision=plan["revision"], revision=current["revision"])
+    if plan.get("kind") == "OFFSETS":
+        install_offsets(model, receipt, shadow)
+        del receipt["history"]
+        model["revision"] += 1
+        receipt.update(state="SAVED", result_revision=model["revision"])
+        return model, receipt
     for axis, part in (("q", model), ("high1", model["high1"])):
         added = {k: v for k, v in plan[axis].items()
                  if k not in part["curves"][cal.POOLED] and k not in part.get("provisional", {})}
@@ -134,6 +162,8 @@ def merge(current, plan):
             part.setdefault("provisional", {}).update(added)
     if receipt["q"] or receipt["high1"]:
         model["revision"] += 1
+        if "b_evidence" in model:
+            offsets.refresh(model, cal.MAX_MISSING)
         receipt["state"] = "SAVED"
     else:
         receipt["state"] = "UNCHANGED"

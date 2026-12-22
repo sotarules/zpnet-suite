@@ -261,6 +261,9 @@ class AlphaMetrics(unittest.TestCase):
                 dict(label="q · NOR14-QFI · REV 201", value="0.329102"),
                 dict(label="wF · REPEATED", value="0.251345"),
                 dict(label="NEAREST CELL SD", value="0.008564")])
+            for b, shown in ((-.123456, "-123.46"), (.000012, "+0.01"), (0., "+0.00")):
+                row["nor12r"]["b_ns"] = b
+                self.assertEqual(read()[0]["rows"][2], dict(label="b", value=shown, unit="ps"))
             row["nor12r"]["quality"] = "PRIVATE"
             self.assertNotIn("PRIVATE", str(read()[0]))
             cal.update(status="THRESHOLD")

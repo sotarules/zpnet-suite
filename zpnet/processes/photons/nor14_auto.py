@@ -447,17 +447,26 @@ class Automatic:
                 raise ValueError("Backfill requires live AUTO with an established reference")
             current = run.snapshot[0]
             job = self.backfill_job
-            if not args:
+            if not args or args in ({"offsets": "1"}, {"offsets": 1}):
+                if args and "b_evidence" in current:
+                    raise ValueError("Filled offsets already active and refining automatically")
+                if args and self.pending and not self.pending.done():
+                    raise ValueError("Calibration write in progress. Retry shortly.")
                 if job and not job.future.done():
                     raise ValueError("A NOR14 history scan is already running")
                 token = uuid.uuid4().hex
                 # Keep the serial live writer and the command socket free during the scan.
-                future = self.reader.submit(nor14_history.preview, self.store.database, current, token)
+                if args:
+                    current = run.snapshot[0]
+                    future = self.reader.submit(nor14_history.preview_offsets, self.store.database,
+                                                current, token, run.token, run.offset_shadow)
+                else:
+                    future = self.reader.submit(nor14_history.preview, self.store.database, current, token)
                 self.backfill_job = SimpleNamespace(token=token, session=run.token, base=current,
                                                     future=future, receipt=None)
                 return dict(state="SCANNING", token=token)
             if set(args) not in ({"status"}, {"apply"}):
-                raise ValueError("Expected no arguments, status=TOKEN or apply=TOKEN")
+                raise ValueError("Expected no arguments, offsets=1, status=TOKEN or apply=TOKEN")
             token = args.get("apply", args.get("status"))
             if (not job or token != job.token or job.session != run.token
                     or job.base["reference"] != current["reference"]
@@ -471,7 +480,7 @@ class Automatic:
                 return dict(state="SCANNING", token=job.token)
             plan = job.future.result()
             if "status" in args:
-                return plan
+                return {k: v for k, v in plan.items() if k != "history"}
             if self.pending and not self.pending.done():
                 raise ValueError("NOR14 calibration write in progress. Retry this token shortly.")
             if run.error:
@@ -481,7 +490,7 @@ class Automatic:
             # snapshot only after the pending write has completed. No further
             # submission can occur inside this command boundary.
             current, report = run.snapshot
-            model, receipt = nor14_history.merge(current, plan)
+            model, receipt = nor14_history.merge(current, plan, run.offset_shadow)
             if receipt["state"] == "SAVED":
                 # A maintenance revision has its own audit record and no
                 # precision source detail. Do not restart the live session.

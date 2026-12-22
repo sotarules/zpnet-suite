@@ -479,7 +479,9 @@ def print_quality(model):
     if pooled:
         print(f"PROVISIONAL levels  q {len(model.get('provisional', ()))}  HIGH1 {len(model['high1'].get('provisional', ()))}"
               "  Excluded from learned cells, visits and SD.")
-        print('Continuous lookup blends adjacent observations across gaps and holds outer endpoints.')
+        print('Continuous lookup blends adjacent observations. New pins taper halfway to the median at four steps.')
+        if "offsets_ns" in model:
+            print(f"Filled crossover offsets active   {model['offset_seconds']} released seconds")
         print('Only AUTO learns. Older pins retain their original lookup.')
     else:
         print(f'INTERPOLATED spans up to {cal.MAX_MISSING} missing levels between learned weights. Holes remain until visited.')
@@ -526,6 +528,10 @@ def print_coefficients(model):
           'n/a = insufficient visits.  --- = missing direction, unrecorded last visit or unavailable difference.')
     for name, part, axis, digits in (('q', model, cal.Q, 3), ('HIGH1 mV', model['high1'], cal.HIGH1, 1)):
         curves = part['curves']
+        if "offsets_ns" in part:
+            print(f"{name}   Filled b (ps)   All other grid nodes use zero")
+            for key, b in sorted(part["offsets_ns"].items(), key=lambda pair: int(pair[0])):
+                print(f"{int(key)/axis.scale:9.{digits}f}  {1000*b:+10.2f}")
         by_index = defaultdict(dict)
         for leg, entries in curves.items():
             for node in entries:
@@ -653,6 +659,7 @@ def live_status():
             status = item.get('application', item['status'])
             print(f"{label:8} {fmt(item.get(key), digits):>9}{direction}  {status:14}"
                   f"  wF {fmt(item.get('fall_weight'),6):>8}  LAP {fmt(item.get('lap_ns'),6):>12} ns"
+                  + (f"   b {1000*item['b_ns']:+.2f} ps" if "b_ns" in item else "")
                   + (f"   Quality {item['quality']}" if item.get('quality') else ""))
     if info.get('model'):
         print()

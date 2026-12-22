@@ -206,7 +206,7 @@ visit counts and Welford moments carry forward.
 
 AUTO and new FROZEN pins use CONTINUOUS_V1 on both axes. Linear
 interpolation joins directly observed cells across any gap. Beyond either
-end use the nearest endpoint. The resulting dense grid is virtual. An
+end taper toward the axis median, reaching halfway at four steps. An
 entirely empty axis starts with the configured prior. A missing optical
 index is a separate acquisition condition. Old pins retain their lookup.
 
@@ -318,3 +318,32 @@ revision. Previously saved weights, the reference, seed, precision moments,
 campaign pins and historical LAPs stay intact. The command refuses an active
 or closing campaign. A successful save appends one revision with a BACKFILL
 audit record, available via `pc photons nor14_cal_info session=TOKEN`.
+
+## Filled crossover offsets
+
+Between campaigns, run `zt photons_nor14_backfill --offsets`. Review the
+signed offsets in ps and use the printed apply command to activate them.
+The existing reference, seed, wF values, Welford moments and prior pins
+remain intact. A calibration reset clears this feature with the profile.
+Run the preview again after establishing a new reference.
+
+The preview scans earlier AUTO sessions. The current session contributes
+its own released moments once, including releases while reviewing the
+preview. Applying refits against the latest committed weights. Subsequent
+AUTO releases update both tables in the same revision as the weight fit.
+Even a release with unchanged weights adds offset evidence. The history
+is cumulative, so established cells respond more slowly to new evidence.
+
+The Pi adds b to the weighted pair mean. The alpha record retains the
+original pair calculation. Each released second contributes fractionally
+to adjacent nodes. Each node averages target minus weighted pair mean
+with ten seconds of prior support at zero. Coincident edges contribute
+to b. On the q grid b is zero through .315 and from .355 onward, reaching
+full strength one step inside. HIGH1 learns the average crossover fraction
+at each mV node and subsequently uses mV alone. At most four missing
+interior nodes are bridged. All other missing offsets are zero.
+
+A campaign reads both tables from its pinned revision. STATS shows
+the signed q correction applied this second. Metrics shows both the live
+correction and grid values. The displayed SD and visit counts describe
+wF alone. Check the first rolling hour for mixed revisions after activation.

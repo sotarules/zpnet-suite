@@ -12,7 +12,7 @@ from collections import deque
 from statistics import fmean
 from typing import NamedTuple
 
-from zpnet.processes.photons import nor14_alpha
+from zpnet.processes.photons import nor14_alpha, nor14_offsets
 from zpnet.shared import nor14_grid
 from zpnet.shared.photons_voltage import (
     QFI4_ACQUISITION_ID, NOR11_MODEL, fragment_high1, photons_race_health,
@@ -388,6 +388,17 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
     return changed, rejected
 
 
+def score_residuals(model, samples):
+    """One vote per released AUTO second in the nearest displayed q cell."""
+    target = model["reference"]["lap_ns"]
+    for q, _, _, _, _, predicted, _, _ in samples:
+        if q is None or predicted is None:
+            continue
+        k = min(Q.scale - 1, max(1, round(q * Q.scale)))
+        cells = model.setdefault("q_residual_ps", {})
+        add(cells.setdefault(str(k), moments()), 1000 * (predicted - target))
+
+
 class Continuous:
     """Each released second contributes once per axis. Persist in existing batches."""
 
@@ -455,6 +466,10 @@ def _describe(axis, curves):
 def describe(model):
     axis = Q if model["schema"] in Q_SCHEMAS else TEMPERATURE
     result = dict(model, curves=_describe(axis, model["curves"]))
+    if "q_residual_ps" in model:
+        result["q_residual_ps"] = {k: stats(m) for k, m in model["q_residual_ps"].items()}
+    if "b_evidence" in result:
+        result["offset_seconds"] = result.pop("b_evidence")["seconds"]
     if "high1" in model:
         h = model["high1"]
         result["high1"] = dict(h, curves=_describe(HIGH1, h["curves"]))
@@ -717,6 +732,9 @@ class Run:
         pinned = mode == "FROZEN" and pin.get("lookup") == nor14_grid.POLICY
         self.continuous = model["schema"] == POOLED_SCHEMA and (mode == "AUTO" or pinned)
         self.endpoint_medians = pin.get("endpoint_medians", {})
+        # While awaiting activation, retain only this session's released
+        # moments. The archive scan excludes this session in its entirety.
+        self.offset_shadow = nor14_offsets.empty()
         self.discovery = None
         if mode == "AUTO":
             # No campaign_master row exists between campaigns. Zero is
@@ -766,6 +784,8 @@ class Run:
             item["endpoint_median"] = center
         w, source, grade = surface.at(x, endpoint_median=center)
         item["quality"] = grade
+        if "offsets_ns" in part:
+            item["b_ns"] = nor14_offsets.lookup(part, x)
         if source == "APPLIED":
             spread = weight_stats(part["curves"][POOLED][str(round(x))]["weight"])
             item.update(weight_sd=spread["sd"], weight_se=spread["se"])
@@ -820,7 +840,7 @@ class Run:
         else:
             h["status"], w = self.predict(self.voltage, model["high1"], h, mv)
             if w is not None:
-                h.update(fall_weight=w, lap_ns=nor14_alpha.preview(ph, w)["lap_ns"])
+                h.update(fall_weight=w, lap_ns=nor14_alpha.preview(ph, w)["lap_ns"] + h.get("b_ns", 0.))
 
         if mv is None or low is None:
             c["status"] = "ADC"
@@ -830,7 +850,7 @@ class Run:
             c["status"], w = self.predict(self.primary, model, c, q)
             if w is not None:
                 row["nor14_alpha"] = nor14_alpha.preview(ph, w)
-                c.update(fall_weight=w, lap_ns=row["nor14_alpha"]["lap_ns"])
+                c.update(fall_weight=w, lap_ns=row["nor14_alpha"]["lap_ns"] + c.get("b_ns", 0.))
             return
         self.primary = Lookup(Q)
 
@@ -861,6 +881,22 @@ class Run:
             batch, self.block = self.block, []
             return here, batch, self._coverage()
 
+    def _release(self, model, here, samples):
+        # Score the actual live LAP (including b) once at release. Use the
+        # existing offset commits so metrics never trigger a new revision.
+        if "b_evidence" in model:
+            score_residuals(model, samples)
+        changed = self.discovery.observe(model, here, samples)
+        if "b_evidence" in model:
+            nor14_offsets.accumulate(model["b_evidence"], model, samples, Q.scale)
+            nor14_offsets.refresh(model, MAX_MISSING)
+            return True
+        # Publish a complete immutable snapshot for asynchronous previews.
+        shadow = copy.deepcopy(self.offset_shadow)
+        nor14_offsets.accumulate(shadow, model, samples, Q.scale)
+        self.offset_shadow = shadow
+        return changed
+
     def discover(self, store, here, batch, detail):
         """Same serial writer as process(). No precision blocks or scores advance."""
         if self.error:
@@ -868,7 +904,7 @@ class Run:
         try:
             current, old = self.snapshot
             model = copy.deepcopy(current)
-            if self.discovery.observe(model, here, batch):
+            if self._release(model, here, batch):
                 model["revision"] += 1
                 report = dict(old, revision=model["revision"], discovery_sequence=here[1],
                               discovery_detail_id=detail)
@@ -928,7 +964,7 @@ class Run:
                     # that first release replay all six short blocks. Later
                     # only the last one shares the minute's atomic commit.
                     samples = batch[-DISCOVERY_SECONDS:] if ref else batch
-                    if self.discovery.observe(model, here, samples):
+                    if self._release(model, here, samples):
                         if not changed:
                             model["revision"] += 1
                         changed = True
