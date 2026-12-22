@@ -13376,6 +13376,26 @@ def cmd_nor14_cal_info(args: Optional[dict]) -> Dict[str, Any]:
         return dict(success=False, message=str(exc))
 
 
+def cmd_nor14_cal_backfill(args: Optional[dict]) -> Dict[str, Any]:
+    """Preview retained provisional discoveries or commit that exact plan."""
+    busy = _campaign_control_gate("NOR14_CAL_BACKFILL")
+    if busy is not None:
+        return busy
+    try:
+        with _campaign_lock:
+            if _active_campaign is not None or _closing_campaigns:
+                return dict(success=False,
+                            message="NOR14 backfill requires no active or closing LANTERN campaign")
+            payload = _calibration.backfill(args)
+        if args and "apply" in args:
+            logging.info("[photons/nor14] backfill %s revision %s q=%d HIGH1=%d",
+                         payload["state"], payload["result_revision"],
+                         len(payload["q"]), len(payload["high1"]))
+        return dict(success=True, message=payload["state"], payload=payload)
+    except Exception as exc:
+        return dict(success=False, message=str(exc))
+
+
 def cmd_nor14_cal_reset(args: Optional[dict]) -> Dict[str, Any]:
     """Reset only ambient NOR14 learning, preserving immutable revisions."""
     if args:
@@ -13561,6 +13581,7 @@ COMMANDS = {
     "NOR12_INFO": cmd_nor12_info,
     "NOR14_ALPHA_INFO": cmd_nor14_alpha_info,
     "NOR14_CAL_INFO": cmd_nor14_cal_info,
+    "NOR14_CAL_BACKFILL": cmd_nor14_cal_backfill,
     "NOR14_CAL_RESET": cmd_nor14_cal_reset,
     "SET_DAC": cmd_set_dac,
     "DAC_INFO": cmd_dac_info,

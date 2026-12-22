@@ -13,8 +13,90 @@ if __name__ == "__main__":
 
 from tests import photons_nor14 as report, photons_nor14_alpha as tap
 from tests.photons_nor14_alpha_test import observation
+from tests.photons_nor14_calibration_test import row as calibration_row
 from zpnet.processes.photons import nor12r, nor14_alpha as alpha, nor14_calibration as cal
 from zpnet.shared.photons_voltage import QFI4_ACQUISITION_ID
+
+
+class Readiness(unittest.TestCase):
+    def model(self, learned=(), rough=()):
+        m = cal.initial("q", calibration_row(1), .33, pooled=True)
+        m["revision"] = 128
+        for k in learned:
+            # A measured weight may happen to equal the fallback.
+            m["curves"][cal.POOLED][str(k)] = dict(weight=dict(n=1, mean=.33, m2=0.))
+        m["provisional"] = {str(k): dict(current_wf=.31) for k in rough}
+        return m
+
+    def test_default_range_one_read_only_snapshot(self):
+        m = self.model(range(40, 121))
+        m["curves"][cal.POOLED]["40"]["weight"]["n"] = 2
+        with patch("zpnet.shared.db.open_db") as connect, patch.object(report.sd, "scan") as scan, \
+                redirect_stdout(StringIO()) as out:
+            db = connect.return_value.__enter__.return_value
+            db.execute.return_value.fetchone.return_value = (m,)
+            self.assertEqual(report.main(["zt", "--readiness"]), 0)
+            scan.assert_not_called()
+            setup, query = db.execute.call_args_list
+            self.assertEqual(setup.args, ("SET TRANSACTION READ ONLY",))
+            self.assertEqual(query.args[1], ("ClosedQH1FI",))
+        for text in ("revision 128  (latest saved)", "81 grid levels", "Repeat visits at 1",
+                     "No FIXED fallback", "0.2000 <= q <= 0.6000"):
+            self.assertIn(text, out.getvalue())
+
+    def test_fixed_between_two_covered_levels(self):
+        # .270 is clamped, .275 is provisional. The tie rounds to key 54.
+        m = self.model([50], [55])
+        with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
+            db = connect.return_value.__enter__.return_value
+            db.execute.return_value.fetchone.return_value = (m,)
+            self.assertEqual(report.main(["zt", "--readiness", "--revision", "128",
+                                          "--q-min", ".270", "--q-max", ".275"]), 0)
+            self.assertEqual(db.execute.call_args.args[1], ("ClosedQH1FI", 128))
+        text = out.getvalue()
+        self.assertIn("0.2700 < q <= 0.2725", text)
+        self.assertIn("0.2725 < q <= 0.2750", text)
+        self.assertIn("q = 0.2700", text)
+        self.assertRegex(text, r"FIXED +0 +50\.00%")
+
+    def test_clipped_off_grid_and_even_ties(self):
+        m = self.model(rough=[56])
+        ranges, counts = report.q_coverage(m, .27612, .28378)
+        self.assertEqual(counts, {"PROVISIONAL": 1})
+        self.assertEqual([r.label() for r in ranges],
+                         ["0.27612 <= q < 0.2775", "0.2775 <= q <= 0.2825", "0.2825 < q <= 0.28378"])
+        self.assertEqual([r.source for r in ranges], ["FIXED", "PROVISIONAL", "FIXED"])
+
+    def test_precision_provisional_and_gap_limits(self):
+        m = self.model([50, 51, 56, 62], [52])
+        ranges, _ = report.q_coverage(m, .20, .60)
+        self.assertEqual([(r.source, r.label()) for r in ranges], [
+            ("FIXED", "0.2000 <= q < 0.2300"), ("CLAMPED", "0.2300 <= q < 0.2500"),
+            ("APPLIED", "0.2500 <= q <= 0.2550"), ("PROVISIONAL", "0.2550 < q <= 0.2625"),
+            ("INTERPOLATED", "0.2625 < q < 0.2800"), ("APPLIED", "q = 0.2800"),
+            ("FIXED", "0.2800 < q < 0.3100"), ("APPLIED", "q = 0.3100"),
+            ("CLAMPED", "0.3100 < q <= 0.3300"), ("FIXED", "0.3300 < q <= 0.6000")])
+
+    def test_zero_pin_missing_revision_and_directional_history(self):
+        with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.main(["zt", "--readiness", "--revision", "0"]), 0)
+            connect.assert_not_called()
+            self.assertRegex(out.getvalue(), r"FIXED +81 +100\.00%")
+            db = connect.return_value.__enter__.return_value
+            for result, reason in ((None, "unknown profile or revision"),
+                                   ((cal.initial("q", calibration_row(1), .33),), "pooled learning")):
+                db.execute.return_value.fetchone.return_value = result
+                with redirect_stderr(StringIO()) as err:
+                    self.assertEqual(report.main(["zt", "--readiness", "--revision", "7"]), 1)
+                    self.assertIn(reason, err.getvalue())
+
+    def test_bad_arguments(self):
+        for args in ("--q-min .2", "--status --revision 1", "--readiness --q-min nan",
+                     "--readiness --q-max inf", "--readiness --q-min -.01", "--readiness --q-max 2",
+                     "--readiness --q-min .6", "--readiness --q-max .1", "--readiness --revision -1",
+                     "--readiness Field", "--readiness --fast", "--readiness --coefficients"):
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                report.main(["zt", *args.split()])
 
 
 class Reports(unittest.TestCase):

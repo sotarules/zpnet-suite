@@ -10,7 +10,7 @@ import threading
 from types import SimpleNamespace
 import uuid
 
-from zpnet.processes.photons import nor14_calibration as cal
+from zpnet.processes.photons import nor14_calibration as cal, nor14_history
 from zpnet.processes.photons.nor14_site import MAX_CONTEXT_MS, MAX_MPH, RADIUS_M, evidence
 
 
@@ -141,6 +141,8 @@ class Automatic:
     def __init__(self, database):
         self.store = cal.Store(database)
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nor14")
+        self.reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nor14_history")
+        self.backfill_job = None
         self.lock = threading.RLock()
         self.parking = Parking()
         self.loaded = self.site = self.ambient = self.active = self.fault = None
@@ -424,11 +426,68 @@ class Automatic:
             self.pending = self.last_detail = self.lookup_image = None
             self.loaded = model
             self.ambient = self.active = run
+            self.backfill_job = None
             self.error = self.fault = None
             self.gate = self.parking.check({}, self.site, "WAITING_FOR_PHOTONS")
             return dict(profile=run.profile, previous_revision=previous,
                         revision=model["revision"], session=run.token,
                         reference=None, seed=model["seed"], gate=self.gate.copy())
+
+    def backfill(self, args):
+        """Command boundary under the campaign lock. Only a preview token can write."""
+        with self.lock:
+            run = self.ambient
+            if (self.closed or self.error or not run or run.error or self.active is not run
+                    or run.mode != "AUTO" or not run.snapshot[0]["reference"]):
+                raise ValueError("Backfill requires live AUTO with an established reference")
+            current = run.snapshot[0]
+            job = self.backfill_job
+            if not args:
+                if job and not job.future.done():
+                    raise ValueError("A NOR14 history scan is already running")
+                token = uuid.uuid4().hex
+                # Keep the serial live writer and the command socket free during the scan.
+                future = self.reader.submit(nor14_history.preview, self.store.database, current, token)
+                self.backfill_job = SimpleNamespace(token=token, session=run.token, base=current,
+                                                    future=future, receipt=None)
+                return dict(state="SCANNING", token=token)
+            if set(args) not in ({"status"}, {"apply"}):
+                raise ValueError("Expected no arguments, status=TOKEN or apply=TOKEN")
+            token = args.get("apply", args.get("status"))
+            if (not job or token != job.token or job.session != run.token
+                    or job.base["reference"] != current["reference"]
+                    or job.base["settings"] != current["settings"]):
+                raise ValueError("Unknown or stale NOR14 preview. Generate a new preview.")
+            if job.receipt:
+                return job.receipt
+            if not job.future.done():
+                if "apply" in args:
+                    raise ValueError("Wait for the NOR14 preview to finish")
+                return dict(state="SCANNING", token=job.token)
+            plan = job.future.result()
+            if "status" in args:
+                return plan
+            if self.pending and not self.pending.done():
+                raise ValueError("NOR14 calibration write in progress. Retry this token shortly.")
+            if run.error:
+                raise ValueError(run.error)
+
+            # The writer publishes without taking this lock. Read its latest
+            # snapshot only after the pending write has completed. No further
+            # submission can occur inside this command boundary.
+            current, report = run.snapshot
+            model, receipt = nor14_history.merge(current, plan)
+            if receipt["state"] == "SAVED":
+                # A maintenance revision has its own audit record and no
+                # precision source detail. Do not restart the live session.
+                audit = SimpleNamespace(profile=run.profile, token=job.token, mode="BACKFILL",
+                                        campaign=run.campaign)
+                self.store.record(audit, model, dict(receipt, mode=audit.mode, session=job.token),
+                                  detail=0, changed=True)
+                run.snapshot = model, dict(report, revision=model["revision"])
+                self.loaded = model
+            job.receipt = receipt
+            return receipt
 
     def info(self, args=None):
         if args:
@@ -460,3 +519,4 @@ class Automatic:
             self.closed = True
             self._discard()
         self.writer.shutdown(wait=True)
+        self.reader.shutdown(wait=True)

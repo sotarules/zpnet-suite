@@ -245,3 +245,69 @@ The rolling LAP checkpoint advances to V7 for the new source counter.
 This reader restores V4 through V6 with zero provisional seconds. Older
 readers cannot restore V7 directly. Keep a compatible checkpoint reader
 when rolling back. Calibration snapshots remain pooled V6.
+
+## Campaign readiness
+
+Before starting a campaign, check the latest saved ClosedQH1FI revision.
+The default range is q = 0.200 through 0.600, inclusive. Change either bound
+to check a different range.
+
+```sh
+zt photons_nor14 --readiness
+zt photons_nor14 --readiness --q-min 0.235 --q-max 0.575
+```
+
+**Read the FIXED section first.** It lists every uncovered range where
+NOR14-QFI would use the seed with otherwise healthy inputs. For example,
+`0.2700 < q <= 0.2725` excludes 0.2700 and includes 0.2725. A line
+such as `q = 0.2750` covers just that point.
+
+Grid counts describe the exact 0.005 levels inside your range. The share
+of q span also includes the spaces between them. It measures how wide each
+source's coverage is. Actual usage depends on the q values during the trip.
+The report uses the live pooled lookup at grid points, half steps and in
+each intervening interval. HIGH1 cannot fill a q gap. This check assumes
+valid q and usable paired edges and does not assess calibration accuracy.
+
+Training can advance the revision before START. To check an existing
+campaign, read its pinned revision with `zt photons_nor14 --status`, then
+use that number in `zt photons_nor14 --readiness --revision 128`.
+Revision 0 represents an empty pin. Older directional tables depend on
+the input history and cannot provide a single q coverage map.
+The report is read-only and does not start a campaign or train the model.
+
+## Backfill provisional coefficients from retained history
+
+Deploy the Python changes between campaigns. Run the offline tests, restart
+PHOTONS once, wait for AUTO, then request a read-only preview.
+
+```sh
+zt photons_nor14_backfill_test
+zt photons_nor14_backfill_cli_test
+zt photons_nor14_target --self-test
+zr photons
+sleep 15
+zt photons_nor14_backfill
+```
+
+The preview lists new q and HIGH1 levels and the exact q FIXED intervals
+before and after the proposed merge. For a nonempty preview, run the printed
+`zt photons_nor14_backfill --apply TOKEN` command to save it. Check the result
+with `zt photons_nor14 --readiness` and
+`zt photons_nor14 --coefficients ClosedQH1FI`. A new preview, calibration
+reset or service restart invalidates the previous token. A repeated save
+of the same current token returns its receipt. No new slots means no revision.
+
+The scan starts at the original reference minute and checks that retained
+measurements reproduce it. It uses only committed, campaign-free AUTO learning
+rows, including usable FIXED seconds. Each continuous run releases 10-second
+slices after 60 more eligible seconds. A break discards the tail. Missing q
+leaves HIGH1 independent. Both axes use the live discovery rules and the
+original LAP target. No precision visits or scores are replayed. This can
+leave different gaps from a target study that rebuilds precision as well.
+
+PHOTONS merges only still-empty provisional slots into the latest live
+revision. Previously saved weights, the reference, seed, precision moments,
+campaign pins and historical LAPs stay intact. The command refuses an active
+or closing campaign. A successful save appends one revision with a BACKFILL
+audit record, available via `pc photons nor14_cal_info session=TOKEN`.

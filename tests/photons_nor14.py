@@ -11,6 +11,8 @@
     zt photons_nor14 NOR14Cal1 --q --seq-start 104159 --fast
     zt photons_nor14
     zt photons_nor14 --status
+    zt photons_nor14 --readiness
+    zt photons_nor14 --readiness --q-min 0.250 --q-max 0.550 --revision 128
     zt photons_nor14 --coefficients
     zt photons_nor14 --coefficients ClosedQH1FI
     zt photons_nor14 --coefficients ClosedQH1
@@ -29,7 +31,7 @@ import argparse
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 import csv
-from itertools import islice
+from itertools import groupby, islice
 import json
 import math
 from pathlib import Path
@@ -37,6 +39,7 @@ import socket
 import statistics as st
 import sys
 import time
+from typing import NamedTuple
 
 if __package__:
     from . import photons_sd_analyzer as sd
@@ -336,13 +339,11 @@ def replay_q(source, seed=.33):
     return info
 
 
-def saved_coefficients(profile):
-    """Read one committed revision even when the learner is stopped."""
+def load_coefficients(profile, revision=None):
+    """Read one immutable snapshot without consulting the live learner."""
     import psycopg
     from zpnet.processes.photons import nor14_calibration as cal
     from zpnet.shared.db import open_db
-
-    profile = profile or cal.DEFAULT_PROFILE
 
     @contextmanager
     def read_only():
@@ -351,14 +352,114 @@ def saved_coefficients(profile):
             yield db
 
     try:
-        model = cal.Store(read_only).load(profile)
+        model = cal.Store(read_only).load(profile, revision)
     except (ValueError, psycopg.Error) as exc:
         raise ValueError(f'Cannot read profile {profile!r}: {exc}') from exc
     if model['schema'] not in cal.Q_SCHEMAS:
         raise ValueError(f'{profile!r} is a temperature profile. Choose a q/HIGH1 profile.')
+    return model
+
+
+def saved_coefficients(profile):
+    from zpnet.processes.photons import nor14_calibration as cal
+
+    profile = profile or cal.DEFAULT_PROFILE
+    model = load_coefficients(profile)
     print(f"Saved NOR14 coefficients  {profile}  revision {model['revision']}  seed {model['seed']}")
     print("Latest saved revision. Use --status to check the revision pinned for a science campaign.")
     print_coefficients(cal.describe(model))
+
+
+def q_text(value):
+    return f'{value:.4f}' if value == round(value, 4) else str(value)
+
+
+class QRange(NamedTuple):
+    source: str
+    low: float
+    high: float
+    include_low: bool
+    include_high: bool
+
+    def label(self):
+        if self.low == self.high:
+            return f'q = {q_text(self.low)}'
+        left = '<=' if self.include_low else '<'
+        right = '<=' if self.include_high else '<'
+        return f'{q_text(self.low)} {left} q {right} {q_text(self.high)}'
+
+
+def q_coverage(model, low, high):
+    """Partition the pooled selector's q domain, preserving isolated points."""
+    from zpnet.processes.photons import nor14_calibration as cal
+
+    if model['schema'] != cal.POOLED_SCHEMA:
+        raise ValueError('Readiness requires pooled learning. Directional revisions depend on prior observations.')
+    lookup = cal.Lookup(cal.Q)
+
+    def source(q):
+        status, _ = lookup.select(model, {}, q)
+        return 'FIXED' if status == 'NO_COVERAGE' else status
+
+    # The pooled decision uses floor, ceil and nearest grid index. Its
+    # source is constant between half steps. Probe the boundaries separately
+    # so the live lookup decides exact nodes, clamp limits and rounding ties.
+    scale = cal.Q.scale
+    grid = [i / scale for i in range(scale + 1) if low <= i / scale <= high]
+    half_steps = (i / (2 * scale) for i in range(1, 2 * scale))
+    cuts = [low, *(q for q in half_steps if low < q < high), high]
+
+    def pieces():
+        yield QRange(source(low), low, low, True, True)
+        for a, b in zip(cuts, cuts[1:]):
+            yield QRange(source((a + b) / 2), a, b, False, False)
+            yield QRange(source(b), b, b, True, True)
+
+    ranges = []
+    for label, group in groupby(pieces(), key=lambda r: r.source):
+        run = list(group)
+        ranges.append(QRange(label, run[0].low, run[-1].high, run[0].include_low, run[-1].include_high))
+    return ranges, Counter(map(source, grid))
+
+
+def campaign_readiness(low, high, revision):
+    from zpnet.processes.photons import nor14_calibration as cal
+    from zpnet.processes.photons.nor14_auto import DEFAULT_SEED
+
+    profile = cal.DEFAULT_PROFILE
+    if revision == 0:
+        # An empty pin is never written to the calibration table.
+        model = dict(schema=cal.POOLED_SCHEMA, revision=0, seed=DEFAULT_SEED, curves={cal.POOLED: {}})
+    else:
+        model = load_coefficients(profile, revision)
+    ranges, counts = q_coverage(model, low, high)
+    repeat = sum(node['weight']['n'] >= 2 for k, node in model['curves'][cal.POOLED].items()
+                 if low <= int(k) / cal.Q.scale <= high)
+    gaps = [r for r in ranges if r.source == 'FIXED']
+    origin = 'latest saved' if revision is None else 'requested revision'
+    print(f"NOR14 CAMPAIGN READINESS  {profile}  revision {model['revision']}  ({origin})")
+    print(f"q {q_text(low)} through {q_text(high)}   step {1 / cal.Q.scale:g}   {sum(counts.values())} grid levels")
+    print(f"Precision visits at {counts['APPLIED']} levels   Repeat visits at {repeat} levels")
+    if gaps:
+        print(f"\nFIXED {model['seed']:.6f}  (NO_COVERAGE)   Gaps {len(gaps)}")
+        for r in gaps:
+            print(f"  {r.label()}")
+    else:
+        print("\nNo FIXED fallback from missing q coverage in this range.")
+
+    print("\nSource          Grid levels    Share of q span")
+    for name in ('APPLIED', 'PROVISIONAL', 'INTERPOLATED', 'CLAMPED', 'FIXED'):
+        span = math.fsum(r.high - r.low for r in ranges if r.source == name)
+        print(f"{name:14} {counts[name]:12d} {100 * span / (high - low):17.2f}%")
+    print("Span includes the spaces between grid levels. It does not predict time spent there.")
+    if any(r.source != 'FIXED' for r in ranges):
+        print("\nCovered q ranges")
+        for r in ranges:
+            if r.source != 'FIXED':
+                print(f"  {r.source:13} {r.label()}")
+    print("\nAssumes usable pairs and a valid q. HIGH1 is a separate comparison.")
+    if revision is None:
+        print("For a running campaign, check --status and pass its pinned --revision N.")
 
 
 def sum_squares(d):
@@ -1211,6 +1312,12 @@ def main(argv):
                       help='show saved means, visits, SD, SE and provisional estimates (default ClosedQH1FI)')
     mode.add_argument('--status', action='store_true',
                       help='explain automatic learning, live predictions and matched errors')
+    mode.add_argument('--readiness', action='store_true',
+                      help='show frozen q coverage and exact FIXED gaps for ClosedQH1FI')
+    parser.add_argument('--q-min', type=float, help='lower q bound for --readiness (default 0.200)')
+    parser.add_argument('--q-max', type=float, help='upper q bound for --readiness (default 0.600)')
+    parser.add_argument('--revision', type=int, metavar='N',
+                        help='use revision N for --readiness (default latest saved)')
     mode.add_argument('--csv',action='store_true',help='emit unblocked one-second rows to stdout')
     mode.add_argument('--q', '--high1', action='store_true',
                       help='replay precision-only q and HIGH1 learning in memory (default seed 0.33)')
@@ -1233,12 +1340,23 @@ def main(argv):
         add_read_arguments(parser)
     args = parser.parse_args(argv[1:] or ['--status'])
     start, end = args.seq_start, args.seq_end
-    if args.coefficients is not None or args.status:
+    if args.readiness:
+        if args.q_min is None:
+            args.q_min = .200
+        if args.q_max is None:
+            args.q_max = .600
+        if not 0 <= args.q_min < args.q_max <= 1:
+            parser.error('require 0 <= --q-min < --q-max <= 1')
+        if args.revision is not None and args.revision < 0:
+            parser.error('--revision must be nonnegative')
+    elif any(v is not None for v in (args.q_min, args.q_max, args.revision)):
+        parser.error('--q-min, --q-max and --revision require --readiness')
+    if args.coefficients is not None or args.status or args.readiness:
         options = (args.campaign, start, end, args.seconds, args.block, args.sensor, args.deadband,
                    args.fall_weight, args.rtd_ps_per_c, args.rtd_ref_c, args.batch_size,
                    args.batch_pause, args.read_backoff)
         if args.compare or args.fast or any(v is not None for v in options):
-            parser.error('use --status or --coefficients [PROFILE] alone without campaign or scan options')
+            parser.error('use --status, --readiness or --coefficients [PROFILE] without campaign or scan options')
     if args.compare or start is not None or end is not None:
         if args.noise or args.live is not None or args.self_test:
             parser.error('use comparison and sequence bounds with a campaign report or --csv')
@@ -1284,13 +1402,16 @@ def main(argv):
     try:
         if args.status:
             return live_status()
+        if args.readiness:
+            campaign_readiness(args.q_min, args.q_max, args.revision)
+            return 0
         if args.coefficients is not None:
             saved_coefficients(args.coefficients)
             return 0
         if args.live is not None:
             return live(args.live)
         if not args.campaign:
-            parser.error('supply a campaign name or use --status, --coefficients or --live N')
+            parser.error('supply a campaign name or use --status, --readiness, --coefficients or --live N')
         validate_read_arguments(parser,args)
         with closing(sd.scan([args.campaign],args,projection=projection(start,end,high1=args.q))) as source:
             if args.q:
