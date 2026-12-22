@@ -265,8 +265,8 @@ def main():
     from zpnet.shared.db import open_db
     with open_db() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        model = cal.Store(lambda: nullcontext(db)).load(cal.DEFAULT_PROFILE)
-        print(f"Read-only {cal.DEFAULT_PROFILE}   target {model['reference']['lap_ns']:.9f} ns"
+        model = cal.Store(lambda: nullcontext(db)).load()
+        print(f"Read-only {model['profile']}   target {model['reference']['lap_ns']:.9f} ns"
               f"   ridge {a.ridge_ns2:g} ns^2   training {intervals} s   b thresholds {penalties} ps", flush=True)
         factory = partial(Study, ridge=a.ridge_ns2, intervals=intervals, penalties=penalties)
         n, studies = replay.compare(replay.nor14_history.archived(db, model), model,

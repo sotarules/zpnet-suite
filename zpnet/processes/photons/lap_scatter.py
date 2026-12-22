@@ -7,6 +7,7 @@ minute grid (1, 61, 121, ...) as the firmware LAP mean buckets.
 import math
 from typing import NamedTuple
 
+from zpnet.processes.photons.nor14_calibration import DEFAULT_PROFILE, LEGACY_PROFILE
 from zpnet.processes.photons.nor12r import B_SCHEMA, Q_SCHEMA, RAW_SCHEMA, race_adjustment_fs
 
 
@@ -46,7 +47,7 @@ class _QPrefix(NamedTuple):
     raw_n: int = 0
     raw_total: int = 0
     raw_squares: int = 0
-    revision: int | None = None
+    revision: int | str | None = None
     before_revision: int = 0
     interpolated_seconds: int = 0
     clamped_seconds: int = 0
@@ -65,6 +66,9 @@ class _QPrefix(NamedTuple):
         # seconds preceded the most recent run of one revision. A window
         # containing any earlier applied second spans multiple revisions.
         revision = lap.get("revision") if applied else self.revision
+        # Keep old checkpoint identities numeric for the original profile.
+        if applied and lap.get("profile") not in (None, DEFAULT_PROFILE, LEGACY_PROFILE):
+            revision = f"{lap['profile']}:{revision}"
         before_revision = self.applied_seconds if revision != self.revision else self.before_revision
         return _QPrefix(
             self.n + (not unavailable), self.total + value, self.squares + value * value,
@@ -85,6 +89,8 @@ class _QPrefix(NamedTuple):
         revision = self.revision if applied else None
         if before.applied_seconds < self.before_revision:
             revision = "MIXED"
+        elif isinstance(revision, str):
+            revision = int(revision.rsplit(":", 1)[1])
         interpolated = self.interpolated_seconds - before.interpolated_seconds
         clamped = self.clamped_seconds - before.clamped_seconds
         provisional = self.provisional_seconds - before.provisional_seconds

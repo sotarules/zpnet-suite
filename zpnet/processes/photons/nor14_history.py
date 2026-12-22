@@ -26,9 +26,11 @@ class Sample(NamedTuple):
 
 def archived(db, model):
     """Stream the current reference epoch from one repeatable read snapshot."""
+    profile = model.get("profile", cal.DEFAULT_PROFILE)
+    key = cal.profile_key(profile)
     ref = model["reference"]
     if not ref or model["schema"] != cal.POOLED_SCHEMA:
-        raise ValueError("Need a pooled ClosedQH1FI reference.")
+        raise ValueError("Need a pooled NOR14-QFI reference.")
     # Revision zero may never have been saved. A reset creates an empty
     # reference, and a directional-to-pooled migration carries it forward.
     source = db.execute("""
@@ -39,8 +41,8 @@ def archived(db, model):
             SELECT max(revision) FROM photons_nor14_calibration
             WHERE profile=%s AND revision<=%s AND model->>'reference' IS NULL
           ),0)
-        ORDER BY revision LIMIT 1""", (cal.DEFAULT_PROFILE, model["revision"],
-        json.dumps(ref), json.dumps(model["settings"]), cal.DEFAULT_PROFILE, model["revision"])).fetchone()
+        ORDER BY revision LIMIT 1""", (key, model["revision"],
+        json.dumps(ref), json.dumps(model["settings"]), key, model["revision"])).fetchone()
     if not source:
         raise ValueError("No original reference detail found.")
     end = source[0]
@@ -63,11 +65,11 @@ def archived(db, model):
                 AS x(nor14_calibration jsonb,nor14_alpha jsonb,nor12r jsonb)
             CROSS JOIN LATERAL (SELECT x.nor14_calibration, x.nor14_alpha) AS z(c,a)
             WHERE d.id >= %s AND d.campaign_type='LANTERN' AND d.viable
-              AND d.campaign IS NULL AND c->>'profile'=%s AND c->>'mode'='AUTO'
+              AND d.campaign IS NULL AND c->>'profile' IN (%s,%s) AND c->>'mode'='AUTO'
               AND c#>>'{gate,reason}'='LEARNING' AND a->>'status'='OK'
               AND c->>'session' IS NOT NULL AND c->>'segment' IS NOT NULL
               AND x.nor12r->>'raw_ns' IS NOT NULL AND c#>>'{high1,high1_mv}' IS NOT NULL
-            ORDER BY d.id""", (start[0], cal.DEFAULT_PROFILE))
+            ORDER BY d.id""", (start[0], profile, key))
         rows = (Sample(*row) for row in cur)
         head = list(islice(rows, 2 * cal.SECONDS))
         minute = head[:cal.SECONDS]
@@ -122,7 +124,7 @@ def replay(rows, model, token, *, shadow=None):
             slices += 1
     if not slices and not (shadow and shadow["seconds"]):
         raise ValueError("No released NOR14 discovery slices.")
-    result = dict(state="PREVIEW", token=token, profile=cal.DEFAULT_PROFILE,
+    result = dict(state="PREVIEW", token=token, profile=model.get("profile", cal.DEFAULT_PROFILE),
                   revision=model["revision"], result_revision=None,
                   target_ns=model["reference"]["lap_ns"], seconds=seconds, runs=runs,
                   slices=slices, first_detail_id=first, last_detail_id=previous.detail if previous else None)

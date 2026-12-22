@@ -12,7 +12,7 @@ from zpnet.processes.photons import checkpoint, nor12r
 from zpnet.processes.photons.lap_scatter import LapScatter, WINDOWS
 
 
-def observe(state, update, source="APPLIED", value=5130., pairs=100, raw=5140., revision=201):
+def observe(state, update, source="APPLIED", value=5130., pairs=100, raw=5140., revision=201, profile=None):
     # Firmware owns a separate population with a different count.
     stats = dict(update_count=update, reset_count=1, acquisition_id=1,
                  lap_buckets={}, rolling_ppb_checkpoint={})
@@ -29,7 +29,7 @@ def observe(state, update, source="APPLIED", value=5130., pairs=100, raw=5140., 
         row["measurement"] = dict(raw_flight_ns=flight)
         lap = row["nor12r"] = nor12r.raw_result(row)
     else:
-        lap = row["nor12r"] = dict(schema=nor12r.Q_SCHEMA, model=nor12r.Q_MODEL, revision=revision,
+        lap = row["nor12r"] = dict(schema=nor12r.Q_SCHEMA, model=nor12r.Q_MODEL, revision=revision, profile=profile,
                                    source=source, n=pairs, lap_ns=value, raw_ns=raw)
     row["lap_scatter"] = state.ingest(row)
     lap["lap_buckets"] = state.corrected_buckets(row)
@@ -37,6 +37,18 @@ def observe(state, update, source="APPLIED", value=5130., pairs=100, raw=5140., 
 
 
 class RollingQ(unittest.TestCase):
+    def test_profile_change_same_revision_survives_checkpoint(self):
+        state = LapScatter()
+        observe(state, 1, profile="ClosedQH1FI")
+        row = observe(state, 2, profile="Peninsula1")
+        self.assertEqual(row["nor12r"]["lap_buckets"]["60_sec"]["applied_revision"], 201)
+        row = observe(state, 3, profile="Peninsula2")
+        self.assertEqual(row["nor12r"]["lap_buckets"]["60_sec"]["applied_revision"], "MIXED")
+        resumed = LapScatter()
+        resumed.restore(row, json.loads(json.dumps(state.checkpoint())))
+        row = observe(resumed, 62, profile="Peninsula2")
+        self.assertEqual(row["nor12r"]["lap_buckets"]["60_sec"]["applied_revision"], 201)
+
     def test_weights_fallback_unavailable_and_raw_independent(self):
         state = LapScatter()
         observe(state, 10)

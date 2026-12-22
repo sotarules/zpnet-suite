@@ -49,7 +49,7 @@ from datetime import datetime, timezone
 
 from zpnet.processes.photons import nor14_alpha as alpha
 from zpnet.processes.photons.nor12r import Q_SCHEMA
-from zpnet.processes.photons.nor14_calibration import DEFAULT_PROFILE
+from zpnet.processes.photons.nor14_calibration import BRACKET_PROFILE
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
 VERSION = '2026-12-21.1'
@@ -175,7 +175,7 @@ def arguments(argv):
     required.add_argument('--require-nor14q', action='store_true',
                           help='require NOR14-Q on every row and at least one paired LAP')
     required.add_argument('--require-nor14qfi', action='store_true',
-                          help='require QFI4, 4000 ns, falling IRQ and ClosedQH1FI on every row and at least one paired LAP')
+                          help='require QFI4, 4000 ns, falling IRQ and a QFI calibration on every row and at least one paired LAP')
     add_read_arguments(p)
     args = p.parse_args(argv[1:])
     validate_read_arguments(p, args)
@@ -298,7 +298,7 @@ def check_nor14q(photons, raw, result):
     model = Q_MODEL if qfi else LEGACY_Q_MODEL
     if result['model'] != model or result['raw_ns'] != (raw['mean'] if raw['n'] else None):
         raise ValueError(f'{model} model or independent RAW mismatch')
-    if qfi != (result['profile'] == DEFAULT_PROFILE):
+    if not result['profile'] or qfi != (result['profile'] != BRACKET_PROFILE):
         raise ValueError(f'{model} profile mismatch')
     source = result['source']
     if source == 'UNAVAILABLE':
@@ -747,7 +747,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     if getattr(args, 'require_raw', False) and rows and not failures:
         print('R500: unchanged 500 ns MOD setting verified (not a measured optical width).')
     if getattr(args, 'require_nor14qfi', False) and rows and not failures:
-        print('QFI4 verified. 4000 ns MOD setting, falling interrupt source and ClosedQH1FI profile.')
+        print('QFI4 verified. 4000 ns MOD setting, falling interrupt source and a QFI calibration.')
     for ident, why in failures[:20]:
         print(f'  FAIL id={ident}: {why}')
     if len(failures) > 20:

@@ -9,6 +9,7 @@ import logging
 import math
 import uuid
 from collections import deque
+from contextlib import nullcontext
 from statistics import fmean
 from typing import NamedTuple
 
@@ -29,7 +30,8 @@ POOLED_SCHEMA = "PI_PHOTONS_NOR14_CAL_V6"
 Q_SCHEMAS = (Q_MEAN_SCHEMA, Q_LAST_SCHEMA, Q_SCHEMA, POOLED_SCHEMA)
 POOLED = "ALL"
 BRACKET_PROFILE = "ClosedQH1"
-DEFAULT_PROFILE = "ClosedQH1FI"
+DEFAULT_PROFILE = "Peninsula1"
+LEGACY_PROFILE = "ClosedQH1FI"
 POLICY = "WELFORD_MEAN"
 SECONDS = 60
 DISCOVERY_SECONDS = 10
@@ -145,15 +147,24 @@ def configuration(row):
                 dac=dac["commanded_code"], drive=dac["mode"])
 
 
-def _check_capture(profile, model):
-    if profile != DEFAULT_PROFILE:
+def profile_name(profile):
+    return DEFAULT_PROFILE if profile == LEGACY_PROFILE else profile
+
+
+def profile_key(profile):
+    # Keep the original revision chain and all existing campaign pins intact.
+    return LEGACY_PROFILE if profile == DEFAULT_PROFILE else profile
+
+
+def _check_capture(profile, model, *, live=False):
+    if not live and profile_name(profile) != DEFAULT_PROFILE:
         return
     # Even a renamed copy of a bracket model must never seed the FI reference.
     s = model["settings"]
     if (model["schema"] not in (Q_SCHEMA, POOLED_SCHEMA)
             or (s.get("acquisition_id"), s.get("edge_schema"), s.get("pulse_ns")) != (
                 QFI4_ACQUISITION_ID, nor14_alpha.QFI_SCHEMA, nor14_alpha.QFI_PULSE_NS)):
-        raise ValueError(f"{DEFAULT_PROFILE} requires QFI4 falling interrupts and a 4000 ns pulse")
+        raise ValueError(f"{profile} requires QFI4 falling interrupts and a 4000 ns pulse")
 
 
 def campaign_key(row):
@@ -364,8 +375,10 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
         q, r, f = block
         if abs(r - f) < MIN_SEPARATION_NS:
             return False, 1
+        # Only legacy profiles derive a target from the first local minute.
+        target = model["target_ns"] if "target_ns" in model else r + model["seed"] * (f - r)
         reference = model["reference"] = dict(q=q, sequence=sequence,
-            rise_ns=r, fall_ns=f, lap_ns=r + model["seed"] * (f - r))
+            rise_ns=r, fall_ns=f, lap_ns=target)
         if voltage:
             reference["high1_mv"] = voltage[1][0]
         changed = True
@@ -496,17 +509,30 @@ class Store:
     def __init__(self, database):
         self.database = database
 
-    def load(self, profile, revision=None, create=False):
+    @staticmethod
+    def selection(conn):
+        return conn.execute("SELECT settings FROM photons_nor14_selection WHERE id=1").fetchone()[0]
+
+    def load(self, profile=None, revision=None, create=False, *, report_seed=None):
+        selected = profile is None
         with self.database() as conn:
+            if selected:
+                profile = self.selection(conn)["profile"]
+            key = profile_key(profile)
             if create:
                 conn.execute(DDL)
                 conn.execute(AUDIT)
             if revision is None:
                 row = conn.execute("""SELECT model FROM photons_nor14_calibration
-                    WHERE profile=%s ORDER BY revision DESC LIMIT 1""", (profile,)).fetchone()
+                    WHERE profile=%s ORDER BY revision DESC LIMIT 1""", (key,)).fetchone()
             else:
                 row = conn.execute("""SELECT model FROM photons_nor14_calibration
-                    WHERE profile=%s AND revision=%s""", (profile, revision)).fetchone()
+                    WHERE profile=%s AND revision=%s""", (key, revision)).fetchone()
+            if (row is None and report_seed is not None and revision is None and profile != BRACKET_PROFILE
+                    and (selected or profile_name(profile) in self.selection(conn)["sites"])):
+                # A registered profile may still be waiting for its first held minute.
+                return dict(profile=profile_name(profile), schema=POOLED_SCHEMA, revision=0,
+                            seed=report_seed, reference=None, curves={POOLED: {}}, high1=dict(curves={POOLED: {}}))
         if row is None:
             if create:
                 return None
@@ -525,7 +551,7 @@ class Store:
             raise ValueError("incompatible pooled calibration curves")
         if "high1" in model and any(model["high1"][k] != v for k, v in _voltage_settings().items()):
             raise ValueError("incompatible HIGH1 grid settings")
-        return model
+        return dict(model, profile=profile) if selected else model
 
     def report(self, token):
         with self.database() as conn:
@@ -535,22 +561,22 @@ class Store:
             raise ValueError("unknown learning or validation session")
         return row[0]
 
-    def record(self, run, model, report, detail=None, changed=False):
+    def record(self, run, model, report, detail=None, changed=False, *, conn=None):
         if run.profile == BRACKET_PROFILE:
             raise ValueError(f"{BRACKET_PROFILE} is read-only")
         _check_capture(run.profile, model)
         # A stale concurrent writer conflicts on the immutable next revision.
-        with self.database() as conn:
+        with (self.database() if conn is None else nullcontext(conn)) as conn:
             if changed:
                 conn.execute("""INSERT INTO photons_nor14_calibration
                     (profile, revision, session_id, campaign_id, source_detail_id, model)
                     VALUES (%s,%s,%s,%s,%s,%s)""",
-                    (run.profile, model["revision"], run.token, run.campaign[1], detail,
+                    (profile_key(run.profile), model["revision"], run.token, run.campaign[1], detail,
                      json.dumps(model, allow_nan=False)))
             conn.execute("""INSERT INTO photons_nor14_runs
                 (session_id,profile,mode,campaign_id,report) VALUES (%s,%s,%s,%s,%s)
                 ON CONFLICT (session_id) DO UPDATE SET report=EXCLUDED.report""",
-                (run.token, run.profile, run.mode, run.campaign[1], json.dumps(report, allow_nan=False)))
+                (run.token, profile_key(run.profile), run.mode, run.campaign[1], json.dumps(report, allow_nan=False)))
 
 
 def epoch(row):
@@ -725,7 +751,7 @@ class Comparison:
 
 class Run:
     def __init__(self, mode, profile, model, row):
-        _check_capture(profile, model)
+        _check_capture(profile, model, live=mode == "AUTO" or "nor14_pin" in (row.get("campaign") or {}))
         self.mode, self.profile = mode, profile
         self.campaign, self.epoch = campaign_key(row), epoch(row)
         pin = (row.get("campaign") or {}).get("nor14_pin") or {}

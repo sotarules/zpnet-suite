@@ -108,7 +108,7 @@ def replay(rows, model, freeze_after=None):
 
 
 def show(model, scores, counts, freeze):
-    print(f"Read-only NOR14-QFI   reference {model['reference']['lap_ns']:.9f} ns   "
+    print(f"Read-only NOR14-QFI   {model['profile']}   reference {model['reference']['lap_ns']:.9f} ns   "
           f"{counts['rows']} retained seconds in {counts['runs']} runs")
     print(f"Frozen after {freeze} retained seconds" if freeze else "Prediction before update")
     print("Stationary target residuals in ps. Same seconds for each comparison.")
@@ -138,7 +138,7 @@ def main():
     from zpnet.shared.db import open_db
     with open_db() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        model = cal.Store(lambda: nullcontext(db)).load(cal.DEFAULT_PROFILE)
+        model = cal.Store(lambda: nullcontext(db)).load()
         scores, counts = replay(nor14_history.archived(db, model), model, args.freeze_after)
     show(model, scores, counts, args.freeze_after)
 

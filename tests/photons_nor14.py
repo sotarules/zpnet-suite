@@ -47,6 +47,7 @@ else:
     import photons_sd_analyzer as sd
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from zpnet.shared.display_format import nor14_baseline
 from zpnet.shared.nor14_grid import Surface, rating
 from zpnet.processes.photons import nor12r, nor14_alpha as alpha
 from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID
@@ -353,7 +354,8 @@ def load_coefficients(profile, revision=None):
             yield db
 
     try:
-        model = cal.Store(read_only).load(profile, revision)
+        from zpnet.processes.photons.nor14_auto import DEFAULT_SEED
+        model = cal.Store(read_only).load(profile, revision, report_seed=DEFAULT_SEED)
     except (ValueError, psycopg.Error) as exc:
         raise ValueError(f'Cannot read profile {profile!r}: {exc}') from exc
     if model['schema'] not in cal.Q_SCHEMAS:
@@ -364,9 +366,13 @@ def load_coefficients(profile, revision=None):
 def saved_coefficients(profile):
     from zpnet.processes.photons import nor14_calibration as cal
 
-    profile = profile or cal.DEFAULT_PROFILE
-    model = load_coefficients(profile)
+    model = load_coefficients(profile or None)
+    profile = cal.profile_name(profile or model["profile"])
     print(f"Saved NOR14 coefficients  {profile}  revision {model['revision']}  seed {model['seed']}")
+    print(nor14_baseline(model))
+    if not model['revision']:
+        print("Waiting for the first calibration revision.")
+        return
     print("Latest saved revision. Use --status to check the revision pinned for a science campaign.")
     print_coefficients(cal.describe(model))
 
@@ -431,17 +437,21 @@ def campaign_readiness(low, high, revision):
     from zpnet.processes.photons import nor14_calibration as cal
     from zpnet.processes.photons.nor14_auto import DEFAULT_SEED
 
-    profile = cal.DEFAULT_PROFILE
     if revision == 0:
+        profile = "Untrained"
         # An empty pin is never written to the calibration table.
         model = dict(schema=cal.POOLED_SCHEMA, revision=0, seed=DEFAULT_SEED, curves={cal.POOLED: {}})
     else:
-        model = load_coefficients(profile, revision)
+        model = load_coefficients(None, revision)
+        profile = model["profile"]
     ranges, counts = q_coverage(model, low, high, continuous=True)
     repeat = sum(node['weight']['n'] >= 2 for k, node in model['curves'][cal.POOLED].items()
                  if low <= int(k) / cal.Q.scale <= high)
     origin = 'latest saved' if revision is None else 'requested revision'
+    if not model['revision']:
+        origin = 'empty profile, startup seed only'
     print(f"NOR14 CAMPAIGN READINESS  {profile}  revision {model['revision']}  ({origin})")
+    print(nor14_baseline(model))
     print(f"q {q_text(low)} through {q_text(high)}   step {1 / cal.Q.scale:g}   {sum(counts.values())} grid levels")
     print(f"Precision visits at {counts['SINGLE'] + counts['REPEATED']} levels   Repeat visits at {repeat} levels")
     print("New campaign policy   APPLIED throughout. No FIXED fallback for uncovered cells.")
@@ -629,10 +639,12 @@ def live_status():
     print(f"NOR14  {info.get('profile','---')}  revision {info.get('revision','---')}  "
           f"{label}  {info.get('mode','---')}  "
           f"{info.get('policy','---')}  seed {fmt(info.get('seed'),6)}")
+    if info.get('model'):
+        print(nor14_baseline(info['model']))
     if info.get('error'):
         print(f"ERROR  {info['error']}")
     if info.get('site_error'):
-        print(f"Peninsula lookup error  {info['site_error']}")
+        print(f"Training location lookup error  {info['site_error']}")
     if gate:
         print(f"Learning gate  {gate['reason']}  {gate['site']}  distance {fmt(gate.get('distance_m'),1)} m  "
               f"speed {fmt(gate.get('speed_mph'),2)} mph  dwell {gate['dwell_s']}/{gate['required_s']} s  "
@@ -1327,11 +1339,11 @@ def main(argv):
     mode.add_argument('--live',type=int,metavar='N',help='observe N fragments on the Pi tap')
     mode.add_argument('--self-test',action='store_true')
     mode.add_argument('--coefficients', nargs='?', const='', metavar='PROFILE',
-                      help='show saved means, visits, SD, SE and provisional estimates (default ClosedQH1FI)')
+                      help='show saved means, visits, SD, SE and provisional estimates (default selected profile)')
     mode.add_argument('--status', action='store_true',
                       help='explain automatic learning, live predictions and matched errors')
     mode.add_argument('--readiness', action='store_true',
-                      help='show frozen q coverage and exact FIXED gaps for ClosedQH1FI')
+                      help='show q coverage for the selected profile')
     parser.add_argument('--q-min', type=float, help='lower q bound for --readiness (default 0.200)')
     parser.add_argument('--q-max', type=float, help='upper q bound for --readiness (default 0.600)')
     parser.add_argument('--revision', type=int, metavar='N',

@@ -7,6 +7,12 @@ POLICY = "CONTINUOUS_V1"
 PRIOR_NS2 = 10.
 
 
+def baseline_ns(model):
+    """An explicit target is known before the first local reference minute."""
+    ref = model.get("reference")
+    return ref["lap_ns"] if ref else model.get("target_ns")
+
+
 def rating(node):
     if "weight" in node:
         return "REPEATED" if node["weight"]["n"] > 1 else "SINGLE"

@@ -178,7 +178,8 @@ def main():
     from zpnet.shared.db import open_db
     with open_db() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        model = cal.Store(lambda: nullcontext(db)).load(cal.DEFAULT_PROFILE)
+        model = cal.Store(lambda: nullcontext(db)).load()
+        print(f"NOR14-QFI   {model['profile']}   revision {model['revision']}")
         n, studies = replay.compare(replay.nor14_history.archived(db, model), model,
                                     args.freeze_after, args.horizon, study_factory=Study)
     show(n, studies, args.freeze_after, args.cells)

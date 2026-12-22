@@ -1,4 +1,4 @@
-"""Read-only q coverage experiment for the current ClosedQH1FI calibration.
+"""Read-only q coverage experiment for the selected NOR14-QFI calibration.
 
     zt photons_nor14_target --self-test
     zt photons_nor14_target
@@ -34,7 +34,7 @@ def history():
 
     with open_db() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        model = cal.Store(lambda: nullcontext(db)).load(cal.DEFAULT_PROFILE)
+        model = cal.Store(lambda: nullcontext(db)).load()
         runs, previous = [], None
         for s in nor14_history.archived(db, model):
             if not s.follows(previous):
@@ -86,9 +86,15 @@ def measure(fixed):
     return round(inside, 10), round(total - inside, 10)
 
 
+def search_bounds(ref):
+    # A target specified at creation can lie outside the first local edge pair.
+    values = ref["rise_ns"], ref["fall_ns"], ref["lap_ns"]
+    return min(values), max(values)
+
+
 def sweep(samples, ref):
     """Visit all constant-coverage intervals and exact endpoints, including ties."""
-    low, high = sorted((ref["rise_ns"], ref["fall_ns"]))
+    low, high = search_bounds(ref)
     opens, closes = defaultdict(list), defaultdict(list)
     for step, k, r, f in samples:
         if abs(f-r) < cal.MIN_SEPARATION_NS:
@@ -158,10 +164,10 @@ def analyze(model, runs):
         raise ValueError("No released q candidates in retained history.")
     base, guarded, best = optimize(samples, ref)
     t = ref["lap_ns"]
-    print(f"NOR14-QFI TARGET STUDY   {cal.DEFAULT_PROFILE}   revision {model['revision']}")
+    low, high = search_bounds(ref)
+    print(f"NOR14-QFI TARGET STUDY   {model['profile']}   revision {model['revision']}")
     print(f"Reference seq {ref['sequence']}   target {t:.9f} ns   "
-          f"search {min(ref['rise_ns'], ref['fall_ns']):.9f} to "
-          f"{max(ref['rise_ns'], ref['fall_ns']):.9f} ns")
+          f"search {low:.9f} to {high:.9f} ns")
     print(f"Retained LEARNING seconds {sum(map(len, runs))} in {len(runs)} runs")
     print("q 0.2000 to 0.6000   middle 0.3150 to 0.4300   widths in q units")
     print("FIXED span                    middle    outside      total")
@@ -207,6 +213,8 @@ def self_test():
     shared = [(MINUTE, k, 8., 11.) for k in (63, 67, 71, 75)]
     shared += [(MINUTE, k, 11., 12.) for k in (80, 83, 86)]
     assert optimize(shared, ref)[1][:2] == [11., 11.]
+    outside = dict(ref, rise_ns=12., fall_ns=11.)
+    assert optimize(samples, outside)[0] == base
     trade = samples + [(MINUTE, k, 8., 10.) for k in range(40, 63)]
     _, guarded, best = optimize(trade, ref)
     assert measure(guarded[4])[0] > measure(best[4])[0]

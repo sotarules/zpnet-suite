@@ -52,13 +52,13 @@ class Replay(unittest.TestCase):
         with patch("zpnet.shared.db.open_db") as connect, patch.object(report.sd, "scan") as scan, \
                 redirect_stdout(out):
             db = connect.return_value.__enter__.return_value
-            db.execute.return_value.fetchone.return_value = (model,)
+            db.execute.return_value.fetchone.side_effect = [({"profile": "Peninsula1"},), (model,)]
             self.assertEqual(report.main(["zt", "--coefficients"]), 0)
             scan.assert_not_called()
-            setup, query = db.execute.call_args_list
+            setup, _, query = db.execute.call_args_list
             self.assertEqual(setup.args, ("SET TRANSACTION READ ONLY",))
             self.assertEqual(query.args[1], ("ClosedQH1FI",))
-        self.assertIn("ClosedQH1FI  revision 7", out.getvalue())
+        self.assertIn("Peninsula1  revision 7", out.getvalue())
         self.assertIn("CLAMPED q ASC below 0.270 through 0.250  wF 0.310000", out.getvalue())
         self.assertIn("CLAMPED HIGH1 mV DESC above 378.0 through 382.0  wF 0.340000", out.getvalue())
         self.assertEqual(out.getvalue().count("ASC-DESC mean"), 2)

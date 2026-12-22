@@ -115,7 +115,7 @@ class Backfill(unittest.TestCase):
         self.assertEqual(run.block, block)
         self.assertEqual(self.svc.gate, gate)
         self.assertIs(self.svc.active, run)
-        self.assertEqual(self.svc.pins[pin["revision"]], before)
+        self.assertEqual(self.svc.pins[pin["profile"], pin["revision"]], before)
         self.assertEqual(self.rig.store.load(cal.DEFAULT_PROFILE, pin["revision"]), before)
         self.assertEqual(old, before)
         model, latest = run.snapshot
@@ -182,7 +182,7 @@ class Retained(unittest.TestCase):
                        "(id bigint, sequence bigint, campaign_type text, campaign text, viable bool, payload jsonb)")
             for rev, detail, ref in ((1, 3, model["reference"]), (2, 0, None), (3, 180, model["reference"])):
                 db.execute("INSERT INTO photons_nor14_calibration VALUES (%s,%s,%s,%s)",
-                           (cal.DEFAULT_PROFILE, rev, detail, json.dumps(dict(model, reference=ref))))
+                           (cal.LEGACY_PROFILE, rev, detail, json.dumps(dict(model, reference=ref))))
             for v in stream(count=191):
                 c = dict(profile=cal.DEFAULT_PROFILE, mode="AUTO", session=v.session, segment=v.segment,
                          q=v.q, high1=dict(high1_mv=v.high1_mv), gate=dict(reason="LEARNING"))

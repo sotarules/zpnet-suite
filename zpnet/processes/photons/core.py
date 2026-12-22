@@ -13370,7 +13370,9 @@ def cmd_nor14_cal_info(args: Optional[dict]) -> Dict[str, Any]:
         payload = _calibration.info(args)
         if not args:
             with _state_lock:
-                payload["lap"] = copy.deepcopy((_latest_photons or {}).get("nor12r"))
+                lap = (_latest_photons or {}).get("nor12r")
+                if not lap or lap.get("profile") in (None, payload.get("profile")):
+                    payload["lap"] = copy.deepcopy(lap)
         return dict(success=True, message="OK", payload=payload)
     except Exception as exc:
         return dict(success=False, message=str(exc))
@@ -13400,7 +13402,15 @@ def cmd_nor14_cal_reset(args: Optional[dict]) -> Dict[str, Any]:
     """Reset only ambient NOR14 learning, preserving immutable revisions."""
     if args:
         return dict(success=False, message="NOR14_CAL_RESET takes no arguments")
-    busy = _campaign_control_gate("NOR14_CAL_RESET")
+    return _change_calibration("NOR14_CAL_RESET", _calibration.reset)
+
+
+def cmd_set_calibration(args: Optional[dict]) -> Dict[str, Any]:
+    return _change_calibration("SET_CALIBRATION", lambda row: _calibration.select(row, args or {}))
+
+
+def _change_calibration(command, change):
+    busy = _campaign_control_gate(command)
     if busy is not None:
         return busy
     try:
@@ -13411,10 +13421,11 @@ def cmd_nor14_cal_reset(args: Optional[dict]) -> Dict[str, Any]:
         with _campaign_lock:
             if _active_campaign is not None or _closing_campaigns:
                 return dict(success=False,
-                            message="NOR14_CAL_RESET requires no active or closing LANTERN campaign")
-            payload = _calibration.reset(row)
-        logging.info("[photons/nor14] operator calibration reset %s", payload)
-        return dict(success=True, message="NOR14 calibration reset", payload=payload)
+                            message=f"{command} requires no active or closing LANTERN campaign")
+            payload = change(row)
+        logging.info("[photons/nor14] %s %s", command, payload)
+        message = "NOR14 calibration reset" if command == "NOR14_CAL_RESET" else "NOR14 calibration selected"
+        return dict(success=True, message=message, payload=payload)
     except Exception as exc:
         return dict(success=False, message=str(exc))
 
@@ -13583,6 +13594,7 @@ COMMANDS = {
     "NOR14_CAL_INFO": cmd_nor14_cal_info,
     "NOR14_CAL_BACKFILL": cmd_nor14_cal_backfill,
     "NOR14_CAL_RESET": cmd_nor14_cal_reset,
+    "SET_CALIBRATION": cmd_set_calibration,
     "SET_DAC": cmd_set_dac,
     "DAC_INFO": cmd_dac_info,
     "ENABLE": cmd_enable,

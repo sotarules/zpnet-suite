@@ -42,7 +42,7 @@ class ProfileIsolation(unittest.TestCase):
         self.rig.boot()
         svc = self.rig.svc
         pin = svc.pin()
-        self.assertEqual((pin["profile"], pin["revision"]), ("ClosedQH1FI", 0))
+        self.assertEqual((pin["profile"], pin["revision"]), ("Peninsula1", 0))
         self.assertEqual(svc.info(dict(profile="ClosedQH1")), cal.describe(self.old))
         self.rig.feed(419)
         before = svc.info()["model"]

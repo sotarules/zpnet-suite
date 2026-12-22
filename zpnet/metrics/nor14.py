@@ -4,6 +4,7 @@ import threading
 import time
 from itertools import zip_longest
 
+from zpnet.shared.display_format import nor14_baseline
 from zpnet.shared.nor14_grid import Surface, POLICY
 from zpnet.shared.photons_voltage import Q_MODELS
 
@@ -99,8 +100,8 @@ def _columns(left, right, width, gap=5):
 
 _PAUSES = {
     "MOVING": "The instrument is moving.",
-    "AWAY": "Outside the Peninsula training area.",
-    "NO_SITE": "The Peninsula location is missing.",
+    "AWAY": "Outside the selected training area.",
+    "NO_SITE": "The selected training location is missing.",
     "NO_FIX": "Waiting for a position fix.",
     "STALE_FIX": "Waiting for a fresh position fix.",
     "NOT_NAV": "The receiver is not navigating.",
@@ -437,7 +438,13 @@ class WeightPage:
                 self.center = grid.scale // 2
 
         state = "FROZEN" if frozen else c["gate"]["reason"] + _parked(c["gate"])
-        banner = _title(f"NORMALIZATION   {c['profile']}   Rev {model['revision']}   {state}")
+        banner = f"NORMALIZATION  {c['profile']}  Rev {model['revision']}   {state}"
+        baseline = nor14_baseline(model)
+        if len(banner) + 2 + len(baseline) <= width:
+            lines = [_title(f"{banner}  {baseline}")]
+        else:
+            lines = [_title(banner), baseline]
+            height -= 1
         window = self._window(grid.scale, height) if self.center is not None else ()
         if model["revision"] != c["revision"]:
             now = PanelLine(("once", f"Live rev {c['revision']}   {notice}"))
@@ -452,8 +459,9 @@ class WeightPage:
                     now += f"   b {1000*lap['b_ns']:+.2f} ps"
             if live is not None and live not in window:
                 now += "   (PgUp to q)" if live < window.start else "   (PgDn to q)"
+        lines.extend([now, coverage])
         if not window:
-            return [banner, now, coverage]
+            return lines
 
         heading = _title(f"{'q':>7}  {'Coefficient':>11}  {'Visits':>9}  {'SD':>10}")
         if grid.surface:
@@ -475,7 +483,7 @@ class WeightPage:
                        if compact else ("Coefficient", "Visits", "wF SD", "Evidence", "Fast s", "b ps",
                                         "Residual N", "Residual Mean (ps)", "Residual SD (ps)"))
             heading = _title(f"{'q':>7}" + columns(*headers))
-        lines = [banner, now, coverage, heading]
+        lines.append(heading)
         for k in window:
             weight = nodes[k]["weight"] if k in nodes else None
             n = weight["n"] if weight else 0
@@ -600,6 +608,7 @@ def render(row, stale, cache, width=120):
         lines.append(PanelLine(("once", notice)))
     if info:
         model = info["model"]
+        lines.append(nor14_baseline(model))
         grids = [Grid("q", c, model, model["q_settings"]["step_q"]),
                  Grid("HIGH1", h, model["high1"], model["high1"]["step_mv"])]
         pooled = all(g.pooled for g in grids)

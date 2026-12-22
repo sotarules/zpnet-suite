@@ -1,9 +1,16 @@
 """Formatting shared by the ZPNet operator displays."""
 
 from fractions import Fraction
+from zpnet.shared.nor14_grid import baseline_ns
 from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
 
 from zpnet.shared.photons_voltage import NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL, NOR_H_WINDOWS, nor_h_label, VOLTAGE_MODELS
+
+
+def nor14_baseline(model):
+    """The fixed training target shared by q and HIGH1 in this revision."""
+    lap = baseline_ns(model)
+    return "Baseline LAP unset" if lap is None else f"Baseline LAP {lap:.9f} ns"
 
 
 def photons_model_label(model_id):

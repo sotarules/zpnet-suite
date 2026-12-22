@@ -211,12 +211,12 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.gate(), "NO_SITE")
         self.assertEqual(self.svc.info(None)["revision"], 0)
 
-    def save_profile(self, revision, q_weight, high_weight, *, pooled=True, step=0.):
+    def save_profile(self, revision, q_weight, high_weight, *, pooled=True, step=0., lap=5126.8):
         # Make the last visit distinctly different from the mean on both
         # sides of each interpolation interval.
         self.store.load(cal.DEFAULT_PROFILE, create=True)
         model = cal.initial("q", row(1), .33, pooled=pooled)
-        model.update(revision=revision, reference=dict(lap_ns=5126.8, raw_ns=5140., sequence=1))
+        model.update(revision=revision, reference=dict(lap_ns=lap, raw_ns=5140., sequence=1))
         for part, leg, keys, mean in ((model, "ASC", (55, 56), q_weight),
                                      (model["high1"], "DESC", (378, 379), high_weight)):
             for k in keys:
@@ -793,6 +793,126 @@ class AutomaticTest(unittest.TestCase):
         self.assertIsNone(new["reference"])
         self.assertEqual(new["curves"], {cal.POOLED: {}})
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 3), old)
+
+    def test_profile_selection_is_durable_and_keeps_training_independent(self):
+        original = self.save_profile(2, .34, .36)
+        self.boot()
+        old_pin = dict(self.svc.pin(), profile="ClosedQH1FI")
+        x = self.feed(365)
+        self.assertIsNotNone(self.svc.held)
+        self.svc.select(x, dict(profile="Peninsula2", lap="5127.25"))
+        self.assertIsNone(self.svc.held)
+        self.assertEqual(self.svc.pin()["revision"], 1)
+        self.assertEqual(self.svc.info()["model"]["curves"], {"ALL": []})
+        self.assertEqual(self.store.load(report_seed=.33)["profile"], "Peninsula2")
+        self.assertEqual(self.gate(), "LEARNING")
+        self.commit(x)
+        x = self.feed(120, 30.5)
+        second = self.store.load()
+        self.assertEqual((second["profile"], second["revision"]), ("Peninsula2", 2))
+        self.assertEqual(second["reference"]["lap_ns"], 5127.25)
+        self.assertNotEqual(second["reference"], original["reference"])
+        self.assertEqual(second["b_evidence"]["seconds"], 60)
+        self.assertEqual(self.store.load("ClosedQH1FI"), original)
+        self.svc.close()
+        self.boot()
+        pin = self.svc.pin()
+        self.assertEqual((pin["profile"], pin["revision"]), ("Peninsula2", 2))
+        self.svc.restore_pin(old_pin)
+        for p, name in ((old_pin, "Peninsula1"), (pin, "Peninsula2")):
+            c = self.feed(1, pin=p)["nor14_calibration"]
+            self.assertEqual((c["mode"], c["profile"], c["revision"]), ("FROZEN", name, 2))
+            self.assertEqual(self.svc.active.snapshot[0], self.store.load(name))
+        x = self.feed(1)
+        self.svc.reset(x)
+        self.assertEqual(self.store.load("Peninsula2")["revision"], 3)
+        self.assertEqual(self.store.load("Peninsula2")["target_ns"], 5127.25)
+        self.svc.select(x, dict(profile="Peninsula1", lap="Peninsula1"))
+        self.assertEqual(self.svc.loaded, original)
+        self.assertEqual(self.store.load()["profile"], "Peninsula1")
+
+    def test_named_lap_copies_only_the_exact_target(self):
+        from zpnet.shared.display_format import nor14_baseline
+
+        lap = 5143.858576343927
+        first = self.save_profile(7, .34, .36, lap=lap)
+        self.boot()
+        self.svc.select(self.feed(301), dict(profile="Peninsula2", lap=5142.953812765572))
+        x = self.feed(120, 30.5, shift=5.)
+        second = self.store.load("Peninsula2")
+        with self.assertRaisesRegex(ValueError, "baseline LAP"):
+            self.svc.select(x, dict(profile="Peninsula1", lap=f"{lap:.9f}"))
+        self.assertEqual(self.svc.profile, "Peninsula2")
+        reply = self.svc.select(x, dict(profile="Peninsula3", lap="Peninsula1"))
+        self.assertEqual(reply["lap_ns"], lap)
+        blank = self.store.load("Peninsula3")
+        self.assertEqual(nor14_baseline(blank), "Baseline LAP 5143.858576344 ns")
+        self.assertIsNone(blank["reference"])
+        self.assertEqual(blank["b_evidence"]["seconds"], 0)
+        for part in (blank, blank["high1"]):
+            self.assertEqual(part["curves"], {"ALL": {}})
+            self.assertFalse(part.get("provisional"))
+        self.svc.close()
+        self.boot()
+        self.assertEqual(self.svc.loaded, blank)
+        self.feed(420, 30.5, shift=5.)
+        third = self.store.load("Peninsula3")
+        ref = third["reference"]
+        self.assertEqual((ref["lap_ns"], ref["raw_ns"], ref["sequence"]), (lap, 5147., self.seq-60))
+        for part, key in ((third, "60"), (third["high1"], "375")):
+            weight = part["curves"]["ALL"][key]["weight"]
+            self.assertEqual(weight["n"], 1)
+            self.assertAlmostEqual(weight["mean"], (lap - 5147.) / (5102. - 5147.))
+        self.assertEqual(self.store.load("Peninsula1"), first)
+        self.assertEqual(self.store.load("Peninsula2"), second)
+
+    def test_set_calibration_site_and_command_boundaries(self):
+        self.save_profile(1, .34, .36)
+        self.boot()
+        x = self.feed(315)
+        x["measurement"] = dict(raw_flight_ns=dict(n=800, mean=x["nor12r"]["raw_ns"]))
+        x["nor12r"] = core.nor12r.q_result(x)
+        with self.database() as db:
+            db.execute("INSERT INTO locations VALUES ('Pinos',%s)", (json.dumps(dict(SITE, latitude=35.)),))
+        with patch.multiple(core, _calibration=self.svc, _active_campaign=None,
+                            _closing_campaigns=[], _campaign_control_gate=lambda action: None,
+                            _latest_canonical_photons_snapshot=lambda: dict(x)):
+            cmd = core.COMMANDS["SET_CALIBRATION"]
+            args = dict(profile="Pinos1", site="Pinos", lap="Peninsula1")
+            for active, closing in (({}, []), (None, [{}])):
+                core._active_campaign, core._closing_campaigns = active, closing
+                self.assertFalse(cmd(args)["success"])
+            core._active_campaign, core._closing_campaigns = None, []
+            for bad in ({}, dict(profile="Peninsula1"), dict(profile="X"),
+                        dict(profile="ClosedQH1", lap=5126.8), dict(profile="X", site="missing", lap=5126.8)):
+                self.assertFalse(cmd(bad)["success"])
+            for lap in ("", "missing", "NaN", "inf", -1, 0, True, None):
+                self.assertFalse(cmd(dict(profile="X", lap=lap))["success"])
+            token = self.svc.ambient.token
+            self.assertFalse(cmd(dict(profile="Peninsula1", lap=5127))["success"])
+            self.assertTrue(cmd(dict(profile="Peninsula1", lap=5126.8))["success"])
+            self.assertEqual(self.svc.ambient.token, token)
+            self.assertTrue(cmd(args)["success"])
+            self.assertFalse(cmd(dict(args, site="Peninsula"))["success"])
+            self.assertEqual(self.svc.info(dict(profiles=1))["sites"]["Pinos1"], "Pinos")
+        self.svc.close()
+        self.boot()
+        self.feed(1)
+        self.assertEqual((self.svc.gate["site"], self.gate()), ("Pinos", "AWAY"))
+
+    def test_selection_failure_preserves_held_minute_and_profile(self):
+        self.boot()
+        x = self.feed(360)
+        run, held = self.svc.ambient, self.svc.held
+        with self.database() as db:
+            db.execute("""CREATE TRIGGER offline BEFORE UPDATE ON photons_nor14_selection
+                BEGIN SELECT RAISE(ABORT, 'offline'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "offline"):
+            self.svc.select(x, dict(profile="Peninsula2", lap=5126.8))
+        self.assertIsNone(self.store.load("Peninsula2", create=True))
+        self.assertIs(self.svc.ambient, run)
+        self.assertIs(self.svc.held, held)
+        self.assertEqual(self.svc.pin()["profile"], "Peninsula1")
 
     def test_reset_command_uses_raw_witness_and_blocks_campaign_boundaries(self):
         self.save_profile(3, .34, .36)

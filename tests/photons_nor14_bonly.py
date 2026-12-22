@@ -245,11 +245,11 @@ def main():
     from zpnet.shared.db import open_db
     with open_db() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        model = cal.Store(lambda: nullcontext(db)).load(cal.DEFAULT_PROFILE)
+        model = cal.Store(lambda: nullcontext(db)).load()
         rows = replay.nor14_history.archived(db, model)
         factory = partial(Study, stability=args.stability)
         n, studies = replay.compare(rows, model, args.freeze_after, args.horizon, study_factory=factory)
-    print(f"NOR14 {cal.DEFAULT_PROFILE}   target {model['reference']['lap_ns']:.9f} ns")
+    print(f"NOR14 {model['profile']}   target {model['reference']['lap_ns']:.9f} ns")
     if args.stability:
         stability_report(n, studies, args.freeze_after)
         if args.svg:

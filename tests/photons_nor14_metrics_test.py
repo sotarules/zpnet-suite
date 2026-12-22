@@ -130,6 +130,20 @@ class TrainingPanel(unittest.TestCase):
         new = page.render(self.row, False, self.cache, 10)
         self.assertEqual(new[6].split(), [">", "0.365", "0.310000", "2", "0.014142"])
 
+    def test_baseline_follows_displayed_profile(self):
+        page = nor14.WeightPage()
+        model = self.info["model"]
+        self.c.update(profile="Peninsula1", revision=1604, mode="FROZEN")
+        model.update(revision=1604, curves={"ALL": []}, reference=dict(lap_ns=5143.858576343927))
+        label = "Baseline LAP 5143.858576344 ns"
+        self.assertIn(label, page.render(self.row, False, self.cache, 10, width=79)[0])
+        self.assertIn(label, self.screen())
+        self.c.update(profile="Peninsula2", mode="AUTO", revision=0)
+        self.cache.get.return_value = None, "Loading"
+        self.assertNotIn(label, " ".join(page.render(self.row, False, self.cache, 10)))
+        self.cache.get.return_value = dict(model=dict(model, revision=0, reference=None)), None
+        self.assertIn("Baseline LAP unset", page.render(self.row, False, self.cache, 10)[0])
+
     def test_live_and_per_node_offsets(self):
         self.c.update(lookup="CONTINUOUS_V1", seed=.33, q=.331)
         self.info["model"].update(curves={"ALL": [node(q=.330)]}, offsets_ns={"66": -.1})

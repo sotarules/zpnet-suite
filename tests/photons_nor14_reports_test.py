@@ -30,17 +30,19 @@ class Readiness(unittest.TestCase):
 
     def test_default_range_one_read_only_snapshot(self):
         m = self.model(range(40, 121))
+        m["reference"] = dict(lap_ns=5143.858576343927)
         m["curves"][cal.POOLED]["40"]["weight"]["n"] = 2
         with patch("zpnet.shared.db.open_db") as connect, patch.object(report.sd, "scan") as scan, \
                 redirect_stdout(StringIO()) as out:
             db = connect.return_value.__enter__.return_value
-            db.execute.return_value.fetchone.return_value = (m,)
+            db.execute.return_value.fetchone.side_effect = [({"profile": "Peninsula2"},), (m,)]
             self.assertEqual(report.main(["zt", "--readiness"]), 0)
             scan.assert_not_called()
-            setup, query = db.execute.call_args_list
+            setup, _, query = db.execute.call_args_list
             self.assertEqual(setup.args, ("SET TRANSACTION READ ONLY",))
-            self.assertEqual(query.args[1], ("ClosedQH1FI",))
-        for text in ("revision 128  (latest saved)", "81 grid levels", "Repeat visits at 1",
+            self.assertEqual(query.args[1], ("Peninsula2",))
+        for text in ("revision 128  (latest saved)", "Baseline LAP 5143.858576344 ns",
+                     "81 grid levels", "Repeat visits at 1",
                      "No FIXED fallback", "0.2000 < q <= 0.6000"):
             self.assertIn(text, out.getvalue())
 
@@ -48,10 +50,10 @@ class Readiness(unittest.TestCase):
         m = self.model([50], [55])
         with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
             db = connect.return_value.__enter__.return_value
-            db.execute.return_value.fetchone.return_value = (m,)
+            db.execute.return_value.fetchone.side_effect = [({"profile": "Peninsula2"},), (m,)]
             self.assertEqual(report.main(["zt", "--readiness", "--revision", "128",
                                           "--q-min", ".270", "--q-max", ".275"]), 0)
-            self.assertEqual(db.execute.call_args.args[1], ("ClosedQH1FI", 128))
+            self.assertEqual(db.execute.call_args.args[1], ("Peninsula2", 128))
         text = out.getvalue()
         self.assertIn("0.2700 <= q < 0.2750", text)
         self.assertIn("q = 0.2750", text)
@@ -79,11 +81,12 @@ class Readiness(unittest.TestCase):
         with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
             self.assertEqual(report.main(["zt", "--readiness", "--revision", "0"]), 0)
             connect.assert_not_called()
+            self.assertIn("Baseline LAP unset", out.getvalue())
             self.assertRegex(out.getvalue(), r"PRIOR +81 +100\.00%")
             db = connect.return_value.__enter__.return_value
             for result, reason in ((None, "unknown profile or revision"),
                                    ((cal.initial("q", calibration_row(1), .33),), "pooled learning")):
-                db.execute.return_value.fetchone.return_value = result
+                db.execute.return_value.fetchone.side_effect = [({"profile": "Peninsula1"},), result]
                 with redirect_stderr(StringIO()) as err:
                     self.assertEqual(report.main(["zt", "--readiness", "--revision", "7"]), 1)
                     self.assertIn(reason, err.getvalue())
