@@ -69,7 +69,7 @@ def table(rows, width):
         status = point["status"]
         if status == "OK" and row.get("calibration"):
             status = row["calibration"]["status"]
-            if status not in ("APPLIED", "INTERPOLATED", "CLAMPED"):
+            if status not in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
                 status = "FIXED"
         line = f"{row['second']:<8} " + gap.join([
             *cells, weight.center(8), pairs.rjust(9), status.ljust(12), row["health"].ljust(health_width)])
@@ -98,7 +98,7 @@ def _q_table(rows, width):
         high = (row.get("calibration") or {}).get("high1", {})
         pairs = f"{point['n']}/{point['input']}" if "n" in point else "---"
         source = lap["source"]
-        if source not in ("APPLIED", "INTERPOLATED", "CLAMPED"):
+        if source not in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
             source += " " + lap["reason"]
         yield line((str(row["second"]), _value(lap["lap_ns"], ",.6f"), _value(row["raw_mean"], ",.6f"),
                     _value(lap["fall_weight"]), source, pairs, row["health"],

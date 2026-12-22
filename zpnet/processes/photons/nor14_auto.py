@@ -11,11 +11,12 @@ from types import SimpleNamespace
 import uuid
 
 from zpnet.processes.photons import nor14_calibration as cal
-from zpnet.processes.photons.nor14_site import evidence
+from zpnet.processes.photons.nor14_site import MAX_CONTEXT_MS, MAX_MPH, RADIUS_M, evidence
 
 
 SITE = "Peninsula"
 DWELL_SECONDS = 300
+RESTART_SECONDS = 60
 DEFAULT_SEED = .33
 
 
@@ -46,7 +47,7 @@ def _lookup_owner(row, offset=0):
 
 
 class Parking:
-    """Require continuous good fixes and consecutive physical observations."""
+    """Count verified stationary seconds, with one bounded handoff at restart."""
 
     def __init__(self):
         self.reset()
@@ -55,14 +56,65 @@ class Parking:
         self.first = self.previous = None
         self.repeated = False
         self.count = 0
+        self.restart = None
+
+    @staticmethod
+    def _producer(row):
+        # The Pi-local DAC write count starts over on a service restart.
+        ph = row["photons"]
+        return (ph["stats"]["acquisition_id"], ph["stats"]["reset_count"],
+                (ph.get("recovery") or {}).get("generation"))
+
+    def restore(self, row, site, model):
+        """Stage earned dwell from the last committed AUTO observation only."""
+        self.reset()
+        c = (row or {}).get("nor14_calibration") or {}
+        gate = c.get("gate") or {}
+        seconds = gate.get("dwell_s")
+        if (c.get("mode") != "AUTO" or row.get("campaign") is not None
+                or c.get("profile") != cal.DEFAULT_PROFILE or gate.get("site") != SITE
+                or gate.get("required_s") != DWELL_SECONDS
+                or type(seconds) is not int or not 0 < seconds <= DWELL_SECONDS
+                or gate.get("reason") not in ("DWELL", "LEARNING", "HEALTH", "PAIRS", "ADC")):
+            return
+        # A normal fit can commit after the observation. A newer empty
+        # revision means the operator reset calibration before restarting.
+        revision = model["revision"] if model else 0
+        previous = c.get("revision")
+        if (type(previous) is not int or not 0 <= previous <= revision
+                or (previous < revision and not model["reference"])):
+            return
+        old = evidence(row, site)
+        if old["reason"] == "PARKED" and old["fix_second"] == gate.get("fix_second"):
+            self.restart = (self._producer(row), row["sequence"], row["photons"]["stats"]["update_count"],
+                            old["fix_second"], seconds)
 
     def check(self, row, site, hold=None):
         g = evidence(row, site)
-        reason = hold or g["reason"]
+        # Optical interruptions and NOR12 adoption inhibit training. Still
+        # examine every fix for evidence of movement.
+        optical = hold in ("HEALTH", "PAIRS", "ADC")
+        adopting = hold == "STARTUP" and g["reason"] == "PARKED"
+        reason = g["reason"] if optical or adopting else (hold or g["reason"])
         fix = g["fix_second"]
+        if self.restart and hold == "STARTUP" and g["reason"] == "STALE_FIX":
+            # Queued pre-adoption fragments may be too old to pair with
+            # SYSTEM. They cannot confirm parking or advance the clock.
+            timing = row.get("context_timing")
+            delay = timing.get("context_after_ingress_ms") if isinstance(timing, dict) else None
+            if (isinstance(delay, (int, float)) and delay > MAX_CONTEXT_MS
+                    and g["speed_mph"] < MAX_MPH and g["distance_m"] <= RADIUS_M):
+                return dict(g, site=SITE, reason=hold, dwell_s=0, required_s=DWELL_SECONDS, pending=False)
         if reason == "PARKED":
             seq = row["sequence"]
             update = row["photons"]["stats"]["update_count"]
+            if self.restart:
+                producer, last, prev, old_fix, seconds = self.restart
+                self.restart = None
+                if (producer == self._producer(row) and 0 < fix - old_fix <= RESTART_SECONDS
+                        and 0 < seq - last == update - prev <= RESTART_SECONDS):
+                    # Rebase both clocks. No part of the unseen gap earns credit.
+                    self.first, self.count = fix - seconds, seconds
             if self.previous:
                 last, prev, old_fix, epoch = self.previous
                 if (seq != last + 1 or update != prev + 1 or cal.epoch(row) != epoch):
@@ -80,7 +132,7 @@ class Parking:
             self.reset()
         elapsed = min(self.count - 1, fix - self.first) if self.count else 0
         if reason == "PARKED":
-            reason = "LEARNING" if elapsed >= DWELL_SECONDS else "DWELL"
+            reason = hold or ("LEARNING" if elapsed >= DWELL_SECONDS else "DWELL")
         return dict(g, site=SITE, reason=reason, dwell_s=min(elapsed, DWELL_SECONDS),
                     required_s=DWELL_SECONDS, pending=False)
 
@@ -97,6 +149,7 @@ class Automatic:
         self.site_error = None
         self.gate = self.parking.check({}, None, "STARTUP")
         self.held = self.pending = self.last_detail = None
+        self.cuts = []
         self.lookup_image = None
         self.closed = False
 
@@ -177,9 +230,9 @@ class Automatic:
                                               q=run.primary.checkpoint(), high1=run.voltage.checkpoint())
 
     def restore_lookup(self, row, scatter):
-        """Stage a one-use frozen lookup. Never restore dwell or training observations."""
+        """Recover a frozen lookup or parked time. Training always starts fresh."""
         with self.lock:
-            self.parking.reset()
+            self.parking.restore(row, self.site, self.loaded)
             self._discard()
             self.active = None
             image = (scatter or {}).get("nor14_lookup")
@@ -285,12 +338,18 @@ class Automatic:
 
     def _discard(self):
         self.held = None
+        self.cuts.clear()
         if self.ambient:
             self.ambient.block.clear()
             self.ambient.committed_seq = None
 
+    def _submit(self, work, *args):
+        if self.pending and not self.pending.done():
+            raise RuntimeError("NOR14 calibration writer fell behind")
+        self.pending = self.writer.submit(work, self.store, *args)
+
     def committed(self, row, detail):
-        """A second clean minute must follow each candidate before submission."""
+        """Release each 10 s slice and 60 s block after 60 more clean seconds."""
         with self.lock:
             run = self.ambient
             c = row.get("nor14_calibration") or {}
@@ -308,12 +367,23 @@ class Automatic:
                 result = run.collect(row)
                 if run.committed_seq is None:
                     self._discard()
+                    return
+                # The previous minute contains all six short windows. As the
+                # next minute fills, release the matching prefix one slice at
+                # a time, retaining the actual source detail id of each cut.
+                end = len(run.block)
+                step = cal.DISCOVERY_SECONDS
                 if result:
-                    previous, self.held = self.held, (*result, detail)
+                    previous, self.held = self.held, (*result, detail, self.cuts)
+                    self.cuts = []
                     if previous:
-                        if self.pending and not self.pending.done():
-                            raise RuntimeError("NOR14 calibration writer fell behind")
-                        self.pending = self.writer.submit(run.process, self.store, *previous)
+                        self._submit(run.process, *previous[:4])
+                elif end % step == 0:
+                    self.cuts.append(detail)
+                    if self.held and run.discovery and run.snapshot[0]["reference"]:
+                        (segment, last), batch, _, _, cuts = self.held
+                        here = (segment, last - cal.SECONDS + end)
+                        self._submit(run.discover, here, batch[end-step:end], cuts[end//step - 1])
             except Exception as exc:
                 run.error = str(exc)
                 self._discard()

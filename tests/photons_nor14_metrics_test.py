@@ -73,6 +73,9 @@ class TrainingPanel(unittest.TestCase):
         self.assertIn("Field", text)
         self.assertNotIn("LEARNING", text)
         self.assertEqual(self.row["nor12r"]["raw_ns"], 5150.)
+        weights = nor14.WeightPage().render(self.row, False, self.cache, 20)
+        self.assertIn("Rev 201   FROZEN", weights[0])
+        self.assertTrue(any(s.split()[-4:] == ["0.280", "0.330000", "2", "0.070711"] for s in weights))
 
     def test_pooled_panel_has_one_curve_per_predictor(self):
         for part, entries in ((self.info["model"], [node(q=.365), node(q=.370)]),
@@ -88,6 +91,98 @@ class TrainingPanel(unittest.TestCase):
             for label in ("Rising", "Falling", "Up - down", "active direction"):
                 self.assertNotIn(label, text)
             self.assertEqual(text.count("Mean wF"), 2)
+
+    def test_provisional_estimates_stay_separate_from_visits(self):
+        model = self.info["model"]
+        model.update(curves={"ALL": [node(q=.360), node(q=.370)]},
+                     provisional=[dict(q=.365, current_wf=.345, last_sequence=121)])
+        model["high1"].update(curves={"ALL": []},
+                              provisional=[dict(high1_mv=362, current_wf=.349, last_sequence=121)])
+        self.c.update(status="PROVISIONAL", fall_weight=.345, nodes=2, visits=4)
+        self.c["high1"].update(status="PROVISIONAL", fall_weight=.349)
+        hour = dict(applied_seconds=6, provisional_seconds=4, fixed_seconds=0,
+                    unavailable_seconds=1, missing_seconds=0)
+        self.row["nor12r"].update(source="PROVISIONAL", reason="PROVISIONAL",
+                                  fall_weight=.345, lap_buckets={"60_min": hour})
+        text = self.screen()
+        self.assertIn("PROVISIONAL  Early estimate 0.345000", text)
+        self.assertIn("PROVISIONAL  Weight 0.349000", text)
+        self.assertIn("PROVISIONAL 4", text)
+        self.assertIn("60.0% of timed seconds", text)
+        self.assertIn("+  P  +", text)
+        self.assertIn("2 learned  4 visits  1 provisional", text)
+        self.assertIn("0 learned  0 visits  1 provisional", text)
+        self.assertNotIn("121", text.split("LAST VISIT PER LEVEL")[1])
+        for value in ("0.345000", "0.349000"):
+            self.assertIn(value + " 0 - - PROVISIONAL", " ".join(text.split()))
+        self.assertLessEqual(max(map(len, self.screen(79).splitlines())), 79)
+
+        page = nor14.WeightPage()
+        lines = page.render(self.row, False, self.cache, 10)
+        self.assertIn("PROVISIONAL   wF 0.345000", lines[1])
+        self.assertIn("Learned 2/3", lines[2])
+        self.assertIn("Gaps 1   PROVISIONAL 1", lines[2])
+        self.assertEqual(lines[6].split(), [">", "0.365", "0.345000", "0", "-", "PROVISIONAL"])
+        model["provisional"] = [dict(q=.400, current_wf=.342, last_sequence=122)]
+        model["curves"]["ALL"].append(node(q=.365))
+        model["revision"] = self.c["revision"] = 1
+        self.row["nor12r"].update(source="APPLIED", fall_weight=.31)
+        new = page.render(self.row, False, self.cache, 10)
+        self.assertEqual(new[6].split(), [">", "0.365", "0.310000", "2", "0.014142"])
+
+    def test_weights_stay_put_through_growth_and_refresh(self):
+        page = nor14.WeightPage()
+        single = node(q=.360)
+        single["weight"].update(n=1, sd=None)
+        self.info["model"]["curves"] = {"ALL": [single, node(q=.370)]}
+
+        def view(move=0):
+            return page.render(self.row, False, self.cache, 10, move)
+
+        self.row["nor12r"].update(source="INTERPOLATED", fall_weight=.345)
+        lines = view()
+        self.assertIn("INTERPOLATED   wF 0.345000", lines[1])
+        self.assertIn("2/3", lines[2])
+        self.assertEqual(lines[5].split(), ["0.360", "0.310000", "1", "-"])
+        self.assertEqual(lines[6].split(), [">", "0.365", "-", "0", "-"])
+        self.assertEqual(lines[7].split(), ["0.370", "0.310000", "2", "0.014142"])
+        self.c.update(q=.41, revision=1)
+        self.cache.get.return_value = None, "Loading"
+        pending = view()
+        self.assertIn("Rev 0", pending[0])
+        self.assertIn("Live rev 1", pending[1])
+        self.assertEqual(pending[7], lines[7])
+        model = dict(self.info["model"], revision=1, curves={"ALL": [single, node(q=.365), node(q=.41)]})
+        self.cache.get.return_value = dict(self.info, model=model, revision=1), None
+        self.assertEqual(view()[6].split(), ["0.365", "0.310000", "2", "0.014142"])
+        self.assertIn("0.385", view(None)[6])
+
+    def test_weights_limits_stale_and_pinned_models(self):
+        page = nor14.WeightPage()
+
+        def view(move=0):
+            return page.render(self.row, False, self.cache, 25, move)
+
+        self.assertIn("Directional", " ".join(view()))
+        self.info["model"]["curves"] = {"ALL": [node(q=.365)]}
+        original = view()
+        for _ in range(15):
+            low = view(-1)
+        self.assertIn("0.005", low[4])
+        for _ in range(15):
+            high = view(1)
+        self.assertIn("0.995", high[-2])
+        self.assertEqual(view(None), original)
+        self.assertNotIn("0.310000", " ".join(page.render(self.row, True, self.cache, 25)))
+        self.c.update(session="reset", q=.55)
+        self.info["model"]["curves"] = {"ALL": []}
+        self.assertIn("No visits", view()[2])
+        self.assertEqual(view()[14].split(), [">", "0.550", "-", "0", "-"])
+        self.c.update(mode="FROZEN", session="campaign")
+        self.cache.get.return_value = None, "Loading"
+        self.assertEqual(view()[-1], "Loading")
+        self.c.update(status="FAULT", revision=None)
+        self.assertIn("FAULT", view()[-1])
 
     def test_live_gaps_and_direction_blend(self):
         curves = self.info["model"]["curves"]
@@ -156,6 +251,16 @@ class TrainingPanel(unittest.TestCase):
         self.assertIn("APPLIED, INTERPOLATED, CLAMPED", text)
         self.assertNotIn("Missing nearby weights", text)
         self.assertLessEqual(max(map(len, self.screen(79).splitlines())), 79)
+
+    def test_optical_pause_displays_independent_parking_time(self):
+        self.info["model"]["curves"] = {"ALL": [node(q=.365)]}
+        for reason in ("HEALTH", "PAIRS", "ADC"):
+            self.c["gate"].update(reason=reason, pending=False, dwell_s=246)
+            self.assertIn("Parked 246/300 s", self.screen(79))
+            page = nor14.WeightPage().render(self.row, False, self.cache, 10)
+            self.assertIn(reason + "   Parked 246/300 s", page[0])
+        self.c["gate"].update(reason="AWAY", dwell_s=0)
+        self.assertNotIn("Parked 0/300 s", self.screen(79))
 
     def test_gates_and_unavailable_inputs(self):
         self.c.update(q=None, status="ADC", direction="STEADY", asc_fraction=None)
@@ -278,8 +383,10 @@ class TrainingPanel(unittest.TestCase):
         names = [entry[0] for entry in metrics.READOUTS]
         self.assertEqual(names[names.index("PHOTONS") + 1], "NOR14")
         window = Mock()
+        self.info["model"]["curves"] = {"ALL": [node(q=.365)]}
         window.getch.side_effect = [ord("N"), core.curses.KEY_NPAGE, core.curses.KEY_PPAGE,
-                                    core.curses.KEY_RESIZE, ord("q")]
+                                    core.curses.KEY_RESIZE, ord("W"), core.curses.KEY_NPAGE,
+                                    core.curses.KEY_PPAGE, core.curses.KEY_HOME, ord("q")]
         window.getmaxyx.return_value = (20, 80)
         with patch.object(metrics, "_TRAINING", self.cache), patch.object(metrics, "_PHOTONS_LIVE_TAP") as tap, \
                 patch.object(core, "status_header", return_value="ZPNet"), \
@@ -288,7 +395,10 @@ class TrainingPanel(unittest.TestCase):
             tap.latest.return_value, tap.stale.return_value = self.row, False
             core._main(window)
         body = [c.args[2] for c in window.addstr.call_args_list]
-        self.assertEqual(body.count("* ZPNet"), 4)
+        self.assertEqual(body.count("* ZPNet"), 8)
+        weights = body[next(i for i, s in enumerate(body) if s.startswith("NORMALIZATION")):]
+        self.assertEqual(sum("Coefficient" in s for s in weights), 4)
+        self.assertEqual(sum("> 0.365" in s for s in weights), 3)
         self.assertEqual(sum("NOR14   TRAINING" in s for s in body), 3)
         self.assertTrue(any("NEARBY WEIGHTS" in s for s in body))
         self.assertFalse(any("ERROR" in s or "\0" in s for s in body))

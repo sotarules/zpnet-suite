@@ -26,7 +26,7 @@ def _key(item):
 
 
 class ReportCache:
-    """One lazy, background request on entry or a new committed training minute.
+    """Fetch in the background on entry, a new revision or a new training minute.
 
     A command reply may lead or trail the publication. Only matching revisions
     supply grids. A new block can change scores without changing coefficients.
@@ -123,6 +123,12 @@ _REASONS = {
 }
 
 
+def _parked(g):
+    if g["reason"] in ("DWELL", "HEALTH", "PAIRS", "ADC"):
+        return f"   Parked {g['dwell_s']}/{g['required_s']} s"
+    return ""
+
+
 def _status(c, campaign):
     g = c["gate"]
     reason = g["reason"]
@@ -132,13 +138,14 @@ def _status(c, campaign):
         name = campaign.get("campaign") or "Science campaign"
         return PanelLine(("title", "FROZEN     "), (None, f"Weights locked for {name}. Learning paused."))
     if reason == "LEARNING":
-        text = "One minute held until the next is complete." if g["pending"] else "Collecting a minute of readings."
+        text = "One minute held for quality checks." if g["pending"] else "Collecting a minute of readings."
         return PanelLine(("many", "LEARNING   "), (None, f"Parked at {g['site']}. {text}"))
     if reason == "DWELL":
         return PanelLine(("once", "PARKED     "),
                          (None, f"Checking for movement at {g['site']}   {g['dwell_s']}/{g['required_s']} seconds"))
     role = "error" if reason == "STORAGE_ERROR" else "warning"
-    return PanelLine((role, "PAUSED     "), (None, _PAUSES.get(reason, reason.replace("_", " ").capitalize())))
+    message = _PAUSES.get(reason, reason.replace("_", " ").capitalize())
+    return PanelLine((role, "PAUSED     "), (None, message + _parked(g)))
 
 
 def _timing(lap, width):
@@ -147,6 +154,8 @@ def _timing(lap, width):
     source = lap["source"]
     if source == "APPLIED":
         role, label = "many", f"APPLIED  Using learned weight {_num(lap['fall_weight'])}"
+    elif source == "PROVISIONAL":
+        role, label = "warning", f"PROVISIONAL  Early estimate {_num(lap['fall_weight'])}"
     elif source == "INTERPOLATED":
         role, label = "once", f"INTERPOLATED  Estimated weight {_num(lap['fall_weight'])}"
     elif source == "CLAMPED":
@@ -162,10 +171,11 @@ def _timing(lap, width):
         applied, fixed = hour["applied_seconds"], hour["fixed_seconds"]
         interpolated = hour.get("interpolated_seconds", 0)
         clamped = hour.get("clamped_seconds", 0)
-        timed = applied + interpolated + clamped + fixed
+        provisional = hour.get("provisional_seconds", 0)
+        timed = applied + interpolated + clamped + provisional + fixed
         counts = (f"Last hour (s)  APPLIED {applied}  INTERPOLATED {interpolated}"
                   f"  CLAMPED {clamped}  FIXED {fixed}")
-        gaps = f"Unavailable {hour['unavailable_seconds']}  Missing {hour['missing_seconds']}"
+        gaps = f"PROVISIONAL {provisional}  Unavailable {hour['unavailable_seconds']}  Missing {hour['missing_seconds']}"
         share = f"   APPLIED {applied / timed:.1%} of timed seconds" if timed else ""
         summary = counts + "  " + gaps
         if len(summary) > width:
@@ -175,7 +185,7 @@ def _timing(lap, width):
     return lines
 
 
-_LEGS = {"ASC": "Rising", "DESC": "Falling", "ALL": "Learned"}
+_LEGS = {"ASC": "Rising", "DESC": "Falling", "ALL": "Levels"}
 
 
 class Grid:
@@ -191,7 +201,9 @@ class Grid:
         self.points = {leg: {round(node[key] * self.scale): node for node in nodes}
                        for leg, nodes in model["curves"].items()}
         self.pooled = "ALL" in self.points
-        self.levels = set().union(*(nodes.keys() for nodes in self.points.values()))
+        self.provisional = {round(node[key] * self.scale): node["current_wf"]
+                            for node in model.get("provisional", ())}
+        self.levels = set(self.provisional).union(*(nodes.keys() for nodes in self.points.values()))
         self.bracket = ()
         if self.value is not None:
             pos = round(self.value * self.scale, 10)
@@ -215,7 +227,7 @@ class Grid:
         if mix is not None and 0 < mix < 1:
             trend += f" (blend {mix:.0%} rising)"
         detail = self.data["status"]
-        if detail in ("APPLIED", "INTERPOLATED", "CLAMPED"):
+        if detail in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
             detail = f"{detail}  Weight {_num(self.data['fall_weight'])}"
         elif detail == "NO_COVERAGE":
             missing = []
@@ -238,7 +250,7 @@ class Grid:
         if not self.levels:
             return ["No visits yet. A visit near or through a level adds a weight." if self.pooled
                     else "No visits yet. A pass through a new level adds a weight."]
-        # Keep the complete measured domain, even when it takes multiple lines.
+        # Keep the complete domain, including provisional levels outside the measured range.
         lo, hi = min(self.levels), max(self.levels)
         summary = width >= 112
         available = max(1, width - (60 if summary else 26))
@@ -256,7 +268,8 @@ class Grid:
                 for k in range(start, stop + 1):
                     n = nodes[k]["weight"]["n"] if k in nodes else 0
                     role, char = (("many", "#") if n >= 5 else ("repeat", "+") if n >= 2
-                                  else ("once", "o") if n else ("dim", "."))
+                                  else ("once", "o") if n else ("warning", "P") if k in self.provisional
+                                  else ("dim", "."))
                     parts.append(("active" if k in self.bracket and self.active(leg) else role, char))
                     if spacing > 1:
                         parts.append((None, " " * (spacing - 1)))
@@ -277,14 +290,14 @@ class Grid:
             text = _num(value)
             return text if full else text.removeprefix("0")
 
-        def group(node=None, heading=None):
+        def group(node=None, heading=None, provisional=None):
             if heading:
                 cells = heading, "Visits" if full else "Seen", "SD", "SE"
             elif node:
                 s = node["weight"]
                 cells = _num(s["mean"]), s["n"], scatter(s["sd"]), scatter(s["se"])
             else:
-                cells = "-", 0, "-", "-"
+                cells = _num(provisional), 0, "-", "-"
             return (f"{cells[0]:>{mean_width}} {cells[1]:>{visits}}"
                     f" {cells[2]:>{spread}} {cells[3]:>{spread}}")
 
@@ -292,16 +305,19 @@ class Grid:
         level_width, gap_width = (8, 2) if full else (7, 1)
         space = " " * gap_width
         if self.pooled:
-            lines = [_title(f"{name:>{level_width}} {group(heading='Mean wF')}")]
+            heading = "Weight" if self.provisional else "Mean wF"
+            lines = [_title(f"{name:>{level_width}} {group(heading=heading)}")]
             center = round(self.value * self.scale)
             center = min(self.scale - 3, max(3, center)) if self.is_q else max(3, center)
             for k in range(center - 3, center + 4):
                 node = self.points["ALL"].get(k)
                 mark = k in self.bracket
+                estimate = self.provisional.get(k)
                 role = ("many" if node else "warning") if mark else (None if node else "dim")
+                label = "  PROVISIONAL" if estimate is not None else ""
                 lines.append(PanelLine(("active" if mark else None,
                     f"{'>' if mark else ' '}{self.level(k):>{level_width-1}}"),
-                    (role, " " + group(node))))
+                    ("warning" if label else role, " " + group(node, provisional=estimate) + label)))
             return lines
         lines = [_title(f"{name:>{level_width}} {group(heading='Rising')}"
                         f"{space}{group(heading='Falling')}{space}{'Up - down':>9}")]
@@ -324,6 +340,100 @@ class Grid:
         return lines
 
 
+class WeightPage:
+    """Keep q levels in fixed screen rows as the pooled curve grows."""
+
+    def __init__(self):
+        self.owner = self.model = self.center = None
+        self.page = 0
+
+    def _window(self, scale, height):
+        # Anchor pages to the initial center. Keep one overlap row, and
+        # return to the same page after visiting a partial page at either end.
+        count = min(scale - 1, max(1, height - 5))
+        step = max(1, count - 1)
+        last = scale - count
+        origin = min(last, max(1, self.center - count // 2))
+        self.page = max((1 - origin) // step, min(self.page, math.ceil((last - origin) / step)))
+        first = min(last, max(1, origin + self.page * step))
+        return range(first, first + count)
+
+    def render(self, row, stale, cache, height, move=0):
+        title = _title("NORMALIZATION")
+        if not row or stale:
+            return [title, "Waiting for live PHOTONS data."]
+        c = row.get("nor14_calibration")
+        if not c or c.get("sensor") != "q" or not c.get("gate"):
+            return [title, "No q calibration on this feed."]
+        if c["status"] == "FAULT" or c["revision"] is None:
+            return [title, PanelLine(("error", c.get("error") or c["status"]))]
+
+        frozen = c["mode"] == "FROZEN"
+        owner = c["profile"], c["session"], c["mode"], c["revision"] if frozen else None
+        if owner != self.owner:
+            self.owner, self.model, self.center = owner, None, None
+            self.page = 0
+        if move is None:  # Home
+            self.center, self.page = None, 0
+        else:
+            self.page += move
+
+        # Keep the previous table labelled with its own revision during refresh.
+        info, notice = cache.get(c)
+        if info:
+            self.model = info["model"]
+        model = self.model
+        if model is None:
+            return [title, notice]
+        grid = Grid("q", c, model, model["q_settings"]["step_q"])
+        if not grid.pooled:
+            return [title, "Directional calibration. Press N for training details."]
+
+        nodes = grid.points["ALL"]
+        live = None if grid.value is None else min(grid.scale - 1, max(1, round(grid.value * grid.scale)))
+        coverage = "No visits yet."
+        if nodes:
+            lo, hi = min(nodes), max(nodes)
+            span = hi - lo + 1
+            coverage = (f"Learned {len(nodes)}/{span} levels   q {grid.level(lo)} - {grid.level(hi)}"
+                        f"   Gaps {span - len(nodes)}")
+        if grid.provisional:
+            coverage += f"   PROVISIONAL {len(grid.provisional)}"
+        if self.center is None:
+            self.center = (min(grid.levels) + max(grid.levels)) // 2 if grid.levels else live
+
+        state = "FROZEN" if frozen else c["gate"]["reason"] + _parked(c["gate"])
+        banner = _title(f"NORMALIZATION   {c['profile']}   Rev {model['revision']}   {state}")
+        window = self._window(grid.scale, height) if self.center is not None else ()
+        if model["revision"] != c["revision"]:
+            now = PanelLine(("once", f"Live rev {c['revision']}   {notice}"))
+            live = None
+        else:
+            lap = row["nor12r"]
+            now = f"q now {_num(grid.value)}"
+            if lap.get("model") in Q_MODELS:
+                now += f"   {lap['source']}   wF {_num(lap['fall_weight'])}"
+            if live is not None and live not in window:
+                now += "   (PgUp to q)" if live < window.start else "   (PgDn to q)"
+        if not window:
+            return [banner, now, coverage]
+
+        heading = _title(f"{'q':>7}  {'Coefficient':>11}  {'Visits':>9}  {'SD':>10}")
+        lines = [banner, now, coverage, heading]
+        for k in window:
+            weight = nodes[k]["weight"] if k in nodes else None
+            n = weight["n"] if weight else 0
+            mean = _num(weight["mean"] if weight else grid.provisional.get(k))
+            sd = _num(weight["sd"]) if weight else "-"
+            label = "  PROVISIONAL" if k in grid.provisional else ""
+            role = "warning" if label else "dim" if not n else "once" if n == 1 else "repeat"
+            mark = k == live
+            lines.append(PanelLine(("active" if mark else role, f"{'>' if mark else ' '}{grid.level(k):>6}"),
+                                   (role, f"  {mean:>11}  {n:>9,}  {sd:>10}{label}")))
+        lines.append(_title("PgUp/PgDn   Home center   N details   > nearest q   SD = spread (2+ visits)"))
+        return lines
+
+
 def _scores(title, scores, model):
     n = scores["n"]
     span = scores.get("span_h")
@@ -341,7 +451,7 @@ def _scores(title, scores, model):
 
 
 def _comparison(c, info, width, model):
-    lines = [_title("TIMING STABILITY  Parked matches (APPLIED, INTERPOLATED, CLAMPED) / picoseconds")]
+    lines = [_title("TIMING STABILITY (ps)  Matches   APPLIED, INTERPOLATED, CLAMPED, PROVISIONAL")]
     if c["mode"] == "FROZEN":
         return lines + ["Scoring pauses during a campaign. Changes on the road can be real."]
     minutes = c["comparison"]
@@ -399,6 +509,8 @@ def render(row, stale, cache, width=120):
               f"{'Pinned rev' if frozen else 'Rev'} {_num(c['revision'], 'd')}   Seq {row['sequence']}")
     if len(banner) + 17 <= width:
         banner += "    PgUp / PgDn"
+    if len(banner) + 13 <= width:
+        banner += "    W weights"
     lines = ["\0" + str(c["session"]), _title(banner),
              "Training goal   Keep measured travel time (LAP) steady as the pulse changes.",
              _status(c, row.get("campaign") or {})]
@@ -421,14 +533,19 @@ def render(row, stale, cache, width=120):
         pooled = all(g.pooled for g in grids)
         lines.extend([_title("SIGNAL COVERAGE    All visits combined, regardless of trend." if pooled else
                             "SIGNAL COVERAGE    A visit is one pass through a level during training."),
-                      PanelLine(("dim", ". unseen   "), ("once", "o once   "), ("repeat", "+ 2-4 visits   "),
-                                ("many", "# 5+ visits   "), ("title", "> current level" if pooled else "> active direction")), ""])
+                      PanelLine(("dim", ". unseen   "), ("warning", "P PROVISIONAL   " if pooled else ""),
+                                ("once", "o once   "), ("repeat", "+ 2-4   "), ("many", "# 5+ visits   "),
+                                ("title", "> current level" if pooled else "> active direction")), ""])
         position = ("Threshold position within the pulse" if c["q"] is None
                     else f"Trigger at {c['q']:.1%} of the pulse height")
         for grid, description in zip(grids, (position, "Top of the pulse (comparison only)")):
             d = grid.data
-            lines.extend([grid.caption(), f"{description}    {d['nodes']} weights    {d['visits']} visits",
-                          *grid.coverage(width), ""])
+            counts = f"{d['nodes']} learned  {d['visits']} visits"
+            if grid.provisional:
+                counts += f"  {len(grid.provisional)} provisional"
+            summary = description + "  " + counts
+            details = [summary] if len(summary) <= width else [description, counts]
+            lines.extend([grid.caption(), *details, *grid.coverage(width), ""])
 
     else:
         lines.extend([f"q   {_num(c['q'])}  {c['status']}    HIGH1   {_num(h['high1_mv'], '.3f')} mV  {h['status']}", ""])
@@ -438,8 +555,10 @@ def render(row, stale, cache, width=120):
         return lines
 
     lines.extend(["", _title("NEARBY WEIGHTS    > marks the levels around the current reading"),
-                  "Each mean is the share given to the falling edge. SD shows visit spread."])
+                  "Each weight is the share given to the falling edge. SD shows visit spread."])
     lines.append("SE estimates uncertainty in the mean if visits are independent.")
+    if any(g.provisional for g in grids):
+        lines.append("PROVISIONAL is an early estimate. Only full visits count toward SD.")
     lines.extend(_columns(*(g.nearby(width) for g in grids), width))
     lines.extend(["", *_visits(grids)])
     return lines

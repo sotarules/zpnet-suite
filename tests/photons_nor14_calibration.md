@@ -73,14 +73,21 @@ fix with UTC synchronization. The parking checks in
 evidence, speed below 0.5 mph, NAV, FINE_LOCK, no discipline alarm, TRAIM OK,
 at least 12 satellites and HDOP above zero and at most 1.5.
 
-1. Accumulate 300 consecutive qualifying seconds at Peninsula.
+1. Accumulate 300 qualifying seconds at Peninsula.
 2. Collect a contiguous 60-second block of committed paired observations.
 3. Hold that block for another 60 qualifying seconds. This next minute
    also supplies the next candidate block. Allow about seven minutes from
    arrival for the first possible update.
 4. Discard incomplete and pending training data on loss of parking
-   evidence, movement or campaign entry. Reacquire dwell after interruption
-   or restart. A stationary car can still have a changing optical signal.
+   evidence, movement, campaign entry or a PHOTONS restart.
+
+After a brief `zr photons`, the first fresh parked fix can restore partial
+or complete dwell from the last committed AUTO observation. Both fixes must
+qualify at Peninsula, the producer must be unchanged and the gap must be
+at most 60 seconds. Time offline earns no credit. For example, 124/300
+resumes at 124/300. A completed dwell permits learning as soon as the
+optics are ready. Every training window starts with fresh observations.
+Movement, a campaign, a calibration reset or an expired handoff clears dwell.
 
 The first eligible block of a new profile sets a relative LAP reference
 L0 with a seed fall weight of 0.33 and a separate RAW reference. Resuming

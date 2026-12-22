@@ -51,7 +51,7 @@ CAPTURES = {
     schema: (acq, pulse, nor12r.Q_MODEL if acq == QFI4_ACQUISITION_ID else nor12r.LEGACY_Q_MODEL, losses)
     for acq, (schema, pulse, losses) in alpha.PROTOCOLS.items()
 }
-PREDICTIONS = ('APPLIED', 'INTERPOLATED', 'CLAMPED')
+PREDICTIONS = ('APPLIED', 'INTERPOLATED', 'CLAMPED', 'PROVISIONAL')
 MODELS = {'RAW': 'raw_ns', 'NOR14-A': 'nor14_a_ns',
           'NOR14-B': 'nor14_b_ns', 'NOR14-C': 'nor14_c_ns'}
 
@@ -270,7 +270,7 @@ def prediction_counts(counts):
 
 
 def replay_q(source, seed=.33):
-    """One chronological pass with live q and HIGH1 crossings and scoring."""
+    """One chronological pass with the precision q and HIGH1 learner."""
     from zpnet.processes.photons import nor14_calibration as cal
 
     class MemoryOnly:
@@ -322,6 +322,7 @@ def replay_q(source, seed=.33):
     print(f"Stationary replay  {run.campaign[0]} #{run.campaign[1]}  seq {first}..{previous[0]}  "
           f"gaps {gaps}  seed {seed}  revision {info['revision']}")
     print(f"{model['settings']['edge_schema']}  MOD {model['settings']['pulse_ns']} ns")
+    print('Precision baseline only. Replay uses complete minutes without provisional discovery.')
     print('Exploratory estimates before each update. No held-out validation or saved changes.')
     print(f'q = ({cal.THRESHOLD_MV:g} mV - LOW1) / (HIGH1 - LOW1). ' +
           ('All visits pooled.' if model['schema'] == cal.POOLED_SCHEMA else 'ASC and DESC follow each index independently.'))
@@ -378,6 +379,10 @@ def print_quality(model):
         print(f"Pooled from directional revision {model['pooled_from_revision']}; prior visit error scores start fresh.")
     print('Pooled coefficient history. Repeat counts cells with two or more visits.' if pooled else
           'Coefficient history by direction. Repeat counts cells with two or more visits.')
+    if pooled:
+        print(f"PROVISIONAL levels  q {len(model.get('provisional', ()))}  HIGH1 {len(model['high1'].get('provisional', ()))}"
+              "  Excluded from learned cells, visits and SD.")
+        print('AUTO and FROZEN use APPLIED, PROVISIONAL, INTERPOLATED, then CLAMPED. Only AUTO learns.')
     print(f'INTERPOLATED spans up to {cal.MAX_MISSING} missing levels between learned weights. Holes remain until visited.')
     print(f'CLAMPED holds the nearest endpoint for up to {cal.MAX_CLAMP_STEPS} steps outside the trained range' + ('' if pooled else ' for that direction') +
           f' (q {cal.MAX_CLAMP_STEPS/cal.Q.scale:.3f}, HIGH1 {cal.MAX_CLAMP_STEPS/cal.HIGH1.scale:g} mV).')
@@ -420,8 +425,8 @@ def print_coefficients(model):
     print('Sample SD uses all visits. SE = SD/sqrt(visits) assumes independent visits and applies to the mean.')
     print('n/a = insufficient visits.  --- = unknown last visit after pooling.' if pooled else
           'n/a = insufficient visits.  --- = missing direction, unrecorded last visit or unavailable difference.')
-    for name, curves, axis, digits in (('q', model['curves'], cal.Q, 3),
-                                       ('HIGH1 mV', model['high1']['curves'], cal.HIGH1, 1)):
+    for name, part, axis, digits in (('q', model, cal.Q, 3), ('HIGH1 mV', model['high1'], cal.HIGH1, 1)):
+        curves = part['curves']
         by_index = defaultdict(dict)
         for leg, entries in curves.items():
             for node in entries:
@@ -444,6 +449,10 @@ def print_coefficients(model):
             print(f'{value:9.{digits}f}{cells(asc)}{cells(desc)}{mean_gap:>15}{last_gap:>15}')
 
         # Keep lookup estimates out of the measured rows, including holes on both legs.
+        provisional = {round(n[axis.coordinate] * axis.scale): n for n in part.get('provisional', ())}
+        for k, node in sorted(provisional.items()):
+            print(f"  PROVISIONAL {name} {k/axis.scale:.{digits}f}  wF {node['current_wf']:.6f}"
+                  f"  visits 0  SD n/a  SE n/a  seq {node['last_sequence']}")
         for leg, entries in curves.items():
             direction = '' if pooled else ' ' + leg
             curve = {str(round(n[axis.coordinate] * axis.scale)): n for n in entries}
@@ -458,6 +467,8 @@ def print_coefficients(model):
             for a, b in zip(keys, keys[1:]):
                 if 1 < b - a <= cal.MAX_MISSING + 1:
                     for k in range(a + 1, b):
+                        if k in provisional:
+                            continue
                         x = k / axis.scale
                         wf = cal.interpolate(curve, x, axis.scale)
                         print(f'  INTERPOLATED {name}{direction} {x:.{digits}f}  wF {wf:.6f}'
@@ -466,7 +477,7 @@ def print_coefficients(model):
 
 def print_replay_scores(info):
     scores, seconds = info['comparison'], info['comparison_seconds']
-    print('Matches include APPLIED, INTERPOLATED and CLAMPED predictions from both models.')
+    print('Matches require a prediction from both models. Eligible sources are ' + ', '.join(PREDICTIONS) + '.')
     print(f"Matched complete minutes {scores['n']}   Matched seconds {seconds['n']} in complete blocks   "
           "Errors against initial references in ps")
     print(f"{'model':12} {'1s bias':>10} {'1s SD':>10} {'1s RMS':>10} {'1s ps/hr':>11}"
@@ -518,7 +529,8 @@ def live_status():
         hour = lap.get('lap_buckets', {}).get('60_min')
         if hour:
             print(f"Instrument 1 h  APPLIED {hour['applied_seconds']} s  INTERPOLATED {hour.get('interpolated_seconds',0)} s"
-                  f"  CLAMPED {hour.get('clamped_seconds',0)} s  FIXED 0.33 {hour['fixed_seconds']} s"
+                  f"  CLAMPED {hour.get('clamped_seconds',0)} s  PROVISIONAL {hour.get('provisional_seconds',0)} s"
+                  f"  FIXED 0.33 {hour['fixed_seconds']} s"
                   f"  unavailable {hour['unavailable_seconds']} s  missing {hour['missing_seconds']} s"
                   f"\n  all {fmt(hour['mean_lap_ns'],6)} ns  APPLIED only {fmt(hour['applied_mean_lap_ns'],6)} ns"
                   f"  applied revision {hour['applied_revision'] if hour.get('applied_revision') is not None else 'n/a'}")
@@ -536,8 +548,10 @@ def live_status():
     if frozen and not info.get('error'):
         print("\nScience campaign. Predictions use the pinned revision. Training and calibration scores are paused.")
     if not frozen and info.get('session'):
-        print(f"\nSession {info['session']}  through seq {info.get('through_sequence','---')}"
+        print(f"\nSession {info['session']}  precision through seq {info.get('through_sequence','---')}"
               f"  rejected {info.get('rejected',0)}")
+        if 'discovery_sequence' in info:
+            print(f"Last PROVISIONAL update at seq {info['discovery_sequence']}")
     if info.get('received_seconds'):
         q = info['received_seconds']
         high = q.get('high1', {})
@@ -919,7 +933,7 @@ class PublishedLaps:
         if source in PREDICTIONS:
             self.add(source, n, lap)
             if high is not None and raw_n and raw is not None:
-                # Count each second once, including CLAMPED paired with INTERPOLATED.
+                # Count a mixed pair under its last source in PREDICTIONS.
                 group = max(source, high_source, key=PREDICTIONS.index)
                 self.add((group, 'q'), n, lap)
                 self.add((group, 'HIGH1'), n, high)
@@ -931,20 +945,17 @@ class PublishedLaps:
 
     def report(self, model, campaign, revision, out):
         print(f"Recorded {model}  #{campaign}  revision {revision}  before diagnostic cuts", file=out)
-        print(f"Seconds  APPLIED {self.sources['APPLIED']}  INTERPOLATED {self.sources['INTERPOLATED']}"
-              f"  CLAMPED {self.sources['CLAMPED']}  FIXED 0.33 {self.sources['FIXED']}"
+        print('Seconds  ' + '  '.join(f"{s} {self.sources[s]}" for s in PREDICTIONS)
+              + f"  FIXED 0.33 {self.sources['FIXED']}"
               f"  UNAVAILABLE {self.sources['UNAVAILABLE']}", file=out)
-        print(f"HIGH1 seconds  APPLIED {self.seconds['HIGH1 APPLIED']}"
-              f"  INTERPOLATED {self.seconds['HIGH1 INTERPOLATED']}  CLAMPED {self.seconds['HIGH1 CLAMPED']}", file=out)
+        print('HIGH1 seconds  ' + '  '.join(f"{s} {self.seconds['HIGH1 ' + s]}" for s in PREDICTIONS), file=out)
         if self.reasons:
             print('  '.join(f"{src}/{why} {n}" for (src, why), n in self.reasons.items()), file=out)
-        print(f"Pair-weighted ns  LAP including FIXED {self.means('LAP')}  APPLIED only {self.means('APPLIED')}"
-              f"  INTERPOLATED only {self.means('INTERPOLATED')}  CLAMPED only {self.means('CLAMPED')}"
-              f"  race-weighted RAW {self.means('RAW')}", file=out)
-        print(f"HIGH1 ns  APPLIED {self.means('HIGH1 APPLIED')}  INTERPOLATED {self.means('HIGH1 INTERPOLATED')}"
-              f"  CLAMPED {self.means('HIGH1 CLAMPED')}", file=out)
-        if self.seconds['CLAMPED', 'q']:
-            print('Mixed INTERPOLATED and CLAMPED pairs count once under CLAMPED.', file=out)
+        print(f"Pair-weighted ns  LAP including FIXED {self.means('LAP')}  "
+              + '  '.join(f"{s} only {self.means(s)}" for s in PREDICTIONS)
+              + f"  race-weighted RAW {self.means('RAW')}", file=out)
+        print('HIGH1 ns  ' + '  '.join(f"{s} {self.means('HIGH1 ' + s)}" for s in PREDICTIONS), file=out)
+        print('Mixed pairs count once, in priority order ' + ', '.join(reversed(PREDICTIONS)) + '.', file=out)
         for group in PREDICTIONS:
             label = group if group == 'APPLIED' else f'either {group}'
             print(f"Matched {label} {self.seconds[group, 'q']} s  q {self.means((group, 'q'))} ns"
@@ -1197,12 +1208,12 @@ def main(argv):
     mode.add_argument('--live',type=int,metavar='N',help='observe N fragments on the Pi tap')
     mode.add_argument('--self-test',action='store_true')
     mode.add_argument('--coefficients', nargs='?', const='', metavar='PROFILE',
-                      help='show saved means, visits, SD, SE and ASC-DESC gaps (default ClosedQH1FI)')
+                      help='show saved means, visits, SD, SE and provisional estimates (default ClosedQH1FI)')
     mode.add_argument('--status', action='store_true',
                       help='explain automatic learning, live predictions and matched errors')
     mode.add_argument('--csv',action='store_true',help='emit unblocked one-second rows to stdout')
     mode.add_argument('--q', '--high1', action='store_true',
-                      help='replay stationary q and HIGH1 learning in memory (default seed 0.33)')
+                      help='replay precision-only q and HIGH1 learning in memory (default seed 0.33)')
     mode.add_argument('--noise',action='store_true',help='print a seven-row timing noise table to stdout')
     parser.add_argument('--seconds',type=int,metavar='N',help='first N campaign seconds for --noise (default 1800)')
     parser.add_argument('--block',type=int,metavar='SECONDS')

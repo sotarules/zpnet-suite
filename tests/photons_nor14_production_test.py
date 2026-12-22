@@ -90,6 +90,59 @@ class Production(unittest.TestCase):
         self.assertEqual(empty["raw_ns"], 5150.)
         self.assertEqual(empty["lap_buckets"]["60_sec"]["unavailable_seconds"], 1)
 
+    def test_provisional_uses_q_weight_and_keeps_high1_separate(self):
+        model = self.rig.svc.loaded
+        for part, key, weight in ((model, "60", .31), (model["high1"], "375", .34)):
+            part["curves"]["ALL"].clear()
+            part["provisional"] = {key: dict(current_wf=weight, last_sequence=100)}
+        x = self.publish(1, 30.5)
+        lap, c = x["nor12r"], x["nor14_calibration"]
+        self.assertEqual((lap["source"], lap["reason"], c["high1"]["status"]),
+                         ("PROVISIONAL", "PROVISIONAL", "PROVISIONAL"))
+        self.assertEqual((lap["fall_weight"], c["high1"]["fall_weight"]), (.31, .34))
+        self.assertEqual(lap["lap_ns"], x["nor14_alpha"]["lap_ns"])
+        self.assertNotAlmostEqual(lap["lap_ns"], c["fixed_ns"])
+        self.assertNotAlmostEqual(lap["lap_ns"], c["high1"]["lap_ns"])
+        bucket = lap["lap_buckets"]["60_sec"]
+        self.assertEqual(bucket["provisional_seconds"], 1)
+        self.assertEqual(bucket["fixed_seconds"] + bucket["applied_seconds"], 0)
+        self.assertIsNone(bucket["applied_mean_lap_ns"])
+        self.start()
+        frozen = self.publish(1, 30.5)
+        pinned = frozen["nor12r"]
+        high = frozen["nor14_calibration"]["high1"]
+        self.assertEqual((pinned["source"], high["status"]), ("PROVISIONAL", "PROVISIONAL"))
+        self.assertEqual((pinned["fall_weight"], high["fall_weight"]), (.31, .34))
+        self.assertEqual((pinned["lap_ns"], high["lap_ns"]), (lap["lap_ns"], c["high1"]["lap_ns"]))
+        self.assertEqual(pinned["lap_buckets"]["60_sec"]["provisional_seconds"], 2)
+        pop = frozen["campaign"]["nor14_population"]
+        self.assertEqual((pop["fixed_seconds"], pop["provisional_seconds"]), (0, 1))
+        self.assertAlmostEqual(pop["mean_lap_ns"], pinned["lap_ns"], places=5)
+        self.assertIsNone(pop["applied_mean_lap_ns"])
+        # Move q out of coverage while HIGH1 still has a provisional value.
+        end = self.publish(1, 30.5, low_mv=210., final=True)
+        self.assertEqual(end["nor14_calibration"]["high1"]["status"], "PROVISIONAL")
+        self.assertEqual((end["nor12r"]["source"], end["nor12r"]["fall_weight"]), ("FIXED", .33))
+        pop = end["campaign"]["nor14_population"]
+        self.assertEqual((pop["fixed_seconds"], pop["provisional_seconds"]), (1, 1))
+
+    def test_local_provisional_beats_wider_interpolation_in_both_modes(self):
+        model = self.rig.svc.loaded
+        # At 30.2 the observations are near q .280 and HIGH1 378 mV.
+        # Both have a short bracket of precision means and a local estimate.
+        for part, old, new, weight in ((model, "56", "58", .31),
+                                       (model["high1"], "378", "376", .34)):
+            curve = part["curves"]["ALL"]
+            curve[new] = curve.pop(old)
+            part["provisional"] = {old: dict(current_wf=weight, last_sequence=100)}
+        live = self.publish(1, 30.2)["nor14_calibration"]
+        self.start()
+        frozen = self.publish(1, 30.2)["nor14_calibration"]
+        for a, b in ((live, frozen), (live["high1"], frozen["high1"])):
+            self.assertEqual((a["status"], b["status"]), ("PROVISIONAL", "PROVISIONAL"))
+            self.assertEqual(a["fall_weight"], b["fall_weight"])
+            self.assertEqual(a["lap_ns"], b["lap_ns"])
+
     def test_pinned_interpolation_is_separate_from_fixed_and_applied_only(self):
         # Use the full four-hole allowance for q and a one-hole HIGH1 gap.
         model = self.rig.svc.loaded
@@ -196,6 +249,29 @@ class Production(unittest.TestCase):
         self.assertEqual(window["normalized"]["block_count"], 2)
         self.assertAlmostEqual(window["normalized"]["latest_completed_mean_ns"], x["nor12r"]["lap_ns"])
         self.assertAlmostEqual(window["normalized"]["completed_mean_ns"], pop["mean_lap_ns"], places=5)
+
+    def test_restart_recovers_full_dwell_but_no_training_samples(self):
+        x = self.publish(369, 30.5)
+        self.assertTrue(x["nor14_calibration"]["gate"]["pending"])
+        canonical, checkpoint = json.loads(json.dumps([x, self.checkpoint], allow_nan=False))
+        self.rig.svc.close()
+        self.rig.boot()
+        core._calibration = self.rig.svc
+        self.state = core._analysis = core.AnalysisState()
+        core._restore_photons_pi_state(SimpleNamespace(canonical=canonical, ppb_restore_checkpoint=checkpoint))
+
+        first = self.publish(1)["nor14_calibration"]
+        self.assertNotEqual(first["session"], x["nor14_calibration"]["session"])
+        gate = first["gate"]
+        self.assertEqual((gate["reason"], gate["dwell_s"], gate["pending"]), ("LEARNING", 300, False))
+        self.assertEqual(len(self.rig.svc.ambient.block), 1)
+        self.publish(68)
+        self.assertEqual(self.rig.svc.info()["revision"], 201)
+        self.publish(1)
+        saved = self.rig.store.load("ClosedQH1FI")
+        self.assertEqual(set(saved["provisional"]), {"53"})
+        self.assertEqual(saved["provisional"]["53"]["last_sequence"], 379)
+        self.assertEqual(set(saved["high1"]["provisional"]), {"380"})
 
     def test_parked_learning_keeps_raw_reference(self):
         self.publish(421)

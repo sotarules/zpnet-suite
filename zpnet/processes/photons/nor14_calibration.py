@@ -31,6 +31,7 @@ BRACKET_PROFILE = "ClosedQH1"
 DEFAULT_PROFILE = "ClosedQH1FI"
 POLICY = "WELFORD_MEAN"
 SECONDS = 60
+DISCOVERY_SECONDS = 10
 GRID = 10                    # V1/V2 archival temperature grid
 REVERSAL_C = .05
 MAX_STEP_C = .25             # do not interpolate rapid thermal jumps
@@ -292,11 +293,11 @@ class PooledTraversal:
         self.previous = None
         self.seen = set()
 
-    def crossings(self, block):
+    def candidates(self, block, radius):
+        """Bounded crossings plus a near-centre observation on this grid."""
         old, self.previous = self.previous, block
         x = round(block[0] * self.axis.scale, 10)
         prev = round(old[0] * self.axis.scale, 10) if old else x
-        self.seen = {k for k in self.seen if abs(k - prev) < .5}
         visits = {}
         if old and 0 < round(abs(x - prev), 10) <= self.axis.max_step * self.axis.scale:
             lo, hi = sorted((prev, x))
@@ -306,22 +307,39 @@ class PooledTraversal:
                     visits[k] = tuple(a + fraction * (b - a)
                                       for a, b in zip(old[1:], block[1:]))
         nearest = round(x)
-        if abs(x - nearest) <= .1 and (self.axis != Q or 0 < nearest < Q.scale):
+        if abs(x - nearest) <= radius and (self.axis != Q or 0 < nearest < Q.scale):
             visits.setdefault(nearest, block[1:])
-        for key, (rise, fall) in visits.items():
+        return visits
+
+    def crossings(self, block):
+        if self.previous:
+            prev = round(self.previous[0] * self.axis.scale, 10)
+            self.seen = {k for k in self.seen if abs(k - prev) < .5}
+        for key, (rise, fall) in self.candidates(block, .1).items():
             if key not in self.seen:
                 self.seen.add(key)
                 yield POOLED, str(key), rise, fall
 
 
-def _fit(curves, traversal, block, campaign, sequence, target):
+def _weight(target, rise, fall):
+    if abs(fall - rise) >= MIN_SEPARATION_NS:
+        wf = (target - rise) / (fall - rise)
+        if 0 <= wf <= 1:
+            return wf
+
+
+def _fit(part, traversal, block, campaign, sequence, target):
     """Score the prior mean before admitting this visit to either statistic."""
     changed, rejected = False, 0
     for leg, key, r, f in traversal.crossings(block):
-        if abs(f - r) < MIN_SEPARATION_NS or not 0 <= (wf := (target - r) / (f - r)) <= 1:
+        wf = _weight(target, r, f)
+        if wf is None:
             rejected += 1
             continue
-        node = curves[leg].setdefault(key, dict(weight=moments(), error_ps=moments()))
+        # The first precision visit replaces the estimate. It never inherits
+        # a pseudo-visit, residual, or variance from the short-block fit.
+        part.get("provisional", {}).pop(key, None)
+        node = part["curves"][leg].setdefault(key, dict(weight=moments(), error_ps=moments()))
         w = node["weight"]
         if w["n"]:
             residual = 1000 * (r + current_weight(node) * (f - r) - target)
@@ -351,11 +369,11 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
             reference["high1_mv"] = voltage[1][0]
         changed = True
     if block is not None:
-        fitted, rejected = _fit(model["curves"], traversal, block, campaign, sequence,
+        fitted, rejected = _fit(model, traversal, block, campaign, sequence,
                                 reference["lap_ns"])
         changed |= fitted
     if voltage:
-        fitted, skipped = _fit(model["high1"]["curves"], *voltage, campaign, sequence,
+        fitted, skipped = _fit(model["high1"], *voltage, campaign, sequence,
                                reference["lap_ns"])
         changed |= fitted
         rejected += skipped
@@ -367,6 +385,42 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
             model["trained_on"].append(campaign)
         model["revision"] += 1
     return changed, rejected
+
+
+class Discovery:
+    """Seed empty cells from released sub-blocks. No writes to precision moments."""
+
+    def __init__(self):
+        self.last = None
+
+    def observe(self, model, here, batch):
+        segment, end = here
+        if self.last != (segment, end - len(batch)):
+            # Discovery admits the nearest cell, including the first one
+            # on a sweep. Precision still requires a crossing or 0.1 step.
+            self.axes = {axis: PooledTraversal(axis) for axis in (Q, HIGH1)}
+        self.last = here
+        target = model["reference"]["lap_ns"]
+        changed = False
+        for start in range(0, len(batch), DISCOVERY_SECONDS):
+            stop = start + DISCOVERY_SECONDS
+            q, r, f, _, _, _, high, _ = zip(*batch[start:stop])
+            edges = fmean(r), fmean(f)
+            for part, axis, values in ((model, Q, q), (model["high1"], HIGH1, high)):
+                if None in values:
+                    self.axes[axis] = PooledTraversal(axis)
+                    continue
+                block = (fmean(values), *edges)
+                for k, (rise, fall) in self.axes[axis].candidates(block, .5).items():
+                    key = str(k)
+                    if key in part["curves"][POOLED] or key in part.get("provisional", {}):
+                        continue
+                    wf = _weight(target, rise, fall)
+                    if wf is not None:
+                        part.setdefault("provisional", {})[key] = dict(
+                            current_wf=wf, last_sequence=end - len(batch) + stop)
+                        changed = True
+        return changed
 
 
 def _describe(axis, curves):
@@ -385,6 +439,10 @@ def describe(model):
     if "high1" in model:
         h = model["high1"]
         result["high1"] = dict(h, curves=_describe(HIGH1, h["curves"]))
+    for part, grid in ((result, axis), (result.get("high1", {}), HIGH1)):
+        if "provisional" in part:
+            part["provisional"] = [{grid.coordinate: int(k) / grid.scale, **v}
+                                   for k, v in sorted(part["provisional"].items(), key=lambda p: int(p[0]))]
     return result
 
 
@@ -467,6 +525,25 @@ def epoch(row):
             (row["photons"].get("recovery") or {}).get("generation"))
 
 
+def _local_estimate(curve, provisional, x):
+    """Only immediate neighbours may use a rough weight, never a wider bridge or clamp."""
+    a, b = math.floor(x), math.ceil(x)
+    if a != b:
+        def at(k):
+            key = str(k)
+            if key in curve:
+                return current_weight(curve[key])
+            if key in provisional:
+                return provisional[key]["current_wf"]
+
+        lo, hi = at(a), at(b)
+        if lo is not None and hi is not None:
+            return lo + (x - a) * (hi - lo)
+    nearest = provisional.get(str(round(x)))
+    if nearest:
+        return nearest["current_wf"]
+
+
 class Lookup:
     """Causal lookup and direction state private to one predictor."""
 
@@ -503,6 +580,10 @@ class Lookup:
                 node = curve[str(round(value * self.axis.scale))]
                 spread = weight_stats(node["weight"])
                 c.update(weight_sd=spread["sd"], weight_se=spread["se"])
+            elif model.get("provisional"):
+                rough = _local_estimate(curve, model["provisional"], round(value * self.axis.scale, 10))
+                if rough is not None:
+                    return "PROVISIONAL", rough
             return status, weight
         self.values.append(value)
         up, down = self.axis.legs
@@ -613,10 +694,15 @@ class Run:
         _check_capture(profile, model)
         self.mode, self.profile = mode, profile
         self.campaign, self.epoch = campaign_key(row), epoch(row)
+        self.discovery = None
         if mode == "AUTO":
             # No campaign_master row exists between campaigns. Zero is
             # confined to the calibration tables (campaign_id is NOT NULL).
             self.campaign = [None, 0, None]
+            if model["schema"] == POOLED_SCHEMA:
+                self.discovery = Discovery()
+        # FROZEN reads the entire pinned revision through the same q and HIGH1
+        # lookups as AUTO. Only AUTO runs discovery on the live stream.
         self.token = uuid.uuid4().hex
         self.last = self.latest = self.error = None
         self.reset_live()
@@ -730,6 +816,23 @@ class Run:
             batch, self.block = self.block, []
             return here, batch, self._coverage()
 
+    def discover(self, store, here, batch, detail):
+        """Same serial writer as process(). No precision blocks or scores advance."""
+        if self.error:
+            return
+        try:
+            current, old = self.snapshot
+            model = copy.deepcopy(current)
+            if self.discovery.observe(model, here, batch):
+                model["revision"] += 1
+                report = dict(old, revision=model["revision"], discovery_sequence=here[1],
+                              discovery_detail_id=detail)
+                store.record(self, model, report, detail, True)
+                self.snapshot = model, report
+        except Exception as exc:
+            self.error = str(exc)
+            logging.exception("[photons/nor14] calibration paused during discovery")
+
     def process(self, store, here, batch, coverage, detail):
         """Single writer. Expose a new model only after PostgreSQL commit."""
         if self.error:
@@ -775,6 +878,16 @@ class Run:
                 if changed and not ref:
                     model["reference"]["raw_ns"] = fmean(raw)
                 report["rejected"] += rejected
+                if self.discovery and model["reference"]:
+                    # A fresh profile needs a full, held reference first. On
+                    # that first release replay all six short blocks. Later
+                    # only the last one shares the minute's atomic commit.
+                    samples = batch[-DISCOVERY_SECONDS:] if ref else batch
+                    if self.discovery.observe(model, here, samples):
+                        if not changed:
+                            model["revision"] += 1
+                        changed = True
+                        report.update(discovery_sequence=here[1], discovery_detail_id=detail)
             scores = {k: stats(m) for k, m in self.scores.items()}
             a = scores["alpha_ps"]
             report.update(revision=model["revision"], segment=here[0], scores=scores,

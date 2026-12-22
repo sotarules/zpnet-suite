@@ -22,7 +22,8 @@ NOR12 records a Pi DAC decision beside that same unchanged RAW witness.
 NOR12R and NOR13-B record their Pi corrections separately from RAW timing.
 R500 and QFI4 preserve RAW. NOR14-Q and NOR14-QFI combine measured pairs using the recorded
 coefficient. INTERPOLATED bridges missing levels. CLAMPED holds the nearest
-learned endpoint for up to four grid steps. FIXED marks the 0.33 fallback.
+learned endpoint for up to four grid steps. PROVISIONAL marks a fast QFI
+estimate pending a precision visit. FIXED marks the 0.33 fallback.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
 NOR-H10T adds a second term from the BME PD sample recorded by the producer.
 NOR11 and NOR-H variants verify raw LAP from the retained cycle mean and fragment DWT rate.
@@ -55,8 +56,8 @@ VERSION = '2026-12-21.1'
 NOR12R_SCHEMA = 'PI_PHOTONS_NOR12R_V1'
 NOR13B_SCHEMA = 'PI_PHOTONS_NOR13B_V1'
 RAW_SCHEMA = 'PI_PHOTONS_RAW_V1'
-Q_LEARNED = ('APPLIED', 'INTERPOLATED', 'CLAMPED')
-Q_SOURCES = (*Q_LEARNED, 'FIXED', 'UNAVAILABLE')
+Q_PREDICTIONS = ('APPLIED', 'INTERPOLATED', 'CLAMPED', 'PROVISIONAL')
+Q_SOURCES = (*Q_PREDICTIONS, 'FIXED', 'UNAVAILABLE')
 SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
@@ -311,7 +312,8 @@ def check_nor14q(photons, raw, result):
     if source == 'FIXED':
         if w != .33 or result['reason'] not in ('WARMUP', 'NO_DIRECTION', 'NO_COVERAGE', 'ADC', 'THRESHOLD'):
             raise ValueError(f'{model} fixed fallback must use 0.33 with a recorded reason')
-    elif source not in Q_LEARNED or result['reason'] != source or not 0 <= w <= 1:
+    elif (source not in Q_PREDICTIONS or (source == 'PROVISIONAL' and not qfi)
+          or result['reason'] != source or not 0 <= w <= 1):
         raise ValueError(f'unexpected {model} source or weight')
     if result['reason'] not in ('ADC', 'THRESHOLD'):
         pd = photons['pd_out']
@@ -663,7 +665,7 @@ def check_q_minute(minute, bucket):
     for source in Q_SOURCES:
         label = source.lower()
         key = label + '_seconds'
-        count = bucket.get(key, 0) if source in ('INTERPOLATED', 'CLAMPED') else bucket[key]
+        count = bucket.get(key, 0) if source in ('INTERPOLATED', 'CLAMPED', 'PROVISIONAL') else bucket[key]
         if count != sum(r.nor12r['source'] == source for r in minute):
             raise ValueError(f'{model} 60-SEC {label} count mismatch')
     for prefix in ('', 'applied_'):
@@ -728,7 +730,8 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
     print('R500 (NOR14-Q) and QFI4 (NOR14-QFI) preserve firmware RAW and use paired edges. INTERPOLATED bridges missing levels. '
-          'CLAMPED holds the nearest endpoint for up to four grid steps. FIXED uses 0.33.')
+          'CLAMPED holds the nearest endpoint for up to four grid steps. '
+          'PROVISIONAL uses a fast QFI estimate pending a precision visit. FIXED uses 0.33.')
     print('Historical NOR13-B: Pi LAP = RAW + 39.89854 * (MID - 270) / (HIGH5 - LOW5) at fixed drive.')
     print('RAW, ADJUSTMENT and PUBLISHED below are firmware values, before any Pi correction.')
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')

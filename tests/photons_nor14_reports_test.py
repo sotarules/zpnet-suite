@@ -36,16 +36,17 @@ class Reports(unittest.TestCase):
                       q_ps=entry(-1.), high1_ps=entry(0.))
         gate = dict(reason="LEARNING", site="Peninsula", distance_m=3., speed_mph=.01,
                     dwell_s=300, required_s=300, pending=True)
-        latest = dict(revision=10, direction="ASC", q=.275, status="APPLIED",
-                      fall_weight=.315, lap_ns=5000., high1=dict(direction="DESC",
+        latest = dict(revision=10, direction="ALL", q=.275, status="PROVISIONAL",
+                      fall_weight=.315, lap_ns=5000., high1=dict(direction="ALL",
                       high1_mv=374., status="NO_COVERAGE"))
-        p = dict(mode="AUTO", profile="ClosedQH1", revision=11, campaign=[None,0,None],
+        p = dict(mode="AUTO", profile="ClosedQH1FI", revision=11, campaign=[None,0,None],
+                 session="S", through_sequence=240, discovery_sequence=260,
                  policy="WELFORD_MEAN", seed=.33,
                  gate=gate, latest=latest, error=None, blocks=4, scored=3, comparison=scores,
                  scores=dict(alpha_ps=dict(n=3, mean=-1., sd=2.)),
                  comparison_seconds=dict(scores, q_ps=dict(entry(-1.), slope_ps_hr=6.5), span_h=1.2),
-                 received_seconds=dict(APPLIED=180, INTERPOLATED=20, CLAMPED=7, NO_COVERAGE=33,
-                 high1=dict(APPLIED=120, INTERPOLATED=30, CLAMPED=11, NO_COVERAGE=79)))
+                 received_seconds=dict(APPLIED=180, INTERPOLATED=20, CLAMPED=7, PROVISIONAL=3, NO_COVERAGE=30,
+                 high1=dict(APPLIED=120, INTERPOLATED=30, CLAMPED=11, PROVISIONAL=5, NO_COVERAGE=74)))
         with patch("zpnet.processes.processes.send_command", return_value=dict(success=True, payload=p)) as rpc, \
                 patch.object(report.sd, "scan") as scan, redirect_stdout(StringIO()) as out:
             self.assertEqual(report.main(["zt"]), 0)
@@ -54,7 +55,9 @@ class Reports(unittest.TestCase):
             scan.assert_not_called()
         for field in ("WELFORD_MEAN", "seed 0.330000", "LEARNING", "300/300 s", "pending yes",
                       "revision 10", "0.315000", "NO_COVERAGE", "INTERPOLATED q 20  HIGH1 30",
-                      "CLAMPED q 7  HIGH1 11", "Matches include APPLIED, INTERPOLATED and CLAMPED",
+                      "CLAMPED q 7  HIGH1 11", "PROVISIONAL q 3  HIGH1 5", "no coverage q 30  HIGH1 74",
+                      "precision through seq 240", "Last PROVISIONAL update at seq 260",
+                      "Eligible sources are APPLIED, INTERPOLATED, CLAMPED, PROVISIONAL",
                       "All scored q minutes  bias -1.00 ps  SD 2.00 ps  RMS 1.91 ps",
                       "matched 2 (50.0%)", "Received seconds 240", "1s 1.20 hours  60s 0.50 hours"):
             self.assertIn(field, out.getvalue())
@@ -71,15 +74,15 @@ class Reports(unittest.TestCase):
         with patch("zpnet.processes.processes.send_command", return_value=result), redirect_stdout(StringIO()) as out:
             self.assertEqual(report.live_status(), 0)
         for field in ("seq 500  revision 6  FIXED (NO_COVERAGE)", "wF 0.330000", "RAW 5142.000000",
-                      "APPLIED 120 s  INTERPOLATED 0 s  CLAMPED 0 s  FIXED 0.33 20 s  unavailable 4 s  missing 1 s",
+                      "APPLIED 120 s  INTERPOLATED 0 s  CLAMPED 0 s  PROVISIONAL 0 s  FIXED 0.33 20 s  unavailable 4 s  missing 1 s",
                       "APPLIED only 5130.010000 ns  applied revision MIXED"):
             self.assertIn(field, out.getvalue())
         lap.update(model="NOR14-QFI", source="CLAMPED", reason="CLAMPED", fall_weight=.315)
-        hour.update(interpolated_seconds=2, clamped_seconds=18, fixed_seconds=0)
+        hour.update(interpolated_seconds=2, clamped_seconds=14, provisional_seconds=4, fixed_seconds=0)
         with patch("zpnet.processes.processes.send_command", return_value=result), redirect_stdout(StringIO()) as out:
             self.assertEqual(report.live_status(), 0)
         self.assertIn("NOR14-QFI  seq 500  revision 6  CLAMPED  wF 0.315000", out.getvalue())
-        self.assertIn("INTERPOLATED 2 s  CLAMPED 18 s  FIXED 0.33 0 s", out.getvalue())
+        self.assertIn("INTERPOLATED 2 s  CLAMPED 14 s  PROVISIONAL 4 s  FIXED 0.33 0 s", out.getvalue())
 
     def test_campaign_coverage_and_csv(self):
         row = dict(id=1, ts="t", name="Test", sequence=1, campaign_id="7", reset="0", upd="1",
@@ -107,7 +110,7 @@ class Reports(unittest.TestCase):
         self.assertEqual([r["lap_source"] for r in decoded],
                          ["APPLIED", "FIXED", "INTERPOLATED", "APPLIED", "CLAMPED", "APPLIED"])
         self.assertEqual([r["high1_status"] for r in decoded[-2:]], ["INTERPOLATED", "CLAMPED"])
-        self.assertIn("APPLIED 3  INTERPOLATED 1  CLAMPED 1  FIXED 0.33 1", err.getvalue())
+        self.assertIn("APPLIED 3  INTERPOLATED 1  CLAMPED 1  PROVISIONAL 0  FIXED 0.33 1", err.getvalue())
         self.assertIn("HIGH1 seconds  APPLIED 2  INTERPOLATED 2  CLAMPED 1", err.getvalue())
         self.assertIn("APPLIED only 5130.000000  INTERPOLATED only 5132.000000", err.getvalue())
         self.assertIn("CLAMPED only 5134.000000", err.getvalue())
@@ -123,6 +126,15 @@ class Reports(unittest.TestCase):
         tally.observe(dict(fixed, lap_n="6"))
         self.assertEqual(tally.means("LAP"), "5129.250000")
         self.assertEqual(tally.means("APPLIED"), "5130.000000")
+
+        rough = report.PublishedLaps()
+        rough.observe(dict(high, lap_source="PROVISIONAL", lap_reason="PROVISIONAL"))
+        rough.observe(dict(clamp, high1_status="PROVISIONAL"))
+        with StringIO() as summary:
+            rough.report("NOR14-QFI", 0, 6, summary)
+            self.assertIn("PROVISIONAL only 5130.000000", summary.getvalue())
+            self.assertIn("Matched either PROVISIONAL 2 s  q 5132.000000 ns  HIGH1 5134.000000 ns", summary.getvalue())
+            self.assertIn("Matched either CLAMPED 0 s", summary.getvalue())
 
         # A model change must not pool equal revision numbers or invent a polling phase.
         fi = dict(row, sequence=2, upd="2", edge=observation(qfi=True)["photons"]["nor14"],
@@ -199,6 +211,19 @@ class Reports(unittest.TestCase):
         self.assertIn("CLAMPED HIGH1 mV below 370.0", text)
         self.assertNotIn("ASC", text)
         self.assertNotIn("DESC", text)
+        model["provisional"] = [dict(q=.275, current_wf=.315, last_sequence=777)]
+        model["high1"]["provisional"] = [dict(high1_mv=371., current_wf=.313, last_sequence=780)]
+        with redirect_stdout(StringIO()) as out:
+            report.print_coefficients(model)
+        updated = out.getvalue()
+        self.assertIn("PROVISIONAL levels  q 1  HIGH1 1", updated)
+        self.assertIn("AUTO and FROZEN use APPLIED, PROVISIONAL, INTERPOLATED, then CLAMPED", updated)
+        self.assertIn("PROVISIONAL q 0.275  wF 0.315000  visits 0  SD n/a  SE n/a  seq 777", updated)
+        self.assertIn("PROVISIONAL HIGH1 mV 371.0  wF 0.313000  visits 0  SD n/a  SE n/a  seq 780", updated)
+        self.assertNotIn("INTERPOLATED q 0.275", updated)
+        for line in text.splitlines():
+            if line.startswith(("q ", "HIGH1 mV ")):
+                self.assertIn(line, updated)
 
     def test_prior_mean_quality(self):
         def node(q, n, bias, sd):
@@ -263,7 +288,7 @@ class Reports(unittest.TestCase):
             if source == "UNAVAILABLE":
                 del row["photons"]["nor14"]
             p = row["nor14_alpha"] = alpha.preview(row["photons"], .33)
-            row["nor14_calibration"] = dict(mode="FROZEN", sensor="q", session="S", profile="ClosedQH1FI",
+            row["nor14_calibration"] = dict(mode="AUTO", sensor="q", session="S", profile="ClosedQH1FI",
                                            revision=5, direction="ASC", q=.275, status=reason,
                                            policy="WELFORD_MEAN", fall_weight=.33, seed=.33,
                                            lap_ns=p["lap_ns"], fixed_ns=p["lap_ns"])
@@ -273,16 +298,16 @@ class Reports(unittest.TestCase):
 
         rows = [message(1, "APPLIED", "APPLIED"), message(2, "FIXED", "NO_DIRECTION"),
                 message(3, "UNAVAILABLE", "OFF"), message(4, "INTERPOLATED", "INTERPOLATED"),
-                message(5, "CLAMPED", "CLAMPED")]
-        for msg in rows[-2:]:
+                message(5, "CLAMPED", "CLAMPED"), message(6, "PROVISIONAL", "PROVISIONAL")]
+        for msg in rows[-3:]:
             row = msg["payload"]
             row["nor14_calibration"]["high1"] = dict(direction="DESC", high1_mv=370.,
                 status=row["nor12r"]["source"], fall_weight=.31, lap_ns=alpha.preview(row["photons"], .31)["lap_ns"])
         with redirect_stdout(StringIO()) as out:
             stream = BytesIO(b"".join((json.dumps(row)+"\n").encode() for row in rows))
             self.assertEqual(tap.watch(stream, len(rows), None), 0)
-        _, header, applied, fixed, unavailable, bridge, clamp = out.getvalue().splitlines()
-        for line, msg in zip((bridge, clamp), rows[-2:]):
+        _, header, applied, fixed, unavailable, bridge, clamp, rough = out.getvalue().splitlines()
+        for line, msg in zip((bridge, clamp, rough), rows[-3:]):
             row = msg["payload"]
             self.assertEqual(line.count(row["nor12r"]["source"]), 2)
             self.assertIn("0.330000", line)

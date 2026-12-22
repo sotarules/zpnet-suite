@@ -105,7 +105,7 @@ class Replay(unittest.TestCase):
             self.assertEqual(report.main(["zt", "Field", "--q", "--seq-start", "1",
                                           "--seq-end", "2400", "--fast"]), 0)
         self.assertEqual(scan.call_args.kwargs["projection"], report.projection(1, 2400, high1=True))
-        for label in ("q = (270 mV - LOW1)", "HIGH1 mV", "Pooled coefficient history", "Pooled wF",
+        for label in ("Precision baseline only", "q = (270 mV - LOW1)", "HIGH1 mV", "Pooled coefficient history", "Pooled wF",
                       "SE = SD/sqrt(visits)", "q_ps", "high1_ps", "0.275"):
             self.assertIn(label, out.getvalue())
         self.assertNotIn("temperature_ps", out.getvalue())
@@ -126,7 +126,7 @@ class Replay(unittest.TestCase):
                 pi = row["nor12r"]
                 row["photons"]["race"]["flight_ns"]["mean"] = pi["raw_ns"]
                 pi.update(model="NOR14-QFI", adjustment_ns=-12., lap_ns=pi["raw_ns"]-12.,
-                          source=("APPLIED", "INTERPOLATED", "CLAMPED", "FIXED")[row["sequence"] % 4])
+                          source=("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL", "FIXED")[row["sequence"] % 5])
                 yield row
 
         with redirect_stdout(StringIO()):

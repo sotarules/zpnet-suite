@@ -2087,6 +2087,10 @@ def _get_lantern_campaign_summaries() -> list[dict]:
                    master.payload #>> '{nor14_start,clamped_seconds}' AS start_clamped,
                    CASE WHEN master.active THEN master.payload #>> '{nor14_latest,clamped_seconds}'
                         ELSE master.payload #>> '{nor14_end,clamped_seconds}' END AS end_clamped,
+                   master.payload #>> '{nor14_population,provisional_seconds}' AS provisional_seconds,
+                   master.payload #>> '{nor14_start,provisional_seconds}' AS start_provisional,
+                   CASE WHEN master.active THEN master.payload #>> '{nor14_latest,provisional_seconds}'
+                        ELSE master.payload #>> '{nor14_end,provisional_seconds}' END AS end_provisional,
                    master.payload ->> 'start_altitude_m' AS start_altitude_m,
                    CASE WHEN master.active THEN master.payload ->> 'latest_altitude_m'
                         ELSE master.payload ->> 'end_altitude_m' END AS end_altitude_m,
@@ -2139,6 +2143,9 @@ def _get_lantern_campaign_summaries() -> list[dict]:
             "clamped_seconds": _to_int(row["clamped_seconds"]),
             "start_clamped": _to_int(row["start_clamped"]),
             "end_clamped": _to_int(row["end_clamped"]),
+            "provisional_seconds": _to_int(row["provisional_seconds"]),
+            "start_provisional": _to_int(row["start_provisional"]),
+            "end_provisional": _to_int(row["end_provisional"]),
             "lap_bookend_window": row["lap_bookend_window"],
             "stop_pending": row["stop_pending"],
             "mean_lap_ns": _to_float(row["mean_lap_ns"]),
@@ -2293,13 +2300,15 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
         fields.append(("FIXED N", "fixed_seconds", ",d"))
         fields.append(("INTERP N", "interpolated_seconds", ",d"))
         fields.append(("CLAMP N", "clamped_seconds", ",d"))
+        fields.append(("PROV N", "provisional_seconds", ",d"))
     lines = []
     windows = (payload.get("lap_scatter") or {}).get("windows", {})
     for label, field, spec in fields:
         cells = []
         for key in keys:
             window = windows.get(key, {})
-            legacy = field in ("interpolated_seconds", "clamped_seconds") and "fixed_seconds" in window
+            legacy = (field in ("interpolated_seconds", "clamped_seconds", "provisional_seconds")
+                      and "fixed_seconds" in window)
             value = window.get(field, 0 if legacy else None)
             cells.append(_fmt(value, spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH))
         lines.append(f"{label:<8} " + " ".join(cells))
@@ -2322,13 +2331,13 @@ def _q_bookend_note(campaign, end):
                            (end or {}).get("applied_revision"))
 
 
-def _q_counts(fixed, interpolated, clamped):
-    return "---" if fixed is None else f"{fixed:,}/{interpolated or 0:,}/{clamped or 0:,}"
+def _q_counts(fixed, interpolated, clamped, provisional):
+    return "---" if fixed is None else f"{fixed:,}/{interpolated or 0:,}/{clamped or 0:,}/{provisional or 0:,}"
 
 
 def _q_campaign_counts(campaign, end):
     return tuple(_q_counts(item.get("fixed_seconds"), item.get("interpolated_seconds"),
-                           item.get("clamped_seconds")) if item else "---"
+                           item.get("clamped_seconds"), item.get("provisional_seconds")) if item else "---"
                  for item in (campaign.get("nor14_start"), end, campaign.get("nor14_population")))
 
 
@@ -2544,7 +2553,7 @@ def photons_detail_readout() -> list[str]:
                   "DELTA LAP", f"{reading} ALT", "CAMP MEAN", "DELTA ALT"),
                  (footer["campaign"], start, start_alt, lap, delta, altitude, mean, delta_alt)]
         if footer.get("lap_model") in Q_MODELS:
-            table[0] += ("START FIX/INTERP/CLAMP", reading + " FIX/INTERP/CLAMP", "CAMP FIX/INTERP/CLAMP")
+            table[0] += ("START FIX/INTERP/CLAMP/PROV", reading + " FIX/INTERP/CLAMP/PROV", "CAMP FIX/INTERP/CLAMP/PROV")
             table[1] += _q_campaign_counts(footer, bookend)
         lines.extend(["", *_campaign_table_lines(table, 1, separator="    ")])
     return lines
@@ -2577,7 +2586,7 @@ def photons_campaigns_readout() -> list[str]:
     show_model = any(r.get("lap_model") in Q_MODELS for r in rows) or any(
         frame["campaign"].get("lap_model") in Q_MODELS for frame in observations.values())
     if show_model:
-        table[0] += ("MODEL", "START FIX/INTERP/CLAMP", "END FIX/INTERP/CLAMP", "CAMP FIX/INTERP/CLAMP")
+        table[0] += ("MODEL", "START FIX/INTERP/CLAMP/PROV", "END FIX/INTERP/CLAMP/PROV", "CAMP FIX/INTERP/CLAMP/PROV")
     for row in rows:
         active = bool(row.get("active"))
         window = row["lap_bookend_window"]
@@ -2590,9 +2599,12 @@ def photons_campaigns_readout() -> list[str]:
         model = row.get("lap_model")
         note = row.get("revision_note")
         if show_model:
-            counts = (_q_counts(row.get("start_fixed"), row.get("start_interpolated"), row.get("start_clamped")),
-                      _q_counts(row.get("end_fixed"), row.get("end_interpolated"), row.get("end_clamped")),
-                      _q_counts(row.get("fixed_seconds"), row.get("interpolated_seconds"), row.get("clamped_seconds")))
+            counts = (_q_counts(row.get("start_fixed"), row.get("start_interpolated"), row.get("start_clamped"),
+                                 row.get("start_provisional")),
+                      _q_counts(row.get("end_fixed"), row.get("end_interpolated"), row.get("end_clamped"),
+                                 row.get("end_provisional")),
+                      _q_counts(row.get("fixed_seconds"), row.get("interpolated_seconds"), row.get("clamped_seconds"),
+                                 row.get("provisional_seconds")))
         frame = observations.get(row["id"])
         if frame is not None:
             campaign = frame["campaign"]
@@ -2653,10 +2665,15 @@ def nor14_readout(width=120) -> list[str]:
     return nor14.render(_PHOTONS_LIVE_TAP.latest(), _PHOTONS_LIVE_TAP.stale(), _TRAINING, width)
 
 
+def normalization_readout(page, height, move) -> list[str]:
+    return page.render(_PHOTONS_LIVE_TAP.latest(), _PHOTONS_LIVE_TAP.stale(), _TRAINING, height, move)
+
+
 READOUTS = [
     ("CLOCKS", lambda: _safe_lines(clocks_combined_readout), False),
     ("CAMPAIGNS", lambda: _safe_lines(campaigns_readout), True),
     ("PHOTONS", lambda: _safe_lines(photons_detail_readout), False),
     ("NOR14", nor14_readout, True),
+    ("NORMALIZATION", normalization_readout, False),
     ("PHOTON CAMPAIGNS", lambda: _safe_lines(photons_campaigns_readout), True),
 ]

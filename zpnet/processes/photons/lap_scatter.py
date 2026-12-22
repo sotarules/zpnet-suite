@@ -20,10 +20,12 @@ CHECKPOINT_SCHEMA = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V2"
 B_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V3"
 Q_CHECKPOINT_V4 = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V4"
 Q_CHECKPOINT_V5 = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V5"
-Q_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V6"
+Q_CHECKPOINT_V6 = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V6"
+Q_CHECKPOINT = "PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V7"
 # Counters appended to the prefix rings since each earlier Q checkpoint.
-_Q_ADDITIONS = {Q_CHECKPOINT_V4: ("interpolated_seconds", "clamped_seconds"),
-                Q_CHECKPOINT_V5: ("clamped_seconds",)}
+_Q_ADDITIONS = {Q_CHECKPOINT_V4: ("interpolated_seconds", "clamped_seconds", "provisional_seconds"),
+                Q_CHECKPOINT_V5: ("clamped_seconds", "provisional_seconds"),
+                Q_CHECKPOINT_V6: ("provisional_seconds",)}
 # Equal-second N/sum/squares, then a *race-weighted* additive correction.
 ZERO = (0, 0, 0, 0)
 # B replaces the additive correction with normalized race sum and count.
@@ -48,6 +50,7 @@ class _QPrefix(NamedTuple):
     before_revision: int = 0
     interpolated_seconds: int = 0
     clamped_seconds: int = 0
+    provisional_seconds: int = 0
 
     def advance(self, lap):
         # RAW may be present even when there are no usable edge pairs.
@@ -70,7 +73,8 @@ class _QPrefix(NamedTuple):
             self.applied_pairs + (pairs if applied else 0), self.unavailable_seconds + unavailable,
             self.raw_n + (raw is not None), self.raw_total + r, self.raw_squares + r * r,
             revision, before_revision, self.interpolated_seconds + (lap["source"] == "INTERPOLATED"),
-            self.clamped_seconds + (lap["source"] == "CLAMPED"))
+            self.clamped_seconds + (lap["source"] == "CLAMPED"),
+            self.provisional_seconds + (lap["source"] == "PROVISIONAL"))
 
     def coverage(self, before, span):
         count = self.n - before.n
@@ -83,8 +87,10 @@ class _QPrefix(NamedTuple):
             revision = "MIXED"
         interpolated = self.interpolated_seconds - before.interpolated_seconds
         clamped = self.clamped_seconds - before.clamped_seconds
+        provisional = self.provisional_seconds - before.provisional_seconds
         return dict(applied_seconds=applied, interpolated_seconds=interpolated, clamped_seconds=clamped,
-                    fixed_seconds=count - applied - interpolated - clamped,
+                    provisional_seconds=provisional,
+                    fixed_seconds=count - applied - interpolated - clamped - provisional,
                     applied_revision=revision,
                     unavailable_seconds=unavailable, missing_seconds=span - count - unavailable,
                     applied_sample_count=pairs,

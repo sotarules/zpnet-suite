@@ -73,7 +73,7 @@ class RollingQ(unittest.TestCase):
 
     def restore_older(self, state, row, version):
         # Reproduce the old checkpoint rings and their published windows.
-        absent = {4: ("clamped_seconds", "interpolated_seconds"), 5: ("clamped_seconds",)}[version]
+        absent = ("interpolated_seconds", "clamped_seconds", "provisional_seconds")[version - 4:]
         image = state.checkpoint()
         image["schema"] = f"PI_PHOTONS_LAP_SCATTER_CHECKPOINT_V{version}"
         for prefix in [image["current"], *image["seconds"], *image["minutes"]]:
@@ -128,6 +128,28 @@ class RollingQ(unittest.TestCase):
         row = observe(resumed, 64)
         self.assertEqual(row["nor12r"]["lap_buckets"]["60_sec"]["clamped_seconds"], 0)
         self.assertEqual(row["nor12r"]["lap_buckets"]["total"]["clamped_seconds"], 1)
+
+    def test_provisional_across_v6_restore_restart_and_expiry(self):
+        state = LapScatter()
+        observe(state, 1)
+        row = observe(state, 2, "CLAMPED", 5131.)
+        state = self.restore_older(state, row, 6)
+        row = observe(state, 3, "PROVISIONAL", 5132., 200, revision=202)
+        bucket = row["nor12r"]["lap_buckets"]["60_sec"]
+        window = row["lap_scatter"]["windows"]["60_sec"]
+        for item in (bucket, window):
+            self.assertEqual((item["applied_seconds"], item["clamped_seconds"],
+                              item["provisional_seconds"], item["fixed_seconds"]), (1, 1, 1, 0))
+            self.assertEqual(item["applied_revision"], 201)
+            self.assertEqual(item["applied_mean_lap_ns"], 5130.)
+        self.assertEqual(bucket["mean_lap_ns"], 5131.25)
+        self.assertEqual(window["mean_ns"], 5131.)
+        resumed = LapScatter()
+        resumed.restore(row, json.loads(json.dumps(state.checkpoint())))
+        self.assertEqual(observe(resumed, 4), observe(state, 4))
+        row = observe(resumed, 63)
+        self.assertEqual(row["nor12r"]["lap_buckets"]["60_sec"]["provisional_seconds"], 0)
+        self.assertEqual(row["nor12r"]["lap_buckets"]["total"]["provisional_seconds"], 1)
 
     def test_unavailable_never_fills_from_raw_or_prior_second(self):
         state = LapScatter()

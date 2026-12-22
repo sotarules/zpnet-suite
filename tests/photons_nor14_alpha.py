@@ -21,7 +21,7 @@ if __name__ == "__main__":
 from zpnet.processes.photons import nor12r, nor14_alpha as alpha
 from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID
 
-PREDICTIONS = ("APPLIED", "INTERPOLATED", "CLAMPED")
+PREDICTIONS = ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL")
 
 
 def sample(row, override):

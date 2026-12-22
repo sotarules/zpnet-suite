@@ -12,7 +12,9 @@ Controls:
   L        — Lock/unlock display on current readout
   SPACE    — Advance to next readout (when locked)
   N        — Jump to NOR14 training and lock the display
-  PGUP/PGDN — Scroll campaign lists or training details
+  W        — Jump to normalization weights and lock the display
+  PGUP/PGDN — Page through weights, campaign lists or training details
+  HOME     — Center the weights on the learned q range
   Q        — Quit
 
 Display layout:
@@ -38,7 +40,7 @@ from typing import Callable
 
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.photons_voltage import Q_MODELS
-from zpnet.metrics.nor14 import PanelLine
+from zpnet.metrics.nor14 import PanelLine, WeightPage
 from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, RtdTemperatureWarning, status_header
 
 # ---------------------------------------------------------------------
@@ -159,6 +161,8 @@ def _main(stdscr: curses.window) -> None:
     readouts = [_normalize_readout(entry) for entry in READOUTS]
     readout_index = 0
     locked = False
+    weights = WeightPage()
+    navigation = {curses.KEY_PPAGE: -1, curses.KEY_NPAGE: 1, curses.KEY_HOME: None}
     scroll_offsets = {readout.name: 0 for readout in readouts}
     readout_top_identity = {readout.name: None for readout in readouts}
     last_cycle_time = time.monotonic()
@@ -187,15 +191,19 @@ def _main(stdscr: curses.window) -> None:
             locked = not locked
             last_cycle_time = time.monotonic()
 
-        elif key in (ord("n"), ord("N")):
-            readout_index = next(i for i, r in enumerate(readouts) if r.name == "NOR14")
-            scroll_offsets["NOR14"] = 0
+        elif key in (ord("n"), ord("N"), ord("w"), ord("W")):
+            name = "NOR14" if key in (ord("n"), ord("N")) else "NORMALIZATION"
+            readout_index = next(i for i, r in enumerate(readouts) if r.name == name)
+            scroll_offsets[name] = 0
             locked = True
 
         elif key == ord(" "):
             if locked:
                 readout_index = (readout_index + 1) % len(readouts)
                 scroll_offsets[readouts[readout_index].name] = 0
+
+        elif readouts[readout_index].name == "NORMALIZATION" and key in navigation:
+            locked = True
 
         elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
             readout = readouts[readout_index]
@@ -226,7 +234,9 @@ def _main(stdscr: curses.window) -> None:
         readout_name = readout.name
 
         try:
-            if readout_name == "NOR14":
+            if readout_name == "NORMALIZATION":
+                lines = readout.render(weights, stdscr.getmaxyx()[0] - 2, navigation.get(key, 0))
+            elif readout_name == "NOR14":
                 lines = readout.render(max(1, stdscr.getmaxyx()[1] - 1))
             else:
                 lines = readout.render()

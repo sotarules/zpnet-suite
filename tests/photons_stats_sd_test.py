@@ -86,6 +86,9 @@ def main():
     _, mode, lantern, _ = display_model(stale)["sections"]
     assert mode["badge"] == "● NO FEED"
     assert lantern["rows"][4]["value"] == "---"
+    tone, note = advisory(dict(photons, nor12r=dict(model="NOR14-QFI", source="PROVISIONAL")))
+    lantern = display_model(dict(frame, norm_tone=tone, norm_advisory=note))["sections"][2]
+    assert (lantern["tone"], lantern["badge"]) == ("amber", "NORM: ● PROVISIONAL")
     html = (ROOT / "zpnet/stats/index.html").read_text()
     assert "/display.json" in html and ".textContent" in html and "/stats.json" not in html
     print("STATS: normalized LAP, 1-HOUR delta, 60-SEC SD, stale feed and layout PASS")

@@ -176,3 +176,72 @@ directional.
 After deploying, restart PHOTONS and the Metrics client. Do not run
 `nor14_cal_reset` unless a new physical calibration is actually intended.
 Prefer deploying between campaigns. The producer firmware is unchanged.
+
+### Progressive learning on the Pi
+
+Keep the existing `ClosedQH1FI` profile. Restart PHOTONS and reopen Metrics
+between campaigns. No reset, firmware flash, database DDL change or new
+operating command is needed. The saved reference, precise coefficients,
+visit counts and Welford moments carry forward.
+
+* **Parking.** The 300-second dwell counts consecutive stationary GNSS
+  observations at Peninsula. HEALTH, PAIRS and unavailable HIGH1 ADC
+  readings discard unfinished and held samples while parking continues.
+  Collection resumes with fresh samples once the optics recover and the
+  dwell is complete. A missing LOW1 alone breaks the q track independently.
+  A brief `zr photons` can keep the last committed dwell, including a
+  partial count. A fresh parked fix must confirm it on the same producer
+  within 60 seconds. No offline time or unfinished samples carry forward.
+  Movement, loss of GNSS evidence, ordinary gaps during live acquisition
+  or a campaign still require a new dwell.
+* **Discovery.** For each ten committed seconds, average q and HIGH1
+  separately and fit their weights from the corresponding paired R and F
+  means against the same saved LAP reference. Only empty levels qualify.
+  Use the nearest level and crossings between consecutive short means
+  no more than 0.0125 q or 2.5 mV apart. The separation and weight limits
+  still apply. A 60-second holdback means an existing reference can yield
+  the first estimate after 70 eligible seconds. A fresh profile needs the
+  first full reference minute plus its holdback (120 eligible seconds).
+  The six original short windows are then processed with that reference.
+* **Precision.** The minute learner keeps its existing criteria. A first
+  precision visit replaces any estimate with a single Welford observation.
+  SD starts at the second precision visit. A provisional estimate persists
+  through restart until replaced or explicitly reset. An update to either
+  grid advances the shared revision only after storage succeeds.
+
+AUTO and FROZEN use the same lookup order independently for q and HIGH1.
+APPLIED takes priority, followed by PROVISIONAL, INTERPOLATED and CLAMPED.
+A provisional level can supply the nearest half step or blend with an
+immediate neighbour. Wider interpolation and clamping use precision means.
+An uncovered q still uses FIXED 0.33 when usable pairs are available.
+HIGH1 remains a comparison and has no fixed fallback.
+
+Deploy between campaigns. A named campaign pins the entire committed
+revision, including provisional estimates, through restart and the final
+observation. The selected weight can change as the measured index moves.
+Discovery, precision visits, promotions and calibration scoring stay paused.
+PROVISIONAL seconds count toward the campaign mean and have their own PROV
+count. APPLIED-only statistics exclude them. Rolling START and END windows
+can also contain earlier ambient seconds.
+
+Press **W** for the fixed q table and **N** for both grids. P marks an early
+estimate with zero precision visits. PHOTONS shows PROV N and the campaign
+footer lists FIX/INTERP/CLAMP/PROV. The live and saved reports separate
+discovery from learned coverage. Offline fitting remains a precision-only
+baseline.
+
+```sh
+zt photons_nor14_auto_test
+zt photons_nor14_production_test
+zt photons_nor14_rolling_test
+zt photons_nor14_metrics_test
+zt photons_nor14_reports_test
+zt photons_nor14
+zt photons_nor14 --coefficients ClosedQH1FI
+zt photons_nor14_alpha --live 10
+```
+
+The rolling LAP checkpoint advances to V7 for the new source counter.
+This reader restores V4 through V6 with zero provisional seconds. Older
+readers cannot restore V7 directly. Keep a compatible checkpoint reader
+when rolling back. Calibration snapshots remain pooled V6.

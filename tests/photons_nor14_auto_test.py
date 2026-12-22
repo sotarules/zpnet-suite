@@ -41,10 +41,17 @@ class AutomaticTest(unittest.TestCase):
         self.addCleanup(self.svc.close)
         self.svc.startup()
 
-    def feed(self, count, temp=30., *, pin=None, final=False, hdop=.6, fix_offset=0, commit=True, **navigation):
+    def feed(self, count, temp=30., *, pin=None, final=False, hdop=.6, fix_offset=0,
+             commit=True, shift=0., optical=None, **navigation):
         for _ in range(count):
             self.seq += 1
-            x = row(self.seq, temp, name="NOR14Cal1")
+            x = row(self.seq, temp, name="NOR14Cal1", shift=shift)
+            if optical == "HEALTH":
+                x["photons"]["race"]["missed_this_fragment"] = 150
+            elif optical == "PAIRS":
+                x["nor14_alpha"]["input"] = 1000
+            elif optical == "ADC":
+                x["photons"]["pd_out"]["busy_edges"] = 1
             if pin is None:
                 del x["campaign"]
             else:
@@ -89,6 +96,79 @@ class AutomaticTest(unittest.TestCase):
         self.feed(1)
         self.assertEqual(self.gate(), "DWELL")
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
+
+    def test_partial_dwell_survives_restart_and_dac_adoption_without_credit_for_gap(self):
+        self.boot()
+        saved = self.feed(125, optical="HEALTH")
+        self.svc.close()
+        self.boot()
+        self.svc.restore_lookup(saved, {})
+        self.seq += 13
+        for state, delay in (("WAITING", 2500), ("WARMUP", 10)):
+            self.seq += 1
+            x = add_navigation(row(self.seq), self.seq)
+            del x["campaign"]
+            x["context_timing"]["context_after_ingress_ms"] = delay
+            x["laser_dac"]["mode"] = "MANUAL"
+            x["nor12"] = dict(status=state)
+            self.svc.apply(x)
+            self.commit(x)
+            self.assertEqual(self.gate(), "STARTUP")
+            self.assertIsNone(self.svc.ambient)
+        g = self.feed(1, optical="PAIRS")["nor14_calibration"]["gate"]
+        self.assertEqual((g["reason"], g["dwell_s"]), ("PAIRS", 125))
+        self.feed(174)
+        self.assertEqual(self.svc.info()["gate"]["dwell_s"], 299)
+        self.feed(1)
+        self.assertEqual(self.gate(), "LEARNING")
+        self.seq += 1
+        self.feed(1)
+        self.assertEqual(self.svc.info()["gate"]["dwell_s"], 0)
+
+    def test_restart_requires_fresh_parked_fix_and_same_producer(self):
+        self.boot()
+        saved = self.feed(301)
+        self.svc.close()
+        for case in ("moving", "away", "quality", "old", "same", "backward",
+                     "reset", "generation", "update", "missing", "campaign", "stale_startup"):
+            with self.subTest(case=case):
+                self.boot()
+                self.svc.restore_lookup(None if case == "missing" else saved, {})
+                self.seq = saved["sequence"] + 1
+                fix = self.seq + {"old": 60, "same": -1, "backward": -2}.get(case, 0)
+                x = add_navigation(row(self.seq), fix, speed_knots=2. if case == "moving" else 0.,
+                                   longitude=-118.99 if case == "away" else -119.)
+                if case == "campaign":
+                    x["campaign"].update(nor14_pin=self.svc.pin(), final=True)
+                else:
+                    del x["campaign"]
+                if case == "quality":
+                    x["gnss"]["navigation"]["hdop"] = 5.
+                if case == "reset":
+                    x["photons"]["stats"]["reset_count"] += 1
+                if case == "generation":
+                    x["photons"]["recovery"] = dict(generation=2)
+                if case == "update":
+                    x["photons"]["stats"]["update_count"] += 1
+                if case == "stale_startup":
+                    x["laser_dac"]["mode"] = "MANUAL"
+                    x["nor12"] = dict(status="WAITING")
+                    del x["context_timing"]
+                self.svc.apply(x)
+                self.assertEqual(self.svc.info()["gate"]["dwell_s"], 0)
+                self.feed(1)
+                self.assertNotEqual(self.gate(), "LEARNING")
+                self.svc.close()
+
+    def test_reset_before_next_observation_cancels_saved_dwell(self):
+        self.boot()
+        saved = self.feed(301)
+        self.svc.reset(saved)
+        self.svc.close()
+        self.boot()
+        self.svc.restore_lookup(saved, {})
+        self.feed(1)
+        self.assertEqual(self.svc.info()["gate"]["dwell_s"], 0)
 
     def test_interruption_discards_pending_minute_and_restarts_dwell(self):
         self.boot()
@@ -149,6 +229,183 @@ class AutomaticTest(unittest.TestCase):
                               campaign=["NOR14Cal1", 143, "old"], mode="LEARN")
         self.store.record(run, model, {}, 2, True)
         return model
+
+    def test_discovery_then_precision_preserves_saved_visits(self):
+        old = self.save_profile(1, .34, .36)
+        self.boot()
+        # Bias the first ten seconds so a pseudo-visit in the full fit is detectable.
+        self.feed(310, 30.5, shift=1.)
+        self.feed(59, 30.5)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), old)
+        first = self.feed(1, 30.5)["nor14_calibration"]
+        self.assertEqual(first["revision"], 1)  # No look-ahead into this fragment.
+        rough = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(rough["revision"], 2)
+        report = self.store.report(self.svc.ambient.token)
+        self.assertEqual((report["blocks"], report["discovery_sequence"],
+                          report["discovery_detail_id"]), (0, 310, 410))
+        live = self.feed(1, 30.5)["nor14_calibration"]
+        for c in (live, live["high1"]):
+            self.assertEqual(c["status"], "PROVISIONAL")
+            self.assertAlmostEqual(c["fall_weight"], .36)
+            self.assertIsNone(c["weight_sd"])
+        self.feed(49, 30.5)
+        learned = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual((learned["revision"], learned["reference"]), (3, old["reference"]))
+        for new, temp, prior, k in ((learned, rough, old, "60"),
+                                   (learned["high1"], rough["high1"], old["high1"], "375")):
+            self.assertEqual(temp["curves"], prior["curves"])
+            self.assertEqual(temp["provisional"][k]["last_sequence"], 310)
+            self.assertNotIn(k, new.get("provisional", {}))
+            cells = new["curves"][cal.POOLED]
+            for key, original in prior["curves"][cal.POOLED].items():
+                self.assertEqual(cells[key], original)
+            self.assertEqual(cells[k]["weight"]["n"], 1)
+            self.assertIsNone(cal.sd(cells[k]["weight"]))
+            self.assertEqual(cells[k]["error_ps"]["n"], 0)
+            self.assertAlmostEqual(cells[k]["weight"]["mean"], (5142 + 1/6 - 5126.8) / 45)
+        self.feed(120, 30.5)  # More short windows at rest cannot manufacture visits.
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), learned)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 2), rough)
+
+    def test_fresh_anchor_replays_first_sweep_and_keeps_visits_separate(self):
+        self.boot()
+        self.feed(300)
+        for t in range(6):
+            self.feed(10, 30 + t / 10)
+        self.feed(59)
+        self.assertIsNone(self.store.load(cal.DEFAULT_PROFILE, create=True))
+        self.feed(1)
+        m = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(m["reference"]["sequence"], 360)
+        self.assertEqual(m["revision"], 1)
+        for part, keys in ((m, range(53, 61)), (m["high1"], range(375, 381))):
+            self.assertEqual(set(part["provisional"]), set(map(str, keys)))
+            self.assertFalse(part["curves"][cal.POOLED])
+        self.assertEqual(m["provisional"]["53"]["last_sequence"], 310)
+        self.assertEqual(m["provisional"]["60"]["last_sequence"], 360)
+        self.assertEqual(self.svc.info()["blocks"], 1)
+
+    def test_sweep_fills_only_empty_cells_between_short_means(self):
+        old = self.save_profile(1, .34, .36)
+        self.boot()
+        self.feed(300)
+        # Cover q .235 to .290 in one minute. The two pre-existing q cells
+        # (.275, .280) and both saved HIGH1 cells must remain untouched.
+        for q in (.235, .246, .257, .268, .279, .290):
+            self.feed(10, 30 + (q * 150 - 40) / 10)
+        self.feed(60)
+        m = self.store.load(cal.DEFAULT_PROFILE)
+        for part, original, keys in ((m, old, range(47, 59)),
+                                     (m["high1"], old["high1"], range(377, 386))):
+            self.assertEqual(part["curves"], original["curves"])
+            learned = set(original["curves"][cal.POOLED])
+            self.assertEqual(set(part["provisional"]), set(map(str, keys)) - learned)
+        # The last provisional endpoint cannot extend the old clamp.
+        q_lookup = cal.Lookup(cal.Q)
+        self.assertEqual(q_lookup.select(m, {}, .230), ("NO_COVERAGE", None))
+        self.assertEqual(q_lookup.select(m, {}, .235)[0], "PROVISIONAL")
+        self.assertEqual(q_lookup.select(m, {}, .2725)[0], "PROVISIONAL")
+        self.assertEqual(q_lookup.select(m, {}, .2775), ("APPLIED", .34))
+        self.assertEqual(q_lookup.select(m, {}, .295), ("CLAMPED", .34))
+
+    def test_discovery_retries_unusable_fit_and_never_bridges_a_jump_or_gap(self):
+        m = self.save_profile(1, .34, .36)
+        d = cal.Discovery()
+        def observe(end, q, high, fall=5100.):
+            one = (q, 5140., fall, 5140., 5126.8, None, high, None)
+            return d.observe(m, (1, end), [one] * cal.DISCOVERY_SECONDS)
+        self.assertFalse(observe(10, .24, 386, 5139.9))  # Too little separation.
+        self.assertFalse(observe(20, .24, 386, 5139.))  # Outside [0, 1].
+        self.assertTrue(observe(30, .24, 386))
+        self.assertTrue(observe(40, .26, 382))  # Beyond the bounded crossing step.
+        self.assertTrue(observe(60, .27, 380))  # Missing slice.
+        self.assertEqual(set(m["provisional"]), {"48", "52", "54"})
+        self.assertEqual(set(m["high1"]["provisional"]), {"386", "382", "380"})
+        self.assertTrue(observe(70, None, 382))  # Missing LOW1 still permits HIGH1.
+        self.assertIn("381", m["high1"]["provisional"])
+        self.assertTrue(observe(80, .26, 376))
+        self.assertNotIn("53", m["provisional"])
+
+    def test_optical_gaps_keep_parking_but_drop_unreleased_evidence(self):
+        saved = self.save_profile(1, .34, .36)
+        self.boot()
+        self.feed(150, optical="HEALTH")
+        self.assertEqual(self.svc.info()["gate"]["dwell_s"], 149)
+        self.feed(150)
+        for issue in ("HEALTH", "PAIRS", "ADC"):
+            self.feed(69, 30.5)
+            self.assertTrue(self.svc.info()["gate"]["pending"])
+            self.feed(1, optical=issue)
+            g = self.svc.info()["gate"]
+            self.assertEqual((g["reason"], g["dwell_s"], g["pending"]), (issue, 300, False))
+            self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
+        self.feed(1)
+        self.assertEqual(self.gate(), "LEARNING")
+        self.feed(68)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
+        self.feed(1)
+        m = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(set(m["provisional"]), {"53"})
+        self.assertEqual(set(m["high1"]["provisional"]), {"380"})
+        self.feed(1, optical="HEALTH", speed_knots=2.)
+        self.assertEqual(self.gate(), "MOVING")
+        self.assertEqual(self.svc.info()["gate"]["dwell_s"], 0)
+        self.feed(1)
+        self.assertEqual(self.gate(), "DWELL")
+
+    def test_provisional_survives_pin_restart_and_final_without_training(self):
+        self.save_profile(1, .34, .36)
+        self.boot()
+        self.feed(370, 30.5)
+        ambient = self.feed(1, 30.5)["nor14_calibration"]
+        pin = self.svc.pin()
+        rough = self.store.load(cal.DEFAULT_PROFILE)
+        first = self.feed(1, 30.5, pin=pin)["nor14_calibration"]
+        self.assertFalse(self.svc.info()["gate"]["pending"])
+        self.svc.close()
+        self.boot()
+        self.svc.restore_pin(pin)
+        # More than a dwell, a complete minute and its holdback. In AUTO
+        # this would promote both estimates and write a new revision.
+        with patch.object(self.svc.store, "record", wraps=self.svc.store.record) as write:
+            restored = self.feed(421, 30.5, pin=pin)["nor14_calibration"]
+            final = self.feed(1, 30.5, pin=pin, final=True)["nor14_calibration"]
+            write.assert_not_called()
+        info = self.svc.info()
+        self.assertEqual((info["blocks"], info["scored"], info["comparison"]["n"]), (0, 0, 0))
+        self.assertEqual(info["received_seconds"]["PROVISIONAL"], 422)
+        self.assertEqual(info["received_seconds"]["high1"]["PROVISIONAL"], 422)
+        self.assertEqual(info["model"], cal.describe(rough))
+        for c in (first, restored, final):
+            self.assertEqual((c["mode"], c["gate"]["reason"], c["revision"]),
+                             ("FROZEN", "SCIENCE", pin["revision"]))
+            for actual, expected in ((c, ambient), (c["high1"], ambient["high1"])):
+                self.assertEqual(actual["status"], "PROVISIONAL")
+                self.assertEqual(actual["fall_weight"], expected["fall_weight"])
+                self.assertEqual(actual["lap_ns"], expected["lap_ns"])
+        after = self.feed(1, 30.5)
+        self.assertEqual(self.gate(), "DWELL")
+        for c in (ambient, after["nor14_calibration"]):
+            self.assertEqual((c["status"], c["high1"]["status"]), ("PROVISIONAL", "PROVISIONAL"))
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), rough)
+        self.svc.reset(after)
+        blank = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertFalse(blank.get("provisional"))
+        self.assertFalse(blank["high1"].get("provisional"))
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, pin["revision"]), rough)
+
+    def test_discovery_write_failure_keeps_last_durable_model(self):
+        saved = self.save_profile(1, .34, .36)
+        self.boot()
+        self.feed(369, 30.5)
+        with self.assertLogs(level="ERROR"), patch.object(self.svc.store, "record",
+                                                         side_effect=RuntimeError("offline")):
+            self.feed(1, 30.5)
+        c = self.feed(1, 30.5)["nor14_calibration"]
+        self.assertEqual(self.gate(), "STORAGE_ERROR")
+        self.assertEqual((c["revision"], c["status"]), (1, "CLAMPED"))
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
 
     def test_pool_migration_preserves_history_and_pinned_revision(self):
         import statistics
@@ -296,7 +553,7 @@ class AutomaticTest(unittest.TestCase):
     def test_store_failure_holds_last_committed_revision(self):
         saved = self.save_profile(1, .34, .36)
         self.boot()
-        self.feed(419)
+        self.feed(419, 30.165)  # Stay on saved cells until the precision write.
         with self.assertLogs(level="ERROR"), patch.object(self.svc.store, "record",
                                                          side_effect=RuntimeError("offline")):
             self.feed(1)
@@ -356,7 +613,7 @@ class AutomaticTest(unittest.TestCase):
     def test_reset_is_durable_and_restarts_both_learners(self):
         old = self.save_profile(7, .34, .36)
         self.boot()
-        last = self.feed(419)
+        last = self.feed(419, 30.165)
         self.assertTrue(self.svc.info()["gate"]["pending"])
         old_session = self.svc.ambient.token
         old_pin = self.svc.pin()
@@ -411,7 +668,7 @@ class AutomaticTest(unittest.TestCase):
     def test_reset_storage_failure_leaves_old_run_and_held_minute(self):
         old = self.save_profile(3, .34, .36)
         self.boot()
-        x = self.feed(419)
+        x = self.feed(419, 30.165)
         run, held = self.svc.ambient, self.svc.held
         with patch.object(self.svc.store, "record", side_effect=RuntimeError("offline")):
             with self.assertRaisesRegex(RuntimeError, "offline"):
@@ -477,7 +734,7 @@ class AutomaticTest(unittest.TestCase):
     def test_campaign_uses_pinned_means_through_restart_and_final(self):
         self.save_profile(1, .34, .36)
         self.boot()
-        self.feed(400)
+        self.feed(400, 30.165)
         pin = json.loads(json.dumps(self.svc.pin()))
         self.assertEqual(pin["revision"], 1)
         self.feed(60, pin=pin)

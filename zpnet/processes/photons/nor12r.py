@@ -43,7 +43,7 @@ def q_result(row, *, model=Q_MODEL):
         reason = edge["status"]
     elif raw is None:
         reason = "NO_ACCEPTED_RACES"
-    elif reason in ("APPLIED", "INTERPOLATED", "CLAMPED"):
+    elif reason in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
         source = reason
     elif reason in _FIXED_REASONS:
         source = "FIXED"

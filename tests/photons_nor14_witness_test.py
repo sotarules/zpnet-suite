@@ -30,7 +30,9 @@ def records(*, qfi=False):
         # Any learned source can happen to equal the fixed fallback.
         w = .33 if seq % 2 or seq in (2, 62) else .35
         reason = 'NO_COVERAGE' if seq % 2 else 'APPLIED'
-        if seq == 61:
+        if qfi and seq == 60:
+            reason = 'PROVISIONAL'
+        elif seq == 61:
             reason = 'INTERPOLATED'
         elif seq == 62:
             reason = 'CLAMPED'
@@ -66,6 +68,12 @@ class Witness(unittest.TestCase):
             self.assertEqual(witness.main(['witness', '--require-nor14qfi', '--jsonl']), 0)
         summary = json.loads(out.getvalue().splitlines()[-1])
         self.assertEqual((summary['nor14qfi_60s_checked'], summary['nor14q_60s_checked']), (3, 0))
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-2])['nor12r']['seconds']['PROVISIONAL'], 1)
+        bucket = data[-1][2]['nor12r']['lap_buckets']['60_sec']
+        self.assertEqual(bucket['provisional_seconds'], 1)
+        minute = [witness.parse_row(*args) for args in data[-60:]]
+        with patch.dict(bucket, provisional_seconds=0), self.assertRaisesRegex(ValueError, 'provisional count'):
+            witness.check_q_minute(minute, bucket)
         _, _, row = data[0]
         ph, pi = row['photons'], row['nor12r']
         for item, changes in ((pi, dict(model='NOR14-Q')), (pi, dict(profile='ClosedQH1')),
@@ -90,6 +98,8 @@ class Witness(unittest.TestCase):
 
     def test_mixed_minutes(self):
         data = list(records())
+        for _, _, row in data[59:]:
+            row['nor12r']['lap_buckets']['60_sec'].pop('provisional_seconds', None)
         # The first two windows predate clamping and the first also predates interpolation.
         data[59][2]['nor12r']['lap_buckets']['60_sec'].pop('interpolated_seconds', None)
         for _, _, row in data[59:61]:
@@ -103,7 +113,7 @@ class Witness(unittest.TestCase):
             return out.getvalue()
 
         text = report(0)
-        self.assertIn('APPLIED=30 INTERPOLATED=1 CLAMPED=1 FIXED=29 UNAVAILABLE=1', text)
+        self.assertIn('APPLIED=30 INTERPOLATED=1 CLAMPED=1 PROVISIONAL=0 FIXED=29 UNAVAILABLE=1', text)
         self.assertIn('NOR14-Q INTERPOLATED wF=0.330000', text)
         self.assertIn('NOR14-Q CLAMPED wF=0.330000', text)
         self.assertIn('FIXED NO_COVERAGE wF=0.330000', text)
