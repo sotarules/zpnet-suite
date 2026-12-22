@@ -267,16 +267,19 @@ class AlphaMetrics(unittest.TestCase):
             self.assertEqual(norm, same_norm)
             self.assertEqual(panel["badge"], "● TRAINING · ACTIVE")
             self.assertEqual(panel["rows"][0], dict(label="q · NOR14-QFI · REV 201", value="0.315000"))
-            self.assertEqual(panel["rows"][2]["value"], "---")
+            adjustment = dict(label="RAW LAP ADJ", value="-11.000000", unit="ns")
+            self.assertEqual(panel["rows"][2], adjustment)
             row["nor12r"].update(q=.329102, fall_weight=.251345, quality="REPEATED")
-            cal.update(weight_sd=.008564)
             self.assertEqual(read()[0]["rows"], [
                 dict(label="q · NOR14-QFI · REV 201", value="0.329102"),
                 dict(label="wF · REPEATED", value="0.251345"),
-                dict(label="NEAREST CELL SD", value="0.008564")])
+                adjustment])
             for b, shown in ((-.123456, "-123.46"), (.000012, "+0.01"), (0., "+0.00")):
                 row["nor12r"]["b_ns"] = b
                 self.assertEqual(read()[0]["rows"][2], dict(label="b", value=shown, unit="ps"))
+            for delta, shown in ((-1.2345678, "-1.234568"), (1.2345678, "+1.234568"), (0., "+0.000000")):
+                row["nor12r"]["adjustment_ns"] = delta
+                self.assertEqual(read()[0]["rows"][-1], dict(adjustment, value=shown))
             row["nor12r"]["quality"] = "PRIVATE"
             self.assertNotIn("PRIVATE", str(read()[0]))
             cal.update(status="THRESHOLD")
@@ -309,6 +312,7 @@ class AlphaMetrics(unittest.TestCase):
                 if source == "UNAVAILABLE":
                     self.assertEqual(panel["badge"], "● NON-TRAINING · HOLD")
                     self.assertEqual(panel["rows"][0]["label"], "q · NO PAIRS")
+                    self.assertEqual(panel["rows"][-1], dict(label="RAW LAP ADJ", value="---", unit="ns"))
                 else:
                     self.assertEqual(panel["badge"], "● NON-TRAINING · LIVE")
                     self.assertEqual(panel["rows"][0]["label"], "q · FROZEN · REV 201")
