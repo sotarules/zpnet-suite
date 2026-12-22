@@ -13,6 +13,7 @@ from statistics import fmean
 from typing import NamedTuple
 
 from zpnet.processes.photons import nor14_alpha
+from zpnet.shared import nor14_grid
 from zpnet.shared.photons_voltage import (
     QFI4_ACQUISITION_ID, NOR11_MODEL, fragment_high1, photons_race_health,
     NOR12_THRESHOLD_MV as THRESHOLD_MV, pd_low_statistics,
@@ -387,6 +388,24 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
     return changed, rejected
 
 
+class Continuous:
+    """Each released second contributes once per axis. Persist in existing batches."""
+
+    def observe(self, model, here, batch):
+        changed = False
+        target = model["reference"]["lap_ns"]
+        for sequence, row in enumerate(batch, here[1] - len(batch) + 1):
+            q, rise, fall, _, _, _, high, _ = row
+            for axis, part, value in ((Q, model, q), (HIGH1, model["high1"], high)):
+                if value is None:
+                    continue
+                k = round(value * axis.scale)
+                if axis == Q:
+                    k = min(axis.scale - 1, max(1, k))
+                changed |= nor14_grid.observe(part, str(k), model["seed"], target, rise, fall, sequence)
+        return changed
+
+
 class Discovery:
     """Seed empty cells from released sub-blocks. No writes to precision moments."""
 
@@ -694,13 +713,17 @@ class Run:
         _check_capture(profile, model)
         self.mode, self.profile = mode, profile
         self.campaign, self.epoch = campaign_key(row), epoch(row)
+        pin = (row.get("campaign") or {}).get("nor14_pin") or {}
+        pinned = mode == "FROZEN" and pin.get("lookup") == nor14_grid.POLICY
+        self.continuous = model["schema"] == POOLED_SCHEMA and (mode == "AUTO" or pinned)
+        self.endpoint_medians = pin.get("endpoint_medians", {})
         self.discovery = None
         if mode == "AUTO":
             # No campaign_master row exists between campaigns. Zero is
             # confined to the calibration tables (campaign_id is NOT NULL).
             self.campaign = [None, 0, None]
             if model["schema"] == POOLED_SCHEMA:
-                self.discovery = Discovery()
+                self.discovery = Continuous()
         # FROZEN reads the entire pinned revision through the same q and HIGH1
         # lookups as AUTO. Only AUTO runs discovery on the live stream.
         self.token = uuid.uuid4().hex
@@ -730,6 +753,25 @@ class Run:
         self.voltage = Lookup(HIGH1)
         self.segment = getattr(self, "segment", 0) + 1
 
+    def predict(self, lookup, part, item, value):
+        if not self.continuous:
+            return lookup.select(part, item, value)
+        item[lookup.axis.coordinate] = value
+        item["direction"] = POOLED
+        x = round(value * lookup.axis.scale, 10)
+        surface = nor14_grid.Surface.stored(part, item["seed"])
+        center = (surface.center() if self.mode == "AUTO"
+                  else self.endpoint_medians.get(lookup.axis.coordinate))
+        if center is not None:
+            item["endpoint_median"] = center
+        w, source, grade = surface.at(x, endpoint_median=center)
+        item["quality"] = grade
+        if source == "APPLIED":
+            spread = weight_stats(part["curves"][POOLED][str(round(x))]["weight"])
+            item.update(weight_sd=spread["sd"], weight_se=spread["se"])
+        item["application"] = "APPLIED"
+        return source, w
+
     def decorate(self, row):
         model, report = self.snapshot
         p = row["nor14_alpha"]
@@ -746,6 +788,9 @@ class Run:
         h = c["high1"] = dict(status="FAULT", raw_mv=None, high1_mv=None, direction=POOLED if pooled else "STEADY",
                               fall_weight=None, lap_ns=None, weight_sd=None, weight_se=None,
                               **_counts(model["high1"]))
+        if self.continuous:
+            c.update(lookup=nor14_grid.POLICY)
+            h.update(lookup=nor14_grid.POLICY, seed=model["seed"])
         row["nor14_calibration"] = c
         # A failed persistence worker pauses updates. The last committed
         # snapshot remains available for prediction.
@@ -773,7 +818,7 @@ class Run:
             self.voltage = Lookup(HIGH1)
             h["status"] = "ADC"
         else:
-            h["status"], w = self.voltage.select(model["high1"], h, mv)
+            h["status"], w = self.predict(self.voltage, model["high1"], h, mv)
             if w is not None:
                 h.update(fall_weight=w, lap_ns=nor14_alpha.preview(ph, w)["lap_ns"])
 
@@ -782,7 +827,7 @@ class Run:
         elif (q := threshold_fraction(mv, low)) is None:
             c["status"] = "THRESHOLD"
         else:
-            c["status"], w = self.primary.select(model, c, q)
+            c["status"], w = self.predict(self.primary, model, c, q)
             if w is not None:
                 row["nor14_alpha"] = nor14_alpha.preview(ph, w)
                 c.update(fall_weight=w, lap_ns=row["nor14_alpha"]["lap_ns"])

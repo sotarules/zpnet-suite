@@ -92,13 +92,12 @@ computes q = (270 − LOW1) / (HIGH1 − LOW1) with voltages in mV, then
 LAP = R + wF × (F − R). The falling weight is dimensionless. HIGH1
 is a separate comparison on the same pairs.
 
-ClosedQH1FI starts at revision 0 on first use. Expect FIXED 0.33 until
-coverage develops. A healthy paired LAP can be fixed even during warmup.
+ClosedQH1FI starts at revision 0 with the configured prior.
 A failed pair measurement remains unavailable. Leave the instrument parked
 at Peninsula with no named campaign. Allow 300 s of qualifying dwell and
 two complete eligible minutes for the first held minute to commit. The
 first accepted reference uses the new paired data. Grid crossings then
-populate the q and HIGH1 directional means. Only after the first saved
+populate the q and HIGH1 pooled means. Only after the first saved
 revision will the new coefficient report be available.
 
 ```sh
@@ -107,12 +106,11 @@ zt photons_nor14 --coefficients ClosedQH1FI
 ```
 
 For each crossing the required weight is (reference − R) / (F − R).
-Inspect F − R across the signal range. The learner requires at least
+Inspect F − R across the signal range. The precision learner requires at least
 1 ns absolute separation at the reference and each fit. It rejects
 weights outside [0, 1]. Near-zero separation can amplify noise even
 before a fit fails. Smaller weights and a flatter curve are hypotheses.
-Welford means, directional lookup, four-hole interpolation, four-step
-endpoint clamping and frozen named campaigns retain their existing rules.
+See continuous discovery below for the current lookup policy.
 
 Compare matched parked seconds and full minutes over similar temperature
 and q ranges, using the same coverage classes. Check scatter, drift, repeat
@@ -153,9 +151,7 @@ A one-sided key retains its last visit. The pooled mean, count, SD and SE
 still contain every saved visit.
 
 Current-second q and HIGH1 predictions use their single curve immediately,
-without directional warmup, reversal detection or crossfade. APPLIED,
-INTERPOLATED (up to four missing internal nodes), CLAMPED (four steps beyond
-an endpoint), FIXED 0.33 and UNAVAILABLE retain their existing meanings.
+without directional warmup, reversal detection or crossfade.
 The legacy direction field is ALL for V6, solely for publication compatibility.
 
 Training continues to require the existing Peninsula dwell, clean contiguous
@@ -194,27 +190,25 @@ visit counts and Welford moments carry forward.
   within 60 seconds. No offline time or unfinished samples carry forward.
   Movement, loss of GNSS evidence, ordinary gaps during live acquisition
   or a campaign still require a new dwell.
-* **Discovery.** For each ten committed seconds, average q and HIGH1
-  separately and fit their weights from the corresponding paired R and F
-  means against the same saved LAP reference. Only empty levels qualify.
-  Use the nearest level and crossings between consecutive short means
-  no more than 0.0125 q or 2.5 mV apart. The separation and weight limits
-  still apply. A 60-second holdback means an existing reference can yield
-  the first estimate after 70 eligible seconds. A fresh profile needs the
-  first full reference minute plus its holdback (120 eligible seconds).
-  The six original short windows are then processed with that reference.
+* **Continuous discovery.** Each eligible second updates the nearest
+  nonprecision cell on each available axis. Writes still batch ten seconds
+  after a clean 60-second holdback. A new reference needs 120 seconds.
+  Let d = F − R and y = target − R. With a prior w0 from the existing
+  provisional value or current curve, use (10 w0 + Σdy)/(10 + Σd²)
+  in ns units. Bound only the resulting weight to [0,1]. Coincident
+  edges provide zero information. Small separations have little leverage.
+  Stored sums survive restart. Ten ns² is a trial prior strength.
 * **Precision.** The minute learner keeps its existing criteria. A first
   precision visit replaces any estimate with a single Welford observation.
   SD starts at the second precision visit. A provisional estimate persists
   through restart until replaced or explicitly reset. An update to either
   grid advances the shared revision only after storage succeeds.
 
-AUTO and FROZEN use the same lookup order independently for q and HIGH1.
-APPLIED takes priority, followed by PROVISIONAL, INTERPOLATED and CLAMPED.
-A provisional level can supply the nearest half step or blend with an
-immediate neighbour. Wider interpolation and clamping use precision means.
-An uncovered q still uses FIXED 0.33 when usable pairs are available.
-HIGH1 remains a comparison and has no fixed fallback.
+AUTO and new FROZEN pins use CONTINUOUS_V1 on both axes. Linear
+interpolation joins directly observed cells across any gap. Beyond either
+end use the nearest endpoint. The resulting dense grid is virtual. An
+entirely empty axis starts with the configured prior. A missing optical
+index is a separate acquisition condition. Old pins retain their lookup.
 
 Deploy between campaigns. A named campaign pins the entire committed
 revision, including provisional estimates, through restart and the final
@@ -224,13 +218,27 @@ PROVISIONAL seconds count toward the campaign mean and have their own PROV
 count. APPLIED-only statistics exclude them. Rolling START and END windows
 can also contain earlier ambient seconds.
 
-Press **W** for the fixed q table and **N** for both grids. P marks an early
-estimate with zero precision visits. PHOTONS shows PROV N and the campaign
-footer lists FIX/INTERP/CLAMP/PROV. The live and saved reports separate
-discovery from learned coverage. Offline fitting remains a precision-only
-baseline.
+The operating display says APPLIED for a successful lookup. Recorded
+source counts retain the distinction for analysis. A failed acquisition
+still reports its reason. W shows the q grid and N includes HIGH1.
+ENDPOINT and BRIDGE are estimates. LEGACY is an older provisional fit.
+WEAK and DIRECT indicate less than or at least 10 ns² of direct evidence.
+SINGLE and REPEATED indicate one or more than one precision visit.
+These grades describe evidence, not accuracy. Fast seconds never count as
+precision visits. Restart PHOTONS, Metrics and STATS after deployment.
+
+Run the read-only comparison before restarting PHOTONS. It reconstructs
+both policies from the original stationary reference minute, with no saved
+coefficients or campaign rows. The archive must include that minute and
+its holdback. Compare RMS and bias for all rows and separately for previous
+gaps. Use --freeze-after N to stop learning after N retained seconds and
+evaluate only subsequent rows. This simulates a frozen stationary test.
+It cannot establish accuracy at altitude.
 
 ```sh
+zt photons_nor14_continuous_test
+zt photons_nor14_continuous
+zt photons_nor14_continuous --freeze-after 6000
 zt photons_nor14_auto_test
 zt photons_nor14_production_test
 zt photons_nor14_rolling_test
@@ -257,10 +265,9 @@ zt photons_nor14 --readiness
 zt photons_nor14 --readiness --q-min 0.235 --q-max 0.575
 ```
 
-**Read the FIXED section first.** It lists every uncovered range where
-NOR14-QFI would use the seed with otherwise healthy inputs. For example,
-`0.2700 < q <= 0.2725` excludes 0.2700 and includes 0.2725. A line
-such as `q = 0.2750` covers just that point.
+Check the evidence grades, especially long bridges and held endpoints.
+The report applies the new policy to the selected revision. For a
+campaign pinned before this upgrade, consult its recorded decisions.
 
 Grid counts describe the exact 0.005 levels inside your range. The share
 of q span also includes the spaces between them. It measures how wide each
@@ -290,7 +297,7 @@ sleep 15
 zt photons_nor14_backfill
 ```
 
-The preview lists new q and HIGH1 levels and the exact q FIXED intervals
+The legacy preview lists new q and HIGH1 levels and old-policy q FIXED intervals
 before and after the proposed merge. For a nonempty preview, run the printed
 `zt photons_nor14_backfill --apply TOKEN` command to save it. Check the result
 with `zt photons_nor14 --readiness` and
@@ -302,7 +309,7 @@ The scan starts at the original reference minute and checks that retained
 measurements reproduce it. It uses only committed, campaign-free AUTO learning
 rows, including usable FIXED seconds. Each continuous run releases 10-second
 slices after 60 more eligible seconds. A break discards the tail. Missing q
-leaves HIGH1 independent. Both axes use the live discovery rules and the
+leaves HIGH1 independent. Both axes use the original ten-second discovery rules and the
 original LAP target. No precision visits or scores are replayed. This can
 leave different gaps from a target study that rebuilds precision as well.
 

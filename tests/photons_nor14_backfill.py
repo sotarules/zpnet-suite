@@ -50,7 +50,7 @@ def show(result):
     # Use the immutable base from this reply even if AUTO has advanced since.
     base = report.load_coefficients(result["profile"], revision)
     after = dict(base, provisional={**base.get("provisional", {}), **result["q"]})
-    print("FIXED (NO_COVERAGE) for q 0.2000 through 0.6000")
+    print("Legacy lookup only   FIXED (NO_COVERAGE) for q 0.2000 through 0.6000")
     for label, model in (("Before", base), ("After", after)):
         ranges, _ = report.q_coverage(model, .200, .600)
         gaps = [r.label() for r in ranges if r.source == "FIXED"]

@@ -209,6 +209,9 @@ def snapshot(cache):
         "photons_required_s": field(gate, "required_s"),
         "photons_cal_status": field(calibration, "status"),
         "photons_pairs": field(photons, "nor14_alpha", "n"),
+        "lap_q": number(field(residual, "q"), ".6f"),
+        "lap_quality": field(residual, "quality"),
+        "lap_weight_sd": number(field(calibration, "weight_sd"), ".6f") if q else None,
         "norm_advisory": note, "norm_tone": tone,
         "lap_model": (residual.get("model", "NOR12R") if residual else "NOR12 (RAW)" if nor12_control(photons)
                       else photons_model_label(normalization.get("model_id"))),

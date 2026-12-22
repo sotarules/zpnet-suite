@@ -58,7 +58,10 @@ def q_result(row, *, model=Q_MODEL):
         # The retained-CORE extrema and scatter do not describe these pairs.
         flight = dict(n=n, mean=lap)
     return dict(schema=Q_SCHEMA, sequence=row["sequence"], model=model,
-                source=source, reason=reason, profile=cal["profile"], revision=cal["revision"],
+                source=source, reason=reason,
+                **({k: cal[k] for k in ("application", "quality", "lookup")}
+                   if lap is not None and cal.get("application") else {}),
+                profile=cal["profile"], revision=cal["revision"],
                 policy=cal["policy"], q=cal["q"], direction=cal["direction"],
                 fall_weight=weight, population=edge["population"], n=n,
                 raw_ns=raw, lap_ns=lap, adjustment_ns=lap - raw if lap is not None else None,

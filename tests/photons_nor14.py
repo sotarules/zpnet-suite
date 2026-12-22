@@ -47,6 +47,7 @@ else:
     import photons_sd_analyzer as sd
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from zpnet.shared.nor14_grid import Surface, rating
 from zpnet.processes.photons import nor12r, nor14_alpha as alpha
 from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID
 
@@ -389,7 +390,7 @@ class QRange(NamedTuple):
         return f'{q_text(self.low)} {left} q {right} {q_text(self.high)}'
 
 
-def q_coverage(model, low, high):
+def q_coverage(model, low, high, *, continuous=False):
     """Partition the pooled selector's q domain, preserving isolated points."""
     from zpnet.processes.photons import nor14_calibration as cal
 
@@ -397,7 +398,11 @@ def q_coverage(model, low, high):
         raise ValueError('Readiness requires pooled learning. Directional revisions depend on prior observations.')
     lookup = cal.Lookup(cal.Q)
 
+    surface = Surface.stored(model, model["seed"]) if continuous else None
+
     def source(q):
+        if surface:
+            return surface.at(q * cal.Q.scale)[2]
         status, _ = lookup.select(model, {}, q)
         return 'FIXED' if status == 'NO_COVERAGE' else status
 
@@ -432,31 +437,22 @@ def campaign_readiness(low, high, revision):
         model = dict(schema=cal.POOLED_SCHEMA, revision=0, seed=DEFAULT_SEED, curves={cal.POOLED: {}})
     else:
         model = load_coefficients(profile, revision)
-    ranges, counts = q_coverage(model, low, high)
+    ranges, counts = q_coverage(model, low, high, continuous=True)
     repeat = sum(node['weight']['n'] >= 2 for k, node in model['curves'][cal.POOLED].items()
                  if low <= int(k) / cal.Q.scale <= high)
-    gaps = [r for r in ranges if r.source == 'FIXED']
     origin = 'latest saved' if revision is None else 'requested revision'
     print(f"NOR14 CAMPAIGN READINESS  {profile}  revision {model['revision']}  ({origin})")
     print(f"q {q_text(low)} through {q_text(high)}   step {1 / cal.Q.scale:g}   {sum(counts.values())} grid levels")
-    print(f"Precision visits at {counts['APPLIED']} levels   Repeat visits at {repeat} levels")
-    if gaps:
-        print(f"\nFIXED {model['seed']:.6f}  (NO_COVERAGE)   Gaps {len(gaps)}")
-        for r in gaps:
-            print(f"  {r.label()}")
-    else:
-        print("\nNo FIXED fallback from missing q coverage in this range.")
-
-    print("\nSource          Grid levels    Share of q span")
-    for name in ('APPLIED', 'PROVISIONAL', 'INTERPOLATED', 'CLAMPED', 'FIXED'):
+    print(f"Precision visits at {counts['SINGLE'] + counts['REPEATED']} levels   Repeat visits at {repeat} levels")
+    print("New campaign policy   APPLIED throughout. No FIXED fallback for uncovered cells.")
+    print("Quality         Grid levels    Share of q span")
+    for name in ("REPEATED", "SINGLE", "DIRECT", "WEAK", "LEGACY", "BRIDGE", "ENDPOINT", "PRIOR"):
         span = math.fsum(r.high - r.low for r in ranges if r.source == name)
         print(f"{name:14} {counts[name]:12d} {100 * span / (high - low):17.2f}%")
     print("Span includes the spaces between grid levels. It does not predict time spent there.")
-    if any(r.source != 'FIXED' for r in ranges):
-        print("\nCovered q ranges")
-        for r in ranges:
-            if r.source != 'FIXED':
-                print(f"  {r.source:13} {r.label()}")
+    print("Quality ranges   PRIOR means an entirely empty axis using the startup seed.")
+    for r in ranges:
+        print(f"  {r.source:13} {r.label()}")
     print("\nAssumes usable pairs and a valid q. HIGH1 is a separate comparison.")
     if revision is None:
         print("For a running campaign, check --status and pass its pinned --revision N.")
@@ -483,10 +479,12 @@ def print_quality(model):
     if pooled:
         print(f"PROVISIONAL levels  q {len(model.get('provisional', ()))}  HIGH1 {len(model['high1'].get('provisional', ()))}"
               "  Excluded from learned cells, visits and SD.")
-        print('AUTO and FROZEN use APPLIED, PROVISIONAL, INTERPOLATED, then CLAMPED. Only AUTO learns.')
-    print(f'INTERPOLATED spans up to {cal.MAX_MISSING} missing levels between learned weights. Holes remain until visited.')
-    print(f'CLAMPED holds the nearest endpoint for up to {cal.MAX_CLAMP_STEPS} steps outside the trained range' + ('' if pooled else ' for that direction') +
-          f' (q {cal.MAX_CLAMP_STEPS/cal.Q.scale:.3f}, HIGH1 {cal.MAX_CLAMP_STEPS/cal.HIGH1.scale:g} mV).')
+        print('Continuous lookup blends adjacent observations across gaps and holds outer endpoints.')
+        print('Only AUTO learns. Older pins retain their original lookup.')
+    else:
+        print(f'INTERPOLATED spans up to {cal.MAX_MISSING} missing levels between learned weights. Holes remain until visited.')
+        print(f'CLAMPED holds the nearest endpoint for up to {cal.MAX_CLAMP_STEPS} steps outside the trained range' + ('' if pooled else ' for that direction') +
+              f' (q {cal.MAX_CLAMP_STEPS/cal.Q.scale:.3f}, HIGH1 {cal.MAX_CLAMP_STEPS/cal.HIGH1.scale:g} mV).')
     print('SD and SE are medians for repeat cells. Visit RMS scores the mean in force before each recorded revisit.')
     direction_heading = "" if pooled else f" {'Dir':5}"
     print(f"{'Index':8}{direction_heading} {'Min':>8} {'Max':>8} {'Holes':>6} {'Cells':>6} {'Repeat':>7}"
@@ -553,7 +551,18 @@ def print_coefficients(model):
         provisional = {round(n[axis.coordinate] * axis.scale): n for n in part.get('provisional', ())}
         for k, node in sorted(provisional.items()):
             print(f"  PROVISIONAL {name} {k/axis.scale:.{digits}f}  wF {node['current_wf']:.6f}"
-                  f"  visits 0  SD n/a  SE n/a  seq {node['last_sequence']}")
+                  f"  visits 0  SD n/a  SE n/a  seq {node['last_sequence']}"
+                  f"  {rating(node)}  fast seconds {node.get('seconds', 0)}")
+        if pooled:
+            surface = Surface({round(n[axis.coordinate]*axis.scale): n for n in curves[cal.POOLED]},
+                              provisional, model.get("seed"))
+            if surface.keys:
+                a, b = surface.keys[0], surface.keys[-1]
+                print(f"  {name} endpoints {a/axis.scale:.{digits}f} and {b/axis.scale:.{digits}f}")
+                for k in range(a+1, b):
+                    if k not in surface.nodes:
+                        print(f"  BRIDGE {name} {k/axis.scale:.{digits}f}  wF {surface.at(k)[0]:.6f}")
+            continue
         for leg, entries in curves.items():
             direction = '' if pooled else ' ' + leg
             curve = {str(round(n[axis.coordinate] * axis.scale)): n for n in entries}
@@ -625,7 +634,7 @@ def live_status():
     lap = info.get('lap') or {}
     if lap.get('model') in nor12r.Q_MODELS:
         reason = '' if lap['source'] in PREDICTIONS else f" ({lap['reason']})"
-        print(f"{lap['model']}  seq {lap['sequence']}  revision {lap['revision']}  {lap['source']}{reason}"
+        print(f"{lap['model']}  seq {lap['sequence']}  revision {lap['revision']}  {lap.get('application',lap['source'])}{reason}"
               f"  wF {fmt(lap['fall_weight'],6)}  LAP {fmt(lap['lap_ns'],6)} ns  RAW {fmt(lap['raw_ns'],6)} ns")
         hour = lap.get('lap_buckets', {}).get('60_min')
         if hour:
@@ -641,8 +650,10 @@ def live_status():
         for label, item, key, digits in (('q', latest, 'q', 6),
                                          ('HIGH1 mV', latest['high1'], 'high1_mv', 3)):
             direction = "" if item.get("direction") == "ALL" else f"  {item['direction']:6}"
-            print(f"{label:8} {fmt(item.get(key), digits):>9}{direction}  {item['status']:14}"
-                  f"  wF {fmt(item.get('fall_weight'),6):>8}  LAP {fmt(item.get('lap_ns'),6):>12} ns")
+            status = item.get('application', item['status'])
+            print(f"{label:8} {fmt(item.get(key), digits):>9}{direction}  {status:14}"
+                  f"  wF {fmt(item.get('fall_weight'),6):>8}  LAP {fmt(item.get('lap_ns'),6):>12} ns"
+                  + (f"   Quality {item['quality']}" if item.get('quality') else ""))
     if info.get('model'):
         print()
         print_quality(info['model'])

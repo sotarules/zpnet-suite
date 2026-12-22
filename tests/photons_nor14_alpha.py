@@ -55,6 +55,7 @@ def ns(value):
 def prediction(index, state, result, digits=3, *, canonical=False):
     reading = f"{index:.{digits}f}" if index is not None else "-"
     status = result["source"] if canonical else state["status"]
+    status = state.get("application", status)
     predicted = status in PREDICTIONS
     available = predicted or (canonical and status == "FIXED")
     if canonical and not predicted:
@@ -101,6 +102,8 @@ def watch(stream, count, override):
                 primary = f"{model} LAP" if canonical else "q lap" if is_q else "TEMP lap"
                 status = f"{'source/reason':29}" if canonical else f"{'status':12}"
                 note = "FIXED uses wF 0.33." if canonical else "Lookup values and predictions only."
+                if cal.get("lookup"):
+                    note = "Continuous lookup."
                 print(f"PI {cal['mode']} {cal['profile']}   {note} Laps in ns.")
                 print(f"{'seq':>7} {'rev':>5} {'pairs/input':>11} {'RAW':>12} | "
                       f"{sensor:>8}{direction}       wF {primary:>13} {status} | "

@@ -199,7 +199,12 @@ class Automatic:
                 while len(self.pins) > 2:
                     del self.pins[next(iter(self.pins))]
             pin = dict(profile=cal.DEFAULT_PROFILE, revision=revision, seed=DEFAULT_SEED,
-                       policy=cal.POLICY)
+                       policy=cal.POLICY, lookup=cal.nor14_grid.POLICY)
+            if revision and model["schema"] == cal.POOLED_SCHEMA:
+                # Store both centers in the existing durable campaign pin.
+                pin["endpoint_medians"] = {
+                    axis.coordinate: cal.nor14_grid.Surface.stored(part, model["seed"]).center()
+                    for axis, part in ((cal.Q, model), (cal.HIGH1, model["high1"]))}
             if not revision:
                 # A zero pin has no stored schema. Mark newly created ones
                 # so old zero pins still recover their original behavior.

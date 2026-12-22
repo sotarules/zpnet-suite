@@ -61,7 +61,24 @@ def photons_section(frame):
         row = {"label": label, "value": str(value) if type(value) is int else "---"}
         if unit:
             row["unit"] = unit
-        return {"title": "PHOTONS", "badge": "● " + badge, "tone": tone, "rows": [row]}
+        rows = [row]
+        if frame.get("photons_live") and frame.get("lap_model") in Q_MODELS:
+            # Public values are numeric. Only known evidence labels may leave the Pi.
+            def reading(key):
+                text = frame.get(key)
+                return text if isinstance(text, str) and MEASUREMENT.fullmatch(text) else "---"
+
+            grade = frame.get("lap_quality")
+            if grade not in ("PRIOR", "ENDPOINT", "BRIDGE", "WEAK", "LEGACY",
+                              "DIRECT", "SINGLE", "REPEATED"):
+                grade = "---"
+            if unit:  # Keep the parking countdown during dwell.
+                rows.append({"label": "q", "value": reading("lap_q")})
+            else:
+                row.update(label="q · " + label, value=reading("lap_q"))
+            rows.extend([{"label": "wF · " + grade, "value": reading("lap_weight")},
+                         {"label": "NEAREST CELL SD", "value": reading("lap_weight_sd")}])
+        return {"title": "PHOTONS", "badge": "● " + badge, "tone": tone, "rows": rows}
 
     if not frame.get("photons_live"):
         return panel("NO FEED", "idle", "MODE")
@@ -69,16 +86,15 @@ def photons_section(frame):
     mode = frame.get("photons_mode")
     gate = frame.get("photons_gate")
     status = frame.get("photons_cal_status")
-    pairs = frame.get("photons_pairs")
     revision = frame.get("lap_revision")
     rev = f" · REV {revision}" if type(revision) is int else ""
     if mode not in ("AUTO", "FROZEN"):
-        return panel("MODE UNKNOWN", "idle", "NOR14", pairs, "pairs")
+        return panel("MODE UNKNOWN", "idle", "NOR14")
 
     training = mode == "AUTO"
     if status == "FAULT":
         prefix = "TRAINING" if training else "NON-TRAINING"
-        return panel(prefix + " · FAULT", "red", "CALIBRATION FAULT", pairs, "pairs")
+        return panel(prefix + " · FAULT", "red", "CALIBRATION FAULT")
     if training:
         if gate == "DWELL":
             required = frame.get("photons_required_s")
@@ -86,22 +102,22 @@ def photons_section(frame):
             return panel("TRAINING · WAIT", "amber", "PARKED DWELL", frame.get("photons_dwell_s"), unit)
         if gate != "LEARNING":
             tone = "red" if gate in ("STORAGE_ERROR", "NO_SITE", "PAIRS", "HEALTH") else "amber"
-            return panel("TRAINING · HOLD", tone, TRAINING_HOLDS.get(gate, "GATE CLOSED"), pairs, "pairs")
+            return panel("TRAINING · HOLD", tone, TRAINING_HOLDS.get(gate, "GATE CLOSED"))
         if frame.get("lap_reason") == "NO_ACCEPTED_RACES":
-            return panel("TRAINING · HOLD", "red", "NO ACCEPTED LAPS", pairs, "pairs")
+            return panel("TRAINING · HOLD", "red", "NO ACCEPTED LAPS")
         # A missing LOW or unusable threshold can leave HIGH1 eligible.
         if status in ("ADC", "THRESHOLD"):
-            return panel("TRAINING · PARTIAL", "amber", "HIGH1 ONLY", pairs, "pairs")
+            return panel("TRAINING · PARTIAL", "amber", "HIGH1 ONLY")
         model = frame.get("lap_model")
         label = model if model in Q_MODELS else "NOR14"
-        return panel("TRAINING · ACTIVE", "green", label + rev, pairs, "pairs")
+        return panel("TRAINING · ACTIVE", "green", label + rev)
 
     # The science gate always says SCIENCE. Only the canonical LAP tells
     # us whether a measurement survived. A FIXED fallback is still timed.
     if frame.get("lap_source") == "UNAVAILABLE" or frame.get("lap_1s") is None:
         reason = LAP_HOLDS.get(frame.get("lap_reason"), "NO LAP")
-        return panel("NON-TRAINING · HOLD", "red", reason, pairs, "pairs")
-    return panel("NON-TRAINING · LIVE", "green", "FROZEN" + rev, pairs, "pairs")
+        return panel("NON-TRAINING · HOLD", "red", reason)
+    return panel("NON-TRAINING · LIVE", "green", "FROZEN" + rev)
 
 
 def display_model(frame):

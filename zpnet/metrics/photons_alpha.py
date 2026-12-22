@@ -68,7 +68,7 @@ def table(rows, width):
         weight = f"{point['fall_weight']:.6f}" if point["status"] == "OK" else "---"
         status = point["status"]
         if status == "OK" and row.get("calibration"):
-            status = row["calibration"]["status"]
+            status = row["calibration"].get("application") or row["calibration"]["status"]
             if status not in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
                 status = "FIXED"
         line = f"{row['second']:<8} " + gap.join([
@@ -77,7 +77,7 @@ def table(rows, width):
             high = (row.get("calibration") or {}).get("high1", {})
             line += gap + _value(high.get("fall_weight")).center(8)
             line += gap + _value(high.get("lap_ns"), ",.6f").rjust(width)
-            line += gap + high.get("status", "---").ljust(12)
+            line += gap + (high.get("application") or high.get("status", "---")).ljust(12)
         yield line
 
 
@@ -97,11 +97,11 @@ def _q_table(rows, width):
         point = row["alpha"]
         high = (row.get("calibration") or {}).get("high1", {})
         pairs = f"{point['n']}/{point['input']}" if "n" in point else "---"
-        source = lap["source"]
+        source = lap.get("application", lap["source"])
         if source not in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
             source += " " + lap["reason"]
         yield line((str(row["second"]), _value(lap["lap_ns"], ",.6f"), _value(row["raw_mean"], ",.6f"),
                     _value(lap["fall_weight"]), source, pairs, row["health"],
                     _value(high.get("fall_weight")), _value(high.get("lap_ns"), ",.6f"),
-                    high.get("status", "---"),
+                    high.get("application") or high.get("status", "---"),
                     *(_value(point.get(k), ",.6f") for k in ("rise_ns", "fall_ns", "mid_ns"))))

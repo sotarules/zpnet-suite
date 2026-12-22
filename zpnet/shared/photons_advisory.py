@@ -120,7 +120,7 @@ def advisory(payload):
     # publication identifies the weight source.
     result = payload.get("nor12r") or {}
     if result.get("model") in Q_MODELS:
-        source = result["source"]
+        source = result.get("application", result["source"])
         if source == "APPLIED":
             tone, label = "green", "APPLIED"
         elif source in ("INTERPOLATED", "CLAMPED", "PROVISIONAL"):

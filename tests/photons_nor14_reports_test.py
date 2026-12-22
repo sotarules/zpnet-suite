@@ -41,11 +41,10 @@ class Readiness(unittest.TestCase):
             self.assertEqual(setup.args, ("SET TRANSACTION READ ONLY",))
             self.assertEqual(query.args[1], ("ClosedQH1FI",))
         for text in ("revision 128  (latest saved)", "81 grid levels", "Repeat visits at 1",
-                     "No FIXED fallback", "0.2000 <= q <= 0.6000"):
+                     "No FIXED fallback", "0.2000 < q <= 0.6000"):
             self.assertIn(text, out.getvalue())
 
-    def test_fixed_between_two_covered_levels(self):
-        # .270 is clamped, .275 is provisional. The tie rounds to key 54.
+    def test_bridge_between_two_covered_levels(self):
         m = self.model([50], [55])
         with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
             db = connect.return_value.__enter__.return_value
@@ -54,10 +53,9 @@ class Readiness(unittest.TestCase):
                                           "--q-min", ".270", "--q-max", ".275"]), 0)
             self.assertEqual(db.execute.call_args.args[1], ("ClosedQH1FI", 128))
         text = out.getvalue()
-        self.assertIn("0.2700 < q <= 0.2725", text)
-        self.assertIn("0.2725 < q <= 0.2750", text)
-        self.assertIn("q = 0.2700", text)
-        self.assertRegex(text, r"FIXED +0 +50\.00%")
+        self.assertIn("0.2700 <= q < 0.2750", text)
+        self.assertIn("q = 0.2750", text)
+        self.assertRegex(text, r"BRIDGE +1 +100\.00%")
 
     def test_clipped_off_grid_and_even_ties(self):
         m = self.model(rough=[56])
@@ -81,7 +79,7 @@ class Readiness(unittest.TestCase):
         with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
             self.assertEqual(report.main(["zt", "--readiness", "--revision", "0"]), 0)
             connect.assert_not_called()
-            self.assertRegex(out.getvalue(), r"FIXED +81 +100\.00%")
+            self.assertRegex(out.getvalue(), r"PRIOR +81 +100\.00%")
             db = connect.return_value.__enter__.return_value
             for result, reason in ((None, "unknown profile or revision"),
                                    ((cal.initial("q", calibration_row(1), .33),), "pooled learning")):
@@ -289,8 +287,8 @@ class Reports(unittest.TestCase):
             report.print_coefficients(model)
         text = out.getvalue()
         self.assertIn("Pooled coefficient history", text)
-        self.assertIn("INTERPOLATED q 0.275", text)
-        self.assertIn("CLAMPED HIGH1 mV below 370.0", text)
+        self.assertIn("BRIDGE q 0.275", text)
+        self.assertIn("HIGH1 mV endpoints 370.0", text)
         self.assertNotIn("ASC", text)
         self.assertNotIn("DESC", text)
         model["provisional"] = [dict(q=.275, current_wf=.315, last_sequence=777)]
@@ -299,10 +297,10 @@ class Reports(unittest.TestCase):
             report.print_coefficients(model)
         updated = out.getvalue()
         self.assertIn("PROVISIONAL levels  q 1  HIGH1 1", updated)
-        self.assertIn("AUTO and FROZEN use APPLIED, PROVISIONAL, INTERPOLATED, then CLAMPED", updated)
+        self.assertIn("Continuous lookup blends adjacent observations", updated)
         self.assertIn("PROVISIONAL q 0.275  wF 0.315000  visits 0  SD n/a  SE n/a  seq 777", updated)
         self.assertIn("PROVISIONAL HIGH1 mV 371.0  wF 0.313000  visits 0  SD n/a  SE n/a  seq 780", updated)
-        self.assertNotIn("INTERPOLATED q 0.275", updated)
+        self.assertNotIn("BRIDGE q 0.275", updated)
         for line in text.splitlines():
             if line.startswith(("q ", "HIGH1 mV ")):
                 self.assertIn(line, updated)

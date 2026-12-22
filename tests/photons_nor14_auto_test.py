@@ -211,7 +211,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.gate(), "NO_SITE")
         self.assertEqual(self.svc.info(None)["revision"], 0)
 
-    def save_profile(self, revision, q_weight, high_weight, *, pooled=True):
+    def save_profile(self, revision, q_weight, high_weight, *, pooled=True, step=0.):
         # Make the last visit distinctly different from the mean on both
         # sides of each interpolation interval.
         self.store.load(cal.DEFAULT_PROFILE, create=True)
@@ -221,9 +221,10 @@ class AutomaticTest(unittest.TestCase):
                                      (model["high1"], "DESC", (378, 379), high_weight)):
             for k in keys:
                 w = cal.moments()
-                cal.add(w, mean-.05)
-                cal.add(w, mean+.05)
-                part["curves"][cal.POOLED if pooled else leg][str(k)] = dict(weight=w, last_wf=mean+.05,
+                value = mean + step * (k - keys[0])
+                cal.add(w, value-.05)
+                cal.add(w, value+.05)
+                part["curves"][cal.POOLED if pooled else leg][str(k)] = dict(weight=w, last_wf=value+.05,
                     error_ps=cal.moments(), last_sequence=2, last_campaign="NOR14Cal1")
         run = SimpleNamespace(profile=cal.DEFAULT_PROFILE, token=str(revision),
                               campaign=["NOR14Cal1", 143, "old"], mode="LEARN")
@@ -246,12 +247,12 @@ class AutomaticTest(unittest.TestCase):
                           report["discovery_detail_id"]), (0, 310, 410))
         live = self.feed(1, 30.5)["nor14_calibration"]
         for c in (live, live["high1"]):
-            self.assertEqual(c["status"], "PROVISIONAL")
-            self.assertAlmostEqual(c["fall_weight"], .36)
+            self.assertEqual(c["application"], "APPLIED")
+            self.assertAlmostEqual(c["fall_weight"], .36, places=4)
             self.assertIsNone(c["weight_sd"])
         self.feed(49, 30.5)
         learned = self.store.load(cal.DEFAULT_PROFILE)
-        self.assertEqual((learned["revision"], learned["reference"]), (3, old["reference"]))
+        self.assertEqual((learned["revision"], learned["reference"]), (7, old["reference"]))
         for new, temp, prior, k in ((learned, rough, old, "60"),
                                    (learned["high1"], rough["high1"], old["high1"], "375")):
             self.assertEqual(temp["curves"], prior["curves"])
@@ -279,14 +280,14 @@ class AutomaticTest(unittest.TestCase):
         m = self.store.load(cal.DEFAULT_PROFILE)
         self.assertEqual(m["reference"]["sequence"], 360)
         self.assertEqual(m["revision"], 1)
-        for part, keys in ((m, range(53, 61)), (m["high1"], range(375, 381))):
+        for part, keys in ((m, (53, 55, 56, 57, 59, 60)), (m["high1"], range(375, 381))):
             self.assertEqual(set(part["provisional"]), set(map(str, keys)))
             self.assertFalse(part["curves"][cal.POOLED])
         self.assertEqual(m["provisional"]["53"]["last_sequence"], 310)
         self.assertEqual(m["provisional"]["60"]["last_sequence"], 360)
         self.assertEqual(self.svc.info()["blocks"], 1)
 
-    def test_sweep_fills_only_empty_cells_between_short_means(self):
+    def test_sweep_records_only_observed_cells(self):
         old = self.save_profile(1, .34, .36)
         self.boot()
         self.feed(300)
@@ -296,12 +297,12 @@ class AutomaticTest(unittest.TestCase):
             self.feed(10, 30 + (q * 150 - 40) / 10)
         self.feed(60)
         m = self.store.load(cal.DEFAULT_PROFILE)
-        for part, original, keys in ((m, old, range(47, 59)),
-                                     (m["high1"], old["high1"], range(377, 386))):
+        for part, original, keys in ((m, old, (47, 49, 51, 54, 56, 58)),
+                                     (m["high1"], old["high1"], (385, 383, 381, 380, 378, 377))):
             self.assertEqual(part["curves"], original["curves"])
             learned = set(original["curves"][cal.POOLED])
             self.assertEqual(set(part["provisional"]), set(map(str, keys)) - learned)
-        # The last provisional endpoint cannot extend the old clamp.
+        # Old pins retain the legacy estimator and limits.
         q_lookup = cal.Lookup(cal.Q)
         self.assertEqual(q_lookup.select(m, {}, .230), ("NO_COVERAGE", None))
         self.assertEqual(q_lookup.select(m, {}, .235)[0], "PROVISIONAL")
@@ -374,26 +375,65 @@ class AutomaticTest(unittest.TestCase):
             write.assert_not_called()
         info = self.svc.info()
         self.assertEqual((info["blocks"], info["scored"], info["comparison"]["n"]), (0, 0, 0))
-        self.assertEqual(info["received_seconds"]["PROVISIONAL"], 422)
-        self.assertEqual(info["received_seconds"]["high1"]["PROVISIONAL"], 422)
+        self.assertEqual(info["received_seconds"]["INTERPOLATED"], 422)
+        self.assertEqual(info["received_seconds"]["high1"]["INTERPOLATED"], 422)
         self.assertEqual(info["model"], cal.describe(rough))
         for c in (first, restored, final):
             self.assertEqual((c["mode"], c["gate"]["reason"], c["revision"]),
                              ("FROZEN", "SCIENCE", pin["revision"]))
             for actual, expected in ((c, ambient), (c["high1"], ambient["high1"])):
-                self.assertEqual(actual["status"], "PROVISIONAL")
+                self.assertEqual(actual["application"], "APPLIED")
                 self.assertEqual(actual["fall_weight"], expected["fall_weight"])
                 self.assertEqual(actual["lap_ns"], expected["lap_ns"])
         after = self.feed(1, 30.5)
         self.assertEqual(self.gate(), "DWELL")
         for c in (ambient, after["nor14_calibration"]):
-            self.assertEqual((c["status"], c["high1"]["status"]), ("PROVISIONAL", "PROVISIONAL"))
+            self.assertEqual((c["application"], c["high1"]["application"]), ("APPLIED", "APPLIED"))
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), rough)
         self.svc.reset(after)
         blank = self.store.load(cal.DEFAULT_PROFILE)
         self.assertFalse(blank.get("provisional"))
         self.assertFalse(blank["high1"].get("provisional"))
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, pin["revision"]), rough)
+
+    def test_median_endpoint_pin_survives_restart_and_newer_profile(self):
+        self.save_profile(1, .2, .4, step=.1)
+        self.boot()
+        ambient = self.feed(1, 32.)["nor14_calibration"]
+        pin = json.loads(json.dumps(self.svc.pin()))
+        centers = pin["endpoint_medians"]
+        self.assertAlmostEqual(centers["q"], .25)
+        self.assertAlmostEqual(centers["high1_mv"], .45)
+        frozen = self.feed(1, 32., pin=pin)["nor14_calibration"]
+        self.svc.close()
+        self.save_profile(2, .5, .6, step=.1)
+        self.boot()
+        self.svc.restore_pin(pin)
+        recovered = self.feed(1, 32., pin=pin)["nor14_calibration"]
+        for c in (ambient, frozen, recovered):
+            for item, distance, edge, center in (
+                    (c, c["q"] * 200 - 56, .3, .25),
+                    (c["high1"], 378 - c["high1"]["high1_mv"], .4, .45)):
+                self.assertEqual((item["application"], item["quality"]), ("APPLIED", "ENDPOINT"))
+                self.assertAlmostEqual(item["endpoint_median"], center)
+                self.assertAlmostEqual(item["fall_weight"], edge + distance/(4+distance)*(center-edge))
+
+    def test_untapered_continuous_campaign_recovers_unchanged(self):
+        self.save_profile(1, .2, .4, step=.1)
+        self.boot()
+        pin = self.svc.pin()
+        del pin["endpoint_medians"]
+        c = self.feed(1, 32., pin=pin)["nor14_calibration"]
+        self.assertAlmostEqual(c["fall_weight"], .3)
+        self.assertAlmostEqual(c["high1"]["fall_weight"], .4)
+
+    def test_previous_pins_keep_their_original_lookup(self):
+        self.save_profile(1, .34, .36)
+        self.boot()
+        pin = self.svc.pin()
+        self.assertEqual(pin.pop("lookup"), "CONTINUOUS_V1")
+        frame = self.feed(1, 32., pin=pin)
+        self.assertEqual(frame["nor14_calibration"]["status"], "NO_COVERAGE")
 
     def test_discovery_write_failure_keeps_last_durable_model(self):
         saved = self.save_profile(1, .34, .36)
@@ -593,9 +633,10 @@ class AutomaticTest(unittest.TestCase):
         c = x["nor14_calibration"]
         self.assertIsNone(self.svc.info(None)["error"])
         self.assertEqual((c["revision"], c["status"], c["high1"]["status"]),
-                         (0, "NO_COVERAGE", "NO_COVERAGE"))
+                         (0, "PROVISIONAL", "PROVISIONAL"))
         self.assertEqual(x["nor14_alpha"]["fall_weight"], pin["seed"])
-        self.assertIsNone(c["high1"]["lap_ns"])
+        self.assertEqual(c["high1"]["quality"], "PRIOR")
+        self.assertEqual(c["high1"]["fall_weight"], pin["seed"])
 
     def test_missing_revision_never_substitutes_latest(self):
         self.save_profile(2, .34, .36)
@@ -639,7 +680,7 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), blank)
         x = self.feed(1, 30.2)
         self.assertEqual(self.gate(), "DWELL")
-        self.assertEqual(x["nor14_calibration"]["status"], "NO_COVERAGE")
+        self.assertEqual(x["nor14_calibration"]["quality"], "PRIOR")
         self.assertEqual(x["nor14_alpha"]["fall_weight"], .33)
 
         # The empty revision survives a restart, and an archived science pin

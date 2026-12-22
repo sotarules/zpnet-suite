@@ -62,6 +62,7 @@ from zpnet.shared.display_format import (
     ocxo_tau, photons_model_label, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
+from zpnet.shared.nor14_grid import POLICY as GRID_POLICY
 from zpnet.shared.photons_advisory import (
     advisory, nor12_control, q_revision_note, recovery_status, _photons_race_health,
 )
@@ -2296,7 +2297,9 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
     """Use the producer's published LAP population and scatter."""
     keys = ("1_sec", *PPB_BUCKET_KEYS)
     fields = [("LAP N", "n", ",d"), ("SD PS", "sd_ps", ",.3f"), ("SE PS", "se_ps", ",.3f")]
-    if (payload.get("nor12r") or {}).get("model") in Q_MODELS:
+    show_sources = ((payload.get("nor12r") or {}).get("model") in Q_MODELS and
+                    (payload.get("nor14_calibration") or {}).get("lookup") != GRID_POLICY)
+    if show_sources:
         fields.append(("FIXED N", "fixed_seconds", ",d"))
         fields.append(("INTERP N", "interpolated_seconds", ",d"))
         fields.append(("CLAMP N", "clamped_seconds", ",d"))
@@ -2312,7 +2315,7 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
             value = window.get(field, 0 if legacy else None)
             cells.append(_fmt(value, spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH))
         lines.append(f"{label:<8} " + " ".join(cells))
-    if (payload.get("nor12r") or {}).get("model") in Q_MODELS:
+    if show_sources:
         pin = ((payload.get("campaign") or {}).get("nor14_pin") or {}).get("revision")
         warnings = {}
         for key, heading in zip(PPB_BUCKET_KEYS, ("60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")):
@@ -2543,7 +2546,9 @@ def photons_detail_readout() -> list[str]:
             lap_heading += f" {label}"
         if q and not campaign and footer.get("lap_model") != normalization:
             lap_heading += " " + (footer.get("lap_model") or "LEGACY")
-        if footer.get("lap_model") in Q_MODELS:
+        show_sources = (footer.get("lap_model") in Q_MODELS and
+                        (live.get("nor14_calibration") or {}).get("lookup") != GRID_POLICY)
+        if show_sources:
             bookend = (residual["lap_buckets"].get(window) if campaign and not campaign.get("final")
                        else footer.get("nor14_end"))
             note = _q_bookend_note(footer, bookend)
@@ -2552,7 +2557,7 @@ def photons_detail_readout() -> list[str]:
         table = [("CAMP", "START LAP", "START ALT", lap_heading,
                   "DELTA LAP", f"{reading} ALT", "CAMP MEAN", "DELTA ALT"),
                  (footer["campaign"], start, start_alt, lap, delta, altitude, mean, delta_alt)]
-        if footer.get("lap_model") in Q_MODELS:
+        if show_sources:
             table[0] += ("START FIX/INTERP/CLAMP/PROV", reading + " FIX/INTERP/CLAMP/PROV", "CAMP FIX/INTERP/CLAMP/PROV")
             table[1] += _q_campaign_counts(footer, bookend)
         lines.extend(["", *_campaign_table_lines(table, 1, separator="    ")])
@@ -2585,7 +2590,10 @@ def photons_campaigns_readout() -> list[str]:
               "DELTA LAP", "DELTA ALT", "CAMP LAP")]
     show_model = any(r.get("lap_model") in Q_MODELS for r in rows) or any(
         frame["campaign"].get("lap_model") in Q_MODELS for frame in observations.values())
-    if show_model:
+    show_sources = show_model and (live.get("nor14_calibration") or {}).get("lookup") != GRID_POLICY
+    if show_model and not show_sources:
+        table[0] += ("MODEL",)
+    if show_sources:
         table[0] += ("MODEL", "START FIX/INTERP/CLAMP/PROV", "END FIX/INTERP/CLAMP/PROV", "CAMP FIX/INTERP/CLAMP/PROV")
     for row in rows:
         active = bool(row.get("active"))
@@ -2598,7 +2606,7 @@ def photons_campaigns_readout() -> list[str]:
         end_alt = row.get("end_altitude_m")
         model = row.get("lap_model")
         note = row.get("revision_note")
-        if show_model:
+        if show_sources:
             counts = (_q_counts(row.get("start_fixed"), row.get("start_interpolated"), row.get("start_clamped"),
                                  row.get("start_provisional")),
                       _q_counts(row.get("end_fixed"), row.get("end_interpolated"), row.get("end_clamped"),
@@ -2634,13 +2642,13 @@ def photons_campaigns_readout() -> list[str]:
             name += " [WAIT]"
         start_cell, start_alt, end_cell, end_alt, camp, delta, delta_alt = _campaign_cells(
             start, end, start_alt, end_alt, mean)
-        if note:
+        if show_sources and note:
             delta += " " + note
         table.append((_campaign_cell(name, active, 18).rstrip(), _fmt(seconds, "d", 0),
                       _window_label(window), start_cell, start_alt, end_cell, end_alt,
                       delta if window in ("60_sec", "60_min") else "---", delta_alt, camp))
         if show_model:
-            table[-1] += (model or "---", *counts)
+            table[-1] += (model or "---", *counts) if show_sources else (model or "---",)
     for index, line in enumerate(_campaign_table_lines(table, 1, separator="  ")):
         if index > 1:
             lines.append("")

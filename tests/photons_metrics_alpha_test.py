@@ -77,6 +77,21 @@ class AlphaMetrics(unittest.TestCase):
         self.assertEqual(row["nor12r"]["source"], source)
         return row
 
+    def test_continuous_operating_displays_hide_evidence(self):
+        row = self.q_publication(1, "INTERPOLATED", "INTERPOLATED")
+        row["nor14_calibration"].update(lookup="CONTINUOUS_V1", application="APPLIED")
+        row["nor14_calibration"]["high1"].update(status="PROVISIONAL", application="APPLIED")
+        row["nor12r"].update(lookup="CONTINUOUS_V1", application="APPLIED", quality="BRIDGE")
+        with patch.object(metrics, "_get_photons_rolling_payloads", return_value=[row]), \
+                patch.object(metrics, "_get_system_snapshot", return_value={}), \
+                patch.object(metrics._PHOTONS_READ_MODEL, "get", return_value=(None, None, "NOMINAL")), \
+                patch.object(metrics._PHOTONS_LIVE_TAP, "stale", return_value=False):
+            lines = metrics.photons_detail_readout()
+            self.assertEqual(metrics.advisory(row), ("green", "APPLIED"))
+            self.assertEqual(lines[-4].count("APPLIED"), 2)
+            self.assertNotRegex("\n".join(lines), r"FIXED|INTERP|CLAMP|PROV|BRIDGE")
+            self.assertEqual(row["nor12r"]["source"], "INTERPOLATED")
+
     def test_q_canonical_races_and_layout(self):
         rows = [self.q_publication(n) for n in range(1, 25)]
         rows.append(self.q_publication(25, "FIXED", "NO_COVERAGE"))
@@ -238,7 +253,16 @@ class AlphaMetrics(unittest.TestCase):
             panel, same_norm = read()
             self.assertEqual(norm, same_norm)
             self.assertEqual(panel["badge"], "● TRAINING · ACTIVE")
-            self.assertEqual(panel["rows"][0], dict(label="NOR14-QFI · REV 201", value="850", unit="pairs"))
+            self.assertEqual(panel["rows"][0], dict(label="q · NOR14-QFI · REV 201", value="0.315000"))
+            self.assertEqual(panel["rows"][2]["value"], "---")
+            row["nor12r"].update(q=.329102, fall_weight=.251345, quality="REPEATED")
+            cal.update(weight_sd=.008564)
+            self.assertEqual(read()[0]["rows"], [
+                dict(label="q · NOR14-QFI · REV 201", value="0.329102"),
+                dict(label="wF · REPEATED", value="0.251345"),
+                dict(label="NEAREST CELL SD", value="0.008564")])
+            row["nor12r"]["quality"] = "PRIVATE"
+            self.assertNotIn("PRIVATE", str(read()[0]))
             cal.update(status="THRESHOLD")
             self.assertEqual(read()[0]["badge"], "● TRAINING · PARTIAL")
             for gate, reason in (("MOVING", "MOVING"), ("AWAY", "OFF SITE"), ("PAIRS", "PAIR LOSS"),
@@ -246,7 +270,7 @@ class AlphaMetrics(unittest.TestCase):
                                  ("HEALTH", "RACE HEALTH"), ("ADC", "VOLTAGE MISSING")):
                 cal["gate"]["reason"] = gate
                 panel, _ = read()
-                self.assertEqual((panel["badge"], panel["rows"][0]["label"]), ("● TRAINING · HOLD", reason))
+                self.assertEqual((panel["badge"], panel["rows"][0]["label"]), ("● TRAINING · HOLD", "q · " + reason))
             cal.update(status="FAULT", error="PRIVATE")
             self.assertEqual(read()[0]["badge"], "● TRAINING · FAULT")
             panel, norm = read(5)
@@ -268,10 +292,10 @@ class AlphaMetrics(unittest.TestCase):
                 self.assertEqual(panel, json.loads(publisher.public_frame(frame))["sections"][1])
                 if source == "UNAVAILABLE":
                     self.assertEqual(panel["badge"], "● NON-TRAINING · HOLD")
-                    self.assertEqual(panel["rows"][0]["label"], "NO PAIRS")
+                    self.assertEqual(panel["rows"][0]["label"], "q · NO PAIRS")
                 else:
                     self.assertEqual(panel["badge"], "● NON-TRAINING · LIVE")
-                    self.assertEqual(panel["rows"][0]["label"], "FROZEN · REV 201")
+                    self.assertEqual(panel["rows"][0]["label"], "q · FROZEN · REV 201")
             row["nor14_calibration"].update(status="FAULT", revision=None)
             self.assertEqual(stats.photons_section(stats.snapshot(cache))["badge"], "● NON-TRAINING · FAULT")
 

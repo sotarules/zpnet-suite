@@ -4,6 +4,7 @@ import threading
 import time
 from itertools import zip_longest
 
+from zpnet.shared.nor14_grid import Surface, POLICY
 from zpnet.shared.photons_voltage import Q_MODELS
 
 
@@ -152,7 +153,9 @@ def _timing(lap, width):
     if lap.get("model") not in Q_MODELS:
         return [f"Timing model   {lap.get('model') or 'Unavailable'}   /   No paired LAP for this observation."]
     source = lap["source"]
-    if source == "APPLIED":
+    if lap.get("application"):
+        role, label = "many", f"APPLIED  Weight {_num(lap['fall_weight'])}   Quality {lap['quality']}"
+    elif source == "APPLIED":
         role, label = "many", f"APPLIED  Using learned weight {_num(lap['fall_weight'])}"
     elif source == "PROVISIONAL":
         role, label = "warning", f"PROVISIONAL  Early estimate {_num(lap['fall_weight'])}"
@@ -173,6 +176,10 @@ def _timing(lap, width):
         clamped = hour.get("clamped_seconds", 0)
         provisional = hour.get("provisional_seconds", 0)
         timed = applied + interpolated + clamped + provisional + fixed
+        if lap.get("application"):
+            lines.append(f"Last hour (s)  Timed {timed}  Unavailable {hour['unavailable_seconds']}  "
+                         f"Missing {hour['missing_seconds']}")
+            return lines
         counts = (f"Last hour (s)  APPLIED {applied}  INTERPOLATED {interpolated}"
                   f"  CLAMPED {clamped}  FIXED {fixed}")
         gaps = f"PROVISIONAL {provisional}  Unavailable {hour['unavailable_seconds']}  Missing {hour['missing_seconds']}"
@@ -189,7 +196,7 @@ _LEGS = {"ASC": "Rising", "DESC": "Falling", "ALL": "Levels"}
 
 
 class Grid:
-    """Plot exact grid points. Never fill a hole or infer a live weight."""
+    """Plot exact grid points. Keep evidence separate from the operational curve."""
 
     def __init__(self, name, observation, model, step):
         self.name = name
@@ -203,11 +210,18 @@ class Grid:
         self.pooled = "ALL" in self.points
         self.provisional = {round(node[key] * self.scale): node["current_wf"]
                             for node in model.get("provisional", ())}
+        self.surface = None
+        if self.pooled and observation.get("lookup") == POLICY:
+            self.surface = Surface(self.points["ALL"],
+                {round(n[key] * self.scale): n for n in model.get("provisional", ())}, observation["seed"])
         self.levels = set(self.provisional).union(*(nodes.keys() for nodes in self.points.values()))
         self.bracket = ()
         if self.value is not None:
             pos = round(self.value * self.scale, 10)
             self.bracket = tuple(sorted({math.floor(pos), math.ceil(pos)}))
+
+    def estimate(self, k):
+        return self.surface.at(k, endpoint_median=self.data.get("endpoint_median"))
 
     def level(self, k):
         return format(k / self.scale, ".3f" if self.is_q else ".0f")
@@ -227,7 +241,9 @@ class Grid:
         if mix is not None and 0 < mix < 1:
             trend += f" (blend {mix:.0%} rising)"
         detail = self.data["status"]
-        if detail in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
+        if self.data.get("application"):
+            detail = f"APPLIED  Weight {_num(self.data['fall_weight'])}   Quality {self.data['quality']}"
+        elif detail in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
             detail = f"{detail}  Weight {_num(self.data['fall_weight'])}"
         elif detail == "NO_COVERAGE":
             missing = []
@@ -313,8 +329,12 @@ class Grid:
                 node = self.points["ALL"].get(k)
                 mark = k in self.bracket
                 estimate = self.provisional.get(k)
+                if self.surface:
+                    estimate, _, grade = self.estimate(k)
                 role = ("many" if node else "warning") if mark else (None if node else "dim")
                 label = "  PROVISIONAL" if estimate is not None else ""
+                if self.surface:
+                    label = "  " + grade
                 lines.append(PanelLine(("active" if mark else None,
                     f"{'>' if mark else ' '}{self.level(k):>{level_width-1}}"),
                     ("warning" if label else role, " " + group(node, provisional=estimate) + label)))
@@ -401,6 +421,8 @@ class WeightPage:
             coverage += f"   PROVISIONAL {len(grid.provisional)}"
         if self.center is None:
             self.center = (min(grid.levels) + max(grid.levels)) // 2 if grid.levels else live
+            if self.center is None and grid.surface:
+                self.center = grid.scale // 2
 
         state = "FROZEN" if frozen else c["gate"]["reason"] + _parked(c["gate"])
         banner = _title(f"NORMALIZATION   {c['profile']}   Rev {model['revision']}   {state}")
@@ -412,13 +434,16 @@ class WeightPage:
             lap = row["nor12r"]
             now = f"q now {_num(grid.value)}"
             if lap.get("model") in Q_MODELS:
-                now += f"   {lap['source']}   wF {_num(lap['fall_weight'])}"
+                state = lap.get("application", lap["source"])
+                now += f"   {state}   wF {_num(lap['fall_weight'])}"
             if live is not None and live not in window:
                 now += "   (PgUp to q)" if live < window.start else "   (PgDn to q)"
         if not window:
             return [banner, now, coverage]
 
         heading = _title(f"{'q':>7}  {'Coefficient':>11}  {'Visits':>9}  {'SD':>10}")
+        if grid.surface:
+            heading = _title(str(heading) + "  Quality       Fast s")
         lines = [banner, now, coverage, heading]
         for k in window:
             weight = nodes[k]["weight"] if k in nodes else None
@@ -427,9 +452,17 @@ class WeightPage:
             sd = _num(weight["sd"]) if weight else "-"
             label = "  PROVISIONAL" if k in grid.provisional else ""
             role = "warning" if label else "dim" if not n else "once" if n == 1 else "repeat"
+            if grid.surface:
+                value, _, grade = grid.estimate(k)
+                mean = _num(value)
+                seconds = grid.surface.nodes.get(k, {}).get("seconds", 0)
+                label = f"  {grade:<10} {seconds:8,}"
             mark = k == live
             lines.append(PanelLine(("active" if mark else role, f"{'>' if mark else ' '}{grid.level(k):>6}"),
                                    (role, f"  {mean:>11}  {n:>9,}  {sd:>10}{label}")))
+        if grid.surface:
+            lines.append(_title("PgUp/PgDn  Home center  N details   Fast s = direct seconds   SD = precision visits"))
+            return lines
         lines.append(_title("PgUp/PgDn   Home center   N details   > nearest q   SD = spread (2+ visits)"))
         return lines
 
@@ -548,7 +581,8 @@ def render(row, stale, cache, width=120):
             lines.extend([grid.caption(), *details, *grid.coverage(width), ""])
 
     else:
-        lines.extend([f"q   {_num(c['q'])}  {c['status']}    HIGH1   {_num(h['high1_mv'], '.3f')} mV  {h['status']}", ""])
+        lines.extend([f"q   {_num(c['q'])}  {c.get('application', c['status'])}    "
+                      f"HIGH1   {_num(h['high1_mv'], '.3f')} mV  {h.get('application', h['status'])}", ""])
 
     lines.extend(_comparison(c, info, width, predictor))
     if not info:

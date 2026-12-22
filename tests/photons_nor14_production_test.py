@@ -119,12 +119,12 @@ class Production(unittest.TestCase):
         self.assertEqual((pop["fixed_seconds"], pop["provisional_seconds"]), (0, 1))
         self.assertAlmostEqual(pop["mean_lap_ns"], pinned["lap_ns"], places=5)
         self.assertIsNone(pop["applied_mean_lap_ns"])
-        # Move q out of coverage while HIGH1 still has a provisional value.
+        # Move q beyond the old limit while HIGH1 remains in the observed cell.
         end = self.publish(1, 30.5, low_mv=210., final=True)
         self.assertEqual(end["nor14_calibration"]["high1"]["status"], "PROVISIONAL")
-        self.assertEqual((end["nor12r"]["source"], end["nor12r"]["fall_weight"]), ("FIXED", .33))
+        self.assertEqual((end["nor12r"]["source"], end["nor12r"]["fall_weight"]), ("CLAMPED", .31))
         pop = end["campaign"]["nor14_population"]
-        self.assertEqual((pop["fixed_seconds"], pop["provisional_seconds"]), (1, 1))
+        self.assertEqual((pop["fixed_seconds"], pop["provisional_seconds"]), (0, 1))
 
     def test_local_provisional_beats_wider_interpolation_in_both_modes(self):
         model = self.rig.svc.loaded
@@ -139,7 +139,8 @@ class Production(unittest.TestCase):
         self.start()
         frozen = self.publish(1, 30.2)["nor14_calibration"]
         for a, b in ((live, frozen), (live["high1"], frozen["high1"])):
-            self.assertEqual((a["status"], b["status"]), ("PROVISIONAL", "PROVISIONAL"))
+            self.assertEqual((a["application"], b["application"]), ("APPLIED", "APPLIED"))
+            self.assertAlmostEqual(a["fall_weight"], .31 if "q" in a else .34, places=4)
             self.assertEqual(a["fall_weight"], b["fall_weight"])
             self.assertEqual(a["lap_ns"], b["lap_ns"])
 
@@ -175,7 +176,7 @@ class Production(unittest.TestCase):
         self.assertEqual(set(q), {"55", "60"})
         self.assertEqual(set(high), {"378", "380"})
 
-    def test_pinned_clamps_use_endpoint_means_and_stay_out_of_applied_only(self):
+    def test_pinned_clamps_taper_to_median_and_stay_out_of_applied_only(self):
         model = self.rig.svc.loaded
         model["curves"]["ALL"]["56"]["weight"]["mean"] = .31
         self.publish(60)
@@ -187,7 +188,9 @@ class Production(unittest.TestCase):
         self.assertEqual((c["mode"], c["revision"]), ("FROZEN", 201))
         self.assertEqual((lap["source"], lap["reason"], c["high1"]["status"]),
                          ("CLAMPED", "CLAMPED", "CLAMPED"))
-        self.assertAlmostEqual(lap["fall_weight"], .31)
+        distance = c["q"] * 200 - 56
+        self.assertAlmostEqual(c["endpoint_median"], .32)
+        self.assertAlmostEqual(lap["fall_weight"], .31 + .01 * distance / (4 + distance))
         self.assertAlmostEqual(c["high1"]["fall_weight"], .36)
         self.assertEqual(lap["lap_ns"], c["lap_ns"])
         self.assertNotAlmostEqual(lap["lap_ns"], c["fixed_ns"])
@@ -211,7 +214,7 @@ class Production(unittest.TestCase):
         self.assertNotEqual(high["lap_ns"], lap["lap_ns"])
         self.assertEqual(lap["lap_ns"], x["nor14_calibration"]["fixed_ns"])
 
-    def test_campaign_start_restart_and_fallback(self):
+    def test_campaign_start_restart_and_endpoint(self):
         self.publish(60)
         self.publish(30, 30.165)
         self.start()
@@ -237,10 +240,10 @@ class Production(unittest.TestCase):
         self.assertAlmostEqual(window["applied"]["completed_mean_ns"], x["nor12r"]["lap_ns"])
         self.publish(59, 31.2)
         x = self.publish(1, 31.2, final=True)
-        self.assertEqual(x["nor12r"]["source"], "FIXED")
-        self.assertEqual(x["nor12r"]["reason"], "NO_COVERAGE")
+        self.assertEqual(x["nor12r"]["source"], "CLAMPED")
+        self.assertEqual(x["nor12r"]["application"], "APPLIED")
         pop = x["campaign"]["nor14_population"]
-        self.assertEqual((pop["applied_seconds"], pop["fixed_seconds"]), (60, 60))
+        self.assertEqual((pop["applied_seconds"], pop["fixed_seconds"], pop["clamped_seconds"]), (60, 0, 60))
         self.assertEqual(x["campaign"]["mean_lap_ns"], pop["mean_lap_ns"])
         self.assertEqual(x["campaign"]["raw_mean_lap_ns"], 5150.)
         self.assertEqual(x["campaign"]["nor14_pin"]["revision"], 201)

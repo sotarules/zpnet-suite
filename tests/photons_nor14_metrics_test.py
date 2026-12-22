@@ -59,7 +59,7 @@ class TrainingPanel(unittest.TestCase):
         self.row = rig.publish(30, 30.165)
         self.cache.get.return_value = rig.rig.svc.info(), None
         text = self.screen()
-        self.assertIn("APPLIED  Using learned weight 0.330000", text)
+        self.assertIn("APPLIED  Weight 0.330000", text)
         self.assertIn("Weight 0.360000", text)
         self.assertIn("0.280000   0.380000   0.330000", text)
         self.assertIn("PARKED", text)
@@ -75,7 +75,7 @@ class TrainingPanel(unittest.TestCase):
         self.assertEqual(self.row["nor12r"]["raw_ns"], 5150.)
         weights = nor14.WeightPage().render(self.row, False, self.cache, 20)
         self.assertIn("Rev 201   FROZEN", weights[0])
-        self.assertTrue(any(s.split()[-4:] == ["0.280", "0.330000", "2", "0.070711"] for s in weights))
+        self.assertTrue(any(s.split()[-6:] == ["0.280", "0.330000", "2", "0.070711", "REPEATED", "0"] for s in weights))
 
     def test_pooled_panel_has_one_curve_per_predictor(self):
         for part, entries in ((self.info["model"], [node(q=.365), node(q=.370)]),
