@@ -54,7 +54,7 @@ import time
 from collections import deque
 from fractions import Fraction
 
-from zpnet.metrics import nor14, photons_alpha as alpha_panel
+from zpnet.metrics import nor14, photons_alpha as alpha_panel, system as system_panel
 from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, send_command
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
@@ -94,9 +94,6 @@ DAC_MIN_CODE = 0.0
 DAC_MAX_CODE = float(
     int((DAC_SAFE_MAX_OUTPUT_VOLTAGE / DAC_OUTPUT_FULL_SCALE_VOLTAGE) * DAC_CODE_SCALE)
 )
-
-FEATURE_GRID_COLUMNS = 4
-FEATURE_GRID_CELL_WIDTH = 39
 
 PPB_BUCKET_KEYS = ("60_sec", "10_min", "60_min", "8_hour", "24_hour")
 
@@ -284,20 +281,6 @@ _PHOTONS_LIVE_TAP = _RollingPubSubTap(
     max_payloads=PHOTONS_ROLLING_ROWS + NOR12_SECONDS,
 ).start()
 
-# Mission-control readiness board. The feature payload remains scalar-only;
-# this table is just the operator-facing projection of CLOCKS.features.
-FEATURE_STATUS_GRID = (
-    ("OBS_EDGE", "TEENSY.INTERRUPT.OBSERVED_EDGE_AUTHORITY"),
-    ("QTIMER_CNT", "TEENSY.INTERRUPT.QTIMER_COUNTER_CUSTODY"),
-    ("CTR32_LINE", "TEENSY.INTERRUPT.COUNTER32_LINEAGE"),
-    ("PPS/V_AUTH", "TEENSY.INTERRUPT.PPS_VCLOCK_AUTHORITY"),
-    ("ALPHA_EPOCH", "TEENSY.CLOCKS.ALPHA_EPOCH"),
-    ("DWT_CAL", "TEENSY.CLOCKS.DWT_CALIBRATION"),
-    ("STATIC_PRED", "TEENSY.CLOCKS.STATIC_PREDICTION"),
-    ("OCXO_ORIGIN", "TEENSY.CLOCKS.OCXO_PUBLIC_ORIGIN"),
-)
-
-
 # ---------------------------------------------------------------------
 # Data fetchers
 # ---------------------------------------------------------------------
@@ -305,16 +288,6 @@ FEATURE_STATUS_GRID = (
 def _get_system_snapshot() -> dict:
     """Return latest CLOCKS without command/response traffic."""
     return _LIVE_CACHE.get(CLOCKS_TOPIC) or {}
-
-
-def _get_feature_status_payload(force: bool = False) -> tuple[dict, str | None]:
-    """Return the feature tree carried by the latest CLOCKS snapshot."""
-    _ = force
-    monitor = _get_system_snapshot()
-    features = monitor.get("features")
-    if isinstance(features, dict):
-        return features, None
-    return {}, _LIVE_CACHE.error()
 
 
 def _monitor_root() -> dict:
@@ -992,82 +965,6 @@ def _dac_detail_lines(r: dict, campaign_dac: dict | None) -> list[str]:
 
 
 # ---------------------------------------------------------------------
-# Mission-control feature grid
-# ---------------------------------------------------------------------
-
-def _feature_status_at(tree: dict, name: str, default: str = "---") -> str:
-    cur = tree if isinstance(tree, dict) else {}
-    for part in name.split("."):
-        if not isinstance(cur, dict):
-            return default
-        cur = cur.get(part.upper())
-        if cur is None:
-            return default
-
-    return _feature_status_label(cur)
-
-
-def _feature_status_label(value) -> str:
-    s = str(value or "---").strip().upper()
-    if s == "DOWN":
-        return "ANOMALY"
-    if s in ("INITIALIZING", "NOMINAL", "HOLD", "ANOMALY"):
-        return s
-    return s or "---"
-
-
-def feature_status_grid_lines() -> list[str]:
-    features, error = _get_feature_status_payload()
-
-    lines = []
-
-    if error and not features:
-        lines.append(f"UNAVAILABLE: {error}")
-        lines.append("")
-        return lines
-
-    cells = []
-    for label, path in FEATURE_STATUS_GRID:
-        cells.append(f"{label}: {_feature_status_at(features, path)}")
-
-    for row in range(0, len(cells), FEATURE_GRID_COLUMNS):
-        chunk = cells[row:row + FEATURE_GRID_COLUMNS]
-        lines.append(
-            "".join(
-                f"{cell:<{FEATURE_GRID_CELL_WIDTH}}" for cell in chunk
-            ).rstrip()
-        )
-
-    if error:
-        lines.append(f"FEATURE_STATUS TAP ERROR: {error[:120]}")
-
-    lines.append("")
-    return lines
-
-
-def _feature_subtree_health(tree: dict, path: str) -> str:
-    node = _path_get(tree, path, None)
-    if not isinstance(node, dict) or not node:
-        return "?"
-    leaves = []
-    stack = [node]
-    while stack:
-        item = stack.pop()
-        for value in item.values():
-            if isinstance(value, dict):
-                stack.append(value)
-            else:
-                leaves.append(str(value).strip().upper())
-    if not leaves:
-        return "?"
-    if any(value in {"ANOMALY", "DOWN"} for value in leaves):
-        return "ANOMALY"
-    if any(value in {"HOLD", "INITIALIZING"} for value in leaves):
-        return "HOLD"
-    return "NOMINAL" if all(value == "NOMINAL" for value in leaves) else "?"
-
-
-# ---------------------------------------------------------------------
 # Status header
 # ---------------------------------------------------------------------
 
@@ -1095,6 +992,9 @@ def status_header(width: int | None = None) -> str:
                 continue
             for rail in devices.values():
                 if isinstance(rail, dict) and str(rail.get("label", "")).lower() == "battery":
+                    if rail.get("stale") or rail.get("read_ok") is False:
+                        bat_v = "STALE" if rail.get("stale") else "?"
+                        continue
                     volts = _to_float(rail.get("volts"))
                     if volts is not None:
                         bat_v = f"{volts:.2f}V"
@@ -1574,8 +1474,7 @@ def clocks_combined_readout() -> list[str]:
 
     report = p.get("report") if isinstance(p.get("report"), dict) else p
     if not isinstance(report, dict) or not report:
-        return ["CLOCKS: FEED UNAVAILABLE", *_ocxo_window_lines({}),
-                "", *feature_status_grid_lines()]
+        return ["CLOCKS: FEED UNAVAILABLE", *_ocxo_window_lines({})]
 
     age = _LIVE_CACHE.age_s(CLOCKS_TOPIC)
     if age is not None and age > 4:
@@ -1667,7 +1566,6 @@ def clocks_combined_readout() -> list[str]:
     lines.append(_gnss_status_line(snapshot))
     lines.append("")
 
-    lines.extend(feature_status_grid_lines())
     data = r["campaign_delta"] if active else last_tempest.get()
     if data:
         lines.extend(_clock_campaign_lines(data, r if active else None))
@@ -2678,6 +2576,19 @@ def normalization_readout(page, height, move, width=120) -> list[str]:
     return page.render(_PHOTONS_LIVE_TAP.latest(), _PHOTONS_LIVE_TAP.stale(), _TRAINING, height, move, width)
 
 
+def system_readout(width=120) -> list[str]:
+    """CLOCKS_V4 carries SYSTEM.REPORT plus the Teensy readiness leaves."""
+    snapshot = _get_system_snapshot()
+    age = _LIVE_CACHE.age_s(CLOCKS_TOPIC)
+    notice = ""
+    if not snapshot or age is None or age > 4:
+        # REPORT_METRICS keeps power and sensors available during a CLOCKS
+        # restart. Never carry over old readiness lamps or host statistics.
+        notice = "CLOCKS STALE" if snapshot else "WAITING FOR CLOCKS"
+        snapshot = _HEADER_PI.get()
+    return system_panel.render(snapshot, _HEADER_TEENSY.get(), width, notice)
+
+
 READOUTS = [
     ("CLOCKS", lambda: _safe_lines(clocks_combined_readout), False),
     ("CAMPAIGNS", lambda: _safe_lines(campaigns_readout), True),
@@ -2685,4 +2596,5 @@ READOUTS = [
     ("NOR14", nor14_readout, True),
     ("NORMALIZATION", normalization_readout, False),
     ("PHOTON CAMPAIGNS", lambda: _safe_lines(photons_campaigns_readout), True),
+    ("SYSTEM", system_readout, True),
 ]

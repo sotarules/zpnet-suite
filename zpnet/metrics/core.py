@@ -11,10 +11,11 @@ in Putty with 3270 font.
 Controls:
   L        — Lock/unlock display on current readout
   SPACE    — Advance to next readout (when locked)
+  S        — Jump to system health and lock the display
   N        — Jump to NOR14 training and lock the display
   W        — Jump to normalization weights and lock the display
-  PGUP/PGDN — Page through weights, campaign lists or training details
-  HOME     — Center the weights on the learned q range
+  PGUP/PGDN — Page through system status, weights, campaigns or training details
+  HOME     — Top of SYSTEM or center the weights on the learned q range
   Q        — Quit
 
 Display layout:
@@ -147,7 +148,7 @@ def _main(stdscr: curses.window) -> None:
     COLOR_WARNING = curses.color_pair(3)
     COLOR_NORMAL = curses.color_pair(1)
     COLOR_HEADER = curses.color_pair(2) | curses.A_BOLD
-    training_colors = {
+    panel_colors = {
         "title": COLOR_HEADER, "dim": curses.color_pair(2) | curses.A_DIM,
         "once": COLOR_WARNING, "repeat": COLOR_NORMAL, "many": COLOR_NORMAL | curses.A_BOLD,
         "active": COLOR_HEADER | curses.A_REVERSE, "warning": COLOR_WARNING | curses.A_BOLD,
@@ -161,6 +162,8 @@ def _main(stdscr: curses.window) -> None:
     readout_index = 0
     locked = False
     weights = WeightPage()
+    shortcuts = {"sS": "SYSTEM", "nN": "NOR14", "wW": "NORMALIZATION"}
+    jumps = {ord(key): name for keys, name in shortcuts.items() for key in keys}
     navigation = {curses.KEY_PPAGE: -1, curses.KEY_NPAGE: 1, curses.KEY_HOME: None}
     scroll_offsets = {readout.name: 0 for readout in readouts}
     readout_top_identity = {readout.name: None for readout in readouts}
@@ -190,8 +193,8 @@ def _main(stdscr: curses.window) -> None:
             locked = not locked
             last_cycle_time = time.monotonic()
 
-        elif key in (ord("n"), ord("N"), ord("w"), ord("W")):
-            name = "NOR14" if key in (ord("n"), ord("N")) else "NORMALIZATION"
+        elif key in jumps:
+            name = jumps[key]
             readout_index = next(i for i, r in enumerate(readouts) if r.name == name)
             scroll_offsets[name] = 0
             locked = True
@@ -204,9 +207,15 @@ def _main(stdscr: curses.window) -> None:
         elif readouts[readout_index].name == "NORMALIZATION" and key in navigation:
             locked = True
 
+        elif readouts[readout_index].name == "SYSTEM" and key == curses.KEY_HOME:
+            scroll_offsets["SYSTEM"] = 0
+            locked = True
+
         elif key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
             readout = readouts[readout_index]
             if readout.scrollable:
+                if readout.name == "SYSTEM":
+                    locked = True
                 max_y, _ = stdscr.getmaxyx()
                 body_height = max(1, max_y - 2)
                 step = _page_step(body_height)
@@ -236,7 +245,7 @@ def _main(stdscr: curses.window) -> None:
             if readout_name == "NORMALIZATION":
                 rows, cols = stdscr.getmaxyx()
                 lines = readout.render(weights, rows - 2, navigation.get(key, 0), cols - 1)
-            elif readout_name == "NOR14":
+            elif readout_name in ("NOR14", "SYSTEM"):
                 lines = readout.render(max(1, stdscr.getmaxyx()[1] - 1))
             else:
                 lines = readout.render()
@@ -249,6 +258,12 @@ def _main(stdscr: curses.window) -> None:
         stdscr.erase()
         max_y, max_x = stdscr.getmaxyx()
         body_height = max(0, max_y - 2)
+
+        # At 120 x 24 the SYSTEM tables fit if we close the three gutters.
+        if readout_name == "SYSTEM" and len(lines) > body_height:
+            compact = [line for line in lines if line]
+            if len(compact) <= body_height:
+                lines = compact
 
         scroll_offset = 0
         max_scroll = max(0, len(lines) - body_height)
@@ -295,7 +310,7 @@ def _main(stdscr: curses.window) -> None:
                 if isinstance(line, PanelLine):
                     for start, end, role in line.spans:
                         if start < len(text):
-                            stdscr.chgat(row, start, min(len(text), end) - start, training_colors[role])
+                            stdscr.chgat(row, start, min(len(text), end) - start, panel_colors[role])
                 if isinstance(line, NormalizationLine) and line.lamp_start < len(text):
                     color = {"red": curses.color_pair(4), "amber": COLOR_WARNING,
                              "idle": COLOR_HEADER, "green": COLOR_NORMAL}[line.tone]

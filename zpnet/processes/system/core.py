@@ -140,7 +140,7 @@ from zpnet.shared.i2c_identity import I2C_BUS_LEGACY, I2C_BUS_EXPANDED
 
 POWER_CONFIG_BY_BUS = {
     I2C_BUS_LEGACY: {
-        0x44: {"label": "Battery", "ideal_voltage_v": 12.8},
+        0x44: {"label": "Battery", "ideal_voltage_v": 12.0},
         0x40: {"label": "3.3v Rail", "ideal_voltage_v": 3.3},
         0x41: {"label": "5v Rail", "ideal_voltage_v": 5.0},
     },
@@ -1189,13 +1189,13 @@ def read_ina260(bus_id: int, bus: SMBus, addr: int) -> dict:
     if current_raw & 0x8000:
         current_raw -= 1 << 16
 
-    current_ma = current_raw * 1.0          # 1 mA/LSB
+    current_ma = current_raw * 1.25         # 1.25 mA/LSB
     voltage_v  = voltage_raw * 0.00125      # 1.25 mV/LSB
     power_w    = (power_raw * 10) / 1000.0  # 10 mW/LSB → W
 
     return {
         "volts": round(voltage_v, 3),
-        "amps": round(current_ma, 2),
+        "amps": round(current_ma, 2),  # Existing telemetry field uses milliamps.
         "watts": round(power_w, 3),
     }
 

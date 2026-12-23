@@ -14992,7 +14992,9 @@ def _set_ocxo_history_source(detail, survived):
 def _load_ocxo_history(source, ceiling):
     while source is _ocxo_history_source:
         try:
+            started = time.monotonic()
             source.history = _read_ocxo_history(ceiling)
+            logging.info("[clocks] OCXO interval history loaded in %.1fs", time.monotonic() - started)
             return
         except Exception:
             logging.exception("[clocks] OCXO sample read failed; retrying in five seconds")
@@ -15005,8 +15007,11 @@ def _read_ocxo_history(ceiling):
     exclude, bounds = _clocks_restore_superseded_sql()
     upper = " AND id <= %s" if ceiling is not None else ""
     with open_db() as conn, conn.cursor(name="ocxo_samples") as cur:
+        # A server-side ORDER BY id can force the first FETCH to decode and
+        # sort the entire day before returning even one sample.
+        cur.itersize = 256
         cur.execute("""
-            SELECT COALESCE(c.ocxo_sample_second,
+            SELECT id, COALESCE(c.ocxo_sample_second,
                             floor(extract(epoch FROM (payload->>'published_at_utc')::timestamptz))::bigint),
                    sequence, c.ocxo1_interval_ns, c.ocxo2_interval_ns, c.ocxo_segment
             FROM campaign_detail
@@ -15019,11 +15024,16 @@ def _read_ocxo_history(ceiling):
               AND NOT (payload @> '{"holistic_restore_superseded":true}')
               AND NOT (payload @> '{"startup_lifetime_unclassified":true}')
               AND id > %s
-            """ + upper + exclude + " ORDER BY id",
+            """ + upper + exclude,
             (int(time.time()) - 86401, cutoff,
              *((ceiling,) if ceiling is not None else ()), *bounds))
-        for row in cur:
-            history.observe(*row)
+        rows = list(cur)
+
+    # Replay in unique detail-ID order across all batches. Publication time
+    # can move backwards and the PPS sequence can restart between segments.
+    rows.sort()
+    for row in rows:
+        history.observe(*row[1:])
     return history
 
 
