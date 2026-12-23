@@ -19,76 +19,41 @@ from zpnet.shared.temperature_monitor import live_temperature, new_campaign_temp
 from zpnet.stats import core as stats
 
 
-class HeaterExchangeTest(TestCase):
+class TemperatureReportsTest(TestCase):
     def setUp(self):
         self.reading = {"status": "OK", "sample_sequence": 42, "age_ms": 500,
                         "schema": "BME280_V1", "source": "PI.I2C1.BME280.0x77",
                         "sampled_at_monotonic_ms": 9500, "read_fail_count": 0,
                         "raw_temperature_c": 33.0, "temperature_c": 32.5}
-        self.heater = {"schema": "PHOTONS_OPTICAL_HEATER_V1", "owner": "PI.PHOTONS",
-                       "armed": True, "status": "HEATING", "relay_on": True,
-                       "relay_state_ms": 5000, "target_c": 33.5}
         for p in (patch.dict(system_temperature._READINGS, receiver=self.reading,
                              rtd={"status": "RETIRED"}),
                   patch.dict(system_temperature._OBSERVED_AT, receiver=10.0),
-                  patch.object(system_temperature, "_PI_HEATER", None),
                   patch.object(system, "_PI_FEATURES", {"PI": {}}),
                   patch.object(system, "_EXTERNAL_FEATURE_META", {}),
                   patch.object(system, "get_ssid", return_value=""),
                   patch.object(system, "get_cpu_temp_c", return_value=None)):
             self.enterContext(p)
 
-    def exchange(self, observed_at):
-        return system.THERMAL_COMMANDS["HEATER_EXCHANGE"](
-            {"heater": self.heater, "observed_at": observed_at})
-
-    def test_exchange_preserves_sample_age_and_expires_independently(self):
+    def test_pd_readings_age_independently_of_reports(self):
         with patch.object(system_temperature.time, "monotonic", return_value=11.0) as now:
-            result = self.exchange(10.75)
-            self.assertTrue(result["success"])
-            self.assertEqual(result["payload"]["age_ms"], 1500)
-            self.assertEqual(result["payload"]["source"], "PI.I2C1.BME280.0x77")
-            self.assertNotIn("heater", self.exchange(11.0)["payload"])
-            self.assertNotIn("heater", self.reading)
-            self.assertFalse(self.exchange(10.5)["success"])
-            self.assertFalse(self.exchange(12.0)["success"])
+            for command in ("REPORT", "REPORT_METRICS"):
+                pd = system.COMMANDS[command](None)["payload"]["environment"]["pd"]
+                self.assertEqual(pd["age_ms"], 1500)
+                self.assertEqual(pd["raw_temperature_c"], 33.0)
+                self.assertEqual(pd["temperature_c"], 32.5)
+                self.assertNotIn("heater", pd)
             now.return_value = 13.5
             for command in ("REPORT", "REPORT_METRICS"):
-                context = system.COMMANDS[command](None)["payload"]
-                pd = context["environment"]["pd"]
+                pd = system.COMMANDS[command](None)["payload"]["environment"]["pd"]
                 self.assertEqual(pd["status"], "STALE")
-                self.assertEqual(pd["heater"], self.heater)
-                self.assertEqual(context["rtd"]["status"], "RETIRED")
-            system_temperature._OBSERVED_AT["receiver"] = 14.0
-            now.return_value = 14.1
-            self.assertFalse(self.exchange(11.0)["success"])
-            fresh = system_temperature.build_sensor_status("receiver")
-            self.assertEqual(fresh["status"], "OK")
-            self.assertNotIn("heater", fresh)
-
-    def test_missing_pd_still_reports_pi_fault(self):
-        system_temperature._READINGS["receiver"] = {"status": "UNAVAILABLE"}
-        self.heater.pop("target_c")
-        self.heater.update(status="PD_FAULT", armed=True, relay_on=False, target_c=33)
-        with patch.object(system_temperature.time, "monotonic", return_value=15.0):
-            self.assertEqual(self.exchange(15.0)["payload"]["status"], "UNAVAILABLE")
-            self.assertEqual(system_temperature.build_sensor_status("receiver")["heater"], self.heater)
-
-    def test_unknown_gpio_state_survives_rejected_owner(self):
-        self.heater.pop("target_c")
-        self.heater.update(status="GPIO_FAULT", armed=False, relay_on=None, relay_state_ms=None)
-        original = self.heater.copy()
-        with patch.object(system_temperature.time, "monotonic", return_value=11.0):
-            self.assertTrue(self.exchange(10.5)["success"])
-            self.heater.update(owner="TEENSY", relay_on=True)
-            self.assertFalse(self.exchange(11.0)["success"])
-            self.assertEqual(system_temperature.build_sensor_status("receiver")["heater"], original)
+                self.assertNotIn("raw_temperature_c", pd)
+                self.assertNotIn("temperature_c", pd)
+            self.assertEqual(self.reading["age_ms"], 500)
 
     def test_retired_rtd_cannot_block_pi_temperature_authority(self):
         from zpnet.shared.temperature import PI_TEMPERATURE_MODEL_ID, TEMPERATURE_MODEL_ID
         self.assertNotEqual(PI_TEMPERATURE_MODEL_ID, TEMPERATURE_MODEL_ID)
         with patch.object(system_temperature.time, "monotonic", return_value=11.0):
-            self.assertTrue(self.exchange(10.75)["success"])
             context = system_temperature.build_temperature_context()
             self.assertEqual(context["temperature"]["model_id"], PI_TEMPERATURE_MODEL_ID)
             self.assertEqual(context["temperature"]["temperature_c"], 32.5)
@@ -114,14 +79,13 @@ class TemperatureIntegrationTest(TestCase):
         from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
         from zpnet.shared.display_format import optical_summary
         pd = {"status": "OK", "source": OPTICAL_TEMPERATURE_SOURCE, "age_ms": 100,
-              "raw_temperature_c": 33.1, "temperature_c": 35.0,
-              "heater": {"status": "HOLD", "relay_on": False, "target_c": 33}}
+              "raw_temperature_c": 33.1, "temperature_c": 35.0}
         timing = {"context_after_ingress_ms": 30, "round_trip_ms": 10}
         state = {"context_timing": timing, "environment": {"pd": pd}, "rtd": {"status": "RETIRED"}}
         self.assertEqual(photons._instantaneous_pd(state), 33.1)
         self.assertEqual(optical_summary(state)["sensor_label"], "BME PD")
         self.assertEqual(optical_summary(state)["current_c"], 33.1)
-        self.assertEqual(optical_summary(None, fallback_pd=pd)["target_c"], 33)
+        self.assertIsNone(optical_summary(None, fallback_pd=pd)["target_c"])
         pd["status"] = "STALE"
         self.assertIsNone(photons._instantaneous_pd(state))
         self.assertIsNone(optical_summary(state)["current_c"])

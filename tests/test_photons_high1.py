@@ -112,8 +112,7 @@ class High1Test(TestCase):
 
     def test_raw_measurement_without_driving_dac(self):
         commands = core.COMMANDS
-        self.assertTrue({"SET_DAC", "DAC_INFO", "TEMPERATURE_TARGET", "HEATER_START",
-                         "HEATER_STOP", "HEATER_INFO"} <= commands.keys())
+        self.assertTrue({"SET_DAC", "DAC_INFO", "TEMPERATURE_TARGET"} <= commands.keys())
         self.assertFalse(any(k.startswith(("SERVO_", "SWEEP_")) for k in commands))
 
         args = {"volts": "1.60"}

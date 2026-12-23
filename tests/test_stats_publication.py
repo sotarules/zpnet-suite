@@ -19,7 +19,7 @@ class DisplayTests(unittest.TestCase):
             "clocks_live": True, "photons_live": True, "system_time": "05:04:03",
             "altitude": "2,531 (8,304)", "latitude_deg": 34.123456, "longitude_deg": -118.987654,
             "bme_out": "0.00", "bme_pd": "PRIVATE", "norm_tone": "red",
-            "norm_advisory": "FAULT: PRIVATE", "optical_fan": "PRIVATE",
+            "norm_advisory": "FAULT: PRIVATE", "drv200_v": "PRIVATE",
             "future_field": {"extra": "PRIVATE"},
             "lantern": {"name": "Pinos", "active": True, "lap_window": "10-MIN",
                         "delta": "-1.234567", "delta_alt": "+30 (+98)"},

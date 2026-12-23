@@ -8,7 +8,7 @@ from collections import deque
 from statistics import fmean
 
 from zpnet.shared.temperature import (
-    BME280_DEVICES, TEMPERATURE_POLICY, OPTICAL_TEMPERATURE_SENSOR,
+    BME280_DEVICES, TEMPERATURE_POLICY,
     PI_TEMPERATURE_POLICY, PI_TEMPERATURE_MODEL_ID,
 )
 
@@ -26,8 +26,6 @@ _SAMPLES = {
     for name, policy in _SOURCES.items()
 }
 _LAST_KEY = dict.fromkeys(_SOURCES)
-_PI_HEATER = None
-_HEATER_TTL_S = 3.0
 
 
 def feature_status(status: str) -> str:
@@ -87,32 +85,9 @@ def accept_temperature(name: str, reading: dict, sample_key: tuple,
         _OBSERVED_AT[name] = observed_at
 
 
-def exchange_heater(heater: dict, observed_at: float) -> dict:
-    """Cache PI.PHOTONS testimony and return the aged BME280 PD observation only."""
-    global _PI_HEATER
-    if (not isinstance(heater, dict) or heater["schema"] != "PHOTONS_OPTICAL_HEATER_V1"
-            or heater["owner"] != "PI.PHOTONS" or not isinstance(heater["status"], str)
-            or not isinstance(heater["armed"], bool)
-            or (heater["relay_on"] is not None and not isinstance(heater["relay_on"], bool))
-            or (heater["relay_state_ms"] is not None and type(heater["relay_state_ms"]) is not int)
-            or ((heater["armed"] or "target_c" in heater) and not math.isfinite(heater["target_c"]))):
-        raise ValueError("invalid PI.PHOTONS heater snapshot")
-    with _LOCK:
-        now = time.monotonic()
-        if (not 0 <= now - observed_at <= _HEATER_TTL_S
-                or (_PI_HEATER and observed_at < _PI_HEATER[0])):
-            raise ValueError("expired or out-of-order PI.PHOTONS heater snapshot")
-        _PI_HEATER = (observed_at, copy.deepcopy(heater))
-        return _source_snapshot(OPTICAL_TEMPERATURE_SENSOR, now, include_heater=False)
-
-
-def _source_snapshot(name: str, now: float, *, include_heater: bool = True) -> dict:
+def _source_snapshot(name: str, now: float) -> dict:
     item = copy.deepcopy(_READINGS[name])
     elapsed_ms = max(0, int((now - _OBSERVED_AT[name]) * 1000))
-    if name == OPTICAL_TEMPERATURE_SENSOR and include_heater:
-        # Relay testimony ages independently of the environmental conversion.
-        if _PI_HEATER and now - _PI_HEATER[0] <= _HEATER_TTL_S:
-            item["heater"] = copy.deepcopy(_PI_HEATER[1])
     if item["status"] == "OK":
         item["age_ms"] += elapsed_ms
         if item["age_ms"] > _SOURCES[name]["maximum_age_ms"]:

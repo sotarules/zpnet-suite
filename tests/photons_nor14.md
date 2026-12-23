@@ -85,7 +85,7 @@ zt photons_nor14_host_test
 zt photons_nor14 --self-test
 ```
 
-After normal recovery, check the existing pulse, ADC and thermal settings.
+After normal recovery, check the pulse, ADC and Auber settings.
 Keep the car parked, the same spool and comparator setting, 500 ns MOD,
 4700 ns CH1 request, fixed cadence and DAC code 45875 (nominal 1.75 V).
 Record the physical comparator setting and any external control changes
@@ -95,7 +95,7 @@ separately. The Pi cannot read the threshold from the scope.
 tc photons pulse_width
 tc photons high_delay
 pc photons dac_info
-pc photons thermal_info
+pc system report | jq '{pd: .payload.environment.pd, rtd: .payload.rtd}'
 zt photons_cadence_witness --adc-high --fragments 5
 tc timepop action_report
 tc photons nor14 enable=1
@@ -129,9 +129,9 @@ pc photons start campaign=NOR14Heat1
 
 Begin at a settled cool temperature. Warm gradually, hold at a stable high
 temperature, cool back through the same range, then hold near the starting
-temperature. Aim for about an hour at each plateau where practical. Use
-the normal temperature controls. This patch never operates the heater, fan,
-DAC or laser. Avoid timing sweeps and threshold changes during the cycle.
+temperature. Aim for about an hour at each plateau where practical. Record
+any setpoint changes made on the Auber. Keep the fan disconnected. Avoid
+timing sweeps and threshold changes during the cycle.
 
 During the initial hold verify persistence with `zt photons_nor14 NOR14Heat1`.
 A single hold should report pairs even though two-way coverage is incomplete.

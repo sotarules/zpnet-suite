@@ -13,7 +13,7 @@ class TemperatureTargetDefaultsTest(TestCase):
     def test_pd_default_on_startup_without_saved_settings(self):
         conn = Mock()
         conn.execute.return_value.fetchall.return_value = []
-        expected = {"target_c": 33.0, "tolerance_c": 0.5}
+        expected = {"target_c": 29.0, "tolerance_c": 0.5}
 
         with patch.object(temperature_monitor, "open_db", return_value=nullcontext(conn)):
             for _ in range(2):

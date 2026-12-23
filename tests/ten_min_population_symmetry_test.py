@@ -155,8 +155,7 @@ def test_stats():
         "advisory": advisory, "nor12_control": nor12_control,
         "_recovery": (1., "NOMINAL"), "time": SimpleNamespace(monotonic=lambda: 2.),
         "optical_summary": display.optical_summary,
-        "optical_fan_text": display.optical_fan_text,
-        "optical_heater_text": display.optical_heater_text, "photons_model_label": display.photons_model_label,
+        "photons_model_label": display.photons_model_label,
         "last_lantern": Last(last_lantern), "last_tempest": Last(peninsula), "window_label": display.window_label,
     })
     clocks = {
@@ -191,26 +190,22 @@ def test_stats():
     assert drive["drv200_v"] == "1.649"
     voltage_keys = ("high1_mv", "low1_mv", "delta_mv")
     assert [drive[k] for k in voltage_keys] == ["440.000", "288.750", "151.250"]
-    assert drive["optical_heater"] == "UNAVAILABLE"
+    # Legacy observations retain the RTD reference. Old actuator readings
+    # must never appear in the live frame, even during an upgrade.
     photons["rtd"] = {"heater": {"status": "HEATING", "relay_on": True, "target_c": 29.5}}
-    assert ns["snapshot"](cache)["optical_heater"] == "HEATING / CMD ON / SET 29.500 C"
+    photons["optical_fan"] = {"duty_percent": 20, "rpm": 311.8}
     photons["temperature_monitor"] = {"current_c": 29.481, "target_c": 29.5}
-    photons["optical_fan"] = {"duty_percent": 20, "rpm": 311.8, "raw_rpm": 623.5,
-                              "tach_status": "MEASURED", "pwm_error": None, "tach_error": None}
-    assert ns["snapshot"](cache)["optical"] == {
-        "current_c": 29.481, "target_c": 29.5, "heater": "ON", "heater_detail": "",
-        "fan": "311.8 RPM", "pwm": "20%", "sensor_label": "MAX31865"}
-    # Current telemetry adopts the Pi sensor and never inherits an RTD heater.
+    legacy = ns["snapshot"](cache)
+    assert "optical_heater" not in legacy and "optical_fan" not in legacy
+    assert legacy["optical"] == {"current_c": 29.481, "target_c": 29.5, "sensor_label": "MAX31865"}
     legacy_photons = copy.deepcopy(photons)
+    del photons["optical_fan"]
     photons["rtd"] = dict(clocks["rtd"])
-    photons["environment"] = {"pd": {"status": "OK", "raw_temperature_c": 33.05,
-        "heater": {"status": "HOLD", "relay_on": False, "target_c": 33.0}}}
+    photons["environment"] = {"pd": {"status": "OK", "raw_temperature_c": 33.05}}
     photons["temperature_monitor"] = {"current_c": 33.05, "target_c": 33.0,
                                       "source": "PI.I2C1.BME280.0x77"}
     current = ns["snapshot"](cache)
-    assert current["optical"]["sensor_label"] == "BME PD"
-    assert current["optical"]["current_c"] == 33.05
-    assert current["optical_heater"] == "HOLD / CMD OFF / SET 33.000 C"
+    assert current["optical"] == {"current_c": 33.05, "target_c": 33.0, "sensor_label": "BME PD"}
     cache.ages["CLOCKS"] = 10
     assert ns["snapshot"](cache)["max31865"] == "33.25"
     photons["rtd"]["status"] = "RTD_FAULT"
@@ -221,8 +216,7 @@ def test_stats():
     photons.update(legacy_photons)
     cache.ages["PHOTONS"] = 10
     stale = ns["snapshot"](cache)
-    assert stale["optical_heater"] == "UNAVAILABLE"
-    assert stale["optical"]["heater"] == stale["optical"]["fan"] == "UNAVAILABLE"
+    assert "optical_heater" not in stale and "optical_fan" not in stale
     assert stale["optical"]["current_c"] is None and stale["optical"]["target_c"] is None
     assert all(stale[k] is None for k in voltage_keys)
     assert all(stale[k] is None for k in ("lap_model", "lap_1s", "lap_raw_1s", "lap_adj_1s"))
@@ -529,9 +523,7 @@ def test_photons_detail_lap_source():
     assert health(stats, {"enqueue_failure_this_fragment": 1}) == "QUEUE LOSS"
 
     # Receiving thermal telemetry must not push the LAP summary down.
-    live["rtd"] = {"heater": {"status": "RTD_FAULT", "relay_on": False}}
-    live["optical_fan"] = {"duty_percent": 50, "rpm": 750, "pwm_error": None,
-                           "tach_status": "MEASURED", "tach_error": None}
+    live["rtd"] = {"status": "RTD_FAULT"}
     live["temperature_monitor"] = {"current_c": 29.4, "target_c": 29.5, "tolerance_c": .01,
                                    "error_c": -.1, "status": "LOW"}
     live["campaign"] = {"campaign": "Trial", "public_count": 20, "temperature_monitor": {"target_c": 29.5}}

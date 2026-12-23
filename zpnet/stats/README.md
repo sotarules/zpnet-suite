@@ -65,8 +65,8 @@ count for that second. During dwell it shows elapsed and required seconds.
 
 Read NORM separately. APPLIED, INTERPOLATED, CLAMPED and FIXED all produce a
 LAP. A training hold can coexist with APPLIED, and a coverage gap can show
-FIXED while training is active. The mode describes NOR14 and timing. It does
-not indicate heater power or restart readiness.
+FIXED while training is active. The mode describes NOR14 and timing.
+Check restart readiness separately.
 
 ## Enable the uplink later
 

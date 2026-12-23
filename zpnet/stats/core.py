@@ -17,7 +17,7 @@ from zpnet.shared.photons_voltage import Q_MODELS
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
-    altitude_text, optical_fan_text, optical_heater_text, optical_summary, photons_model_label, window_label,
+    altitude_text, optical_summary, photons_model_label, window_label,
 )
 from zpnet.stats import publisher
 from zpnet.stats.display import display_model, photons_section
@@ -182,7 +182,6 @@ def snapshot(cache):
     gate = field(calibration, "gate")
     optical = optical_summary(photons, field(clocks, "rtd"),
                               fallback_pd=field(clocks, "environment", "pd"))
-    pd_heater = field(photons, "environment", "pd", "heater")
     return {
         "system_time": system_time[11:19] if system_time else None,
         "altitude": altitude_text(field(facts, "gnss", "altitude_m")),
@@ -190,8 +189,6 @@ def snapshot(cache):
         "optical": optical,
         "bme_pi": temperature(field(facts, "environment", "pi")),
         "photons_temperature": field(photons, "temperature_monitor"),
-        "optical_heater": optical_heater_text(pd_heater or field(photons, "rtd", "heater")),
-        "optical_fan": optical_fan_text(field(photons, "optical_fan")),
         "clocks_temperature": field(clocks, "temperature_monitor"),
         "bme_pd": temperature(field(facts, "environment", "pd")),
         "bme_out": temperature(field(facts, "environment", "out")),

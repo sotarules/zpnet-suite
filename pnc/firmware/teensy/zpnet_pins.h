@@ -54,16 +54,9 @@ RXD               Blue          PI_RXD             GF-8802 TX (Pin 13)          
 IO18 (GPIO18)     Orange        GNSS_PPS_RELAY     GF-8802 PPS via Teensy         GNSS PPS relay
 IO23 (GPIO23)     Green         SDA2               Rail SDA2 (Green)              Secondary I2C data (Bus 2)
 IO24 (GPIO24)     Orange        SCL2               Rail SCL2 (Orange)             Secondary I2C clock (Bus 2)
-GPIO27 (pin 13)   Orange        OPTICAL_HEATER_EN  OONO F-1085 CH1 (+)            Active HIGH, normally-OFF outlet
-GND (pin 14)      Black         GND                OONO F-1085 CH1 (-)            Logic return
-GPIO6 (pin 31)    Green         OPTICAL_FAN_TACH   Noctua NF-F12 pin 3            RPM input; pull up to 3.3 V
-GPIO13 (pin 33)   Blue          OPTICAL_FAN_PWM    Noctua NF-F12 pin 4            25 kHz PWM, non-inverted at fan
-GND (pin 34)      Black         GND                Noctua NF-F12 pin 1            Shared ground
-+5V backplane     Yellow/White  FAN_5V             Noctua NF-F12 pin 2            Yellow factory wire; white ZPNet rail
 
-Pi PHOTONS controls the 6 x 8 inch optical heater. Use a hardware pull-down
-for boot/reset and independent overtemperature protection. CH2 is unassigned.
-Pi PHOTONS owns fan PWM and tach. See FAN.md for Pi setup and logic levels.
+The Auber regulates the optical heater independently. The enclosure fan is
+unplugged. Neither device uses Pi GPIO.
 
 =============================================================================*/
 
@@ -410,7 +403,7 @@ Notes:
   does not materially change a DMM IMON reading; use static PHOTONS.ON/OFF when
   verifying the modulation-current delta.
 • The retired EV5491/MP5491 I2C controller and MOSFET daughterboard are removed.
-• Teensy pin 30 is unassigned. The Pi owns the optical heater output.
+• Teensy pin 30 is unassigned.
 • The DRV200 has no ZPNet I2C connection.
 =============================================================================*/
 

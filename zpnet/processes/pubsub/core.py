@@ -118,7 +118,7 @@ STATIC_ROUTE_EDGES: Tuple[Tuple[str, str, str], ...] = (
 
 # Retained only so retired private discovery helpers below remain harmless if
 # called during a mixed-version diagnostic session.  They are not command API.
-SUBSYSTEM_SKIP = {"TIMEBASE_WATCH", "SYSTEM_RTD", "SYSTEM_THERMAL"}
+SUBSYSTEM_SKIP = {"TIMEBASE_WATCH", "SYSTEM_RTD"}
 
 # SERVER TCP configuration
 SERVER_TCP_HOST = "127.0.0.1"     # localhost only — SERVER arrives via reverse tunnel
@@ -473,7 +473,7 @@ def _teensy_rpc_exchange(
     """
     # Never replay a retired arm or target into a still-connected old Teensy.
     if subsystem == "PHOTONS" and command in {"HEATER_START", "HEATER_TARGET"}:
-        return {"success": False, "message": "Heater control moved to PI.PHOTONS", "payload": {}}
+        return {"success": False, "message": "Optical heater control has been removed", "payload": {}}
 
     timeout_s = float(reply_timeout_s)
     timeout_limit = int(max_stable_timeouts)

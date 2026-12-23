@@ -77,7 +77,7 @@ TEMPERATURE_MODEL_ID = int(hashlib.sha256(
 ).hexdigest()[:8], 16)
 
 # Historical RTD-based calibration is frozen above. The live Pi temperature
-# authority now has its own identity and one physical control sensor.
+# authority now has its own identity and one reference sensor (BME280 PD).
 PI_TEMPERATURE_POLICY = {
     **TEMPERATURE_POLICY,
     "sources": {OPTICAL_TEMPERATURE_SENSOR: TEMPERATURE_POLICY["sources"][OPTICAL_TEMPERATURE_SENSOR]},

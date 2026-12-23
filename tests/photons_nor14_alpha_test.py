@@ -138,7 +138,7 @@ class Alpha(unittest.TestCase):
                 core, _fragment_queue=pending, _latest_photons=None,
                 _latest_fragment=None, _fragments_received=0, _fragments_queued=0,
                 _latest_fragment_received_monotonic=None, _latest_fragment_received_utc=None,
-                _fan_snapshot=lambda: {}, _note_ingress_queue_depth=lambda: None,
+                _note_ingress_queue_depth=lambda: None,
                 _cadence_mark=lambda *args: None, _normalizer=core.Normalizer(),
                 _validate_photons_fragment=lambda f: (f["sequence"], f["sequence"], None, f["photons"]),
                 _ppb_checkpoint_runtime=None, _ppb_checkpoint_ingest=lambda stats: {}), \

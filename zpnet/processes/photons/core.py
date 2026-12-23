@@ -33,11 +33,8 @@ from zpnet.processes.photons.nor12 import Nor12Servo
 from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r, nor14_alpha
 from zpnet.processes.photons.nor14_auto import Automatic, DEFAULT_SEED
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
-from zpnet.processes.photons.optical_fan import OpticalFan, TRACE_WINDOWS
-from zpnet.processes.photons.optical_heater import OpticalHeater
-from zpnet.processes.photons.optical_thermal import OpticalThermalServo, ThermalAutoIntent
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
-from zpnet.shared.constants import CACHE_PATH, ZPNET_ROOT, Payload
+from zpnet.shared.constants import ZPNET_ROOT, Payload
 from zpnet.shared.db import DatabaseContentionRetry, DatabaseWorkerSession, open_db, truncate_campaign_tables
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.temperature import OPTICAL_TEMPERATURE_SOURCE
@@ -1997,11 +1994,6 @@ _normalizer = _analysis.normalizer
 _stability = _analysis.stability
 _temperature_stats = _analysis.temperature
 _temperature_target = TemperatureTarget("PHOTONS")
-_heater_command_lock = threading.Lock()
-_heater = OpticalHeater()
-_fan = OpticalFan()
-_thermal_servo = OpticalThermalServo(
-    _heater, _fan, intent=ThermalAutoIntent(CACHE_PATH / "photons-thermal-auto"))
 _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
@@ -5572,12 +5564,7 @@ def _make_photons(
     state["photons"] = copy.deepcopy(instrument)
     state["pd_out_statistics"] = _pd_out_statistics(instrument)
     # Pi observation at receipt, never a claim about every race in this fragment.
-    # Recovery probes are not ingress and have no corresponding actuator snapshot.
-    if "_pi_optical_fan" in fragment:
-        state["optical_fan"] = {
-            **fragment["_pi_optical_fan"],
-            "observation_at_utc": ingress["utc"],
-        }
+    # Recovery probes are not ingress and have no corresponding DAC snapshot.
     if "_pi_laser_dac" in fragment:
         state["laser_dac"] = {
             **copy.deepcopy(fragment["_pi_laser_dac"]),
@@ -9587,7 +9574,6 @@ def _lantern_report_from_photons(photons: Payload) -> Dict[str, Any]:
         "environment": copy.deepcopy(photons.get("environment") or {}),
         "receiver": copy.deepcopy(photons.get("receiver") or {}),
         "rtd": copy.deepcopy(photons.get("rtd") or {}),
-        "optical_fan": copy.deepcopy(photons.get("optical_fan")),
         "temperature": copy.deepcopy(photons.get("temperature") or {}),
         **{key: copy.deepcopy(photons[key]) for key in ("nor12", "nor12r", "nor14_alpha", "nor14_calibration")
            if key in photons},
@@ -9994,7 +9980,6 @@ def on_photons_fragment(fragment: Payload) -> None:
     ingress_utc = _utc_now_z()
     copied["_pi_ingress"] = {"monotonic": ingress_monotonic, "utc": ingress_utc}
     copied["_pi_laser_dac"] = _laser_dac.snapshot()
-    copied["_pi_optical_fan"] = _fan_snapshot()
     with _state_lock:
         _fragments_received += 1
         _latest_fragment = copied
@@ -10608,10 +10593,7 @@ def _runtime_reconcile_teensy_generation(previous_generation: int,
             # Ambient recovery must not override the operator or mistake silence
             # for an enabled producer awaiting detector activation and restore.
             _subsystem_lifecycle_known.set()
-            with _heater_command_lock:
-                _subsystem_enabled.clear()
-                _thermal_servo.cancel()
-                _heater.stop()
+            _subsystem_enabled.clear()
             _campaign_control_ready.clear()
             _runtime_recovery_hold.set()
             _ppb_checkpoint_reacquire_requested.clear()
@@ -10975,10 +10957,7 @@ def cmd_enable(args: Optional[dict]) -> Dict[str, Any]:
                 logging.exception(
                     "⚠️ [photons] ENABLE rollback could not prove Teensy DISABLE"
                 )
-            with _heater_command_lock:
-                _subsystem_enabled.clear()
-                _thermal_servo.cancel()
-                _heater.stop()
+            _subsystem_enabled.clear()
             _subsystem_lifecycle_known.set()
             _campaign_control_ready.clear()
             _runtime_recovery_hold.set()
@@ -11048,10 +11027,6 @@ def cmd_disable(_: Optional[dict]) -> Dict[str, Any]:
                         ),
                     }
 
-        # Subsystem DISABLE is distinct from a campaign STOP. Drop heat first.
-        with _heater_command_lock:
-            _thermal_servo.cancel()
-            _heater.stop()
         prior_hold = _runtime_recovery_hold.is_set()
         prior_campaign_ready = _campaign_control_ready.is_set()
         _campaign_control_ready.clear()
@@ -11074,10 +11049,7 @@ def cmd_disable(_: Optional[dict]) -> Dict[str, Any]:
             # to the Pi before administrative queue cleanup so a cleanup error
             # can never resurrect ambient recovery against a physically disabled
             # producer.
-            with _heater_command_lock:
-                _subsystem_enabled.clear()
-                _thermal_servo.cancel()
-                heater = _heater.stop()
+            _subsystem_enabled.clear()
             _subsystem_lifecycle_known.set()
             _campaign_control_ready.clear()
             _runtime_recovery_hold.set()
@@ -11122,11 +11094,9 @@ def cmd_disable(_: Optional[dict]) -> Dict[str, Any]:
             "message": (
                 "PHOTONS DISABLED"
                 + ("; Pi queue cleanup reported a warning" if retirement_error else "")
-                + ("; heater GPIO LOW unconfirmed" if heater["relay_on"] is None else "")
             ),
             "payload": {
                 "status": "disabled",
-                "heater": heater,
                 "firmware": copy.deepcopy(firmware),
                 "fragment_ingress_retired": int(ingress_retired),
                 "pending_persistence_retired": int(persistence_retired),
@@ -12361,7 +12331,6 @@ def _pi_report_surface() -> Dict[str, Any]:
             "active_campaign": copy.deepcopy(_active_campaign),
             "closing_campaigns": copy.deepcopy(_closing_campaigns),
         }
-    state["optical_fan"] = _fan_snapshot()
     state["recovery"] = _recovery_report_surface()
     state["ppb_checkpoint"] = _ppb_checkpoint_report_surface()
     return state
@@ -12944,7 +12913,6 @@ def cmd_photons_info(_: Optional[dict]) -> Dict[str, Any]:
             "last_structural_rejection": copy.deepcopy(_last_structural_rejection),
         }
     payload["laser_dac"] = _laser_dac.snapshot()
-    payload["optical_fan"] = _fan_snapshot()
     payload["recovery"] = _recovery_report_surface()
     with _campaign_lock:
         payload["lantern"] = {
@@ -13014,7 +12982,6 @@ def cmd_report(_: Optional[dict]) -> dict:
 
     payload["cadence_timing"] = _cadence_report()
     payload["laser_dac"] = _laser_dac.snapshot()
-    payload["optical_fan"] = _fan_snapshot()
     payload["recovery"] = _recovery_report_surface()
     with _campaign_lock:
         payload["lantern"] = {
@@ -13463,130 +13430,17 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": payload}
 
 
-def _fan_with_servo(fan):
-    servo = _thermal_servo.snapshot()
-    if servo["auto_requested"] or servo["status"] == "FAULT":
-        fan["servo"] = servo
-    return fan
-
-
-def _fan_snapshot():
-    return _fan_with_servo(_fan.snapshot())
-
-
-def cmd_fan_info(args: Optional[dict]) -> Dict[str, Any]:
-    trace = 0
-    if args:
-        value = str(args["trace"]) if set(args) == {"trace"} else ""
-        if not (value.isascii() and value.isdigit() and len(value) <= 2 and 1 <= int(value) <= TRACE_WINDOWS):
-            return {"success": False, "message": f"FAN_INFO takes optional trace=1..{TRACE_WINDOWS}"}
-        trace = int(value)
-    # A tach reading remains useful even with no PWM overlay.
-    return {"success": True, "message": "OK", "payload": _fan_with_servo(_fan.control(trace=trace))}
-
-
-def cmd_fan_speed(args: Optional[dict]) -> Dict[str, Any]:
-    value = str(args["percent"]) if isinstance(args, dict) and set(args) == {"percent"} else ""
-    if not (value.isascii() and value.isdigit() and len(value) <= 3 and int(value) <= 100):
-        return {"success": False, "message": "FAN_SPEED requires percent=<integer 0..100>"}
-    with _heater_command_lock:
-        _thermal_servo.cancel()
-        fan = _fan.control(int(value))
-    error = fan["pwm_error"]
-    return {"success": error is None, "message": error or "OK", "payload": fan}
-
-
-def cmd_fan_stop(args: Optional[dict]) -> Dict[str, Any]:
-    if args:
-        return {"success": False, "message": "FAN_STOP takes no arguments"}
-    return cmd_fan_speed({"percent": 0})
-
-
-def cmd_heater_start(args: Optional[dict]) -> Dict[str, Any]:
-    if args:
-        return {"success": False, "message": "HEATER_START uses the PHOTONS TEMPERATURE_TARGET"}
-    with _heater_command_lock:
-        if not _subsystem_enabled.is_set():
-            return {"success": False, "message": "PHOTONS is starting or disabled"}
-        # Explicit manual override cancels coordinated operation.
-        _thermal_servo.cancel()
-        # The configuration is loaded before ENABLE. No RPC or DB wait on ARM.
-        heater = _heater.target(_temperature_target.settings()["target_c"], arm=True)
-    reason = heater.get("error") or heater["status"]
-    if reason == "TARGET_RANGE":
-        reason = "Heater target_c must be between 15 and 40 C inclusive"
-    return {"success": heater["armed"], "message": "OK" if heater["armed"] else reason,
-            "payload": heater}
-
-
-def cmd_heater_stop(_: Optional[dict]) -> Dict[str, Any]:
-    with _heater_command_lock:
-        _thermal_servo.cancel()
-        heater = _heater.stop()
-    off = heater["relay_on"] is False
-    return {"success": off, "message": "OK" if off else "GPIO LOW unconfirmed", "payload": heater}
-
-
-def cmd_heater_info(_: Optional[dict]) -> Dict[str, Any]:
-    return {"success": True, "message": "OK", "payload": _heater.snapshot(diagnostics=True)}
-
-
 def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:
-    args = args or {}
-    message = "OK"
-    with _heater_command_lock:
-        try:
-            settings = _temperature_target.configure(args)
-        except ValueError as exc:
-            return {"success": False, "message": str(exc)}
-        if "target_c" in args:
-            servo = _thermal_servo.retarget(settings["target_c"])
-            if servo is not None:
-                message = f"Target saved. Thermal servo {servo['status']}"
-            else:
-                heater = _heater.target(settings["target_c"])
-                message = f"Target saved. Optical heater {heater['status']}"
-    return {"success": True, "message": message, "payload": settings}
-
-
-def _thermal_reply(state):
-    payload = {**state, "heater": _heater.snapshot(), "fan": _fan.snapshot()}
-    return {"success": state["status"] != "FAULT",
-            "message": state.get("error") or "OK", "payload": payload}
-
-
-def cmd_thermal_start(args: Optional[dict]) -> Dict[str, Any]:
-    if args:
-        return {"success": False, "message": "THERMAL_START uses the PHOTONS TEMPERATURE_TARGET"}
-    with _heater_command_lock:
-        if not _subsystem_enabled.is_set():
-            return {"success": False, "message": "PHOTONS is starting or disabled"}
-        return _thermal_reply(_thermal_servo.start(_temperature_target.settings()["target_c"]))
-
-
-def cmd_thermal_stop(_: Optional[dict]) -> Dict[str, Any]:
-    with _heater_command_lock:
-        return _thermal_reply(_thermal_servo.stop())
-
-
-def cmd_thermal_info(_: Optional[dict]) -> Dict[str, Any]:
-    reply = _thermal_reply(_thermal_servo.snapshot())
-    # Report retrieval succeeds even if the servo reports a hardware fault.
-    reply["success"] = True
-    return reply
+    """Set or query the BME PD reference for reporting and campaign statistics."""
+    try:
+        settings = _temperature_target.configure(args or {})
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
+    return {"success": True, "message": "OK", "payload": settings}
 
 
 COMMANDS = {
-    "THERMAL_START": cmd_thermal_start,
-    "THERMAL_STOP": cmd_thermal_stop,
-    "THERMAL_INFO": cmd_thermal_info,
     "TEMPERATURE_TARGET": cmd_temperature_target,
-    "HEATER_START": cmd_heater_start,
-    "HEATER_STOP": cmd_heater_stop,
-    "HEATER_INFO": cmd_heater_info,
-    "FAN_INFO": cmd_fan_info,
-    "FAN_SPEED": cmd_fan_speed,
-    "FAN_STOP": cmd_fan_stop,
     "NOR12_START": cmd_nor12_start,
     "NOR12_STOP": cmd_nor12_stop,
     "NOR12_INFO": cmd_nor12_info,
@@ -13618,9 +13472,6 @@ COMMANDS = {
 }
 
 _HARD_FAILURE_READ_ONLY_COMMANDS = {
-    "THERMAL_INFO",
-    "HEATER_INFO",
-    "FAN_INFO",
     "DAC_INFO",
     "NOR12_INFO",
     "NOR14_ALPHA_INFO",
@@ -13636,7 +13487,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
 
 
 _STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {
-    "NOR14_CAL_STOP", "STATS_RESET", "REPAIR", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP", "NOR12_STOP",
+    "NOR14_CAL_STOP", "STATS_RESET", "REPAIR", "NOR12_STOP",
 }
 
 
@@ -13670,7 +13521,7 @@ def _hard_failure_guard_command(
         if (
             _hard_failure_active()
             and command not in _HARD_FAILURE_READ_ONLY_COMMANDS
-            and command not in {"NOR14_CAL_STOP", "REPAIR", "DISABLE", "HEATER_STOP", "FAN_STOP", "THERMAL_STOP", "NOR12_STOP"}
+            and command not in {"NOR14_CAL_STOP", "REPAIR", "DISABLE", "NOR12_STOP"}
         ):
             return {
                 "success": False,
@@ -14110,16 +13961,7 @@ def run() -> None:
     finally:
         _campaign_control_ready.clear()
         _nor12.suspend("SHUTDOWN")
-        try:
-            _thermal_servo.close()
-        finally:
-            try:
-                _heater.close()
-            finally:
-                try:
-                    _fan.close()
-                finally:
-                    _calibration.close()
+        _calibration.close()
 
 
 def _run() -> None:
@@ -14148,13 +13990,6 @@ def _run() -> None:
         CAMPAIGN_TYPE_LANTERN,
     )
 
-    # Claim LOW even if the DB or the Teensy is down during startup.
-    _heater.startup(send_command)
-    _fan.startup()
-    # The worker waits for both the loaded target and lifecycle admission.
-    # Commands can cancel pending restoration even before recovery finishes.
-    _thermal_servo.startup(lambda: _temperature_target.settings()["target_c"]
-                           if _subsystem_enabled.is_set() else None)
     # Commands may arrive before DAC adoption. Read any durable stop first.
     _nor12.restore_hold()
     server_setup(
@@ -14197,10 +14032,7 @@ def _run() -> None:
 
     _subsystem_lifecycle_known.set()
     if not bool(lifecycle_report.get("enabled")):
-        with _heater_command_lock:
-            _subsystem_enabled.clear()
-            _thermal_servo.cancel()
-            _heater.stop()
+        _subsystem_enabled.clear()
         _campaign_control_ready.clear()
         _runtime_recovery_hold.set()
         _recovery_status_set("DISABLED", reason="firmware_disabled")
