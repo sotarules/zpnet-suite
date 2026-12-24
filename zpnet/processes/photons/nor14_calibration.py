@@ -763,8 +763,8 @@ class Run:
         self.offset_shadow = nor14_offsets.empty()
         self.discovery = None
         if mode == "AUTO":
-            # No campaign_master row exists between campaigns. Zero is
-            # confined to the calibration tables (campaign_id is NOT NULL).
+            # One AUTO session can span multiple campaign boundaries.
+            # Each release retains its own source detail in the archive.
             self.campaign = [None, 0, None]
             if model["schema"] == POOLED_SCHEMA:
                 self.discovery = Continuous()
@@ -886,23 +886,25 @@ class Run:
         status = c["high1"]["status"]
         self.voltage_coverage[status] = self.voltage_coverage.get(status, 0) + 1
 
-    def collect(self, row):
+    def collect(self, row, prediction=None):
         """Retain one aligned block from committed fragments only."""
         c, p = row["nor14_calibration"], row["nor14_alpha"]
+        if prediction is None:
+            prediction = c
         raw = row["nor12r"]["raw_ns"]
-        h = c["high1"]
-        self.note_coverage(c)
-        here = (c["segment"], row["sequence"])
+        mv = c["high1"]["high1_mv"]
+        self.note_coverage(prediction)
+        here = (prediction["segment"], row["sequence"])
         if self.committed_seq != (here[0], here[1] - 1):
             self.block.clear()
-        if raw is None or h["high1_mv"] is None:
+        if raw is None or mv is None:
             self.block.clear()
             self.committed_seq = None
             return
         self.committed_seq = here
         self.block.append((c["q"], p["rise_ns"], p["fall_ns"], raw,
-                           c["fixed_ns"], c["lap_ns"],
-                           h["high1_mv"], h["lap_ns"]))
+                           c["fixed_ns"], prediction["lap_ns"],
+                           mv, prediction["high1"]["lap_ns"]))
         if len(self.block) == SECONDS:
             batch, self.block = self.block, []
             return here, batch, self._coverage()

@@ -77,6 +77,34 @@ class TrainingPanel(unittest.TestCase):
         self.assertIn("Rev 201   FROZEN", weights[0])
         self.assertTrue(any(s.split()[-9:] == ["0.280", "0.330000", "2", "0.070711", "REPEATED", "0", "0", "-", "-"] for s in weights))
 
+    def test_background_progress_leaves_campaign_weights_pinned(self):
+        auto = dict(profile="Peninsula2", revision=405, session="auto", segment=2, error=None)
+        self.c.update(mode="FROZEN", revision=201, background=auto, status="APPLIED", fall_weight=.31)
+        self.row["nor12r"].update(source="APPLIED", fall_weight=.31)
+        self.info.update(mode="FROZEN", revision=201)
+        self.info["model"].update(revision=201, curves={"ALL": [node(q=.365)]})
+        self.info["model"]["high1"].update(curves={"ALL": []})
+        self.cache = nor14.ReportCache(Mock())
+        self.cache.report = self.info
+        page = nor14.WeightPage()
+        text = self.screen(79)
+        self.assertIn("Pinned rev 201", text)
+        self.assertIn("Background AUTO  Peninsula2  Rev 405   LEARNING", text)
+        self.assertNotIn("paused", text)
+        original = page.render(self.row, False, self.cache, 10, width=79)
+        self.assertIn("Rev 201   FROZEN", original[0])
+        self.assertIn("wF 0.310000", original[1])
+        self.assertEqual(len(original), 10)
+        for reason, error, detail in (("DWELL", None, "Parked 35/300 s"),
+                                      ("STORAGE_ERROR", "write failed", "write failed")):
+            auto.update(revision=406, error=error)
+            self.c["gate"].update(reason=reason, dwell_s=35, pending=False)
+            lines = page.render(self.row, False, self.cache, 10, width=79)
+            self.assertIn(f"Rev 406   {reason}   {detail}", lines[3])
+            self.assertLessEqual(max(map(len, lines)), 79)
+            self.assertEqual(lines[:3] + lines[4:], original[:3] + original[4:])
+        self.cache.read.assert_not_called()
+
     def test_pooled_panel_has_one_curve_per_predictor(self):
         for part, entries in ((self.info["model"], [node(q=.365), node(q=.370)]),
                               (self.info["model"]["high1"], [node(high1_mv=362)])):

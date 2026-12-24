@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from contextlib import nullcontext
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -179,19 +180,56 @@ class Retained(unittest.TestCase):
             db.execute("CREATE TEMP TABLE photons_nor14_calibration "
                        "(profile text, revision int, source_detail_id bigint, model jsonb)")
             db.execute("CREATE TEMP TABLE campaign_detail "
-                       "(id bigint, sequence bigint, campaign_type text, campaign text, viable bool, payload jsonb)")
+                       "(id bigint PRIMARY KEY, sequence bigint, campaign_type text, "
+                       "campaign text, viable bool, payload jsonb)")
             for rev, detail, ref in ((1, 3, model["reference"]), (2, 0, None), (3, 180, model["reference"])):
                 db.execute("INSERT INTO photons_nor14_calibration VALUES (%s,%s,%s,%s)",
                            (cal.LEGACY_PROFILE, rev, detail, json.dumps(dict(model, reference=ref))))
             for v in stream(count=191):
                 c = dict(profile=cal.DEFAULT_PROFILE, mode="AUTO", session=v.session, segment=v.segment,
                          q=v.q, high1=dict(high1_mv=v.high1_mv), gate=dict(reason="LEARNING"))
+                campaign = None
+                if 30 <= v.sequence <= 121 or v.sequence == 150:
+                    # The reference straddles START. Its entire holdback
+                    # belongs to a different pin but to the same AUTO run.
+                    campaign = "Field" if v.sequence <= 60 else "Next"
+                    if v.sequence != 150:  # Pre-upgrade campaigns have no learner.
+                        c["background"] = dict(mode="AUTO", profile=c["profile"],
+                                               session=v.session, segment=v.segment)
+                    c.update(mode="FROZEN", session=campaign, segment=9)
                 if v.sequence == 121:
                     c["gate"]["reason"] = "HEALTH"
                 p = dict(nor14_calibration=c, nor12r=dict(raw_ns=v.rise_ns),
                          nor14_alpha=dict(status="OK", rise_ns=v.rise_ns, fall_ns=v.fall_ns))
                 db.execute("INSERT INTO campaign_detail VALUES (%s,%s,'LANTERN',%s,true,%s)",
-                           (v.detail, v.sequence, "Field" if v.sequence == 150 else None, json.dumps(p)))
+                           (v.detail, v.sequence, campaign, json.dumps(p)))
+            # Leave entire pages with no matches and a large gap in detail IDs.
+            # Sequence 121 is a HEALTH rejection. The final row has HIGH1 only.
+            db.execute("UPDATE pg_temp.campaign_detail SET id=id+1000000 WHERE sequence>121")
+            db.execute("""
+                INSERT INTO pg_temp.campaign_detail
+                SELECT n,sequence,campaign_type,campaign,viable,payload
+                FROM campaign_detail CROSS JOIN generate_series(364, 500) AS n
+                WHERE sequence=121""")
+            db.execute("UPDATE pg_temp.campaign_detail SET payload=payload #- '{nor14_calibration,q}' "
+                       "WHERE sequence=191")
+            original = db.execute("SHOW statement_timeout").fetchone()
+            db.commit()
+            with patch.object(hist, "ARCHIVE_PAGE_ROWS", 32), \
+                 patch.dict(os.environ, ZPNET_PG_STATEMENT_TIMEOUT_MS=""):
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                samples = list(hist.archived(db, model))
+                self.assertEqual(db.execute("SHOW statement_timeout").fetchone(), ("3min",))
+            self.assertEqual([s.sequence for s in samples], [i for i in range(1, 192) if i not in (121, 150)])
+            self.assertEqual((samples[-1].q, samples[-1].high1_mv), (None, 360.))
+            db.commit()
+            self.assertEqual(db.execute("SHOW statement_timeout").fetchone(), original)
+            db.commit()
+            with patch.dict(os.environ, ZPNET_PG_STATEMENT_TIMEOUT_MS="90000"):
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                db.execute("SET LOCAL statement_timeout = '90s'")
+                self.assertEqual(list(hist.archived(db, model)), samples)
+                self.assertEqual(db.execute("SHOW statement_timeout").fetchone(), ("90s",))
             db.commit()
             result = hist.preview(lambda: nullcontext(db), model, "x")
             self.assertEqual((result["seconds"], result["runs"], result["slices"]), (189, 3, 6))

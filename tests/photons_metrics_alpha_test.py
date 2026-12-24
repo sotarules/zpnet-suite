@@ -316,8 +316,15 @@ class AlphaMetrics(unittest.TestCase):
                 else:
                     self.assertEqual(panel["badge"], "● NON-TRAINING · LIVE")
                     self.assertEqual(panel["rows"][0]["label"], "q · FROZEN · REV 201")
+                badge = "● CAMPAIGN · HOLD" if source == "UNAVAILABLE" else "● CAMPAIGN · LIVE"
+                for gate in ("LEARNING", "DWELL", "AWAY", "STORAGE_ERROR"):
+                    current = dict(frame, photons_gate=gate)
+                    self.assertEqual(json.loads(publisher.public_frame(current))["sections"][1],
+                                     dict(panel, badge=badge))
             row["nor14_calibration"].update(status="FAULT", revision=None)
             self.assertEqual(stats.photons_section(stats.snapshot(cache))["badge"], "● NON-TRAINING · FAULT")
+            row["nor14_calibration"]["gate"]["reason"] = "AWAY"
+            self.assertEqual(stats.photons_section(stats.snapshot(cache))["badge"], "● CAMPAIGN · FAULT")
 
     def test_q_stats_compares_sources_and_bookends(self):
         class Cache:

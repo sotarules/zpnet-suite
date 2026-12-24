@@ -135,7 +135,7 @@ class Study:
 
 
 def show(n, studies, cuts, cells):
-    print(f"{n} retained AUTO seconds. Frozen stationary replay. No writes or campaign samples.")
+    print(f"{n} retained AUTO seconds including eligible background training. Read-only frozen replay.")
     print("Production wF for every method. Offsets use 10 prior seconds at zero.")
     print("hard_q switches both axes on q .315-.355. Local tapers inward one q step.")
     print("HIGH1 local learns taper from training q and uses only mV in the field.")

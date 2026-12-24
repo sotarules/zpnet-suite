@@ -194,7 +194,7 @@ def compare(rows, model, cuts=CUTS, horizon=None, detail=False, *, study_factory
 
 
 def show(n, studies, cuts):
-    print(f"Read-only frozen replay, {n} retained AUTO seconds. No science rows or writes.")
+    print(f"Read-only frozen replay, {n} retained AUTO seconds including eligible background training.")
     print("Production [0,1], quarter [-.25,1.25], half [-.5,1.5], one [-1,2], unbounded regularized.")
     print("Only continuous output bounds vary. Precision and priors shared. Median taper on every axis.")
     print(f"Additive = production + local residual, shrunk toward zero by {OFFSET_PRIOR:g} seconds per node.")

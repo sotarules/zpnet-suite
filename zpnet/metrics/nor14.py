@@ -131,6 +131,23 @@ def _parked(g):
     return ""
 
 
+def _background(c, width):
+    """Use the live learner status even while the displayed weights stay pinned."""
+    auto = c.get("background")
+    if c["mode"] != "FROZEN" or not auto:
+        return []
+    gate = c["gate"]
+    reason = gate["reason"]
+    label = f"Background AUTO  {auto['profile']}  Rev {_num(auto['revision'], 'd')}   "
+    if auto["error"]:
+        role = "error"
+        status = f"{reason}   {auto['error'].splitlines()[0]}"
+    else:
+        role = "many" if reason == "LEARNING" else "warning"
+        status = reason + _parked(gate) + f"   {gate['site']}"
+    return [PanelLine(("title", label), (role, status[:max(0, width - len(label))]))]
+
+
 def _status(c, campaign):
     g = c["gate"]
     reason = g["reason"]
@@ -138,7 +155,7 @@ def _status(c, campaign):
         return PanelLine(("error", "FAULT    "), (None, c.get("error") or "Calibration unavailable"))
     if c["mode"] == "FROZEN":
         name = campaign.get("campaign") or "Science campaign"
-        return PanelLine(("title", "FROZEN     "), (None, f"Weights locked for {name}. Learning paused."))
+        return PanelLine(("title", "FROZEN     "), (None, f"Weights locked for {name}."))
     if reason == "LEARNING":
         text = "One minute held for quality checks." if g["pending"] else "Collecting a minute of readings."
         return PanelLine(("many", "LEARNING   "), (None, f"Parked at {g['site']}. {text}"))
@@ -416,11 +433,12 @@ class WeightPage:
         if info:
             self.model = info["model"]
         model = self.model
+        background = _background(c, width)
         if model is None:
-            return [title, notice]
+            return [title, *background, notice]
         grid = Grid("q", c, model, model["q_settings"]["step_q"])
         if not grid.pooled:
-            return [title, "Directional calibration. Press N for training details."]
+            return [title, *background, "Directional calibration. Press N for training details."]
 
         nodes = grid.points["ALL"]
         live = None if grid.value is None else min(grid.scale - 1, max(1, round(grid.value * grid.scale)))
@@ -445,7 +463,7 @@ class WeightPage:
         else:
             lines = [_title(banner), baseline]
             height -= 1
-        window = self._window(grid.scale, height) if self.center is not None else ()
+        window = self._window(grid.scale, height - len(background)) if self.center is not None else ()
         if model["revision"] != c["revision"]:
             now = PanelLine(("once", f"Live rev {c['revision']}   {notice}"))
             live = None
@@ -459,7 +477,7 @@ class WeightPage:
                     now += f"   b {1000*lap['b_ns']:+.2f} ps"
             if live is not None and live not in window:
                 now += "   (PgUp to q)" if live < window.start else "   (PgDn to q)"
-        lines.extend([now, coverage])
+        lines.extend([now, coverage, *background])
         if not window:
             return lines
 
@@ -533,7 +551,7 @@ def _scores(title, scores, model):
 def _comparison(c, info, width, model):
     lines = [_title("TIMING STABILITY (ps)  Matches   APPLIED, INTERPOLATED, CLAMPED, PROVISIONAL")]
     if c["mode"] == "FROZEN":
-        return lines + ["Scoring pauses during a campaign. Changes on the road can be real."]
+        return lines + ["Scores for the pinned revision stay fixed during the campaign."]
     minutes = c["comparison"]
     seconds = info["comparison_seconds"] if info and info["blocks"] == c["blocks"] else None
     tables = []
@@ -596,6 +614,7 @@ def render(row, stale, cache, width=120):
              _status(c, row.get("campaign") or {})]
     if c["status"] == "FAULT":
         return lines + ["", *_timing(row["nor12r"], width)]
+    lines.extend(_background(c, width))
     info, notice = cache.get(c)
     if not frozen:
         distance, speed = _num(gate.get("distance_m"), ".1f"), _num(gate.get("speed_mph"), ".2f")

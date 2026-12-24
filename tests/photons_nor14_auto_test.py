@@ -41,11 +41,11 @@ class AutomaticTest(unittest.TestCase):
         self.addCleanup(self.svc.close)
         self.svc.startup()
 
-    def feed(self, count, temp=30., *, pin=None, final=False, hdop=.6, fix_offset=0,
+    def feed(self, count, temp=30., *, pin=None, name="NOR14Cal1", final=False, hdop=.6, fix_offset=0,
              commit=True, shift=0., optical=None, **navigation):
         for _ in range(count):
             self.seq += 1
-            x = row(self.seq, temp, name="NOR14Cal1", shift=shift)
+            x = row(self.seq, temp, name=name, shift=shift)
             if optical == "HEALTH":
                 x["photons"]["race"]["missed_this_fragment"] = 150
             elif optical == "PAIRS":
@@ -130,7 +130,7 @@ class AutomaticTest(unittest.TestCase):
         saved = self.feed(301)
         self.svc.close()
         for case in ("moving", "away", "quality", "old", "same", "backward",
-                     "reset", "generation", "update", "missing", "campaign", "stale_startup"):
+                     "reset", "generation", "update", "missing", "stale_startup"):
             with self.subTest(case=case):
                 self.boot()
                 self.svc.restore_lookup(None if case == "missing" else saved, {})
@@ -138,10 +138,7 @@ class AutomaticTest(unittest.TestCase):
                 fix = self.seq + {"old": 60, "same": -1, "backward": -2}.get(case, 0)
                 x = add_navigation(row(self.seq), fix, speed_knots=2. if case == "moving" else 0.,
                                    longitude=-118.99 if case == "away" else -119.)
-                if case == "campaign":
-                    x["campaign"].update(nor14_pin=self.svc.pin(), final=True)
-                else:
-                    del x["campaign"]
+                del x["campaign"]
                 if case == "quality":
                     x["gnss"]["navigation"]["hdop"] = 5.
                 if case == "reset":
@@ -192,7 +189,8 @@ class AutomaticTest(unittest.TestCase):
         self.feed(301)
         # Old process decorated these rows, but the persistence queue
         # did not commit them before shutdown.
-        backlog = [self.feed(1, commit=False) for _ in range(130)]
+        backlog = [self.feed(1, pin=pin, commit=False)
+                   for pin in (None, self.svc.pin()) for _ in range(130)]
         self.assertEqual(self.svc.info(None)["revision"], 0)
         self.svc.close()
         self.boot()
@@ -258,7 +256,10 @@ class AutomaticTest(unittest.TestCase):
         self.svc.close()
         self.boot()
         self.svc.restore_pin(pin)
-        self.feed(130, 30.5, pin=pin, shift=2.)
+        self.feed(430, 30.5, pin=pin, shift=2.)
+        newer = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(newer["q_residual_ps"]["60"]["n"], 70)
+        self.assertEqual(newer["b_evidence"]["seconds"], old["b_evidence"]["seconds"] + 130)
         self.assertEqual(self.svc.info()["model"]["q_residual_ps"], recorded)
         self.assertNotIn("q_residual_ps", self.store.load(cal.DEFAULT_PROFILE, 1))
 
@@ -373,16 +374,23 @@ class AutomaticTest(unittest.TestCase):
     def test_optical_gaps_keep_parking_but_drop_unreleased_evidence(self):
         saved = self.save_profile(1, .34, .36)
         self.boot()
+        pin = self.svc.pin()
         self.feed(150, optical="HEALTH")
         self.assertEqual(self.svc.info()["gate"]["dwell_s"], 149)
         self.feed(150)
         for issue in ("HEALTH", "PAIRS", "ADC"):
-            self.feed(69, 30.5)
+            self.feed(69, 30.5, pin=pin)
             self.assertTrue(self.svc.info()["gate"]["pending"])
-            self.feed(1, optical=issue)
+            self.feed(1, pin=pin, optical=issue)
             g = self.svc.info()["gate"]
             self.assertEqual((g["reason"], g["dwell_s"], g["pending"]), (issue, 300, False))
             self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
+        self.feed(69, 30.5, pin=pin)
+        self.feed(1, pin=pin, longitude=-118.99)
+        self.assertEqual(self.gate(), "AWAY")
+        self.assertFalse(self.svc.info()["gate"]["pending"])
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
+        self.feed(300, pin=pin)
         self.feed(1)
         self.assertEqual(self.gate(), "LEARNING")
         self.feed(68)
@@ -397,41 +405,59 @@ class AutomaticTest(unittest.TestCase):
         self.feed(1)
         self.assertEqual(self.gate(), "DWELL")
 
-    def test_provisional_survives_pin_restart_and_final_without_training(self):
+    def test_campaign_restart_restores_dwell_and_pin_but_not_held_evidence(self):
         self.save_profile(1, .34, .36)
         self.boot()
         self.feed(370, 30.5)
         ambient = self.feed(1, 30.5)["nor14_calibration"]
         pin = self.svc.pin()
         rough = self.store.load(cal.DEFAULT_PROFILE)
-        first = self.feed(1, 30.5, pin=pin)["nor14_calibration"]
-        self.assertFalse(self.svc.info()["gate"]["pending"])
+        saved = self.feed(1, 30.5, pin=pin)
+        first = saved["nor14_calibration"]
+        self.assertTrue(self.svc.info()["gate"]["pending"])
+        scatter = {}
+        self.svc.save_lookup(saved, scatter)
         self.svc.close()
         self.boot()
         self.svc.restore_pin(pin)
-        # More than a dwell, a complete minute and its holdback. In AUTO
-        # this would promote both estimates and write a new revision.
-        with patch.object(self.svc.store, "record", wraps=self.svc.store.record) as write:
-            restored = self.feed(421, 30.5, pin=pin)["nor14_calibration"]
-            final = self.feed(1, 30.5, pin=pin, final=True)["nor14_calibration"]
-            write.assert_not_called()
+        self.svc.restore_lookup(saved, scatter)
+        self.seq += 1
+        startup = add_navigation(row(self.seq), self.seq)
+        startup["campaign"]["nor14_pin"] = pin
+        startup["laser_dac"]["mode"] = "MANUAL"
+        startup["nor12"] = dict(status="WARMUP")
+        self.svc.apply(startup)
+        self.commit(startup)
+        self.assertEqual(self.gate(), "STARTUP")
+        self.assertEqual(self.svc.info()["mode"], "FROZEN")
+        restored = self.feed(1, 30.5, pin=pin)["nor14_calibration"]
+        self.assertNotEqual(first["background"]["session"], restored["background"]["session"])
+        self.assertFalse(self.svc.info()["gate"]["pending"])
+        self.feed(68, 30.5, pin=pin)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), rough)
+        self.feed(51, 30.5, pin=pin)
+        final = self.feed(1, 30.5, pin=pin, final=True)["nor14_calibration"]
+        learned = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertIn("60", learned["curves"][cal.POOLED])
+        self.assertGreater(learned["revision"], pin["revision"])
         info = self.svc.info()
         self.assertEqual((info["blocks"], info["scored"], info["comparison"]["n"]), (0, 0, 0))
-        self.assertEqual(info["received_seconds"]["INTERPOLATED"], 422)
-        self.assertEqual(info["received_seconds"]["high1"]["INTERPOLATED"], 422)
+        self.assertEqual(info["received_seconds"]["INTERPOLATED"], 121)
+        self.assertEqual(info["received_seconds"]["high1"]["INTERPOLATED"], 121)
         self.assertEqual(info["model"], cal.describe(rough))
+        self.assertEqual(info["background"]["revision"], learned["revision"])
         for c in (first, restored, final):
             self.assertEqual((c["mode"], c["gate"]["reason"], c["revision"]),
-                             ("FROZEN", "SCIENCE", pin["revision"]))
+                             ("FROZEN", "LEARNING", pin["revision"]))
             for actual, expected in ((c, ambient), (c["high1"], ambient["high1"])):
                 self.assertEqual(actual["application"], "APPLIED")
                 self.assertEqual(actual["fall_weight"], expected["fall_weight"])
                 self.assertEqual(actual["lap_ns"], expected["lap_ns"])
         after = self.feed(1, 30.5)
-        self.assertEqual(self.gate(), "DWELL")
+        self.assertEqual(self.gate(), "LEARNING")
+        self.assertEqual(after["nor14_calibration"]["revision"], learned["revision"])
         for c in (ambient, after["nor14_calibration"]):
             self.assertEqual((c["application"], c["high1"]["application"]), ("APPLIED", "APPLIED"))
-        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), rough)
         self.svc.reset(after)
         blank = self.store.load(cal.DEFAULT_PROFILE)
         self.assertFalse(blank.get("provisional"))
@@ -480,10 +506,15 @@ class AutomaticTest(unittest.TestCase):
     def test_discovery_write_failure_keeps_last_durable_model(self):
         saved = self.save_profile(1, .34, .36)
         self.boot()
-        self.feed(369, 30.5)
+        pin = self.svc.pin()
+        self.feed(369, 30.5, pin=pin)
         with self.assertLogs(level="ERROR"), patch.object(self.svc.store, "record",
                                                          side_effect=RuntimeError("offline")):
-            self.feed(1, 30.5)
+            self.feed(1, 30.5, pin=pin)
+        frozen = self.feed(1, 30.5, pin=pin)["nor14_calibration"]
+        self.assertEqual(frozen["background"]["error"], "offline")
+        self.assertIsNone(self.svc.info()["error"])
+        self.assertEqual((frozen["revision"], frozen["status"]), (1, "CLAMPED"))
         c = self.feed(1, 30.5)["nor14_calibration"]
         self.assertEqual(self.gate(), "STORAGE_ERROR")
         self.assertEqual((c["revision"], c["status"]), (1, "CLAMPED"))
@@ -620,7 +651,8 @@ class AutomaticTest(unittest.TestCase):
             x["campaign"] = core._campaign_decoration_from_firmware(final, {}, x)
             self.svc.apply(x)
             self.assertEqual(x["nor14_calibration"]["revision"], 1)
-            self.assertEqual(self.gate(), "SCIENCE")
+            self.assertEqual(self.gate(), "DWELL")
+            self.assertEqual(x["nor14_calibration"]["background"]["revision"], 2)
             # A damaged Q pin is a visible fault, never permission to adopt.
             del master["nor14_pin"]
             core._rehydrate_pi_campaign(item, source=None, live_report=None,
@@ -645,21 +677,31 @@ class AutomaticTest(unittest.TestCase):
         self.assertAlmostEqual(x["nor14_alpha"]["fall_weight"], .34)
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), saved)
 
-    def test_campaign_discards_held_minute(self):
+    def test_hot_campaign_boundaries_preserve_held_minute_and_parked_learner(self):
         self.boot()
         self.feed(419)
         self.assertTrue(self.svc.info(None)["gate"]["pending"])
         pin = self.svc.pin()
         self.assertEqual(pin["revision"], 0)
-        # A campaign takes ownership just before the next second would
-        # release the first training minute.
-        self.feed(1, pin=pin)
-        self.assertEqual(self.gate(), "SCIENCE")
-        self.assertFalse(self.svc.info(None)["gate"]["pending"])
-        self.feed(1, pin=pin, final=True)
-        self.feed(400)
+        first = self.feed(1, pin=pin, commit=False)
+        bg = first["nor14_calibration"]["background"]
+        self.assertEqual(bg["revision"], 0)
+        self.assertEqual(self.svc.pin(), pin)
+        self.commit(first)
+        next_pin = self.svc.pin()
+        self.assertEqual(next_pin["revision"], 1)
+        final = self.feed(1, pin=pin, final=True)["nor14_calibration"]
+        opened = self.feed(1, name="Summit", pin=next_pin)["nor14_calibration"]
+        self.assertEqual((final["revision"], opened["revision"]), (0, 1))
+        for c in (final, opened):
+            self.assertEqual(c["background"]["revision"], 1)
+            for field in ("session", "segment"):
+                self.assertEqual(c["background"][field], bg[field])
+            self.assertEqual(c["gate"]["dwell_s"], 300)
+        self.feed(1, name="Summit", pin=next_pin, final=True)
+        auto = self.feed(1)["nor14_calibration"]
+        self.assertEqual((auto["session"], auto["segment"]), (bg["session"], bg["segment"]))
         self.assertEqual(self.gate(), "LEARNING")
-        self.assertIsNone(self.store.load(cal.DEFAULT_PROFILE, create=True))
 
     def test_revision_zero_keeps_seed_after_restart(self):
         self.boot()
@@ -822,6 +864,7 @@ class AutomaticTest(unittest.TestCase):
         for p, name in ((old_pin, "Peninsula1"), (pin, "Peninsula2")):
             c = self.feed(1, pin=p)["nor14_calibration"]
             self.assertEqual((c["mode"], c["profile"], c["revision"]), ("FROZEN", name, 2))
+            self.assertEqual(c["background"]["profile"], "Peninsula2")
             self.assertEqual(self.svc.active.snapshot[0], self.store.load(name))
         x = self.feed(1)
         self.svc.reset(x)
@@ -934,36 +977,55 @@ class AutomaticTest(unittest.TestCase):
             self.assertEqual(reply["payload"]["revision"], 4)
         self.assertIsNone(self.store.load(cal.DEFAULT_PROFILE)["reference"])
 
-    def test_campaign_uses_pinned_means_through_restart_and_final(self):
-        self.save_profile(1, .34, .36)
+    def test_frozen_endpoint_trains_and_scores_with_newer_ambient_weights(self):
+        pinned = self.save_profile(1, .34, .36)
         self.boot()
-        self.feed(400, 30.165)
         pin = json.loads(json.dumps(self.svc.pin()))
-        self.assertEqual(pin["revision"], 1)
-        self.feed(60, pin=pin)
-        self.assertEqual(self.gate(), "SCIENCE")
+        temp = 35.8268  # Fixture voltages yield q ≈ .655121, well beyond .280.
+        before = self.feed(1, temp, pin=pin)["nor14_calibration"]
         self.svc.close()
-        # A newer model at startup cannot change a recovered science campaign.
         newest = self.save_profile(2, .44, .46)
         self.boot()
         self.svc.restore_pin(pin)
-        self.feed(60, pin=pin)
-        x = self.feed(400, 30.165, pin=pin)
-        c = x["nor14_calibration"]
-        self.assertEqual((c["revision"], c["status"], c["high1"]["status"]), (1, "APPLIED", "APPLIED"))
+        self.feed(369, temp, pin=pin)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), newest)
+        x = self.feed(1, temp, pin=pin)
+        first = x["nor14_calibration"]
+        self.assertAlmostEqual(first["q"], .655121, places=5)
+        bg = first["background"]
+        self.assertEqual((bg["mode"], bg["revision"], bg["error"]), ("AUTO", 2, None))
+        self.assertNotEqual(bg["session"], first["session"])
+        self.assertIn("131", self.store.load(cal.DEFAULT_PROFILE)["provisional"])
+        next_pin = self.svc.pin()
+        self.feed(50, temp, pin=pin)
+        learned = self.store.load(cal.DEFAULT_PROFILE)
+        self.assertEqual(learned["curves"][cal.POOLED]["131"]["weight"]["n"], 1)
+        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 1), pinned)
+        # Two newer pins can evict revision 1 from the lookup cache while
+        # its active campaign still owns the original snapshot.
+        self.assertGreater(self.svc.pin()["revision"], next_pin["revision"])
+        # The held minute was predicted at revision 2. Neither the campaign's
+        # pin nor the intervening discovery writes may change its score.
+        science = self.svc.info()
+        self.assertEqual(science["background"]["revision"], learned["revision"])
+        self.assertEqual(science["comparison"]["n"], 0)
+        report = self.store.report(bg["session"])
+        for key, weight in (("q_ps", .44), ("high1_ps", .46), ("fixed_ps", .33)):
+            lap = cal.nor14_alpha.preview(x["photons"], weight)["lap_ns"]
+            error = (lap - newest["reference"]["lap_ns"]) * 1000
+            self.assertAlmostEqual(report["comparison"][key]["mean"], error)
+        after = self.feed(1, temp, pin=pin)["nor14_calibration"]
+        for c in (first, after):
+            self.assertEqual((c["mode"], c["revision"], c["quality"]), ("FROZEN", 1, "ENDPOINT"))
+            self.assertEqual(c["lap_ns"], before["lap_ns"])
+            self.assertEqual(c["high1"]["lap_ns"], before["high1"]["lap_ns"])
+        x = self.feed(1, 30.165, pin=pin, final=True)
         self.assertAlmostEqual(x["nor14_alpha"]["fall_weight"], .34)
-        self.assertAlmostEqual(c["high1"]["fall_weight"], .36)
+        self.assertAlmostEqual(x["nor14_calibration"]["high1"]["fall_weight"], .36)
         science = self.svc.info()
         self.assertGreater(science["received_seconds"]["APPLIED"], 0)
         self.assertGreater(science["received_seconds"]["high1"]["APPLIED"], 0)
-        self.assertEqual(science["comparison"]["n"], 0)
-        self.assertEqual(self.gate(), "SCIENCE")
-        x = self.feed(1, 30.165, pin=pin, final=True)
-        self.assertEqual(x["nor14_calibration"]["revision"], 1)
-        self.assertEqual(self.gate(), "SCIENCE")
-        self.feed(1)
-        self.assertEqual(self.gate(), "DWELL")
-        self.assertEqual(self.store.load(cal.DEFAULT_PROFILE), newest)
+        self.assertEqual(self.gate(), "LEARNING")
 
 
 if __name__ == "__main__":

@@ -94,8 +94,10 @@ def photons_section(frame):
         return panel("MODE UNKNOWN", "idle", "NOR14")
 
     training = mode == "AUTO"
+    # Older campaigns emitted SCIENCE and suspended all training.
+    campaign = "NON-TRAINING" if gate == "SCIENCE" else "CAMPAIGN"
     if status == "FAULT":
-        prefix = "TRAINING" if training else "NON-TRAINING"
+        prefix = "TRAINING" if training else campaign
         return panel(prefix + " · FAULT", "red", "CALIBRATION FAULT")
     if training:
         if gate == "DWELL":
@@ -114,12 +116,12 @@ def photons_section(frame):
         label = model if model in Q_MODELS else "NOR14"
         return panel("TRAINING · ACTIVE", "green", label + rev)
 
-    # The science gate always says SCIENCE. Only the canonical LAP tells
-    # us whether a measurement survived. A FIXED fallback is still timed.
+    # The learning gate can change while the campaign revision stays pinned.
+    # Only the canonical LAP determines whether this second was timed.
     if frame.get("lap_source") == "UNAVAILABLE" or frame.get("lap_1s") is None:
         reason = LAP_HOLDS.get(frame.get("lap_reason"), "NO LAP")
-        return panel("NON-TRAINING · HOLD", "red", reason)
-    return panel("NON-TRAINING · LIVE", "green", "FROZEN" + rev)
+        return panel(campaign + " · HOLD", "red", reason)
+    return panel(campaign + " · LIVE", "green", "FROZEN" + rev)
 
 
 def display_model(frame):

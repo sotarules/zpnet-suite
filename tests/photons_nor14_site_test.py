@@ -105,13 +105,34 @@ class ReceiverTest(unittest.TestCase):
         self.feed(self.rmc.replace(",0.0,", ",1.0,"))
         self.assertEqual(self.g.get_gnss_payload(None)["navigation"]["speed_knots"], 1.)
 
+    def test_gps_pps_with_utc_time_carries_navigation_for_parking(self):
+        # Field trace with GPS pulse timing and a leap-second-corrected UTC date.
+        line = "$PERDCRW,TPS1,20261223230732,2,00000000000000,+18,+00,1,-0023.970,+5508*19"
+        self.feed(self.rmc.replace("120000", "230732").replace("191226", "231226"))
+        self.feed(self.gns.replace("120000", "230732"))
+        with patch.object(self.g, "publish") as pub:
+            self.g.ingest_line(line)
+            message = pub.call_args.args[1]
+            self.assertEqual((message["time_status"], message["pps_sync"]), ("LS_FIX", "GPS"))
+            self.assertEqual(message["next_utc"], "2026-12-23T23:07:32Z")
+            row = add_navigation({}, 0)
+            row["gnss"] = dict(message["receiver"], next_utc=message["next_utc"],
+                               time_valid=message["time_valid"], announcement=row["gnss"]["announcement"])
+            row["context_timing"]["context_at_utc"] = message["next_utc"]
+            self.assertEqual(evidence(row, SITE)["reason"], "PARKED")
+            for status in ("0", "1"):
+                self.feed(line[1:-3].replace(",2,00000000000000", f",{status},00000000000000"))
+                self.assertNotIn("navigation", pub.call_args.args[1]["receiver"])
+            self.g.ingest_line(line[:-2] + "00")
+            self.assertNotIn("navigation", pub.call_args.args[1]["receiver"])
+
     def test_only_a_complete_utc_tps1_can_publish_navigation(self):
         good = "PERDCRW,TPS1,20261219120001,2,00000000000000,+18,+00,2,+00002.910,+3100"
         fields = good.split(",")
         invalid = [(i, "") for i in range(2, 10)] + [
             (1, "TPS2"), (2, "20260230120001"), (2, "20261219250001"),
             (2, "20261219120001x"), (3, "0"), (3, "1"),
-            (7, "0"), (7, "1"), (8, "nan"), (9, "bad")]
+            (7, "0"), (7, "6"), (8, "nan"), (9, "bad")]
         with patch.object(self.g, "publish") as pub, patch.object(self.g.logging, "warning"):
             for i, value in invalid:
                 with self.subTest(field=i, value=value):

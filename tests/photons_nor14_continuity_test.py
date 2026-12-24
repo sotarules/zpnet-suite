@@ -69,14 +69,19 @@ class Continuity(unittest.TestCase):
             resumed.apply(b)
             resumed.committed(b, seq)
             self.assertEqual(a["nor14_alpha"], b["nor14_alpha"])
+            # The confirming fix restores earned dwell, with no credit
+            # for the restart interval. Both frozen lookups must agree.
+            for x, dwell in ((a, seq - 1), (b, seq - 2)):
+                self.assertEqual(x["nor14_calibration"]["gate"].pop("dwell_s"), dwell)
             for x in (a, b):
                 c = x["nor14_calibration"]
                 c.pop("session")
+                c["background"].pop("session")
                 self.assertEqual((c["revision"], c["status"], c["high1"]["status"]),
                                  (1, "APPLIED", "APPLIED"))
             self.assertEqual(a["nor14_calibration"], b["nor14_calibration"])
         self.assertIsNone(resumed.pending)
-        self.assertIsNone(resumed.ambient)
+        self.assertEqual(resumed.ambient.block, [])
 
     def test_incomplete_windows_and_missing_low(self):
         svc = self.boot()
@@ -131,7 +136,7 @@ class Continuity(unittest.TestCase):
             self.assertAlmostEqual(c["fall_weight"], w)
             self.assertAlmostEqual(c["high1"]["fall_weight"], h)
             self.assertEqual(self.save(svc, x), {})
-        self.assertEqual((svc.gate["reason"], svc.gate["dwell_s"]), ("DWELL", 0))
+        self.assertEqual((svc.gate["reason"], svc.gate["dwell_s"]), ("DWELL", 122))
         self.assertEqual(svc.ambient.block, [])
         x = self.observation(125, 30.165)
         svc.apply(x)

@@ -94,7 +94,7 @@ is a separate comparison on the same pairs.
 
 ClosedQH1FI starts at revision 0 with the configured prior.
 A failed pair measurement remains unavailable. Leave the instrument parked
-at Peninsula with no named campaign. Allow 300 s of qualifying dwell and
+at the selected profile's site. Allow 300 s of qualifying dwell and
 two complete eligible minutes for the first held minute to commit. The
 first accepted reference uses the new paired data. Grid crossings then
 populate the q and HIGH1 pooled means. Only after the first saved
@@ -181,15 +181,16 @@ operating command is needed. The saved reference, precise coefficients,
 visit counts and Welford moments carry forward.
 
 * **Parking.** The 300-second dwell counts consecutive stationary GNSS
-  observations at Peninsula. HEALTH, PAIRS and unavailable HIGH1 ADC
+  observations at the selected profile's site. HEALTH, PAIRS and unavailable HIGH1 ADC
   readings discard unfinished and held samples while parking continues.
   Collection resumes with fresh samples once the optics recover and the
   dwell is complete. A missing LOW1 alone breaks the q track independently.
   A brief `zr photons` can keep the last committed dwell, including a
   partial count. A fresh parked fix must confirm it on the same producer
   within 60 seconds. No offline time or unfinished samples carry forward.
-  Movement, loss of GNSS evidence, ordinary gaps during live acquisition
-  or a campaign still require a new dwell.
+  Movement, loss of GNSS evidence and ordinary gaps during live acquisition
+  require a new dwell. Starting or ending a campaign preserves earned
+  dwell and any pending samples while the same observations qualify.
 * **Continuous discovery.** Each eligible second updates the nearest
   nonprecision cell on each available axis. Writes still batch ten seconds
   after a clean 60-second holdback. A new reference needs 120 seconds.
@@ -210,10 +211,25 @@ end taper toward the axis median, reaching halfway at four steps. An
 entirely empty axis starts with the configured prior. A missing optical
 index is a separate acquisition condition. Old pins retain their lookup.
 
-Deploy between campaigns. A named campaign pins the entire committed
-revision, including provisional estimates, through restart and the final
-observation. The selected weight can change as the measured index moves.
-Discovery, precision visits, promotions and calibration scoring stay paused.
+### Background learning during a campaign
+
+START pins the entire committed revision, including provisional estimates,
+offsets and endpoint medians, through restart and the final observation.
+The weight can change as the measured index moves along this frozen curve.
+The next START takes the latest committed revision. No reset is needed.
+
+Check **W**, **N** or `zt photons_nor14 --status`. The displayed tables
+belong to the campaign. **Background AUTO** shows the selected profile,
+its independent revision and its actual parking gate. An ENDPOINT can
+remain cyan for the rest of the campaign even after AUTO learns that level.
+Use `zt photons_nor14 --coefficients Peninsula3` to inspect the saved
+coefficients when Peninsula3 is selected.
+
+AUTO learns both axes from committed paired measurements and evaluates its
+own predictions. It never scores a campaign correction as its own. Visiting
+another location does not switch profiles. Profile selection, reset and
+manual backfill remain between-campaign operations.
+
 PROVISIONAL seconds count toward the campaign mean and have their own PROV
 count. APPLIED-only statistics exclude them. Rolling START and END windows
 can also contain earlier ambient seconds.
@@ -228,8 +244,8 @@ These grades describe evidence, not accuracy. Fast seconds never count as
 precision visits. Restart PHOTONS, Metrics and STATS after deployment.
 
 Run the read-only comparison before restarting PHOTONS. It reconstructs
-both policies from the original stationary reference minute, with no saved
-coefficients or campaign rows. The archive must include that minute and
+both policies from the original stationary reference minute, using the
+measured edges on eligible AUTO rows. The archive must include that minute and
 its holdback. Compare RMS and bias for all rows and separately for previous
 gaps. Use --freeze-after N to stop learning after N retained seconds and
 evaluate only subsequent rows. This simulates a frozen stationary test.
@@ -306,8 +322,11 @@ reset or service restart invalidates the previous token. A repeated save
 of the same current token returns its receipt. No new slots means no revision.
 
 The scan starts at the original reference minute and checks that retained
-measurements reproduce it. It uses only committed, campaign-free AUTO learning
-rows, including usable FIXED seconds. Each continuous run releases 10-second
+measurements reproduce it. It uses committed AUTO learning rows, including
+usable FIXED seconds. During a campaign the row must carry an explicit
+background AUTO session and segment. Older campaign rows cannot qualify.
+Keep the source details for replay, including any campaign that supplied
+the reference minute or its holdback. Each continuous run releases 10-second
 slices after 60 more eligible seconds. A break discards the tail. Missing q
 leaves HIGH1 independent. Both axes use the original ten-second discovery rules and the
 original LAP target. No precision visits or scores are replayed. This can

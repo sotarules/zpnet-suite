@@ -1,4 +1,4 @@
-"""PHOTONS policy. Only committed, parked, campaign-free minutes can teach.
+"""PHOTONS policy. Only committed observations at the selected site can teach.
 
 Live predictions never wait for PostgreSQL. A campaign owns a reference to
 an immutable revision, even across a restart or a hot campaign change.
@@ -48,6 +48,16 @@ def _lookup_owner(row, offset=0):
                 update=row["photons"]["stats"]["update_count"] + offset)
 
 
+def _training(row):
+    """Only a live AUTO prediction can own dwell or enter the writer."""
+    c = row.get("nor14_calibration") or {}
+    if row.get("campaign") is not None:
+        c = c.get("background") if c.get("mode") == "FROZEN" else None
+        if not c:
+            return {}
+    return c if c.get("mode") == "AUTO" else {}
+
+
 class Parking:
     """Count verified stationary seconds, with one bounded handoff at restart."""
 
@@ -71,11 +81,12 @@ class Parking:
     def restore(self, row, site, model, profile):
         """Stage earned dwell from the last committed AUTO observation only."""
         self.reset()
-        c = (row or {}).get("nor14_calibration") or {}
-        gate = c.get("gate") or {}
+        if not row:
+            return
+        c = _training(row)
+        gate = (row.get("nor14_calibration") or {}).get("gate") or {}
         seconds = gate.get("dwell_s")
-        if (c.get("mode") != "AUTO" or row.get("campaign") is not None
-                or cal.profile_name(c.get("profile")) != profile or gate.get("site") != self.name
+        if (cal.profile_name(c.get("profile")) != profile or gate.get("site") != self.name
                 or gate.get("required_s") != DWELL_SECONDS
                 or type(seconds) is not int or not 0 < seconds <= DWELL_SECONDS
                 or gate.get("reason") not in ("DWELL", "LEARNING", "HEALTH", "PAIRS", "ADC")):
@@ -269,30 +280,30 @@ class Automatic:
                 raise ValueError("NOR14 lookup checkpoint owner mismatch")
             self.lookup_image = image
 
+    def _learner(self, row):
+        if self.error:
+            raise ValueError(self.error)
+        if self.ambient is None:
+            model = self.loaded or self._blank(self.profile, row)
+            self.ambient = cal.Run("AUTO", self.profile, model, row)
+        return self.ambient
+
     def _select(self, row):
         previous = self.active
         campaign = row.get("campaign")
         if campaign is not None:
             profile, revision = _pin_key(campaign.get("nor14_pin"), self.sites)
-            model = self.pins.get((profile, revision))
-            if revision and not model:
-                raise ValueError(f"unavailable pinned NOR14 revision {revision}")
             if not (self.active and self.active.mode == "FROZEN"
                     and self.active.profile == profile and self.active.campaign == cal.campaign_key(row)
                     and self.active.snapshot[0]["revision"] == revision):
+                model = self.pins.get((profile, revision))
+                if revision and not model:
+                    raise ValueError(f"unavailable pinned NOR14 revision {revision}")
                 model = model or cal.initial("q", row, DEFAULT_SEED,
                     pooled=campaign["nor14_pin"].get("calibration_schema") == cal.POOLED_SCHEMA)
                 self.active = cal.Run("FROZEN", profile, model, row)
         else:
-            if self.error:
-                raise ValueError(self.error)
-            if self.ambient is None:
-                model = self.loaded or self._blank(self.profile, row)
-                self.ambient = cal.Run("AUTO", self.profile, model, row)
-            if self.active is not self.ambient:
-                self.active = self.ambient
-                self.active.reset_live()
-                self.active.last = None
+            self.active = self._learner(row)
         run = self.active
         model = run.snapshot[0]
         settings = cal.configuration(row)
@@ -316,6 +327,40 @@ class Automatic:
             run.voltage.restore(previous.voltage.checkpoint())
         return run
 
+    @staticmethod
+    def _progress(run, observation=None):
+        # The writer can finish during a lookup. The row owns the revision
+        # it actually used, while a status request sees the latest commit.
+        if observation is None:
+            revision, segment = run.snapshot[0]["revision"], run.segment
+        else:
+            revision, segment = observation["revision"], observation["segment"]
+        return dict(mode=run.mode, profile=run.profile, session=run.token,
+                    revision=revision, segment=segment, error=run.error)
+
+    def _background(self, row, fixed, gate):
+        # decorate replaces only the two top-level prediction fields. Start
+        # from the original seed preview, never the campaign's weighted LAP.
+        work = dict(row, campaign=None, nor14_alpha=fixed)
+        try:
+            run = self._learner(work)
+            if cal.epoch(work) != run.epoch:
+                run.reset_live()
+                run.epoch = cal.epoch(work)
+            # Keep the same segment and optical continuity as ordinary AUTO,
+            # even while a gate prevents collection.
+            run.decorate(work)
+            c = work["nor14_calibration"]
+            result = self._progress(run, c)
+            if gate["reason"] == "LEARNING" and not result["error"]:
+                result.update(status=c["status"], lap_ns=c["lap_ns"],
+                              high1={k: c["high1"][k] for k in ("status", "lap_ns")})
+            return result
+        except Exception as exc:
+            # A broken selected profile cannot take the pinned LAP offline.
+            return dict(mode="AUTO", profile=self.profile, session=None,
+                        revision=None, segment=None, error=str(exc))
+
     def apply(self, row):
         """Called only in the admitted live path, after campaign decoration."""
         fixed = row["nor14_alpha"]
@@ -334,16 +379,16 @@ class Automatic:
                 run.decorate(row)
                 c = row["nor14_calibration"]
                 hold = None
-                if science:
-                    # Coverage is observable in the field. A change of LAP
-                    # there is not a stationary calibration error.
-                    run.note_coverage(c)
-                    hold = "SCIENCE"
-                elif run.error:
+                if run.error:
                     hold = "STORAGE_ERROR"
                 elif c["status"] in ("HEALTH", "PAIRS", "FAULT") or c["high1"]["status"] == "ADC":
                     hold = c["status"]
                 self.gate = self.parking.check(row, self.site, hold)
+                if science:
+                    run.note_coverage(c)
+                    c["background"] = self._background(row, fixed, self.gate)
+                    if c["background"]["error"]:
+                        self.gate["reason"] = "STORAGE_ERROR"
                 self.gate["pending"] = self.held is not None and self.gate["reason"] == "LEARNING"
                 c["gate"] = self.gate
                 run.latest = c
@@ -353,7 +398,7 @@ class Automatic:
                 # over RAW or the seed preview. Never switch to a newer model.
                 self.active = None
                 status = "STARTUP" if drive_startup else "FAULT"
-                hold = "SCIENCE" if science else ("STARTUP" if drive_startup else "HOLD")
+                hold = "STARTUP" if drive_startup else ("SCIENCE" if science else "HOLD")
                 self.gate = self.parking.check(row, self.site, hold)
                 self.gate["error"] = str(exc)
                 row["nor14_alpha"] = fixed
@@ -383,9 +428,9 @@ class Automatic:
         """Release each 10 s slice and 60 s block after 60 more clean seconds."""
         with self.lock:
             run = self.ambient
-            c = row.get("nor14_calibration") or {}
-            if (self.closed or not run or run.error or row.get("campaign") is not None
-                    or c.get("session") != run.token or c["gate"]["reason"] != "LEARNING"):
+            c = _training(row)
+            if (self.closed or not run or run.error or c.get("session") != run.token
+                    or row["nor14_calibration"]["gate"]["reason"] != "LEARNING"):
                 self._discard()
                 return
             try:
@@ -395,7 +440,7 @@ class Automatic:
                 self.last_detail = detail
                 if run.committed_seq != (c["segment"], row["sequence"] - 1):
                     self._discard()
-                result = run.collect(row)
+                result = run.collect(row, c)
                 if run.committed_seq is None:
                     self._discard()
                     return
@@ -626,8 +671,11 @@ class Automatic:
         with self.lock:
             if self.active:
                 result = self.active.info()
+                if self.active.mode == "FROZEN":
+                    bg = result["latest"]["background"]
+                    result["background"] = self._progress(self.ambient) if bg["session"] else bg
             else:
-                result = dict(mode="FROZEN" if self.gate["reason"] == "SCIENCE" else "AUTO",
+                result = dict(mode=self.fault["mode"] if self.fault else "AUTO",
                               profile=self.profile, policy=cal.POLICY, seed=DEFAULT_SEED,
                               error=self.gate.get("error") or self.error)
                 if self.fault:

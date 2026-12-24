@@ -204,6 +204,25 @@ class Production(unittest.TestCase):
         self.assertEqual(window["normalized"]["block_count"], 1)
         self.assertEqual(window["applied"]["block_count"], 0)
 
+    def test_background_discovery_cannot_change_campaign_or_rolling_laps(self):
+        self.publish(300)
+        self.start()
+        first = self.publish(1, 35.8268)["nor12r"]
+        self.assertEqual((first["revision"], first["quality"]), (201, "ENDPOINT"))
+        self.publish(119, 35.8268)
+        end = self.publish(1, 35.8268, final=True)
+        auto = end["nor14_calibration"]["background"]
+        self.assertGreater(auto["revision"], first["revision"])
+        self.assertNotAlmostEqual(auto["lap_ns"], first["lap_ns"])
+        lap = end["nor12r"]
+        for key in ("revision", "fall_weight", "lap_ns", "quality"):
+            self.assertEqual(lap[key], first[key])
+        self.assertEqual(end["campaign"]["nor14_pin"]["revision"], 201)
+        for pop, count in ((end["campaign"]["nor14_population"], 121),
+                           (lap["lap_buckets"]["60_sec"], 60)):
+            self.assertEqual(pop["clamped_seconds"], count)
+            self.assertAlmostEqual(pop["mean_lap_ns"], first["lap_ns"], places=5)
+
     def test_high1_prediction_never_substitutes_for_q(self):
         self.publish(60)
         self.publish(30, 30.165)

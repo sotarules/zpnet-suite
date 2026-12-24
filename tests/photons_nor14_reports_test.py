@@ -332,6 +332,24 @@ class Reports(unittest.TestCase):
         self.assertIn("pinned revision", out.getvalue())
         self.assertNotIn("Received seconds", out.getvalue())
 
+    def test_frozen_status_separates_background_learning(self):
+        p = dict(mode="FROZEN", campaign=["Field", 12, "start"], profile="Peninsula1", revision=8,
+                 gate=dict(site="Peninsula", dwell_s=300, required_s=300, pending=False),
+                 background=dict(profile="Peninsula2", revision=12, session="S", segment=1))
+        for reason, error in (("LEARNING", None), ("STORAGE_ERROR", "write failed")):
+            p["gate"].update(reason=reason)
+            p["background"].update(error=error)
+            with patch("zpnet.processes.processes.send_command", return_value=dict(success=True, payload=p)), \
+                    redirect_stdout(StringIO()) as out:
+                self.assertEqual(report.live_status(), 0)
+            text = out.getvalue()
+            self.assertIn("Peninsula1  revision 8  Field  FROZEN", text)
+            self.assertIn("Background AUTO  Peninsula2  revision 12", text)
+            self.assertIn("Learning gate  " + reason, text)
+            self.assertNotIn("paused", text)
+            if error:
+                self.assertIn("AUTO error  write failed", text)
+
     def test_status_errors_and_options(self):
         with patch("zpnet.processes.processes.send_command",
                    return_value=dict(success=False, message="offline")), redirect_stderr(StringIO()) as err:

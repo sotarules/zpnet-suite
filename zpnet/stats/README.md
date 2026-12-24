@@ -56,9 +56,10 @@ count for that second. During dwell it shows elapsed and required seconds.
   means parked dwell is in progress. **HOLD** explains what prevents training,
   for example MOVING, OFF SITE, a GNSS issue, pair loss or a storage error.
   **PARTIAL** means HIGH1 can still learn while q lacks a usable reading.
-* **NON-TRAINING** means a named campaign has frozen the coefficients.
-  **LIVE** means the current second has a LAP. **HOLD** means it has none.
-  The final campaign second still belongs to the frozen run.
+* **CAMPAIGN** uses the pinned coefficients through the final campaign
+  second. **LIVE** means the current second has a LAP. **HOLD** means it has
+  none. AUTO can learn separately in the background. Older **SCIENCE**
+  observations keep the **NON-TRAINING** label.
 * **FAULT** indicates a calibration failure in either mode. **NO FEED** means
   the live observation expired. **MODE UNKNOWN** means the observation did
   not specify a mode. A previous campaign never supplies the current mode.

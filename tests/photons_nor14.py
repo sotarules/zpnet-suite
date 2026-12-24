@@ -645,6 +645,11 @@ def live_status():
         print(f"ERROR  {info['error']}")
     if info.get('site_error'):
         print(f"Training location lookup error  {info['site_error']}")
+    background = info.get('background')
+    if frozen and background:
+        print(f"Background AUTO  {background['profile']}  revision {fmt(background['revision'],0)}")
+        if background['error']:
+            print(f"AUTO error  {background['error']}")
     if gate:
         print(f"Learning gate  {gate['reason']}  {gate['site']}  distance {fmt(gate.get('distance_m'),1)} m  "
               f"speed {fmt(gate.get('speed_mph'),2)} mph  dwell {gate['dwell_s']}/{gate['required_s']} s  "
@@ -677,7 +682,7 @@ def live_status():
         print()
         print_quality(info['model'])
     if frozen and not info.get('error'):
-        print("\nScience campaign. Predictions use the pinned revision. Training and calibration scores are paused.")
+        print("\nScience campaign. Predictions use the pinned revision.")
     if not frozen and info.get('session'):
         print(f"\nSession {info['session']}  precision through seq {info.get('through_sequence','---')}"
               f"  rejected {info.get('rejected',0)}")

@@ -3,10 +3,13 @@ from collections import deque
 import copy
 from itertools import chain, islice
 import json
+import os
 from statistics import fmean
 from typing import NamedTuple
 
 from zpnet.processes.photons import nor14_calibration as cal, nor14_offsets as offsets
+
+ARCHIVE_PAGE_ROWS = 512
 
 
 class Sample(NamedTuple):
@@ -31,6 +34,11 @@ def archived(db, model):
     ref = model["reference"]
     if not ref or model["schema"] != cal.POOLED_SCHEMA:
         raise ValueError("Need a pooled NOR14-QFI reference.")
+    # Only this read-only replay transaction gets extra time on a busy Pi.
+    # Respect an explicit operator timeout, including zero.
+    if not os.environ.get("ZPNET_PG_STATEMENT_TIMEOUT_MS", "").strip():
+        db.execute("SET LOCAL statement_timeout = '3min'")
+
     # Revision zero may never have been saved. A reset creates an empty
     # reference, and a directional-to-pooled migration carries it forward.
     source = db.execute("""
@@ -52,35 +60,55 @@ def archived(db, model):
     if not start:
         raise ValueError("Original reference minute missing from campaign_detail.")
 
-    # Keep null q seconds for HIGH1 and block alignment. A FIXED prediction
-    # still has measured edge times. Never infer an edge from the output LAP.
-    with db.cursor(name="nor14_archive") as cur:
-        cur.itersize = 256
-        cur.execute("""
-            SELECT d.id,d.sequence,c->>'session',(c->>'segment')::bigint,
+    rows = _archive_samples(db, start[0], profile, key)
+    head = list(islice(rows, 2 * cal.SECONDS))
+    minute = head[:cal.SECONDS]
+    if (len(head) != 2 * cal.SECONDS or minute[-1][:2] != (end, ref["sequence"])
+            or any(not b.follows(a) for a, b in zip(head, head[1:]))):
+        raise ValueError("Missing reference minute or its 60 s holdback.")
+    for field in ("q", "rise_ns", "fall_ns", "high1_mv"):
+        values = [getattr(s, field) for s in minute]
+        if None in values or abs(fmean(values) - ref[field]) > 1e-6:
+            raise ValueError(f"Archived {field} does not reproduce the reference.")
+    yield from chain(head, rows)
+
+
+def _archive_samples(db, first, profile, key):
+    # Fetching 256 matches can decode hours of rejected payloads in one
+    # statement. Limit source rows first, within the caller's snapshot.
+    while True:
+        low, high = db.execute("""
+            SELECT min(id), max(id) FROM (
+                SELECT id FROM campaign_detail WHERE id >= %s
+                ORDER BY id LIMIT %s
+            ) AS page""", (first, ARCHIVE_PAGE_ROWS)).fetchone()
+        if high is None:
+            return
+
+        # Keep null q for HIGH1. Only explicit background AUTO observations
+        # own training continuity inside a campaign, never its frozen pin.
+        rows = db.execute("""
+            SELECT d.id,d.sequence,t->>'session',(t->>'segment')::bigint,
                    (c->>'q')::float8,(a->>'rise_ns')::float8,(a->>'fall_ns')::float8,
                    (c#>>'{high1,high1_mv}')::float8
             FROM campaign_detail d
             CROSS JOIN LATERAL jsonb_to_record(d.payload)
                 AS x(nor14_calibration jsonb,nor14_alpha jsonb,nor12r jsonb)
             CROSS JOIN LATERAL (SELECT x.nor14_calibration, x.nor14_alpha) AS z(c,a)
-            WHERE d.id >= %s AND d.campaign_type='LANTERN' AND d.viable
-              AND d.campaign IS NULL AND c->>'profile' IN (%s,%s) AND c->>'mode'='AUTO'
+            CROSS JOIN LATERAL (SELECT CASE
+                WHEN d.campaign IS NULL THEN c
+                WHEN c->>'mode'='FROZEN' THEN c->'background'
+            END) AS learner(t)
+            WHERE d.id BETWEEN %s AND %s AND d.campaign_type='LANTERN' AND d.viable
+              AND t->>'profile' IN (%s,%s) AND t->>'mode'='AUTO'
               AND c#>>'{gate,reason}'='LEARNING' AND a->>'status'='OK'
-              AND c->>'session' IS NOT NULL AND c->>'segment' IS NOT NULL
+              AND t->>'session' IS NOT NULL AND t->>'segment' IS NOT NULL
               AND x.nor12r->>'raw_ns' IS NOT NULL AND c#>>'{high1,high1_mv}' IS NOT NULL
-            ORDER BY d.id""", (start[0], profile, key))
-        rows = (Sample(*row) for row in cur)
-        head = list(islice(rows, 2 * cal.SECONDS))
-        minute = head[:cal.SECONDS]
-        if (len(head) != 2 * cal.SECONDS or minute[-1][:2] != (end, ref["sequence"])
-                or any(not b.follows(a) for a, b in zip(head, head[1:]))):
-            raise ValueError("Missing reference minute or its 60 s holdback.")
-        for field in ("q", "rise_ns", "fall_ns", "high1_mv"):
-            values = [getattr(s, field) for s in minute]
-            if None in values or abs(fmean(values) - ref[field]) > 1e-6:
-                raise ValueError(f"Archived {field} does not reproduce the reference.")
-        yield from chain(head, rows)
+            ORDER BY d.id""", (low, high, profile, key))
+        for row in rows:
+            yield Sample(*row)
+        # A whole page can be filtered out. Advance by the last source ID.
+        first = high + 1
 
 
 def preview(database, model, token):

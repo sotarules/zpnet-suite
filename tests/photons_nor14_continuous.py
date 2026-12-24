@@ -125,7 +125,7 @@ def show(model, scores, counts, freeze):
                                          if isinstance(k, tuple) and k[0] == name))
     print("Old gap = previous lookup needed seed. Middle = q 0.3225 to 0.3475 inclusive.")
     print("Previous HIGH1 uses seed when unavailable for this comparison only.")
-    print("No science rows, installed weights or database writes.")
+    print("Eligible AUTO measurements only, including background training. No installed weights or writes.")
 
 
 def main():

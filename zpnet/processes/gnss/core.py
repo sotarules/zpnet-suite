@@ -588,12 +588,13 @@ def parse_crw(line: str) -> Optional[str]:
         GNSS.tps1_clock_drift_ppb  = float(parts[8])
         temp_raw = strip_checksum(parts[9])
         GNSS.tps1_temperature_c    = int(temp_raw) / 100.0
-        # The legacy time_valid field also covers pre-fix and unknown
-        # leap-second states. Require this complete UTC-synchronized record.
+        # GF-880X §6.10: field 3 establishes the sentence's UTC date and
+        # time. Field 7 describes sub-second PPS alignment. GPS (1) can
+        # carry a UTC fix for parking. RTC (0) and unknown sources cannot.
         if (len(parts) == 10 and parts[1] == "TPS1" and _checksum_ok(line)
                 and len(datetime_s) == 14 and datetime_s.isdigit()
                 and parts[4].isdigit() and math.isfinite(GNSS.tps1_clock_drift_ppb)
-                and GNSS.tps1_time_status == 2 and GNSS.tps1_pps_status in (2, 3, 4, 5)):
+                and GNSS.tps1_time_status == 2 and GNSS.tps1_pps_status in (1, 2, 3, 4, 5)):
             return datetime.strptime(datetime_s, "%Y%m%d%H%M%S").isoformat() + "Z"
     except (IndexError, ValueError, OverflowError) as e:
         logging.warning("[parse_crw] failed to parse TPS1: %s — %s", e, line)
