@@ -91,9 +91,23 @@ class Readiness(unittest.TestCase):
                     self.assertEqual(report.main(["zt", "--readiness", "--revision", "7"]), 1)
                     self.assertIn(reason, err.getvalue())
 
+    def test_high1_uses_mv_coverage_unless_diagnostic_q_requested(self):
+        m = cal.to_high1(self.model())
+        m["high1"]["curves"][cal.POOLED]["350"] = dict(weight=dict(n=2, mean=.32))
+        with patch.object(report, "load_coefficients", return_value=dict(m, profile="Field")):
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(report.main(["zt", "--readiness"]), 0)
+            self.assertIn("HIGH1 mV 320.0000 through 400.0000", out.getvalue())
+            self.assertIn("Repeat visits at 1", out.getvalue())
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(report.main(["zt", "--readiness", "--q-min", "0.2"]), 0)
+            self.assertIn("Diagnostic coverage only", out.getvalue())
+            self.assertIn("Repeat visits at 0", out.getvalue())
+
     def test_bad_arguments(self):
         for args in ("--q-min .2", "--status --revision 1", "--readiness --q-min nan",
                      "--readiness --q-max inf", "--readiness --q-min -.01", "--readiness --q-max 2",
+                     "--readiness --mv-max 200", "--readiness --mv-min 300 --q-max .4",
                      "--readiness --q-min .6", "--readiness --q-max .1", "--readiness --revision -1",
                      "--readiness Field", "--readiness --fast", "--readiness --coefficients"):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
@@ -147,6 +161,30 @@ class Reports(unittest.TestCase):
         q = next(line.split() for line in out.getvalue().splitlines() if line.startswith("q_ps"))
         self.assertEqual(q[1:5], ["-1.00", "2.00", "1.73", "6.50"])
         self.assertEqual(q[-1], "-4.50")
+
+    def test_high1_status_and_tap_show_the_applied_offset_without_low1(self):
+        row = calibration_row(1, temp=26.)
+        del row["photons"]["pd_out"]["low1_mv"]
+        model = cal.initial("high1", row, .33, pooled=True)
+        model["high1"]["offsets_ns"] = {"419": -.02, "420": -.02, "421": -.02}
+        run = cal.Run("AUTO", "Field", model, row)
+        run.decorate(row)
+        run.latest = row["nor14_calibration"]
+        run.note_coverage(run.latest)
+        lap = row["nor12r"] = nor12r.q_result(row)
+        reply = dict(success=True, payload=dict(run.info(), lap=lap))
+        with patch("zpnet.processes.processes.send_command", return_value=reply), redirect_stdout(StringIO()) as out:
+            self.assertEqual(report.live_status(), 0)
+        text = out.getvalue()
+        for field in ("NOR14-HIGH1", "Crossover YES", "b -20.00 ps", "q diagnostic",
+                      "Received seconds 1", "PROVISIONAL q 0  HIGH1 1"):
+            self.assertIn(field, text)
+        stream = BytesIO(json.dumps(dict(type="publish", topic="PHOTONS", payload=row)).encode())
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(tap.watch(stream, 1, None), 0)
+        self.assertIn("NOR14-HIGH1 LAP", out.getvalue())
+        self.assertIn("FL-RL ns", out.getvalue())
+        self.assertIn("-20.00", out.getvalue())
 
     def test_fixed_status_and_rolling_coverage(self):
         hour = dict(applied_seconds=120, fixed_seconds=20, unavailable_seconds=4, missing_seconds=1,
@@ -231,6 +269,8 @@ class Reports(unittest.TestCase):
         self.assertEqual((irq["phase_gap_ns"], irq["bracket_ns"]), ("", ""))
         self.assertIn("Recorded NOR14-Q  #7", err.getvalue())
         self.assertIn("Recorded NOR14-QFI  #7", err.getvalue())
+        self.assertIsNone(report.exclusion(dict(fi, pi_model="NOR14-HIGH1")))
+        self.assertIsNotNone(report.exclusion(dict(row, pi_model="NOR14-HIGH1")))
         self.assertIsNotNone(report.exclusion(dict(fi, pulse="500")))
         self.assertIsNotNone(report.exclusion(dict(fi, pi_model="NOR14-Q")))
         with patch.object(report.sd, "scan", return_value=(x for x in [fi])), redirect_stdout(StringIO()) as out:
@@ -238,6 +278,26 @@ class Reports(unittest.TestCase):
         self.assertIn("RX interrupt widths", out.getvalue())
         self.assertNotIn("bracket", out.getvalue())
         self.assertNotIn("phase", out.getvalue())
+
+    def test_high1_coefficients_display_cell_residuals_and_untapered_offsets(self):
+        model = cal.initial("high1", calibration_row(1), .33, pooled=True)
+        model["high1"]["offsets_ns"] = {"350": -.02}
+        model["high1_residual_ps"] = {"350": dict(n=1, mean=21., m2=0.)}
+        with redirect_stdout(StringIO()) as out:
+            report.print_coefficients(cal.describe(model))
+        self.assertIn("HIGH1 mV   b at FL=RL", out.getvalue())
+        self.assertRegex(out.getvalue(), r"350[.]0 +-20[.]00")
+        self.assertRegex(out.getvalue(), r"350[.]0 +1 +[+]21[.]00 +n/a")
+
+    def test_published_high1_never_compares_itself_to_itself(self):
+        row = dict(pi_model="NOR14-HIGH1", lap_source="APPLIED", lap_n=2, lap_ns=5140.,
+                   high1_status="APPLIED", high1_lap_ns=5140., raw_n=3, raw=5150., edge=dict(n=2))
+        tally = report.PublishedLaps()
+        tally.observe(row)
+        self.assertEqual(tally.seconds["APPLIED", "q"], 0)
+        tally.observe(dict(row, q_status="CLAMPED", q_lap_ns=5141.))
+        self.assertEqual(tally.means(("CLAMPED", "q")), "5141.000000")
+        self.assertEqual(tally.means(("CLAMPED", "HIGH1")), "5140.000000")
 
     def test_qfi_live_and_noise(self):
         row = observation(qfi=True)

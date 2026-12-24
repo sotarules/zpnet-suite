@@ -1,17 +1,19 @@
 """Pi-only LAP translations. The existing nor12r JSON slot is versioned by schema.
 
-The receiver and CORE keep their RAW witness. NOR14-QFI owns the Pi LAP on
+The receiver and CORE keep their RAW witness. NOR14-HIGH1 owns the Pi LAP on
 QFI4. Preserve the earlier models for archived data and open campaigns.
 """
 import math
 
 from zpnet.shared.photons_voltage import (
-    LEGACY_Q_MODEL, NOR12_SECONDS, NOR12_THRESHOLD_MV, Q_MODEL, Q_MODELS,
+    HIGH1_MODEL, LEGACY_Q_MODEL, NOR12_SECONDS, NOR12_THRESHOLD_MV, Q_MODEL, Q_MODELS,
 )
 
 RAW_SCHEMA = "PI_PHOTONS_RAW_V1"
 RAW_MODEL = "RAW"
 Q_SCHEMA = "PI_PHOTONS_NOR14Q_V1"
+# Both axes use the existing paired population and checkpoint format.
+PAIRED_MODELS = (Q_MODEL, HIGH1_MODEL)
 
 
 def raw_result(row):
@@ -28,7 +30,7 @@ def raw_result(row):
 _FIXED_REASONS = {"WARMUP", "NO_DIRECTION", "NO_COVERAGE", "ADC", "THRESHOLD"}
 
 
-def q_result(row, *, model=Q_MODEL):
+def q_result(row, *, model=None):
     """Publish exactly the pair mean selected at this fragment's live boundary.
 
     The calibrated weight can itself equal the seed. Classify by the lookup
@@ -36,6 +38,9 @@ def q_result(row, *, model=Q_MODEL):
     or HIGH1 estimate is eligible to fill a hole in the paired population.
     """
     edge, cal = row["nor14_alpha"], row["nor14_calibration"]
+    high = cal.get("sensor") == "high1"
+    if model is None:
+        model = HIGH1_MODEL if high else Q_MODEL
     raw = row["nor12r"]["raw_ns"]
     reason = cal["status"]
     source = "UNAVAILABLE"
@@ -59,6 +64,7 @@ def q_result(row, *, model=Q_MODEL):
         flight = dict(n=n, mean=lap)
     return dict(schema=Q_SCHEMA, sequence=row["sequence"], model=model,
                 source=source, reason=reason,
+                **({k: cal.get(k) for k in ("high1_mv", "delta_ns", "crossover")} if high else {}),
                 **({k: cal[k] for k in ("application", "quality", "lookup")}
                    if lap is not None and cal.get("application") else {}),
                 profile=cal["profile"], revision=cal["revision"],

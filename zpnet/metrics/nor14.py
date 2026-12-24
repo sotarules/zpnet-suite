@@ -6,7 +6,7 @@ from itertools import zip_longest
 
 from zpnet.shared.display_format import nor14_baseline
 from zpnet.shared.nor14_grid import Surface, POLICY
-from zpnet.shared.photons_voltage import Q_MODELS
+from zpnet.shared.photons_voltage import HIGH1_MODEL, Q_MODELS
 
 
 class PanelLine(str):
@@ -222,6 +222,11 @@ def _timing(lap, width):
 _LEGS = {"ASC": "Rising", "DESC": "Falling", "ALL": "Levels"}
 
 
+def _separation(c):
+    """Use the producer's crossover decision, including at exact equality."""
+    return f"FL-RL {c['delta_ns']:+.3f} ns" + ("  CROSSOVER" if c.get("crossover") else "")
+
+
 class Grid:
     """Plot exact grid points. Keep evidence separate from the operational curve."""
 
@@ -391,21 +396,22 @@ class Grid:
 
 
 class WeightPage:
-    """Keep q levels in fixed screen rows as the pooled curve grows."""
+    """Keep levels in fixed screen rows as the pooled curve grows."""
 
     def __init__(self):
         self.owner = self.model = self.center = None
         self.page = 0
 
-    def _window(self, scale, height):
+    def _window(self, grid, height):
         # Anchor pages to the initial center. Keep one overlap row, and
         # return to the same page after visiting a partial page at either end.
-        count = min(scale - 1, max(1, height - 5))
+        low, high = (1, grid.scale - 1) if grid.is_q else (0, 3300 * grid.scale)
+        count = min(high - low + 1, max(1, height - 5))
         step = max(1, count - 1)
-        last = scale - count
-        origin = min(last, max(1, self.center - count // 2))
-        self.page = max((1 - origin) // step, min(self.page, math.ceil((last - origin) / step)))
-        first = min(last, max(1, origin + self.page * step))
+        last = high - count + 1
+        origin = min(last, max(low, self.center - count // 2))
+        self.page = max((low - origin) // step, min(self.page, math.ceil((last - origin) / step)))
+        first = min(last, max(low, origin + self.page * step))
         return range(first, first + count)
 
     def render(self, row, stale, cache, height, move=0, width=120):
@@ -413,13 +419,13 @@ class WeightPage:
         if not row or stale:
             return [title, "Waiting for live PHOTONS data."]
         c = row.get("nor14_calibration")
-        if not c or c.get("sensor") != "q" or not c.get("gate"):
-            return [title, "No q calibration on this feed."]
+        if not c or c.get("sensor") not in ("q", "high1") or not c.get("gate"):
+            return [title, "No automatic calibration on this feed."]
         if c["status"] == "FAULT" or c["revision"] is None:
             return [title, PanelLine(("error", c.get("error") or c["status"]))]
 
         frozen = c["mode"] == "FROZEN"
-        owner = c["profile"], c["session"], c["mode"], c["revision"] if frozen else None
+        owner = c["profile"], c["sensor"], c["session"], c["mode"], c["revision"] if frozen else None
         if owner != self.owner:
             self.owner, self.model, self.center = owner, None, None
             self.page = 0
@@ -436,23 +442,29 @@ class WeightPage:
         background = _background(c, width)
         if model is None:
             return [title, *background, notice]
-        grid = Grid("q", c, model, model["q_settings"]["step_q"])
+        high = c["sensor"] == "high1"
+        part = model["high1"] if high else model
+        axis = "HIGH1" if high else "q"
+        unit = "mV" if high else "q"
+        grid = Grid(axis, c, part, part["step_mv"] if high else part["q_settings"]["step_q"])
         if not grid.pooled:
             return [title, *background, "Directional calibration. Press N for training details."]
 
         nodes = grid.points["ALL"]
-        live = None if grid.value is None else min(grid.scale - 1, max(1, round(grid.value * grid.scale)))
+        live = None if grid.value is None else round(grid.value * grid.scale)
+        if grid.is_q and live is not None:
+            live = min(grid.scale - 1, max(1, live))
         coverage = "No visits yet."
         if nodes:
             lo, hi = min(nodes), max(nodes)
             span = hi - lo + 1
-            coverage = (f"Learned {len(nodes)}/{span} levels   q {grid.level(lo)} - {grid.level(hi)}"
+            coverage = (f"Learned {len(nodes)}/{span} levels   {unit} {grid.level(lo)} - {grid.level(hi)}"
                         f"   Gaps {span - len(nodes)}")
         if grid.provisional:
             coverage += f"   PROVISIONAL {len(grid.provisional)}"
         if self.center is None:
             self.center = (min(grid.levels) + max(grid.levels)) // 2 if grid.levels else live
-            if self.center is None and grid.surface:
+            if self.center is None and grid.surface and grid.is_q:
                 self.center = grid.scale // 2
 
         state = "FROZEN" if frozen else c["gate"]["reason"] + _parked(c["gate"])
@@ -463,28 +475,38 @@ class WeightPage:
         else:
             lines = [_title(banner), baseline]
             height -= 1
-        window = self._window(grid.scale, height - len(background)) if self.center is not None else ()
+        window = self._window(grid, height - len(background)) if self.center is not None else ()
         if model["revision"] != c["revision"]:
             now = PanelLine(("once", f"Live rev {c['revision']}   {notice}"))
             live = None
         else:
             lap = row["nor12r"]
-            now = f"q now {_num(grid.value)}"
+            now = f"HIGH1 {_num(grid.value, '.3f')} mV" if high else f"q now {_num(grid.value)}"
             if lap.get("model") in Q_MODELS:
                 state = lap.get("application", lap["source"])
                 now += f"   {state}   wF {_num(lap['fall_weight'])}"
                 if "b_ns" in lap:
                     now += f"   b {1000*lap['b_ns']:+.2f} ps"
+            if high and c.get("delta_ns") is not None:
+                now += "   " + _separation(c)
             if live is not None and live not in window:
-                now += "   (PgUp to q)" if live < window.start else "   (PgDn to q)"
+                move = "PgUp" if live < window.start else "PgDn"
+                if high:
+                    coverage += f"   ({move})"
+                else:
+                    now += f"   ({move} to q)"
+            if high and len(now) > width:
+                now = " ".join(now.split())
+            if high and c.get("crossover"):
+                now = PanelLine((None, now.removesuffix("CROSSOVER")), ("warning", "CROSSOVER"))
         lines.extend([now, coverage, *background])
         if not window:
             return lines
 
-        heading = _title(f"{'q':>7}  {'Coefficient':>11}  {'Visits':>9}  {'SD':>10}")
+        heading = _title(f"{unit:>7}  {'Coefficient':>11}  {'Visits':>9}  {'SD':>10}")
         if grid.surface:
-            offsets = "offsets_ns" in model
-            residuals = model.get("q_residual_ps", {})
+            offsets = "offsets_ns" in part
+            residuals = model.get("high1_residual_ps" if high else "q_residual_ps", {})
 
             compact = width < (109 if offsets else 99)
 
@@ -497,10 +519,11 @@ class WeightPage:
                         + (f" {b:>9}" if offsets else "")
                         + f" {count:>10} {bias:>18} {residual:>16}")
 
-            headers = (("wF", "V", "wF SD", "Evidence", "Fast", "b ps", "Res N", "Mean ps", "SD ps")
-                       if compact else ("Coefficient", "Visits", "wF SD", "Evidence", "Fast s", "b ps",
+            b_label = "b0 ps" if high else "b ps"
+            headers = (("wF", "V", "wF SD", "Evidence", "Fast", b_label, "Res N", "Mean ps", "SD ps")
+                       if compact else ("Coefficient", "Visits", "wF SD", "Evidence", "Fast s", b_label,
                                         "Residual N", "Residual Mean (ps)", "Residual SD (ps)"))
-            heading = _title(f"{'q':>7}" + columns(*headers))
+            heading = _title(f"{unit:>7}" + columns(*headers))
         lines.append(heading)
         for k in window:
             weight = nodes[k]["weight"] if k in nodes else None
@@ -514,7 +537,7 @@ class WeightPage:
                 mean = _num(value)
                 seconds = grid.surface.nodes.get(k, {}).get("seconds", 0)
                 role = _EVIDENCE_ROLE[grade]
-                b = f"{1000*model['offsets_ns'].get(str(k), 0.):+.2f}" if offsets else ""
+                b = f"{1000*part['offsets_ns'].get(str(k), 0.):+.2f}" if offsets else ""
                 cell = residuals.get(str(k), {})
                 count = cell.get("n", 0)
                 bias = _num(cell.get("mean"), "+.2f")
@@ -526,9 +549,10 @@ class WeightPage:
             lines.append(PanelLine(("active" if mark else role, f"{'>' if mark else ' '}{grid.level(k):>6}"),
                                    (role, body)))
         if grid.surface:
-            lines.append(_title("PgUp/PgDn  Home center  N details  wF SD 2+ visits  Residual SD 2+ AUTO s"))
+            hint = "b0 at FL=RL   b applied above" if high else "wF SD 2+ visits  Residual SD 2+ AUTO s"
+            lines.append(_title("PgUp/PgDn  Home center  N details  " + hint))
             return lines
-        lines.append(_title("PgUp/PgDn   Home center   N details   > nearest q   SD = spread (2+ visits)"))
+        lines.append(_title(f"PgUp/PgDn   Home center   N details   > nearest {unit}   SD = spread (2+ visits)"))
         return lines
 
 
@@ -539,7 +563,9 @@ def _scores(title, scores, model):
     lines = [_title(f"{title}   {n:,} matches{duration}")]
     columns = ("Bias", "Spread", "RMS error", "Drift / h")
     lines.append(f"{'Method':<12}" + "".join(f"{s:>12}" for s in columns))
-    for label, key in ((model, "q_ps"), ("HIGH1", "high1_ps"), ("Fixed 0.33", "fixed_ps"), ("RAW", "raw_ps")):
+    methods = ((model, "high1_ps"), ("q", "q_ps")) if model == HIGH1_MODEL else (
+        (model, "q_ps"), ("HIGH1", "high1_ps"))
+    for label, key in (*methods, ("Fixed 0.33", "fixed_ps"), ("RAW", "raw_ps")):
         d = scores[key]
         mean, sd = d["mean"], d["sd"]
         rms = math.sqrt(mean**2 + (n-1)/n * (sd or 0.)**2)
@@ -596,13 +622,14 @@ def render(row, stale, cache, width=120):
                 PanelLine(("warning", "Waiting for live PHOTONS data." if not row
                            else "PHOTONS feed paused. Waiting for fresh readings."))]
     c = row.get("nor14_calibration")
-    if not c or c.get("sensor") != "q" or not c.get("gate"):
+    if not c or c.get("sensor") not in ("q", "high1") or not c.get("gate"):
         return [_title("NOR14   TRAINING"), "", "No automatic calibration report on this feed."]
 
+    high = c["sensor"] == "high1"
     gate, h = c["gate"], c["high1"]
     frozen = c["mode"] == "FROZEN"
     lap_model = row["nor12r"].get("model")
-    predictor = lap_model if lap_model in Q_MODELS else "q"
+    predictor = lap_model if lap_model in Q_MODELS else HIGH1_MODEL if high else "q"
     banner = (f"NOR14   TRAINING    {predictor}   {c['profile']}   "
               f"{'Pinned rev' if frozen else 'Rev'} {_num(c['revision'], 'd')}   Seq {row['sequence']}")
     if len(banner) + 17 <= width:
@@ -612,8 +639,9 @@ def render(row, stale, cache, width=120):
     lines = ["\0" + str(c["session"]), _title(banner),
              "Training goal   Keep measured travel time (LAP) steady as the pulse changes.",
              _status(c, row.get("campaign") or {})]
-    if c["status"] == "FAULT":
+    if c["revision"] is None or c["status"] == "FAULT":
         return lines + ["", *_timing(row["nor12r"], width)]
+    q = c["q_prediction"] if high else c
     lines.extend(_background(c, width))
     info, notice = cache.get(c)
     if not frozen:
@@ -623,12 +651,14 @@ def render(row, stale, cache, width=120):
         lines.append(f"Distance   {distance} m   {speed} mph    "
                      f"Session minutes {c['blocks']}    Rejected fits {_num(rejected, 'd')}")
     lines.extend(["", *_timing(row["nor12r"], width), ""])
+    if high and c.get("delta_ns") is not None:
+        lines[-1] = PanelLine(("warning" if c.get("crossover") else "title", _separation(c)))
     if notice:
         lines.append(PanelLine(("once", notice)))
     if info:
         model = info["model"]
         lines.append(nor14_baseline(model))
-        grids = [Grid("q", c, model, model["q_settings"]["step_q"]),
+        grids = [Grid("q", q, model, model["q_settings"]["step_q"]),
                  Grid("HIGH1", h, model["high1"], model["high1"]["step_mv"])]
         pooled = all(g.pooled for g in grids)
         lines.extend([_title("SIGNAL COVERAGE    All visits combined, regardless of trend." if pooled else
@@ -638,7 +668,12 @@ def render(row, stale, cache, width=120):
                                 ("title", "> current level" if pooled else "> active direction")), ""])
         position = ("Threshold position within the pulse" if c["q"] is None
                     else f"Trigger at {c['q']:.1%} of the pulse height")
-        for grid, description in zip(grids, (position, "Top of the pulse (comparison only)")):
+        if high:
+            grids.reverse()
+            descriptions = ("Top of the pulse (active)", position + " (comparison only)")
+        else:
+            descriptions = (position, "Top of the pulse (comparison only)")
+        for grid, description in zip(grids, descriptions):
             d = grid.data
             counts = f"{d['nodes']} learned  {d['visits']} visits"
             if grid.provisional:
@@ -648,8 +683,9 @@ def render(row, stale, cache, width=120):
             lines.extend([grid.caption(), *details, *grid.coverage(width), ""])
 
     else:
-        lines.extend([f"q   {_num(c['q'])}  {c.get('application', c['status'])}    "
-                      f"HIGH1   {_num(h['high1_mv'], '.3f')} mV  {h.get('application', h['status'])}", ""])
+        q_line = f"q   {_num(c['q'])}  {q.get('application', q['status'])}"
+        h_line = f"HIGH1   {_num(h['high1_mv'], '.3f')} mV  {h.get('application', h['status'])}"
+        lines.extend([h_line + "    " + q_line if high else q_line + "    " + h_line, ""])
 
     lines.extend(_comparison(c, info, width, predictor))
     if not info:

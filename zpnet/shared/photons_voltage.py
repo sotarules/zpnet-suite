@@ -43,7 +43,8 @@ RAW500_ACQUISITION_ID = 0x52353030  # R500: same RAW timing contract, new physic
 QFI4_ACQUISITION_ID = 0x51464934  # QFI4: 4 us MOD, independent rising and falling interrupts
 LEGACY_Q_MODEL = "NOR14-Q"
 Q_MODEL = "NOR14-QFI"
-Q_MODELS = (LEGACY_Q_MODEL, Q_MODEL)
+HIGH1_MODEL = "NOR14-HIGH1"
+Q_MODELS = (LEGACY_Q_MODEL, Q_MODEL, HIGH1_MODEL)
 NOR_H_ACQUISITION_ID = 0x4E4F5248  # ASCII NORH
 NOR_H5_ACQUISITION_ID = 0x4E4F4835  # ASCII NOH5
 # Historical interpretation must never depend on the current build selection.

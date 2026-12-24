@@ -2,7 +2,7 @@
 
 import re
 
-from zpnet.shared.photons_voltage import Q_MODELS
+from zpnet.shared.photons_voltage import HIGH1_MODEL, Q_MODELS
 
 
 # Local and public viewers share one projection. Campaign names are visible,
@@ -72,13 +72,22 @@ def photons_section(frame):
             if grade not in ("PRIOR", "ENDPOINT", "BRIDGE", "WEAK", "LEGACY",
                               "DIRECT", "SINGLE", "REPEATED"):
                 grade = "---"
+            high = frame["lap_model"] == HIGH1_MODEL
+            axis = "HIGH1" if high else "q"
+            signal = {"label": axis if unit else axis + " · " + label,
+                      "value": reading("lap_high1_mv" if high else "lap_q")}
+            if high:
+                signal["unit"] = "mV"
+                if label.startswith(HIGH1_MODEL):
+                    signal["label"] = label
             if unit:  # Keep the parking countdown during dwell.
-                rows.append({"label": "q", "value": reading("lap_q")})
+                rows.append(signal)
             else:
-                row.update(label="q · " + label, value=reading("lap_q"))
+                row.update(signal)
             rows.append({"label": "wF · " + grade, "value": reading("lap_weight")})
             if frame.get("lap_b_ps") is not None:
-                rows.append({"label": "b", "value": reading("lap_b_ps"), "unit": "ps"})
+                offset = "b · CROSSOVER" if high and frame.get("lap_crossover") else "b"
+                rows.append({"label": offset, "value": reading("lap_b_ps"), "unit": "ps"})
             rows.append({"label": "RAW LAP ADJ", "value": reading("lap_adj_1s"), "unit": "ns"})
         return {"title": "PHOTONS", "badge": "● " + badge, "tone": tone, "rows": rows}
 
@@ -109,8 +118,10 @@ def photons_section(frame):
             return panel("TRAINING · HOLD", tone, TRAINING_HOLDS.get(gate, "GATE CLOSED"))
         if frame.get("lap_reason") == "NO_ACCEPTED_RACES":
             return panel("TRAINING · HOLD", "red", "NO ACCEPTED LAPS")
-        # A missing LOW or unusable threshold can leave HIGH1 eligible.
+        # Only legacy q runs could lose LOW1 while continuing to train HIGH1.
         if status in ("ADC", "THRESHOLD"):
+            if frame.get("lap_model") == HIGH1_MODEL:
+                return panel("TRAINING · HOLD", "amber", "VOLTAGE MISSING")
             return panel("TRAINING · PARTIAL", "amber", "HIGH1 ONLY")
         model = frame.get("lap_model")
         label = model if model in Q_MODELS else "NOR14"

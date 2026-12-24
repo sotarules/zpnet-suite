@@ -79,6 +79,17 @@ class BandsTest(unittest.TestCase):
         # HIGH1 weight .50 plus a -500 ps offset learned at .33, applied at .50.
         self.assertEqual(h.values(), (500., None, 500., None, None))
 
+    def test_converted_high1_uses_edges_in_training_and_scoring(self):
+        released = [(None, 101., 101., None, None, None, 360., None)] * 10
+        m = dict(model(), sensor="high1")
+        s = bands.Study(m, released)
+        m["high1"]["curves"]["ALL"]["360"]["weight"]["mean"] = .9
+        error, _ = s.predict(sample(1), "HIGH1", 360.)
+        self.assertEqual(error, 1000.)  # no offset with FL-RL=4
+        crossing = sample(1)._replace(rise_ns=101., fall_ns=101.)
+        error, _ = s.predict(crossing, "HIGH1", 360.)
+        self.assertEqual(error, 500.)   # offset learned without any q
+
     def test_complete_minutes_and_ten_minutes_with_partial_tail(self):
         g = bands.Matched()
         for i in range(1200):

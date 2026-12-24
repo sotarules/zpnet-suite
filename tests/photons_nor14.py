@@ -1,4 +1,4 @@
-"""Read-only NOR14-QFI and historical NOR14-Q campaign reports.
+"""Read-only NOR14-HIGH1, NOR14-QFI and historical NOR14-Q campaign reports.
 
     zt photons_nor14 --self-test
     zt photons_nor14 --live 10
@@ -12,6 +12,7 @@
     zt photons_nor14
     zt photons_nor14 --status
     zt photons_nor14 --readiness
+    zt photons_nor14 --readiness --mv-min 320 --mv-max 400
     zt photons_nor14 --readiness --q-min 0.250 --q-max 0.550 --revision 128
     zt photons_nor14 --coefficients
     zt photons_nor14 --coefficients ClosedQH1FI
@@ -53,7 +54,7 @@ from zpnet.processes.photons import nor12r, nor14_alpha as alpha
 from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID
 
 CAPTURES = {
-    schema: (acq, pulse, nor12r.Q_MODEL if acq == QFI4_ACQUISITION_ID else nor12r.LEGACY_Q_MODEL, losses)
+    schema: (acq, pulse, nor12r.PAIRED_MODELS if acq == QFI4_ACQUISITION_ID else (nor12r.LEGACY_Q_MODEL,), losses)
     for acq, (schema, pulse, losses) in alpha.PROTOCOLS.items()
 }
 PREDICTIONS = ('APPLIED', 'INTERPOLATED', 'CLAMPED', 'PROVISIONAL')
@@ -122,6 +123,8 @@ SELECT id, ts, name, sequence, schema #>> '{}' AS report_schema,
        nor12r->>'revision' AS lap_revision, nor12r->>'fall_weight' AS lap_wf,
        nor12r->>'n' AS lap_n, nor12r->>'lap_ns' AS lap_ns,
        nor14_calibration->>'q' AS q,
+       nor14_calibration #>> '{q_prediction,status}' AS q_status,
+       nor14_calibration #>> '{q_prediction,lap_ns}' AS q_lap_ns,
        nor14_calibration #>> '{high1,status}' AS high1_status,
        nor14_calibration #>> '{high1,lap_ns}' AS high1_lap_ns,
        laser_dac->>'state' AS dac_state, laser_dac->>'commanded_code' AS dac,
@@ -210,15 +213,16 @@ def live(count):
                 b = ph.get('nor14')
                 if not b or b.get('schema') not in CAPTURES or not b['enabled']:
                     raise ValueError('NOR14 absent or off. Check firmware and tc photons nor14')
-                acq, pulse, model, losses = CAPTURES[b['schema']]
+                acq, pulse, models, losses = CAPTURES[b['schema']]
                 if (ph['stats']['acquisition_id'] != acq or ph['race']['pulse_ns'] != pulse
                         or ph['race']['pulse_changes_this_fragment'] or b['population'] != alpha.POPULATION):
-                    raise ValueError(f'expected {model} acquisition with a fixed {pulse} ns pulse')
+                    raise ValueError(f'expected {b["schema"]} acquisition with a fixed {pulse} ns pulse')
                 if schema is None:
                     schema = b['schema']
                     extra = 'diff_ns' if schema == alpha.QFI_SCHEMA else 'bracket_ns'
                     label = 'F-R ns' if schema == alpha.QFI_SCHEMA else 'bracket ns'
-                    print(f'{model}  {schema}  MOD {pulse} ns  TX and RX are software intervals.')
+                    capture = ' or '.join(models)
+                    print(f'{capture}  {schema}  MOD {pulse} ns  TX and RX are software intervals.')
                     print(f'    seq pairs/input      R ns      F ns      M ns     TX ns     RX ns {label:>10}' +
                           ''.join(f' {key:>8}' for key in losses))
                 elif b['schema'] != schema:
@@ -249,7 +253,8 @@ def live(count):
     if total['n'] and schema == alpha.QFI_SCHEMA:
         from zpnet.processes.photons.nor14_calibration import MIN_SEPARATION_NS
         print(f"One-second F-R means {diff_min:+.3f} .. {diff_max:+.3f} ns. "
-              f"Training requires |F-R| >= {MIN_SEPARATION_NS:g} ns at the reference and each fit.")
+              f"Precision weights require |F-R| >= {MIN_SEPARATION_NS:g} ns. "
+              "HIGH1 fits crossover offsets inside this interval.")
     if total['n'] < total['input']:
         print(f"Pair yield {100*total['n']/total['input']:.3f}%. Inspect missing pairs before a long run.")
     return 0 if total['n'] else 1
@@ -270,7 +275,8 @@ def temperature(row, key):
 
 def prediction_counts(counts):
     high = counts.get('high1', {})
-    return '  '.join(f"{source} q {counts.get(source, 0)}  HIGH1 {high.get(source, 0)}"
+    q = counts.get('q', counts)
+    return '  '.join(f"{source} q {q.get(source, 0)}  HIGH1 {high.get(source, 0)}"
                      for source in PREDICTIONS)
 
 
@@ -294,8 +300,9 @@ def replay_q(source, seed=.33):
             continue
         if row['nor12r']['model'] in nor12r.Q_MODELS:
             acq = ph['stats']['acquisition_id']
-            expected = nor12r.Q_MODEL if acq == QFI4_ACQUISITION_ID else nor12r.LEGACY_Q_MODEL
-            if row['nor12r']['model'] != expected:
+            expected = (QFI4_ACQUISITION_ID if row['nor12r']['model'] in nor12r.PAIRED_MODELS
+                        else RAW500_ACQUISITION_ID)
+            if acq != expected:
                 raise ValueError(f'Pi LAP and acquisition disagree at sequence {seq}')
             # A fresh replay begins at the original firmware observation.
             # The recorded weight source does not train the replay.
@@ -388,37 +395,43 @@ class QRange(NamedTuple):
     include_low: bool
     include_high: bool
 
-    def label(self):
+    def label(self, name='q'):
         if self.low == self.high:
-            return f'q = {q_text(self.low)}'
+            return f'{name} = {q_text(self.low)}'
         left = '<=' if self.include_low else '<'
         right = '<=' if self.include_high else '<'
-        return f'{q_text(self.low)} {left} q {right} {q_text(self.high)}'
+        return f'{q_text(self.low)} {left} {name} {right} {q_text(self.high)}'
 
 
 def q_coverage(model, low, high, *, continuous=False):
-    """Partition the pooled selector's q domain, preserving isolated points."""
+    from zpnet.processes.photons import nor14_calibration as cal
+    return axis_coverage(model, low, high, cal.Q, continuous=continuous)
+
+
+def axis_coverage(model, low, high, axis, *, continuous):
+    """Partition a pooled lookup domain, preserving isolated points."""
     from zpnet.processes.photons import nor14_calibration as cal
 
     if model['schema'] != cal.POOLED_SCHEMA:
         raise ValueError('Readiness requires pooled learning. Directional revisions depend on prior observations.')
-    lookup = cal.Lookup(cal.Q)
+    part = model["high1"] if axis == cal.HIGH1 else model
+    lookup = cal.Lookup(axis)
+    surface = Surface.stored(part, model["seed"]) if continuous else None
 
-    surface = Surface.stored(model, model["seed"]) if continuous else None
-
-    def source(q):
+    def source(x):
         if surface:
-            return surface.at(q * cal.Q.scale)[2]
-        status, _ = lookup.select(model, {}, q)
+            return surface.at(x * axis.scale)[2]
+        status, _ = lookup.select(part, {}, x)
         return 'FIXED' if status == 'NO_COVERAGE' else status
 
     # The pooled decision uses floor, ceil and nearest grid index. Its
     # source is constant between half steps. Probe the boundaries separately
     # so the live lookup decides exact nodes, clamp limits and rounding ties.
-    scale = cal.Q.scale
-    grid = [i / scale for i in range(scale + 1) if low <= i / scale <= high]
-    half_steps = (i / (2 * scale) for i in range(1, 2 * scale))
-    cuts = [low, *(q for q in half_steps if low < q < high), high]
+    scale = axis.scale
+    start, stop = math.floor(low * scale), math.ceil(high * scale)
+    grid = [i / scale for i in range(start, stop + 1) if low <= i / scale <= high]
+    half_steps = (i / (2 * scale) for i in range(2 * start, 2 * stop + 1))
+    cuts = [low, *(x for x in half_steps if low < x < high), high]
 
     def pieces():
         yield QRange(source(low), low, low, True, True)
@@ -433,37 +446,49 @@ def q_coverage(model, low, high, *, continuous=False):
     return ranges, Counter(map(source, grid))
 
 
-def campaign_readiness(low, high, revision):
+def campaign_readiness(low, high, revision, mv_min=None, mv_max=None):
     from zpnet.processes.photons import nor14_calibration as cal
     from zpnet.processes.photons.nor14_auto import DEFAULT_SEED
 
     if revision == 0:
         profile = "Untrained"
         # An empty pin is never written to the calibration table.
-        model = dict(schema=cal.POOLED_SCHEMA, revision=0, seed=DEFAULT_SEED, curves={cal.POOLED: {}})
+        model = dict(schema=cal.POOLED_SCHEMA, revision=0, seed=DEFAULT_SEED, sensor="high1",
+                     curves={cal.POOLED: {}}, high1=dict(curves={cal.POOLED: {}}))
     else:
         model = load_coefficients(None, revision)
         profile = model["profile"]
-    ranges, counts = q_coverage(model, low, high, continuous=True)
-    repeat = sum(node['weight']['n'] >= 2 for k, node in model['curves'][cal.POOLED].items()
-                 if low <= int(k) / cal.Q.scale <= high)
+    primary = model.get("sensor", "q")
+    mv = mv_min is not None or (low is None and primary == "high1")
+    if mv:
+        low, high = (320., 400.) if mv_min is None else (mv_min, mv_max)
+    elif low is None:
+        low, high = .200, .600
+    axis, label = (cal.HIGH1, "HIGH1 mV") if mv else (cal.Q, "q")
+    ranges, counts = axis_coverage(model, low, high, axis, continuous=True)
+    part = model["high1"] if mv else model
+    repeat = sum(node['weight']['n'] >= 2 for k, node in part['curves'][cal.POOLED].items()
+                 if low <= int(k) / axis.scale <= high)
     origin = 'latest saved' if revision is None else 'requested revision'
     if not model['revision']:
         origin = 'empty profile, startup seed only'
     print(f"NOR14 CAMPAIGN READINESS  {profile}  revision {model['revision']}  ({origin})")
     print(nor14_baseline(model))
-    print(f"q {q_text(low)} through {q_text(high)}   step {1 / cal.Q.scale:g}   {sum(counts.values())} grid levels")
+    print(f"{label} {q_text(low)} through {q_text(high)}   step {1 / axis.scale:g}   {sum(counts.values())} grid levels")
     print(f"Precision visits at {counts['SINGLE'] + counts['REPEATED']} levels   Repeat visits at {repeat} levels")
-    print("New campaign policy   APPLIED throughout. No FIXED fallback for uncovered cells.")
-    print("Quality         Grid levels    Share of q span")
+    if mv == (primary == "high1"):
+        print("New campaign policy   APPLIED throughout. No FIXED fallback for uncovered cells.")
+    else:
+        print(f"Diagnostic coverage only. This revision uses {primary} for LAP.")
+    print(f"Quality         Grid levels    Share of {label} span")
     for name in ("REPEATED", "SINGLE", "DIRECT", "WEAK", "LEGACY", "BRIDGE", "ENDPOINT", "PRIOR"):
         span = math.fsum(r.high - r.low for r in ranges if r.source == name)
         print(f"{name:14} {counts[name]:12d} {100 * span / (high - low):17.2f}%")
     print("Span includes the spaces between grid levels. It does not predict time spent there.")
     print("Quality ranges   PRIOR means an entirely empty axis using the startup seed.")
     for r in ranges:
-        print(f"  {r.source:13} {r.label()}")
-    print("\nAssumes usable pairs and a valid q. HIGH1 is a separate comparison.")
+        print(f"  {r.source:13} {r.label(label)}")
+    print(f"\nAssumes usable pairs and a measured {label}.")
     if revision is None:
         print("For a running campaign, check --status and pass its pinned --revision N.")
 
@@ -478,10 +503,19 @@ def score_fields(d):
     return d['mean'], d['sd'], rms
 
 
+def coefficient_axes(model):
+    from zpnet.processes.photons import nor14_calibration as cal
+
+    axes = [('q', model, cal.Q, 3), ('HIGH1 mV', model['high1'], cal.HIGH1, 1)]
+    return axes[::-1] if model.get('sensor') == 'high1' else axes
+
+
 def print_quality(model):
     from zpnet.processes.photons import nor14_calibration as cal
 
     pooled = cal.POOLED in model['curves']
+    if model.get('sensor') == 'high1':
+        print(f'Primary HIGH1 mV   q diagnostic   Crossover |FL-RL| < {cal.MIN_SEPARATION_NS:g} ns')
     if pooled and model.get('pooled_from_revision') is not None:
         print(f"Pooled from directional revision {model['pooled_from_revision']}; prior visit error scores start fresh.")
     print('Pooled coefficient history. Repeat counts cells with two or more visits.' if pooled else
@@ -490,7 +524,10 @@ def print_quality(model):
         print(f"PROVISIONAL levels  q {len(model.get('provisional', ()))}  HIGH1 {len(model['high1'].get('provisional', ()))}"
               "  Excluded from learned cells, visits and SD.")
         print('Continuous lookup blends adjacent observations. New pins taper halfway to the median at four steps.')
-        if "offsets_ns" in model:
+        if "offsets_ns" in model["high1"] and model.get('sensor') == 'high1':
+            print(f"HIGH1 crossover offsets   {model['offset_seconds']} released seconds   "
+                  f"b tapers from full at FL=RL to zero at {cal.MIN_SEPARATION_NS:g} ns separation")
+        elif "offsets_ns" in model:
             print(f"Filled crossover offsets active   {model['offset_seconds']} released seconds")
         print('Only AUTO learns. Older pins retain their original lookup.')
     else:
@@ -502,7 +539,7 @@ def print_quality(model):
     print(f"{'Index':8}{direction_heading} {'Min':>8} {'Max':>8} {'Holes':>6} {'Cells':>6} {'Repeat':>7}"
           f" {'Visits':>8} {'wF SD':>10} {'wF SE':>10}"
           f" {'Scored':>8} {'Visit RMS ps':>13}")
-    for label, item, axis in (('q', model, cal.Q), ('HIGH1 mV', model['high1'], cal.HIGH1)):
+    for label, item, axis, _ in coefficient_axes(model):
         for leg, nodes in item['curves'].items():
             positions = [n[axis.coordinate] for n in nodes]
             lo, hi = min(positions, default=None), max(positions, default=None)
@@ -536,10 +573,11 @@ def print_coefficients(model):
     print('Sample SD uses all visits. SE = SD/sqrt(visits) assumes independent visits and applies to the mean.')
     print('n/a = insufficient visits.  --- = unknown last visit after pooling.' if pooled else
           'n/a = insufficient visits.  --- = missing direction, unrecorded last visit or unavailable difference.')
-    for name, part, axis, digits in (('q', model, cal.Q, 3), ('HIGH1 mV', model['high1'], cal.HIGH1, 1)):
+    for name, part, axis, digits in coefficient_axes(model):
         curves = part['curves']
         if "offsets_ns" in part:
-            print(f"{name}   Filled b (ps)   All other grid nodes use zero")
+            title = "b at FL=RL" if axis == cal.HIGH1 and model.get("sensor") == "high1" else "Filled b"
+            print(f"{name}   {title} (ps)   All other grid nodes use zero")
             for key, b in sorted(part["offsets_ns"].items(), key=lambda pair: int(pair[0])):
                 print(f"{int(key)/axis.scale:9.{digits}f}  {1000*b:+10.2f}")
         by_index = defaultdict(dict)
@@ -569,6 +607,11 @@ def print_coefficients(model):
             print(f"  PROVISIONAL {name} {k/axis.scale:.{digits}f}  wF {node['current_wf']:.6f}"
                   f"  visits 0  SD n/a  SE n/a  seq {node['last_sequence']}"
                   f"  {rating(node)}  fast seconds {node.get('seconds', 0)}")
+        if axis == cal.HIGH1 and model.get("high1_residual_ps"):
+            print("  AUTO residuals    HIGH1 mV   seconds    mean ps      SD ps")
+            for k, cell in sorted(model["high1_residual_ps"].items(), key=lambda kv: int(kv[0])):
+                print(f"                    {int(k)/axis.scale:8.1f}  {cell['n']:8d}"
+                      f"  {cell['mean']:+9.2f}  {fmt(cell['sd'],2):>9}")
         if pooled:
             surface = Surface({round(n[axis.coordinate]*axis.scale): n for n in curves[cal.POOLED]},
                               provisional, model.get("seed"))
@@ -668,10 +711,18 @@ def live_status():
                   f"\n  all {fmt(hour['mean_lap_ns'],6)} ns  APPLIED only {fmt(hour['applied_mean_lap_ns'],6)} ns"
                   f"  applied revision {hour['applied_revision'] if hour.get('applied_revision') is not None else 'n/a'}")
     latest = info.get('latest')
+    primary = 'HIGH1' if info.get("sensor", (latest or {}).get("sensor")) == "high1" else "q"
     if latest:
-        print(f"Latest predictions at revision {latest['revision']}")
-        for label, item, key, digits in (('q', latest, 'q', 6),
-                                         ('HIGH1 mV', latest['high1'], 'high1_mv', 3)):
+        print(f"Latest predictions at revision {latest['revision']}   Primary {primary}")
+        if primary == 'HIGH1':
+            if latest.get("delta_ns") is not None:
+                print(f"FL-RL {latest['delta_ns']:+.6f} ns   Crossover {'YES' if latest['crossover'] else 'NO'}")
+            predictions = [('HIGH1 mV', latest, 'high1_mv', 3)]
+            if latest.get("q_prediction"):
+                predictions.append(('q', latest['q_prediction'], 'q', 6))
+        else:
+            predictions = [('q', latest, 'q', 6), ('HIGH1 mV', latest['high1'], 'high1_mv', 3)]
+        for label, item, key, digits in predictions:
             direction = "" if item.get("direction") == "ALL" else f"  {item['direction']:6}"
             status = item.get('application', item['status'])
             print(f"{label:8} {fmt(item.get(key), digits):>9}{direction}  {status:14}"
@@ -689,20 +740,20 @@ def live_status():
         if 'discovery_sequence' in info:
             print(f"Last PROVISIONAL update at seq {info['discovery_sequence']}")
     if info.get('received_seconds'):
-        q = info['received_seconds']
-        high = q.get('high1', {})
-        total = sum(v for k, v in q.items() if k != 'high1')
+        counts = info['received_seconds']
+        q, high = counts.get('q', counts), counts.get('high1', {})
+        total = sum(v for k, v in counts.items() if k not in ('q', 'high1'))
         if total:
             population = 'campaign since attach' if frozen else 'training'
-            print(f"Received seconds {total} ({population})  {prediction_counts(q)}"
+            print(f"Received seconds {total} ({population})  {prediction_counts(counts)}"
                   f"  no coverage q {q.get('NO_COVERAGE',0)}  HIGH1 {high.get('NO_COVERAGE',0)}")
     if info.get('comparison') and info.get('comparison_seconds') and info.get('blocks'):
         matched = info['comparison']['n']
-        print(f"Complete blocks {info['blocks']}  q scored {info['scored']}"
+        print(f"Complete blocks {info['blocks']}  {primary} scored {info['scored']}"
               f"  matched {matched} ({matched/info['blocks']:.1%})")
         if info.get('scores') and info['scored']:
             bias, sd, rms = score_fields(info['scores']['alpha_ps'])
-            print(f"All scored q minutes  bias {fmt(bias,2)} ps  SD {fmt(sd,2)} ps  RMS {fmt(rms,2)} ps")
+            print(f"All scored {primary} minutes  bias {fmt(bias,2)} ps  SD {fmt(sd,2)} ps  RMS {fmt(rms,2)} ps")
         print_replay_scores(info)
     return 1 if info.get('error') or info.get('site_error') else 0
 
@@ -713,14 +764,15 @@ def exclusion(row):
         return 'no_nor14'
     if b['schema'] not in CAPTURES or b['population'] != alpha.POPULATION:
         return 'other_population'
-    acq, pulse, model, losses = CAPTURES[b['schema']]
+    acq, pulse, models, losses = CAPTURES[b['schema']]
     if not b['enabled'] or b['changes']:
         return 'mode_transition_or_off'
     if (row['snapshot'] != 'true' or int(row['period']) != 1_000_000_000 or
             any(row[k] is None for k in ('campaign_id','sequence','upd','reset','acq'))):
         return 'incomplete_identity_or_cadence'
     if (int(row['acq']) != acq or row['model'] != 'RAW_FLIGHT_V1'
-            or row['pi_model'] not in ('RAW', model) or sd.num(row['adjustment']) != 0
+            or row['pi_model'] not in ('RAW', *models)
+            or sd.num(row['adjustment']) != 0
             or (row['pi_model'] == 'RAW' and sd.num(row['pi_adjustment']) != 0)):
         return 'acquisition_or_model_mismatch'
     if int(row['pulse']) != pulse or int(row['changes']):
@@ -753,7 +805,8 @@ def decode(row, weight):
                   lap_model=row['pi_model'], lap_ns=sd.num(row.get('lap_ns')),
                   lap_source=row.get('lap_source'), lap_reason=row.get('lap_reason'),
                   lap_wf=sd.num(row.get('lap_wf')), lap_revision=row.get('lap_revision'),
-                  q=sd.num(row.get('q')), high1_status=row.get('high1_status'),
+                  q=sd.num(row.get('q')), q_status=row.get('q_status'), q_lap_ns=sd.num(row.get('q_lap_ns')),
+                  high1_status=row.get('high1_status'),
                   high1_lap_ns=sd.num(row.get('high1_lap_ns')),
                   pairing_shift_ns=p['rise_ns']-input_mean if input_mean is not None else None,
                   paired_minus_raw_ns=p['rise_ns']-raw if raw is not None else None,
@@ -1068,10 +1121,14 @@ class PublishedLaps:
             self.add('HIGH1 ' + high_source, (row['edge'] or {}).get('n'), high)
         if source in PREDICTIONS:
             self.add(source, n, lap)
-            if high is not None and raw_n and raw is not None:
+            if row['pi_model'] == nor12r.HIGH1_MODEL:
+                q_source, q_lap = row.get('q_status'), sd.num(row.get('q_lap_ns'))
+            else:
+                q_source, q_lap = source, lap
+            if q_source in PREDICTIONS and q_lap is not None and high is not None and raw_n and raw is not None:
                 # Count a mixed pair under its last source in PREDICTIONS.
-                group = max(source, high_source, key=PREDICTIONS.index)
-                self.add((group, 'q'), n, lap)
+                group = max(q_source, high_source, key=PREDICTIONS.index)
+                self.add((group, 'q'), n, q_lap)
                 self.add((group, 'HIGH1'), n, high)
                 self.add((group, 'RAW'), raw_n, raw)
 
@@ -1348,7 +1405,9 @@ def main(argv):
     mode.add_argument('--status', action='store_true',
                       help='explain automatic learning, live predictions and matched errors')
     mode.add_argument('--readiness', action='store_true',
-                      help='show q coverage for the selected profile')
+                      help='show coverage for the selected profile and its primary axis by default')
+    parser.add_argument('--mv-min', type=float, help='lower HIGH1 bound in mV for --readiness (default 320)')
+    parser.add_argument('--mv-max', type=float, help='upper HIGH1 bound in mV for --readiness (default 400)')
     parser.add_argument('--q-min', type=float, help='lower q bound for --readiness (default 0.200)')
     parser.add_argument('--q-max', type=float, help='upper q bound for --readiness (default 0.600)')
     parser.add_argument('--revision', type=int, metavar='N',
@@ -1376,16 +1435,20 @@ def main(argv):
     args = parser.parse_args(argv[1:] or ['--status'])
     start, end = args.seq_start, args.seq_end
     if args.readiness:
-        if args.q_min is None:
-            args.q_min = .200
-        if args.q_max is None:
-            args.q_max = .600
-        if not 0 <= args.q_min < args.q_max <= 1:
-            parser.error('require 0 <= --q-min < --q-max <= 1')
+        if args.q_min is not None or args.q_max is not None:
+            args.q_min = .200 if args.q_min is None else args.q_min
+            args.q_max = .600 if args.q_max is None else args.q_max
+            if not 0 <= args.q_min < args.q_max <= 1:
+                parser.error('require 0 <= --q-min < --q-max <= 1')
+        if args.mv_min is not None or args.mv_max is not None:
+            args.mv_min = 320. if args.mv_min is None else args.mv_min
+            args.mv_max = 400. if args.mv_max is None else args.mv_max
+            if args.q_min is not None or not 0 <= args.mv_min < args.mv_max <= 3300:
+                parser.error('use only 0 <= --mv-min < --mv-max <= 3300 for HIGH1 coverage')
         if args.revision is not None and args.revision < 0:
             parser.error('--revision must be nonnegative')
-    elif any(v is not None for v in (args.q_min, args.q_max, args.revision)):
-        parser.error('--q-min, --q-max and --revision require --readiness')
+    elif any(v is not None for v in (args.q_min, args.q_max, args.mv_min, args.mv_max, args.revision)):
+        parser.error('axis bounds and --revision require --readiness')
     if args.coefficients is not None or args.status or args.readiness:
         options = (args.campaign, start, end, args.seconds, args.block, args.sensor, args.deadband,
                    args.fall_weight, args.rtd_ps_per_c, args.rtd_ref_c, args.batch_size,
@@ -1438,7 +1501,7 @@ def main(argv):
         if args.status:
             return live_status()
         if args.readiness:
-            campaign_readiness(args.q_min, args.q_max, args.revision)
+            campaign_readiness(args.q_min, args.q_max, args.revision, args.mv_min, args.mv_max)
             return 0
         if args.coefficients is not None:
             saved_coefficients(args.coefficients)

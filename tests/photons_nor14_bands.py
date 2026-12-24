@@ -3,11 +3,13 @@
     zt photons_nor14_bands
     zt photons_nor14_bands --freeze-after 11000 --horizon 7200
 
-Rebuild both filled tables exactly as in photons_nor14_cells. The full training
-prefix is eligible. Only subsequent scoring is restricted by measured q.
+For a converted profile, compare the historical q policy with the HIGH1
+edge-separation policy. Earlier q profiles retain the historical comparison.
+Only scoring is restricted by measured q.
 """
 import argparse
 from collections import Counter
+from copy import deepcopy
 from contextlib import nullcontext
 from math import sqrt
 from pathlib import Path
@@ -84,7 +86,23 @@ class Matched:
 class Study(cells.Study):
     """Use the existing frozen weights, endpoint medians and filled offsets."""
     def __init__(self, model, released):
-        super().__init__(model, released)
+        self.edge = model.get("sensor") == "high1"
+        if self.edge:
+            self.target = model["reference"]["lap_ns"]
+            self.released = len(released)
+            self.seconds = 0
+            self.tables = {"q": cells.Table(model, model["seed"], cal.Q, self.target, released)}
+            # Freeze only the training prefix. Never use the saved profile's
+            # final mV weights or its offset history to score earlier data.
+            self.high = deepcopy(model["high1"])
+            data = cal.nor14_offsets.empty()
+            cal.nor14_offsets.accumulate(data, model, released, cal.Q.scale)
+            self.high["offsets_ns"] = cal.nor14_offsets.fit(
+                self.high, model["seed"], data["high1"], False, cal.MAX_MISSING)
+            self.curve = cal.nor14_grid.Surface.stored(self.high, model["seed"])
+            self.center = self.curve.center()
+        else:
+            super().__init__(model, released)
         self.all = {key: Matched() for key in BANDS}
         self.local = {key: Matched() for key in BANDS}
         self.coverage = Counter()
@@ -93,9 +111,15 @@ class Study(cells.Study):
         self.last_local = False
 
     def predict(self, sample, name, x):
-        table = self.tables[name]
-        weight, _, grade = table.curve.at(x, endpoint_median=table.center)
-        lap = sample.rise_ns + weight * (sample.fall_ns - sample.rise_ns) + cells.lookup(table.filled, x)
+        delta = sample.fall_ns - sample.rise_ns
+        if self.edge and name == "HIGH1":
+            weight, _, grade = self.curve.at(x, endpoint_median=self.center)
+            b = cal.nor14_offsets.lookup(self.high, round(x, 10)) * cal.nor14_offsets.edge_factor(delta)
+        else:
+            table = self.tables[name]
+            weight, _, grade = table.curve.at(x, endpoint_median=table.center)
+            b = cells.lookup(table.filled, x)
+        lap = sample.rise_ns + weight * delta + b
         return 1000 * (lap - self.target), grade
 
     def score(self, sample, detail):
@@ -180,9 +204,11 @@ def main(argv=None):
     with open_db() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         model = cal.Store(lambda: nullcontext(db)).load()
-        print(f"NOR14-QFI   {model['profile']}   archive revision {model['revision']}", flush=True)
+        sensor = model["sensor"]
+        label = "NOR14-HIGH1 (FL-RL crossover)" if sensor == "high1" else "NOR14-QFI (legacy q crossover)"
+        print(f"{label}   {model['profile']}   archive revision {model['revision']}", flush=True)
         n, studies = replay.compare(replay.nor14_history.archived(db, model), model,
-                                    args.freeze_after, args.horizon, study_factory=Study)
+                                    args.freeze_after, args.horizon, study_factory=Study, sensor=sensor)
     print(f"Baseline LAP {model['reference']['lap_ns']:.9f} ns")
     show(n, studies, args.freeze_after)
 

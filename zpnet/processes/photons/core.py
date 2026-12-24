@@ -1,7 +1,7 @@
 """PHOTONS QFI4 paired interrupt timing at fixed drive.
 
 The Teensy owns physical races, admission, GNSS projection, campaign boundaries
-and RAW means. The Pi applies NOR14-QFI to the paired population.
+and RAW means. The Pi applies NOR14-HIGH1 to the paired population.
 """
 
 from __future__ import annotations
@@ -413,6 +413,8 @@ class StabilityAccumulator:
         if "nor12r" in canonical:
             name = canonical["nor12r"].get("model", "NOR12R")
             policy = {"schema": canonical["nor12r"]["schema"]}
+            if name == nor12r.HIGH1_MODEL:
+                policy["axis"] = "high1"
         existing = canonical.get("stability")
         if existing is not None:
             self._state = copy.deepcopy(existing["checkpoint"])
@@ -494,6 +496,8 @@ class StabilityAccumulator:
             raise ValueError("PHOTONS stability requires positive campaign public_count")
         policy = ({"schema": photons["nor12r"]["schema"]} if "nor12r" in photons
                   else model_semantics(photons.get("normalization")))
+        if (photons.get("nor12r") or {}).get("model") == nor12r.HIGH1_MODEL:
+            policy["axis"] = "high1"
         fresh = (s["campaign_id"] != campaign_id
                  or s["acquisition_id"] != measurement["acquisition_id"])
         if fresh:
@@ -1831,7 +1835,7 @@ class AnalysisState:
         # and pin already attached. No actuator, update or SQL runs on replay.
         calibration.apply(row)
         campaign = row.get("campaign")
-        if campaign is None or campaign.get("lap_model") == nor12r.Q_MODEL:
+        if campaign is None or campaign.get("lap_model") in nor12r.PAIRED_MODELS:
             # A live QFI4 row owns one population. Discard the provisional
             # admission, including RAW scatter, before counting these pairs.
             self._restore_populations(saved)
@@ -7599,7 +7603,7 @@ def _rehydrate_pi_campaign(
         # The canonical row owns the Pi population at a restored cursor.
         # A pending hot cut can still point at the prior campaign's row.
         saved = ((source or {}).get("canonical") or {}).get("campaign") or {}
-        if (saved.get("lap_model") == nor12r.Q_MODEL
+        if (saved.get("lap_model") in nor12r.PAIRED_MODELS
                 and saved["campaign_id"] == active_master["campaign_id"]
                 and saved["public_count"] == public_count):
             master_payload = saved
@@ -7616,7 +7620,7 @@ def _rehydrate_pi_campaign(
         if master_payload.get("nor14_pin") is not None:
             window["nor14_pin"] = master_payload["nor14_pin"]
             _calibration.restore_pin(window["nor14_pin"])
-        elif master_payload.get("lap_model") == nor12r.Q_MODEL:
+        elif master_payload.get("lap_model") in nor12r.PAIRED_MODELS:
             # A damaged Q pin must remain visible as a calibration fault.
             window["nor14_pin"] = None
         else:
@@ -9384,15 +9388,16 @@ def _campaign_decoration_from_firmware(
             # row. Use that observation even across a subsequent STATS_RESET.
             with _state_lock:
                 predecessor = _latest_photons or {}
-            is_q = window.get("lap_model") == nor12r.Q_MODEL
+            is_q = window.get("lap_model") in nor12r.PAIRED_MODELS
             prior = predecessor.get("nor12r", {})
+            same_axis = prior.get("model") == window.get("lap_model")
             if predecessor.get("sequence") == start_after:
                 window["start_lap_ns"] = _lap_bookend(predecessor, bookend_window)
                 window["raw_start_lap_ns"] = _lap_bookend(predecessor, bookend_window, raw=True)
                 if is_q:
-                    # A hot cut from a legacy RAW campaign has no Q anchor.
+                    # A hot cut between q and HIGH1 cannot share an anchor.
                     window["nor14_start"] = (prior["lap_buckets"].get(bookend_window)
-                                             if prior.get("schema") == nor12r.Q_SCHEMA else None)
+                                             if same_axis and prior.get("schema") == nor12r.Q_SCHEMA else None)
                 window["start_altitude_m"] = predecessor["gnss"].get("altitude_m")
                 if "temperature_monitor" in window:
                     monitor = window["temperature_monitor"]
@@ -9410,7 +9415,7 @@ def _campaign_decoration_from_firmware(
                               == photons["photons"]["stats"]["reset_count"])
                 if is_q:
                     window["nor14_start"] = None
-                    if same_epoch and _analysis.lap_scatter.is_q:
+                    if same_axis and same_epoch and _analysis.lap_scatter.is_q:
                         window["nor14_start"] = _missed_start_lap(
                             checkpoint, boundary_update, bookend_window, _analysis.lap_scatter,
                             q_bookend=True)
@@ -11236,15 +11241,16 @@ def cmd_start(args: Optional[dict]) -> dict:
                     if cur.rowcount != 1:
                         raise RuntimeError("hot START did not retire exactly one active LANTERN master")
 
+                pin = _calibration.pin()
                 master_payload = {
                     "schema": LANTERN_MASTER_SCHEMA,
                     "campaign_type": CAMPAIGN_TYPE_LANTERN,
-                    "nor14_pin": _calibration.pin(),
+                    "nor14_pin": pin,
                     "started_at": started_at,
                     "boundary_contract": "TEENSY_AUTHORED_PUBLISHED_FRAGMENT_BOUNDARY",
                     "start_boundary_pending": True,
                     "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
-                    "lap_model": nor12r.Q_MODEL,
+                    "lap_model": nor12r.HIGH1_MODEL if pin.get("sensor") == "high1" else nor12r.Q_MODEL,
                     "instrument_always_on": True,
                     "starts_physical_measurement": False,
                     "location": start_location,
@@ -13315,7 +13321,7 @@ def cmd_nor12_info(_: Optional[dict]) -> Dict[str, Any]:
 def _alpha_report_locked():
     row = _latest_photons or {}
     return {
-        "scope": "CANONICAL" if (row.get("nor12r") or {}).get("model") == nor12r.Q_MODEL else "PREVIEW_ONLY",
+        "scope": "CANONICAL" if (row.get("nor12r") or {}).get("model") in nor12r.PAIRED_MODELS else "PREVIEW_ONLY",
         "lap": copy.deepcopy(row.get("nor12r")),
         "seed": DEFAULT_SEED,
         "latest_sequence": row.get("sequence"),

@@ -8,7 +8,7 @@ import math
 from typing import NamedTuple
 
 from zpnet.processes.photons.nor14_calibration import DEFAULT_PROFILE, LEGACY_PROFILE
-from zpnet.processes.photons.nor12r import B_SCHEMA, Q_SCHEMA, RAW_SCHEMA, race_adjustment_fs
+from zpnet.processes.photons.nor12r import B_SCHEMA, HIGH1_MODEL, Q_SCHEMA, RAW_SCHEMA, race_adjustment_fs
 
 
 WINDOWS = (("1_sec", 1), ("60_sec", 60), ("10_min", 600),
@@ -121,6 +121,8 @@ def lap_scatter_identity(canonical):
     schema = canonical.get("nor12r", {}).get("schema")
     if schema in (B_SCHEMA, Q_SCHEMA):
         identity["pi_model"] = schema
+        if canonical["nor12r"].get("model") == HIGH1_MODEL:
+            identity["axis"] = "high1"
     return identity
 
 
@@ -172,6 +174,7 @@ class LapScatter:
         previous = self.identity
         if (previous is None or update <= previous["update_count"]
                 or identity.get("pi_model") != previous.get("pi_model")
+                or identity.get("axis") != previous.get("axis")
                 or identity["sequence"] - previous["sequence"] != update - previous["update_count"]
                 or any(identity[key] != previous[key]
                        for key in ("reset_count", "acquisition_id", "model_id"))):

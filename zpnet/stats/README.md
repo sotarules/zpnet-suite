@@ -48,14 +48,18 @@ The feed omits raw coordinates, speed, distance and free-form diagnostics.
 ## Reading PHOTONS
 
 The first line names the mode and its current state. The second line shows
-the reason for a hold or the coefficient revision, plus the observed pair
-count for that second. During dwell it shows elapsed and required seconds.
+the reason for a hold or the coefficient revision alongside the HIGH1 voltage
+used by NOR14-HIGH1. The **b** row shows the applied correction in ps and
+marks **CROSSOVER** when the published edge separation is inside the crossover
+region. Older q revisions retain the dimensionless q readout.
+During dwell the panel also shows elapsed and required seconds.
 
 * **TRAINING** means automatic training is selected. **ACTIVE** accepts
   observations. A coefficient can take several minutes to change. **WAIT**
   means parked dwell is in progress. **HOLD** explains what prevents training,
   for example MOVING, OFF SITE, a GNSS issue, pair loss or a storage error.
-  **PARTIAL** means HIGH1 can still learn while q lacks a usable reading.
+  **PARTIAL** on older q revisions means HIGH1 can still learn while q lacks
+  a usable reading. A missing LOW1 alone does not interrupt NOR14-HIGH1.
 * **CAMPAIGN** uses the pinned coefficients through the final campaign
   second. **LIVE** means the current second has a LAP. **HOLD** means it has
   none. AUTO can learn separately in the background. Older **SCIENCE**

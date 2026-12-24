@@ -5,6 +5,16 @@ from math import floor
 
 from zpnet.shared.nor14_grid import Surface
 
+# HIGH1 uses the same physical boundary as the precision fit. The correction
+# has full authority at equal edges and vanishes continuously at either limit.
+MIN_SEPARATION_NS = 1.
+
+
+def edge_factor(delta_ns):
+    return max(0., 1. - abs(delta_ns) / MIN_SEPARATION_NS)
+
+
+# Archived q revisions retain their original coordinate window.
 LEFT, RIGHT = 63, 71   # q .315 and .355 on the .005 grid
 PRIOR_SECONDS = 10.
 
@@ -43,10 +53,17 @@ def accumulate(data, model, batch, scale):
     without retaining individual seconds, even after a gap is populated.
     """
     data["seconds"] += len(batch)
-    for name, part in (("q", model), ("high1", model["high1"])):
+    by_edge = model.get("sensor") == "high1"
+    axes = (("high1", model["high1"]),) if by_edge else (("q", model), ("high1", model["high1"]))
+    for name, part in axes:
         surface = Surface.stored(part, model["seed"])
         for q, rise, fall, _, _, _, mv, _ in batch:
-            qx = round(q*scale, 10) if q is not None else None
+            # Fit residual = g(D) * b(mV). Retain sum(g*y), sum(g*D)
+            # and sum(g^2) so refitting wF never needs the original samples.
+            g = edge_factor(fall - rise) if by_edge else 1.
+            if not g:
+                continue
+            qx = round(q*scale, 10) if not by_edge and q is not None else None
             x = qx if name == "q" else mv
             if x is None:
                 continue
@@ -57,9 +74,10 @@ def accumulate(data, model, batch, scale):
                 if not f or (name == "q" and not window(i)):
                     continue
                 terms = data[name].setdefault(f"{k}/{i}", {})
-                d = f*(fall-rise)
-                values = dict(n=f, inside=f*window(qx) if qx is not None else 0.,
-                              y=f*(model["reference"]["lap_ns"]-rise), D=d, Dt=d*t)
+                d = f*g*(fall-rise)
+                inside = g*g if by_edge else (window(qx) if qx is not None else 0.)
+                values = dict(n=f*g*g, inside=f*inside,
+                              y=f*g*(model["reference"]["lap_ns"]-rise), D=d, Dt=d*t)
                 # Beyond the hull the median taper is nonlinear. The hull can
                 # only grow. Cache the taper moment for each possible nearer
                 # endpoint, including the rough half-cell hold before promotion.
@@ -109,5 +127,9 @@ def fit(part, seed, intervals, primary, max_missing):
 
 def refresh(model, max_missing):
     data = model["b_evidence"]
+    if model.get("sensor") == "high1":
+        part = model["high1"]
+        part["offsets_ns"] = fit(part, model["seed"], data["high1"], False, max_missing)
+        return
     for name, part in (("q", model), ("high1", model["high1"])):
         part["offsets_ns"] = fit(part, model["seed"], data[name], name == "q", max_missing)

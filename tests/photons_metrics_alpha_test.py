@@ -182,6 +182,44 @@ class AlphaMetrics(unittest.TestCase):
             self.assertEqual(race.split()[0], str(last["sequence"]))
             self.assertEqual(metrics.advisory(last), ("green", "APPLIED"))
 
+    def test_high1_publication_uses_selected_voltage_on_metrics_and_stats(self):
+        old, row = self.q_publication(1), self.q_publication(2)
+        row["nor14_calibration"].update(sensor="high1", q=None, high1_mv=342.125,
+                                       mode="AUTO", gate=dict(reason="LEARNING"))
+        row["nor12r"].update(model="NOR14-HIGH1", high1_mv=342.125, q=None, b_ns=0., crossover=False)
+        row["campaign"]["lap_model"] = "NOR14-HIGH1"
+        row["photons"]["pd_out"] = dict(high1_mv=342.125)
+        with patch.object(metrics, "_get_photons_rolling_payloads", return_value=[old, row]), \
+                patch.object(metrics, "_get_system_snapshot", return_value={}), \
+                patch.object(metrics._PHOTONS_READ_MODEL, "get", return_value=(None, None, "NOMINAL")), \
+                patch.object(metrics._PHOTONS_LIVE_TAP, "stale", return_value=False):
+            lines = metrics.photons_detail_readout()
+            self.assertIn("NORMALIZATION: NOR14-HIGH1", lines[0])
+            self.assertTrue(lines[2].startswith("H1 SEC"))
+            self.assertTrue(any(s.startswith("HIGH1 ") and "342.125" in s for s in lines))
+            self.assertIn("HIGH1 mV", lines[-5])
+            self.assertEqual(lines[-4].split()[5], "342.125")
+            self.assertEqual(len(lines[-5]), len(lines[-4]))
+            self.assertEqual(len(metrics._photons_rolling_rows([old, row])), 1)
+
+        cache = unittest.mock.Mock()
+        cache.age_s.side_effect = {"PHOTONS": 0, "CLOCKS": None}.get
+        cache.get.return_value = row
+        with patch.object(stats.last_tempest, "get", return_value=None):
+            frame = stats.snapshot(cache)
+            panel = json.loads(publisher.public_frame(frame))["sections"][1]
+            self.assertEqual(panel["rows"][0], dict(label="NOR14-HIGH1 · REV 201",
+                                                    value="342.125", unit="mV"))
+            self.assertEqual(panel["rows"][2]["label"], "b")
+            self.assertEqual(stats.photons_section(dict(frame, lap_crossover=True))["rows"][2]["label"],
+                             "b · CROSSOVER")
+            # Unusable HIGH1 keeps the raw voltage visible only as instrument telemetry.
+            row["nor12r"]["high1_mv"] = None
+            row["nor14_calibration"]["status"] = "ADC"
+            panel = stats.photons_section(stats.snapshot(cache))
+            self.assertEqual(panel["badge"], "● TRAINING · HOLD")
+            self.assertEqual(panel["rows"][0]["value"], "---")
+
     def test_interpolated_races_keep_independent_sources(self):
         q = self.q_publication(1, "INTERPOLATED", "INTERPOLATED")
         high = self.q_publication(2, "FIXED", "NO_COVERAGE")

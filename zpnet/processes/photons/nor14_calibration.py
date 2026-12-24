@@ -1,4 +1,4 @@
-"""Pooled calibration for NOR14-QFI and its HIGH1 comparison.
+"""Pooled calibration for NOR14-HIGH1 and historical NOR14-QFI revisions.
 
 The live path reads one immutable snapshot. The persistence owner offers
 committed seconds to the learner. Only the calibration worker writes models.
@@ -40,7 +40,7 @@ REVERSAL_C = .05
 MAX_STEP_C = .25             # do not interpolate rapid thermal jumps
 MAX_MISSING = 4              # lookup only, independent of training step limits
 MAX_CLAMP_STEPS = 4          # distance outside the learned range on one leg
-MIN_SEPARATION_NS = 1.
+MIN_SEPARATION_NS = nor14_offsets.MIN_SEPARATION_NS
 DIRECTIONS = ("WARM", "COOL")
 HIGH1_GRID = 1               # one node per mV
 
@@ -182,13 +182,38 @@ def _q_settings():
 
 
 def initial(sensor, row, seed, *, pooled=False):
-    if sensor != "q":
-        raise ValueError("NOR14 calibration requires sensor=q")
+    if sensor != "q" and not (sensor == "high1" and pooled):
+        raise ValueError("HIGH1 requires a pooled calibration")
     legs = (POOLED,) if pooled else Q.legs
-    return dict(schema=POOLED_SCHEMA if pooled else Q_SCHEMA, sensor=sensor, q_settings=_q_settings(),
+    model = dict(schema=POOLED_SCHEMA if pooled else Q_SCHEMA, sensor=sensor, q_settings=_q_settings(),
                 settings=configuration(row), seed=seed, revision=0, reference=None,
                 trained_on=[], curves={d: {} for d in legs},
                 high1=dict(_voltage_settings(), curves={d: {} for d in legs}))
+    if sensor == "high1":
+        _edge_offsets(model)
+    return model
+
+
+def _edge_offsets(model):
+    # Old evidence integrates a q window. Its moments cannot be inverted
+    # to recover the separation of the two edges on each individual shot.
+    model.pop("offsets_ns", None)
+    model["b_evidence"] = nor14_offsets.empty()
+    nor14_offsets.refresh(model, MAX_MISSING)
+
+
+def to_high1(model):
+    """Promote the independently fitted mV grid in a new immutable revision."""
+    if model["sensor"] != "q" or model["schema"] not in (Q_SCHEMA, POOLED_SCHEMA):
+        raise ValueError("Expected a q calibration with HIGH1 evidence")
+    _check_capture(model.get("profile", DEFAULT_PROFILE), model, live=True)
+    if any(model["high1"][k] != v for k, v in _voltage_settings().items()):
+        raise ValueError("Incompatible HIGH1 grid settings")
+    new = pool_model(model) if model["schema"] == Q_SCHEMA else copy.deepcopy(model)
+    new.update(sensor="high1", revision=model["revision"] + 1,
+               high1_from_revision=model["revision"])
+    _edge_offsets(new)
+    return new
 
 
 class Direction:
@@ -370,9 +395,15 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
     reference = model["reference"]
     changed, rejected = False, 0
     if reference is None:
-        if block is None:
-            return False, 0
-        q, r, f = block
+        if model["sensor"] == "high1":
+            if not voltage:
+                return False, 0
+            _, r, f = voltage[1]
+            q = block[0] if block is not None else None
+        else:
+            if block is None:
+                return False, 0
+            q, r, f = block
         if abs(r - f) < MIN_SEPARATION_NS:
             return False, 1
         # Only legacy profiles derive a target from the first local minute.
@@ -402,9 +433,12 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
 
 
 def score_residuals(model, samples):
-    """One vote per released AUTO second in the nearest displayed q cell."""
+    """Keep errors for the predictions actually made on this AUTO session."""
     target = model["reference"]["lap_ns"]
-    for q, _, _, _, _, predicted, _, _ in samples:
+    for q, _, _, _, _, predicted, mv, high in samples:
+        if model.get("sensor") == "high1" and high is not None:
+            cells = model.setdefault("high1_residual_ps", {})
+            add(cells.setdefault(str(round(mv * HIGH1.scale)), moments()), 1000 * (high - target))
         if q is None or predicted is None:
             continue
         k = min(Q.scale - 1, max(1, round(q * Q.scale)))
@@ -422,6 +456,10 @@ class Continuous:
             q, rise, fall, _, _, _, high, _ = row
             for axis, part, value in ((Q, model, q), (HIGH1, model["high1"], high)):
                 if value is None:
+                    continue
+                if (axis == HIGH1 and model.get("sensor") == "high1"
+                        and abs(fall - rise) < MIN_SEPARATION_NS):
+                    # At crossover b learns the residual instead of driving wF to a rail.
                     continue
                 k = round(value * axis.scale)
                 if axis == Q:
@@ -479,8 +517,9 @@ def _describe(axis, curves):
 def describe(model):
     axis = Q if model["schema"] in Q_SCHEMAS else TEMPERATURE
     result = dict(model, curves=_describe(axis, model["curves"]))
-    if "q_residual_ps" in model:
-        result["q_residual_ps"] = {k: stats(m) for k, m in model["q_residual_ps"].items()}
+    for key in ("q_residual_ps", "high1_residual_ps"):
+        if key in model:
+            result[key] = {k: stats(m) for k, m in model[key].items()}
     if "b_evidence" in result:
         result["offset_seconds"] = result.pop("b_evidence")["seconds"]
     if "high1" in model:
@@ -531,7 +570,7 @@ class Store:
             if (row is None and report_seed is not None and revision is None and profile != BRACKET_PROFILE
                     and (selected or profile_name(profile) in self.selection(conn)["sites"])):
                 # A registered profile may still be waiting for its first held minute.
-                return dict(profile=profile_name(profile), schema=POOLED_SCHEMA, revision=0,
+                return dict(profile=profile_name(profile), schema=POOLED_SCHEMA, revision=0, sensor="high1",
                             seed=report_seed, reference=None, curves={POOLED: {}}, high1=dict(curves={POOLED: {}}))
         if row is None:
             if create:
@@ -540,7 +579,8 @@ class Store:
         model = row[0]
         _check_capture(profile, model)
         if model["schema"] in Q_SCHEMAS:
-            if (model["sensor"] != "q" or "high1" not in model
+            sensors = ("q", "high1") if model["schema"] == POOLED_SCHEMA else ("q",)
+            if (model["sensor"] not in sensors or "high1" not in model
                     or model.get("q_settings") != _q_settings()):
                 raise ValueError("incompatible q threshold or grid settings")
         elif (model["sensor"] not in ("pd", "rtd") or
@@ -756,7 +796,8 @@ class Run:
         self.campaign, self.epoch = campaign_key(row), epoch(row)
         pin = (row.get("campaign") or {}).get("nor14_pin") or {}
         pinned = mode == "FROZEN" and pin.get("lookup") == nor14_grid.POLICY
-        self.continuous = model["schema"] == POOLED_SCHEMA and (mode == "AUTO" or pinned)
+        self.continuous = model["schema"] == POOLED_SCHEMA and (
+            mode == "AUTO" or pinned or model["sensor"] == "high1")
         self.endpoint_medians = pin.get("endpoint_medians", {})
         # While awaiting activation, retain only this session's released
         # moments. The archive scan excludes this session in its entirety.
@@ -777,6 +818,7 @@ class Run:
         self.traversal = self.traversal_type(Q)
         self.voltage_traversal = self.traversal_type(HIGH1)
         self.voltage_coverage = {}
+        self.q_coverage = {}
         self.common = Comparison()
         self.common_seconds = Comparison()
         self.block = []
@@ -834,9 +876,19 @@ class Run:
         h = c["high1"] = dict(status="FAULT", raw_mv=None, high1_mv=None, direction=POOLED if pooled else "STEADY",
                               fall_weight=None, lap_ns=None, weight_sd=None, weight_se=None,
                               **_counts(model["high1"]))
+        # The root decision owns the published LAP. Keep the other estimate
+        # separate so an unavailable LOW1 cannot admit or veto a HIGH1 row.
+        use_high = model["sensor"] == "high1"
+        q_item = c
+        if use_high:
+            q_item = c["q_prediction"] = dict(
+                status="FAULT", seed=model["seed"], q=None, direction=POOLED,
+                fall_weight=None, lap_ns=None, weight_sd=None, weight_se=None, **_counts(model))
+            c.update(high1_mv=None, delta_ns=None, crossover=None, **_counts(model["high1"]))
         if self.continuous:
-            c.update(lookup=nor14_grid.POLICY)
+            q_item.update(lookup=nor14_grid.POLICY)
             h.update(lookup=nor14_grid.POLICY, seed=model["seed"])
+            c.update(lookup=nor14_grid.POLICY)
         row["nor14_calibration"] = c
         # A failed persistence worker pauses updates. The last committed
         # snapshot remains available for prediction.
@@ -854,35 +906,50 @@ class Run:
         pair_loss = p["status"] != "OK" or p["n"] < .99 * p["input"]
         if pair_loss or health != "NOMINAL":
             c["status"] = "PAIRS" if pair_loss else "HEALTH"
-            h["status"] = c["status"]
+            h["status"] = q_item["status"] = c["status"]
             self.reset_live()
             return
         c["segment"] = self.segment
         mv = h["raw_mv"] = _high1(ph)
         low = c["low1_mv"] = _low1(ph["pd_out"])
+        if use_high:
+            delta = c["delta_ns"] = p["fall_ns"] - p["rise_ns"]
+            c["crossover"] = abs(delta) < MIN_SEPARATION_NS
         if mv is None:
             self.voltage = Lookup(HIGH1)
             h["status"] = "ADC"
         else:
             h["status"], w = self.predict(self.voltage, model["high1"], h, mv)
             if w is not None:
-                h.update(fall_weight=w, lap_ns=nor14_alpha.preview(ph, w)["lap_ns"] + h.get("b_ns", 0.))
+                if use_high:
+                    h["b_ns"] *= nor14_offsets.edge_factor(delta)
+                edge = nor14_alpha.preview(ph, w)
+                h.update(fall_weight=w, lap_ns=edge["lap_ns"] + h.get("b_ns", 0.))
+                if use_high:
+                    row["nor14_alpha"] = edge
+        if use_high:
+            c.update(h)
 
         if mv is None or low is None:
-            c["status"] = "ADC"
+            q_item["status"] = "ADC"
         elif (q := threshold_fraction(mv, low)) is None:
-            c["status"] = "THRESHOLD"
+            q_item["status"] = "THRESHOLD"
         else:
-            c["status"], w = self.predict(self.primary, model, c, q)
+            c["q"] = q
+            q_item["status"], w = self.predict(self.primary, model, q_item, q)
             if w is not None:
-                row["nor14_alpha"] = nor14_alpha.preview(ph, w)
-                c.update(fall_weight=w, lap_ns=row["nor14_alpha"]["lap_ns"] + c.get("b_ns", 0.))
+                edge = nor14_alpha.preview(ph, w)
+                q_item.update(fall_weight=w, lap_ns=edge["lap_ns"] + q_item.get("b_ns", 0.))
+                if not use_high:
+                    row["nor14_alpha"] = edge
             return
         self.primary = Lookup(Q)
 
     def note_coverage(self, c):
         """Count each predictor independently, without labelling motion as drift."""
         self.coverage[c["status"]] = self.coverage.get(c["status"], 0) + 1
+        status = c.get("q_prediction", c)["status"]
+        self.q_coverage[status] = self.q_coverage.get(status, 0) + 1
         status = c["high1"]["status"]
         self.voltage_coverage[status] = self.voltage_coverage.get(status, 0) + 1
 
@@ -903,7 +970,7 @@ class Run:
             return
         self.committed_seq = here
         self.block.append((c["q"], p["rise_ns"], p["fall_ns"], raw,
-                           c["fixed_ns"], prediction["lap_ns"],
+                           c["fixed_ns"], prediction.get("q_prediction", prediction)["lap_ns"],
                            mv, prediction["high1"]["lap_ns"]))
         if len(self.block) == SECONDS:
             batch, self.block = self.block, []
@@ -951,7 +1018,8 @@ class Run:
             model = copy.deepcopy(current)
             report = dict(old, blocks=old["blocks"] + 1, through_sequence=here[1],
                           source_detail_id=detail, seconds=coverage)
-            q, r, f, raw, fixed, applied, mv, high1 = zip(*batch)
+            q, r, f, raw, fixed, q_lap, mv, high1 = zip(*batch)
+            applied = high1 if model["sensor"] == "high1" else q_lap
             report["high1_blocks"] += 1
             if None not in q:
                 report["q_blocks"] += 1
@@ -964,11 +1032,11 @@ class Run:
             if self.mode != "FROZEN" and ref:
                 # Isolated holes can leave many matched seconds but no
                 # complete minute. Keep the two populations explicit.
-                for i, (a, h, b, x) in enumerate(zip(applied, high1, fixed, raw)):
+                for i, (a, h, b, x) in enumerate(zip(q_lap, high1, fixed, raw)):
                     if a is not None and h is not None:
                         self.common_seconds.score(ref, a, h, b, x, here[1] - SECONDS + 1 + i)
-                if None not in applied and None not in high1:
-                    self.common.score(ref, fmean(applied), fmean(high1), fmean(fixed), fmean(raw), here[1])
+                if None not in q_lap and None not in high1:
+                    self.common.score(ref, fmean(q_lap), fmean(high1), fmean(fixed), fmean(raw), here[1])
                 report.update(comparison=self.common.summary(),
                               comparison_seconds=self.common_seconds.summary())
             changed = False
@@ -1008,7 +1076,10 @@ class Run:
             logging.exception("[photons/nor14] calibration paused after storage or fitting failure")
 
     def _coverage(self):
-        return dict(self.coverage, high1=self.voltage_coverage.copy())
+        coverage = dict(self.coverage, high1=self.voltage_coverage.copy())
+        if self.snapshot[0]["sensor"] == "high1":
+            coverage["q"] = self.q_coverage.copy()
+        return coverage
 
     def info(self):
         model, report = self.snapshot

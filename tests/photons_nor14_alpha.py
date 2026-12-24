@@ -1,12 +1,12 @@
-"""Watch NOR14-QFI, historical NOR14-Q, RAW and HIGH1 on the read-only tap.
+"""Watch NOR14-HIGH1, NOR14-QFI, historical NOR14-Q and RAW on the read-only tap.
 
 zt photons_nor14_alpha --live 10
 zt photons_nor14_alpha --live 10 --fall-weight 0.33
 
 PI verifies the published LAP against the paired returns. LOCAL calculates
 when the service predates alpha or the operator supplies a local weight.
-Dual profiles show q and HIGH1 (temperature and HIGH1 on older profiles)
-on the same paired returns. q is the threshold fraction above LOW1.
+HIGH1 profiles show FL-RL, applied b and crossover state. Older profiles
+show q or temperature alongside HIGH1 on the same paired returns.
 """
 import argparse
 import json
@@ -91,32 +91,40 @@ def watch(stream, count, override):
         high = cal.get("high1") if cal else None
         is_q = cal and cal.get("sensor") == "q"
         model = row["nor12r"].get("model")
-        canonical = is_q and model in nor12r.Q_MODELS
-        if high or is_q:
+        is_high = cal and cal.get("sensor") == "high1"
+        canonical = (is_q or is_high) and model in nor12r.Q_MODELS
+        if high or is_q or is_high:
             gate = cal.get("gate")
             pooled = cal.get("direction") == "ALL"
             if heading != (cal.get("session"), cal["mode"], model, pooled):
                 heading = (cal.get("session"), cal["mode"], model, pooled)
                 direction = "" if pooled else " dir   "
-                sensor = "q" if is_q else cal["sensor"].upper() + " C"
+                sensor = "HIGH1 mV" if is_high else "q" if is_q else cal["sensor"].upper() + " C"
                 primary = f"{model} LAP" if canonical else "q lap" if is_q else "TEMP lap"
                 status = f"{'source/reason':29}" if canonical else f"{'status':12}"
                 note = "FIXED uses wF 0.33." if canonical else "Lookup values and predictions only."
                 if cal.get("lookup"):
                     note = "Continuous lookup."
                 print(f"PI {cal['mode']} {cal['profile']}   {note} Laps in ns.")
+                comparison = ("   FL-RL ns   b ps     crossover" if is_high else
+                              f"HIGH1 mV{direction}       wF     HIGH1 lap status")
                 print(f"{'seq':>7} {'rev':>5} {'pairs/input':>11} {'RAW':>12} | "
                       f"{sensor:>8}{direction}       wF {primary:>13} {status} | "
-                      f"HIGH1 mV{direction}       wF     HIGH1 lap status" +
+                      f"{comparison}" +
                       ("       | Learning" if gate else ""))
-            first = prediction(cal["q"] if is_q else cal["temperature_c"], cal,
-                               row["nor12r"] if canonical else p, 6 if is_q else 3, canonical=canonical)
-            adc = prediction(high["high1_mv"], high, high) if high else "HIGH1 unavailable"
+            index = cal.get("high1_mv") if is_high else cal["q"] if is_q else cal["temperature_c"]
+            first = prediction(index, cal, row["nor12r"] if canonical else p, 6 if is_q else 3, canonical=canonical)
+            if is_high:
+                delta = cal.get("delta_ns")
+                second = (f"{delta:+11.6f} {1000*cal.get('b_ns', 0.):+8.2f} {'YES' if cal['crossover'] else 'NO':>11}"
+                          if delta is not None else "          -        -           -")
+            else:
+                second = prediction(high["high1_mv"], high, high) if high else "HIGH1 unavailable"
             reason = f" | {gate['reason']}" if gate else ""
             if cal.get("error"):
                 reason += f"  {cal['error']}"
             revision = cal["revision"] if cal["revision"] is not None else "-"
-            print(f"{seq:7} {revision:>5} {pairs:>11} {ns(raw)} | {first} | {adc}{reason}", flush=True)
+            print(f"{seq:7} {revision:>5} {pairs:>11} {ns(raw)} | {first} | {second}{reason}", flush=True)
         else:
             if heading != "alpha":
                 heading = "alpha"

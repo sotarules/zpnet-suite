@@ -8,6 +8,7 @@
     zt photons_voltage_witness --rows 120 --show 12 --fast --require-raw
     zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor14q
     zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor14qfi
+    zt photons_voltage_witness --rows 120 --show 12 --fast --require-nor14high1
 
 Reads latest persisted LANTERN/PHOTONS_V1 campaign_detail rows, including
 campaign-less observations. Does not listen to PUBSUB, invoke firmware RPC,
@@ -20,9 +21,9 @@ NOR10 records its lagged synthetic input and the fraction of warming correction 
 NOR11 publishes the measured LAP and records HIGH1 as telemetry.
 NOR12 records a Pi DAC decision beside that same unchanged RAW witness.
 NOR12R and NOR13-B record their Pi corrections separately from RAW timing.
-R500 and QFI4 preserve RAW. NOR14-Q and NOR14-QFI combine measured pairs using the recorded
-coefficient. INTERPOLATED bridges missing levels. CLAMPED holds the nearest
-learned endpoint for up to four grid steps. PROVISIONAL marks a fast QFI
+R500 and QFI4 preserve RAW. NOR14-Q, NOR14-QFI and NOR14-HIGH1 combine measured
+pairs using the recorded coefficient and applied offset. INTERPOLATED bridges
+missing levels. CLAMPED identifies endpoint use. PROVISIONAL marks a fast QFI
 estimate pending a precision visit. FIXED marks the 0.33 fallback.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
 NOR-H10T adds a second term from the BME PD sample recorded by the producer.
@@ -48,8 +49,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from zpnet.processes.photons import nor14_alpha as alpha
-from zpnet.processes.photons.nor12r import Q_SCHEMA
-from zpnet.processes.photons.nor14_calibration import BRACKET_PROFILE
+from zpnet.processes.photons.nor12r import PAIRED_MODELS, Q_SCHEMA
+from zpnet.processes.photons.nor14_calibration import BRACKET_PROFILE, MIN_SEPARATION_NS
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
 VERSION = '2026-12-21.1'
@@ -62,7 +63,7 @@ SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
     H10T_MODEL, h10t_terms, check_h10t_cut, RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID,
-    Q_MODEL, LEGACY_Q_MODEL, Q_MODELS,
+    Q_MODEL, LEGACY_Q_MODEL, HIGH1_MODEL, Q_MODELS,
     NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
     Q355_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
     fragment_high1, pd_low_statistics, voltage_adjustment, voltage_application, voltage_local_slope,
@@ -176,6 +177,8 @@ def arguments(argv):
                           help='require NOR14-Q on every row and at least one paired LAP')
     required.add_argument('--require-nor14qfi', action='store_true',
                           help='require QFI4, 4000 ns, falling IRQ and a QFI calibration on every row and at least one paired LAP')
+    required.add_argument('--require-nor14high1', action='store_true',
+                          help='require QFI4 and NOR14-HIGH1 on every row and at least one paired LAP')
     add_read_arguments(p)
     args = p.parse_args(argv[1:])
     validate_read_arguments(p, args)
@@ -295,8 +298,9 @@ def check_nor13b(payload, raw, result, d):
 def check_nor14q(photons, raw, result):
     """Reconstruct LAP with the recorded weight without refitting history."""
     qfi = photons['stats']['acquisition_id'] == QFI4_ACQUISITION_ID
-    model = Q_MODEL if qfi else LEGACY_Q_MODEL
-    if result['model'] != model or result['raw_ns'] != (raw['mean'] if raw['n'] else None):
+    model = result['model']
+    expected = PAIRED_MODELS if qfi else (LEGACY_Q_MODEL,)
+    if model not in expected or result['raw_ns'] != (raw['mean'] if raw['n'] else None):
         raise ValueError(f'{model} model or independent RAW mismatch')
     if not result['profile'] or qfi != (result['profile'] != BRACKET_PROFILE):
         raise ValueError(f'{model} profile mismatch')
@@ -315,7 +319,13 @@ def check_nor14q(photons, raw, result):
     elif (source not in Q_PREDICTIONS or (source == 'PROVISIONAL' and not qfi)
           or result['reason'] != source or not 0 <= w <= 1):
         raise ValueError(f'unexpected {model} source or weight')
-    if result['reason'] not in ('ADC', 'THRESHOLD'):
+    if model == HIGH1_MODEL:
+        if source != 'FIXED':
+            pd = photons['pd_out']
+            if not pd['sample_count'] or pd.get('busy_edges'):
+                raise ValueError('HIGH1 applied without a current amplitude')
+            expect_close(result['high1_mv'], pd['high1_mv'], 'NOR14-HIGH1 mV', 1e-9)
+    elif result['reason'] not in ('ADC', 'THRESHOLD'):
         pd = photons['pd_out']
         low, high = pd['low1_mv'], pd['high1_mv']
         if not (pd_low_statistics(pd)['count'] and low < 270 < high):
@@ -327,8 +337,15 @@ def check_nor14q(photons, raw, result):
             or edge['population'] != 'POST_SEED_PRE_CORE' or result['normalized_flight_ns']['n'] != n):
         raise ValueError(f'{model} pair population disagrees with firmware')
     lap = ((1 - w) * edge['r'] + w * edge['f2'] / 2) * 1e9 / (n * edge['cps'])
+    if model == HIGH1_MODEL:
+        delta = (edge['f2'] / 2 - edge['r']) * 1e9 / (n * edge['cps'])
+        expect_close(result['delta_ns'], delta, 'HIGH1 FL-RL', 1e-9)
+        if result['crossover'] != (abs(result['delta_ns']) < MIN_SEPARATION_NS):
+            raise ValueError('HIGH1 crossover differs from recorded FL-RL')
+        if not result['crossover'] and result.get('b_ns', 0.):
+            raise ValueError('HIGH1 offset outside crossover')
     if qfi and source != 'FIXED':
-        lap += finite(result.get('b_ns', 0.), 'NOR14-QFI b')
+        lap += finite(result.get('b_ns', 0.), f'{model} b')
     expect_close(result['lap_ns'], lap, f'{model} paired LAP', 1e-9)
     expect_close(result['normalized_flight_ns']['mean'], lap, f'{model} paired mean', 1e-9)
     expect_close(result['adjustment_ns'], lap - raw['mean'], f'{model} offset from RAW', 1e-9)
@@ -731,8 +748,8 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(f'Generated UTC: {datetime.now(timezone.utc).isoformat(timespec="seconds")}')
     print(f'Source: read-only campaign_detail; latest {args.rows} LANTERN rows; campaign={args.campaign or "ALL (including STOPPED)"}')
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
-    print('R500 (NOR14-Q) and QFI4 (NOR14-QFI) preserve firmware RAW and use paired edges. INTERPOLATED bridges missing levels. '
-          'CLAMPED holds the nearest endpoint for up to four grid steps. '
+    print('R500 (NOR14-Q) and QFI4 (NOR14-QFI or NOR14-HIGH1) preserve firmware RAW and use paired edges. INTERPOLATED bridges missing levels. '
+          'CLAMPED identifies endpoint use. '
           'PROVISIONAL uses a fast QFI estimate pending a precision visit. FIXED uses 0.33.')
     print('Historical NOR13-B: Pi LAP = RAW + 39.89854 * (MID - 270) / (HIGH5 - LOW5) at fixed drive.')
     print('RAW, ADJUSTMENT and PUBLISHED below are firmware values, before any Pi correction.')
@@ -746,8 +763,8 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(f'Rows: checked={len(rows)}; older/unmodeled/empty={older}; H10T NO_FRESH_PD={no_pd}; closure_errors={len(failures)}')
     if getattr(args, 'require_raw', False) and rows and not failures:
         print('R500: unchanged 500 ns MOD setting verified (not a measured optical width).')
-    if getattr(args, 'require_nor14qfi', False) and rows and not failures:
-        print('QFI4 verified. 4000 ns MOD setting, falling interrupt source and a QFI calibration.')
+    if (getattr(args, 'require_nor14qfi', False) or getattr(args, 'require_nor14high1', False)) and rows and not failures:
+        print('QFI4 verified. 4000 ns MOD setting, falling interrupt source and', rows[0].pi_model)
     for ident, why in failures[:20]:
         print(f'  FAIL id={ident}: {why}')
     if len(failures) > 20:
@@ -907,7 +924,8 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
 
 def main(argv):
     args = arguments(argv)
-    required_q = Q_MODEL if args.require_nor14qfi else LEGACY_Q_MODEL if args.require_nor14q else None
+    required_q = (HIGH1_MODEL if args.require_nor14high1 else Q_MODEL if args.require_nor14qfi
+                  else LEGACY_Q_MODEL if args.require_nor14q else None)
     records = []
     failures = []
     older = 0
@@ -922,7 +940,7 @@ def main(argv):
                     raise ValueError('missing required NOR13-B result')
                 if required_q and (pi.get('schema') != Q_SCHEMA or pi.get('model') != required_q):
                     raise ValueError(f'missing required {required_q} result')
-                if args.require_nor14qfi and pi['source'] == 'UNAVAILABLE':
+                if required_q in PAIRED_MODELS and pi['source'] == 'UNAVAILABLE':
                     # The ordinary historical report also permits OFF seconds.
                     check_qfi_capture(payload['photons'])
                 if args.require_raw:
@@ -965,6 +983,7 @@ def main(argv):
                           'nor13b_60s_checked': checked_windows['NOR13-B'],
                           'nor14q_60s_checked': checked_windows[LEGACY_Q_MODEL],
                           'nor14qfi_60s_checked': checked_windows[Q_MODEL],
+                          'nor14high1_60s_checked': checked_windows[HIGH1_MODEL],
                           'raw_60s_checked': checked_windows['RAW'],
                           'errors': [{'id': rid, 'reason': reason} for rid, reason in failures]}, separators=(',', ':')))
     else:

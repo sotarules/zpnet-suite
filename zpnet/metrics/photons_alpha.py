@@ -1,7 +1,7 @@
-"""Display NOR14-QFI, NOR14-Q and earlier preview publications."""
+"""Display NOR14-HIGH1, NOR14-QFI, NOR14-Q and earlier preview publications."""
 import math
 
-from zpnet.shared.photons_voltage import Q_MODELS
+from zpnet.shared.photons_voltage import HIGH1_MODEL, Q_MODELS
 
 
 def sample(payload):
@@ -83,8 +83,9 @@ def table(rows, width):
 
 def _q_table(rows, width):
     """Show each second's original decision, with all time terms in ns."""
+    high = rows[-1]["canonical_q"]["model"] == HIGH1_MODEL
     layout = (("LAP", width), ("RL (ns)", 12), ("FL (ns)", 12), ("D=FL-RL", 10),
-              ("q", 8), ("wF", 11), ("wF*D", 10), ("b (ns)", 9),
+              ("HIGH1 mV" if high else "q", 8), ("wF", 11), ("wF*D", 10), ("b (ns)", 9),
               ("ADJ=wF*D+b", 10), ("PAIRS/IN", 9), ("RAW LAP", width))
 
     def line(second, *values):
@@ -102,7 +103,8 @@ def _q_table(rows, width):
         # The published adjustment_ns is relative to RAW, which can differ from RL.
         adjustment = weighted + offset if weighted is not None else None
         pairs = f"{point['n']}/{point['input']}" if "n" in point else "---"
+        signal = _value(lap.get("high1_mv"), ".3f") if high else _value(lap["q"])
         yield line(row["second"], _value(lap["lap_ns"], ",.6f"), _value(rise, ",.6f"),
-                   _value(fall, ",.6f"), _value(delta, "+.6f"), _value(lap["q"]), _value(weight, ".9f"),
+                   _value(fall, ",.6f"), _value(delta, "+.6f"), signal, _value(weight, ".9f"),
                    _value(weighted, "+.6f"), _value(offset, "+.6f"), _value(adjustment, "+.6f"),
                    pairs, _value(row["raw_mean"], ",.6f"))

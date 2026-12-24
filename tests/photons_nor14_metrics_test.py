@@ -12,8 +12,8 @@ with patch("threading.Thread.start"):
     from zpnet.metrics import core, nor14, readout_blocks as metrics
 
 from tests import photons_nor14_production_test as production
-from tests.photons_nor14_calibration_test import row
-from zpnet.processes.photons import nor14_calibration as cal
+from tests.photons_nor14_calibration_test import row, set_high1
+from zpnet.processes.photons import nor12r, nor14_calibration as cal
 
 
 def snapshot():
@@ -195,6 +195,36 @@ class TrainingPanel(unittest.TestCase):
         self.assertEqual(lines[6].split()[-3:], ["2", "-5.00", "123.46"])
         self.assertEqual(lines[7].split()[-3:], ["1", "+12.34", "-"])
         self.assertLessEqual(max(map(len, lines)), 79)
+
+    def test_high1_weights_use_mv_residuals_and_distinguish_b0_from_applied_b(self):
+        self.row = row(1, 26.05)  # FL-RL = -0.5 ns
+        del self.row["campaign"], self.row["photons"]["pd_out"]["low1_mv"]
+        set_high1(self.row, 330.)
+        model = cal.initial("high1", self.row, .33, pooled=True)
+        model["high1"].update(provisional={"330": dict(current_wf=.31, sum_dd=25., seconds=5)},
+                              offsets_ns={"330": -.1})
+        model["high1_residual_ps"] = {"330": dict(n=3, mean=4., m2=72.)}
+        run = cal.Run("AUTO", "Peninsula3", model, self.row)
+        run.decorate(self.row)
+        self.row["nor14_calibration"]["gate"] = self.c["gate"]
+        self.row["nor12r"] = nor12r.q_result(self.row)
+        self.cache.get.return_value = run.info(), None
+        text = self.screen(79)
+        self.assertLess(text.index("Top of the pulse (active)"), text.index("(comparison only)"))
+        self.assertIn("FL-RL -0.500 ns  CROSSOVER", text)
+        self.assertIn("Missing voltage reading", text)
+        page = nor14.WeightPage()
+        lines = page.render(self.row, False, self.cache, 10, width=79)
+        self.assertIn("HIGH1 330.000 mV", lines[1])
+        self.assertIn("b -50.00 ps", lines[1])
+        self.assertIn("CROSSOVER", lines[1])
+        self.assertIn("b0 ps", lines[3])
+        self.assertEqual(lines[6].split()[:3], [">", "330", "0.310000"])
+        self.assertEqual(lines[6].split()[-4:], ["-100.00", "3", "+4.00", "6.00"])
+        away = page.render(self.row, False, self.cache, 10, 1, 79)
+        self.assertIn("PgUp", away[2])
+        self.assertLessEqual(max(map(len, lines + away)), 79)
+        self.assertEqual(lines, page.render(self.row, False, self.cache, 10, None, 79))
 
     def test_cell_colors_follow_evidence(self):
         self.c.update(lookup="CONTINUOUS_V1", seed=.33, q=.330)

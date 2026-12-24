@@ -59,6 +59,20 @@ class Profiles(unittest.TestCase):
         self.assertRegex(text, r"wF precision only +N= +1")
         self.assertRegex(text, r"b fitted .*N= +2 +mean \+62.50 +RMS 88.39")
 
+    def test_high1_default_compares_same_mv_level_in_both_revisions(self):
+        self.b = cal.to_high1(self.b)
+        for model, wf in ((self.a, .24), (self.b, .26)):
+            model["high1"]["curves"][cal.POOLED]["350"] = dict(weight=dict(n=1, mean=wf))
+        self.b["high1"]["offsets_ns"] = {"350": .025}
+        self.b["b_evidence"]["high1"] = {"350/350": dict(n=1.)}
+        with patch("zpnet.shared.db.open_db") as connect, redirect_stdout(StringIO()) as out:
+            db = connect.return_value.__enter__.return_value
+            db.execute.return_value.fetchone.side_effect = [(self.a,), (self.b,)]
+            self.assertEqual(report.main(["Peninsula1", "Peninsula3"]), 0)
+        self.assertIn("NOR14 HIGH1 profiles", out.getvalue())
+        self.assertRegex(out.getvalue(), r"350\.0 +0\.240000 +0\.260000 +\+0\.020000 .*\+25\.00 .*FIT")
+        self.assertIn("at HIGH1=350 mV", out.getvalue())
+
     def test_missing_revision_never_uses_latest(self):
         with patch("zpnet.shared.db.open_db") as connect, redirect_stderr(StringIO()) as err:
             db = connect.return_value.__enter__.return_value

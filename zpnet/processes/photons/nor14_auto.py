@@ -12,7 +12,7 @@ import threading
 from types import SimpleNamespace
 import uuid
 
-from zpnet.processes.photons import nor14_calibration as cal, nor14_history
+from zpnet.processes.photons import nor12r, nor14_calibration as cal, nor14_history
 from zpnet.processes.photons.nor14_site import MAX_CONTEXT_MS, MAX_MPH, RADIUS_M, evidence
 
 
@@ -233,6 +233,9 @@ class Automatic:
                     del self.pins[next(iter(self.pins))]
             pin = dict(profile=self.profile, revision=revision, seed=DEFAULT_SEED,
                        policy=cal.POLICY, lookup=cal.nor14_grid.POLICY)
+            # Old zero pins have no revision from which to recover the axis.
+            if not model or model["sensor"] == "high1":
+                pin["sensor"] = "high1"
             if revision and model["schema"] == cal.POOLED_SCHEMA:
                 # Store both centers in the existing durable campaign pin.
                 pin["endpoint_medians"] = {
@@ -293,14 +296,20 @@ class Automatic:
         campaign = row.get("campaign")
         if campaign is not None:
             profile, revision = _pin_key(campaign.get("nor14_pin"), self.sites)
+            pin = campaign["nor14_pin"]
+            expected = nor12r.HIGH1_MODEL if pin.get("sensor") == "high1" else nor12r.Q_MODEL
+            if campaign.get("lap_model") in nor12r.PAIRED_MODELS and campaign["lap_model"] != expected:
+                raise ValueError("NOR14 campaign model differs from its pin")
             if not (self.active and self.active.mode == "FROZEN"
                     and self.active.profile == profile and self.active.campaign == cal.campaign_key(row)
                     and self.active.snapshot[0]["revision"] == revision):
                 model = self.pins.get((profile, revision))
                 if revision and not model:
                     raise ValueError(f"unavailable pinned NOR14 revision {revision}")
-                model = model or cal.initial("q", row, DEFAULT_SEED,
-                    pooled=campaign["nor14_pin"].get("calibration_schema") == cal.POOLED_SCHEMA)
+                model = model or cal.initial(pin.get("sensor", "q"), row, DEFAULT_SEED,
+                    pooled=pin.get("calibration_schema") == cal.POOLED_SCHEMA)
+                if pin.get("sensor", "q") != model["sensor"]:
+                    raise ValueError("Pinned NOR14 axis differs from its revision")
                 self.active = cal.Run("FROZEN", profile, model, row)
         else:
             self.active = self._learner(row)
@@ -336,7 +345,8 @@ class Automatic:
         else:
             revision, segment = observation["revision"], observation["segment"]
         return dict(mode=run.mode, profile=run.profile, session=run.token,
-                    revision=revision, segment=segment, error=run.error)
+                    revision=revision, segment=segment, error=run.error,
+                    sensor=run.snapshot[0]["sensor"])
 
     def _background(self, row, fixed, gate):
         # decorate replaces only the two top-level prediction fields. Start
@@ -353,6 +363,8 @@ class Automatic:
             c = work["nor14_calibration"]
             result = self._progress(run, c)
             if gate["reason"] == "LEARNING" and not result["error"]:
+                if "q_prediction" in c:
+                    result["q_prediction"] = {k: c["q_prediction"][k] for k in ("status", "lap_ns")}
                 result.update(status=c["status"], lap_ns=c["lap_ns"],
                               high1={k: c["high1"][k] for k in ("status", "lap_ns")})
             return result
@@ -403,11 +415,15 @@ class Automatic:
                 self.gate["error"] = str(exc)
                 row["nor14_alpha"] = fixed
                 pin = (row.get("campaign") or {}).get("nor14_pin") or {}
+                sensor = self.loaded["sensor"] if self.loaded else "high1"
+                if science:
+                    name = row["campaign"].get("lap_model")
+                    sensor = {nor12r.Q_MODEL: "q", nor12r.HIGH1_MODEL: "high1"}.get(name, pin.get("sensor", "q"))
                 self.fault = row["nor14_calibration"] = dict(
                     session=None, campaign=cal.campaign_key(row),
                     mode="FROZEN" if science else "AUTO", profile=cal.profile_name(pin.get("profile", self.profile)),
                     schema=cal.POOLED_SCHEMA, policy=cal.POLICY, seed=DEFAULT_SEED, revision=None,
-                    gate=self.gate, status=status, direction=cal.POOLED, sensor="q",
+                    gate=self.gate, status=status, direction=cal.POOLED, sensor=sensor,
                     error=str(exc), fixed_ns=fixed.get("lap_ns"), q=None, lap_ns=None,
                     fall_weight=None, high1=dict(status=status, direction=cal.POOLED,
                     high1_mv=None, lap_ns=None, fall_weight=None))
@@ -467,12 +483,7 @@ class Automatic:
 
     @staticmethod
     def _blank(profile, row):
-        model = cal.initial("q", row, DEFAULT_SEED, pooled=True)
-        if profile != cal.DEFAULT_PROFILE:
-            # Fresh independent evidence, including crossover offsets from release one.
-            model["b_evidence"] = cal.nor14_offsets.empty()
-            cal.nor14_offsets.refresh(model, cal.MAX_MISSING)
-        return model
+        return cal.initial("high1", row, DEFAULT_SEED, pooled=True)
 
     def _boundary(self, row):
         if self.closed or row.get("campaign") is not None:
@@ -519,7 +530,7 @@ class Automatic:
             if ("lap" not in args or set(args) - {"profile", "site", "lap"} or not isinstance(name, str)
                     or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name)
                     or name.lower() in (cal.BRACKET_PROFILE.lower(), cal.LEGACY_PROFILE.lower())):
-                raise ValueError("Expected profile=NAME lap=PROFILE|NS [site=LOCATION] for NOR14-QFI")
+                raise ValueError("Expected profile=NAME lap=PROFILE|NS [site=LOCATION] for NOR14-HIGH1")
             name = next((k for k in self.sites if k.lower() == name.lower()), name)
             location = self.sites.get(name, args.get("site", SITE))
             if not isinstance(location, str) or not location:

@@ -68,7 +68,7 @@ from zpnet.shared.photons_advisory import (
 )
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
-    NOR12_SECONDS, Q_MODELS,
+    HIGH1_MODEL, NOR12_SECONDS, Q_MODELS,
 )
 
 # AD5693R doctrine mirrors Pi CLOCKS, the sole actuator authority:
@@ -1063,7 +1063,8 @@ def photons_temperature_block(snapshot: dict, *, clocks=False) -> list[str]:
     pd_out = _path_get(snapshot, "photons.pd_out", {})
     if not clocks:
         lines.extend(["", f"{'mV':<8} {columns}"])
-        if (snapshot.get("nor12r") or {}).get("model") not in Q_MODELS:
+        model = (snapshot.get("nor12r") or {}).get("model")
+        if model == HIGH1_MODEL or model not in Q_MODELS:
             lines.append(period_row("HIGH1", pd_out.get("high1_mv"), "high1", "mean_mv", 3))
         lines.extend([period_row("LOW1", pd_out.get("low1_mv"), "low1", "mean_mv", 3),
                       "", f"{'BARO hPa':<8} {columns}"])
@@ -2110,7 +2111,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     if payloads:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
         controlled = bool(nor12_control(payloads[-1]))
-        # Q and QFI have the same schema but different edge sources and profiles.
+        # Keep older q decisions out of the HIGH1 voltage column and vice versa.
         last_lap = payloads[-1].get("nor12r") or {}
         schema, lap_model = last_lap.get("schema"), last_lap.get("model")
         while (start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model
@@ -2399,7 +2400,8 @@ def photons_detail_readout() -> list[str]:
     line = NormalizationLine(line, tone, note)
     raw = normalization == "RAW"
     q = normalization in Q_MODELS
-    lines = [line, "", _photons_summary_header("Q SEC" if q else "RAW SEC" if raw else "SEC"),
+    counter = "H1 SEC" if normalization == HIGH1_MODEL else "Q SEC" if q else "RAW SEC" if raw else "SEC"
+    lines = [line, "", _photons_summary_header(counter),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"])]
     if not (raw or q):
         lines.append("")

@@ -1,3 +1,83 @@
+# NOR14-HIGH1 on QFI4
+
+This Pi update keeps QFI4 acquisition, the paired edges, the RAW witness and
+the DAC configuration. There is no firmware change. New and reset profiles
+use HIGH1. Existing profiles keep their own axis until explicitly converted.
+Each campaign retains its pinned axis, revision, lookup policy and endpoint
+medians through restarts. A q campaign can finish while a converted HIGH1
+profile learns in the background at the qualified site. The first publication
+on a different axis starts a new Pi LAP window to avoid mixing the two.
+
+## Convert saved calibrations
+
+Apply the patch at the repository root. Run the following on the Pi. The
+converter defaults to a read-only preview of the selected profile. Pass
+specific names, such as `Peninsula1 Peninsula3`, in place of `--all` to
+limit the operation.
+
+```sh
+zt photons_nor14_high1_test -v
+zt photons_nor14_convert_test -v --postgres
+zt photons_nor14_convert --all
+```
+
+The PostgreSQL test uses temporary tables. After a successful preview,
+stop the PHOTONS writer for the conversion. Its active model is cached
+and must be reloaded before the next calibration write.
+
+```sh
+sudo systemctl stop zpnet-photons.service
+zt photons_nor14_convert --all --apply
+sudo systemctl start zpnet-photons.service
+zt photons_nor14 --status
+```
+
+Check the converter's result before starting PHOTONS. A failed batch leaves
+all selected profiles unchanged. An already converted profile is skipped.
+Restart any running Metrics and STATS viewers to load the new display code.
+
+The converter appends a revision using each profile's own HIGH1 millivolt
+grid. It preserves the baseline, precision visit moments, provisional
+weights, site selection and acquisition settings. It never estimates a
+voltage from a q key. The original revisions and campaign data stay in place.
+The new crossover fit uses retained observations from the current reference
+epoch, including eligible background AUTO seconds. Gaps break the 60 s holdback.
+Only the offset evidence is replayed, so visits are never counted twice.
+
+If history is missing or the profile is still directional V5, use
+`zt photons_nor14_convert NAME --weights-only` to preview that profile.
+To save it, repeat with `--apply` while the writer is stopped. This retains
+the HIGH1 weights, pooling V5 directions, and starts offset learning empty.
+Then repeat `--all --apply` for the remaining profiles. Reverting the code
+alone cannot turn a saved HIGH1 revision into a q revision.
+
+## Reading the result
+
+The PHOTONS view and W table show HIGH1 in mV. N shows the q diagnostic too.
+`zt photons_nor14 --status` shows the primary axis, signed FL-RL, crossover
+state and applied b. A campaign that started on q still shows NOR14-QFI.
+The new published model is NOR14-HIGH1. Missing LOW1 or an undefined q
+affects the comparison only. Missing HIGH1 retains the seed-weight fallback
+on sound pairs. A failed pair measurement remains unavailable.
+
+Each fragment uses D = FL − RL in ns. With h = HIGH1 in mV, the published
+LAP is RL + wF(h) × D + g(D) × b0(h). The crossover factor g decreases
+linearly from one at equal edges to zero at |D| = 1 ns, the existing minimum
+separation for learning a precision weight. It stays zero beyond that limit.
+The table shows b0, the correction at equal edges. The live b already
+includes g. In the crossover, released residuals teach b0 while instantaneous
+weight discovery pauses. Precision visits still use the separation of the
+minute fit. The fit for b0 accumulates g times the residual and g squared
+per mV node, with ten seconds of prior support at zero correction. Neither
+the HIGH1 weight nor its crossover correction needs a q value.
+
+`zt photons_nor14_bands` still groups identical observations by measured q.
+For HIGH1 profiles it compares the original q method against the new D-based
+method using only the history released at each freeze. The older cells and
+crossover experiments retain their historical definitions.
+
+---
+
 # NOR14-QFI commissioning and rollback
 
 This change pairs two GPIO interrupts from a single optical shot. It changes

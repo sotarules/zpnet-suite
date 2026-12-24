@@ -1,4 +1,4 @@
-"""Dump canonical 60-SEC LAP, GNSS altitude and NOR14-QFI and NOR14-Q source counts."""
+"""Dump canonical 60-SEC LAP, GNSS altitude and NOR14 source counts."""
 
 import argparse
 import sys
@@ -17,9 +17,9 @@ QUERY = """
            CASE WHEN p.nor12r IS NOT NULL THEN COALESCE(p.nor12r ->> 'model', 'NOR12R')
                 ELSE 'firmware' END AS model,
            p.nor12r #>> '{lap_buckets,60_sec,applied_seconds}' AS applied,
-           CASE WHEN p.nor12r ->> 'model' IN ('NOR14-Q', 'NOR14-QFI')
+           CASE WHEN p.nor12r ->> 'model' IN ('NOR14-Q', 'NOR14-QFI', 'NOR14-HIGH1')
                 THEN COALESCE(p.nor12r #>> '{lap_buckets,60_sec,interpolated_seconds}', '0') END AS interpolated,
-           CASE WHEN p.nor12r ->> 'model' IN ('NOR14-Q', 'NOR14-QFI')
+           CASE WHEN p.nor12r ->> 'model' IN ('NOR14-Q', 'NOR14-QFI', 'NOR14-HIGH1')
                 THEN COALESCE(p.nor12r #>> '{lap_buckets,60_sec,clamped_seconds}', '0') END AS clamped,
            p.nor12r #>> '{lap_buckets,60_sec,fixed_seconds}' AS fixed,
            p.nor12r #>> '{lap_buckets,60_sec,unavailable_seconds}' AS unavailable,

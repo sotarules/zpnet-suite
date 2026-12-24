@@ -67,6 +67,9 @@ def archived(db, model):
             or any(not b.follows(a) for a, b in zip(head, head[1:]))):
         raise ValueError("Missing reference minute or its 60 s holdback.")
     for field in ("q", "rise_ns", "fall_ns", "high1_mv"):
+        if field == "q" and ref.get(field) is None:
+            # HIGH1 can establish a reference without a LOW1 observation.
+            continue
         values = [getattr(s, field) for s in minute]
         if None in values or abs(fmean(values) - ref[field]) > 1e-6:
             raise ValueError(f"Archived {field} does not reproduce the reference.")
@@ -109,6 +112,19 @@ def _archive_samples(db, first, profile, key):
             yield Sample(*row)
         # A whole page can be filtered out. Advance by the last source ID.
         first = high + 1
+
+
+def rebuild_high1_offsets(db, old, new):
+    """Rebuild the new separation fit without re-learning any weight or LAP.
+
+    replay() clears the holdback at every gap and releases complete 10 s
+    slices only after 60 more eligible seconds. The first reference minute
+    and its holdback are checked by archived() against the source revision.
+    """
+    plan = replay(archived(db, old), new, "conversion", shadow=offsets.empty())
+    new["b_evidence"] = plan["history"]
+    offsets.refresh(new, cal.MAX_MISSING)
+    return plan["released"]
 
 
 def preview(database, model, token):
@@ -171,7 +187,7 @@ def install_offsets(model, result, shadow):
     model["b_evidence"] = offsets.combine(result["history"], shadow)
     offsets.refresh(model, cal.MAX_MISSING)
     result.update(released=model["b_evidence"]["seconds"], live=shadow["seconds"],
-                  q=model["offsets_ns"], high1=model["high1"]["offsets_ns"])
+                  q=model.get("offsets_ns", {}), high1=model["high1"]["offsets_ns"])
 
 
 def merge(current, plan, shadow=None):

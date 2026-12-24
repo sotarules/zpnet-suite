@@ -777,7 +777,10 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.svc.info()["revision"], 7)
         self.feed(421, 30.2)
         new = self.store.load(cal.DEFAULT_PROFILE)
-        self.assertEqual(new["revision"], 9)
+        # HIGH1 persists crossover evidence and residuals every 10 s after
+        # the first reference, even on a hold with no new precision visits.
+        self.assertEqual((new["sensor"], new["revision"]), ("high1", 15))
+        self.assertEqual(new["b_evidence"]["seconds"], 120)
         self.assertIsNotNone(new["reference"])
         self.assertNotEqual(new["reference"]["lap_ns"], old["reference"]["lap_ns"])
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE, 8), blank)

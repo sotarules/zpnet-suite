@@ -85,6 +85,21 @@ class Witness(unittest.TestCase):
         with patch.object(witness, 'database_rows', return_value=records()), redirect_stdout(io.StringIO()):
             self.assertEqual(witness.main(['witness', '--require-nor14qfi']), 2)
 
+    def test_high1_witness_checks_adc_separation_and_crossover_without_low1(self):
+        data = list(records(qfi=True))
+        for _, _, row in data:
+            pi = row["nor12r"]
+            pd = row["photons"]["pd_out"]
+            del pd["low1_mv"]
+            pi.update(model="NOR14-HIGH1", high1_mv=pd["high1_mv"], q=None, delta_ns=-40., crossover=False)
+        with patch.object(witness, "database_rows", return_value=reversed(data)), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(witness.main(["witness", "--require-nor14high1", "--jsonl"]), 0)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["nor14high1_60s_checked"], 3)
+        item = data[-1][2]["nor12r"]
+        for change in (dict(high1_mv=1.), dict(delta_ns=40.), dict(crossover=True), dict(b_ns=.1)):
+            with patch.dict(item, change), self.assertRaises(ValueError):
+                witness.parse_row(*data[-1])
+
     def test_q_and_raw_per_second(self):
         seq, _, row = next(records())
         obs = witness.parse_row(seq, None, row)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Trace a LANTERN NOR14-QFI campaign using only its archived publications.
+"""Trace a LANTERN QFI4 campaign using only its archived publications.
 
     zt lantern_reversal Lorentz3 --from 18:45 --to 19:50 --every 60
     zt lantern_reversal Lorentz3 --from 19:08:00 --to 19:10:00 --every 1 --detail
@@ -107,8 +107,8 @@ def read(db, args, kind):
         raise ValueError(f"No {kind} campaign named {args.campaign!r}")
     meta = master["payload"]
     if kind == "LANTERN":
-        if meta.get("lap_model") != "NOR14-QFI" or meta.get("lap_bookend_window") != "60_min":
-            raise ValueError("This report requires a NOR14-QFI campaign with 1-hour bookends.")
+        if meta.get("lap_model") not in ("NOR14-QFI", "NOR14-HIGH1") or meta.get("lap_bookend_window") != "60_min":
+            raise ValueError("This report requires a QFI4 campaign with 1-hour bookends.")
         if meta.get("start_lap_ns") is None:
             raise ValueError("Missing LANTERN START LAP. Cannot compute the displayed delta.")
     elif (meta.get("ppb_bookend_window") != "60_min"
@@ -195,7 +195,7 @@ def turnover(prior, part):
 
 
 def optics(part):
-    """Average products after evaluating each observation at its recorded q."""
+    """Average products after evaluating each observation with its recorded coefficients."""
     admitted = [r for r in part if r.n]
     n = sum(r.n for r in admitted)
 
@@ -244,10 +244,11 @@ def report(args, meta, rows, duplicates):
     start = meta["start_lap_ns"]
     pin = meta.get("nor14_pin") or {}
     origin = meta.get("nor14_start") or {}
-    if any(r.model != "NOR14-QFI" for r in rows):
+    model = meta.get("lap_model", "NOR14-QFI")
+    if any(r.model != model for r in rows):
         raise ValueError("Selected history contains a different LAP model.")
     missing = sum(b.sec - a.sec - 1 for a, b in zip(rows, rows[1:]))
-    print(f"LANTERN  {args.campaign}  NOR14-QFI  {pin.get('profile')} rev {pin.get('revision')}"
+    print(f"LANTERN  {args.campaign}  {model}  {pin.get('profile')} rev {pin.get('revision')}"
           f"  START LAP {start:.9f} ns  ALT {fmt(meta.get('start_altitude_m'), '.1f')} m"
           f"  START applied revision {origin.get('applied_revision', '--')}")
     print(f"{rows[0].stamp:%Y-%m-%d %H:%M:%S %Z} through {rows[-1].stamp:%Y-%m-%d %H:%M:%S %Z}"

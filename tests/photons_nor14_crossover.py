@@ -157,9 +157,10 @@ class Study:
                     self.scores[name, group][j].add(error, w, offset)
 
 
-def compare(rows, model, cuts=CUTS, horizon=None, detail=False, *, study_factory=Study):
+def compare(rows, model, cuts=CUTS, horizon=None, detail=False, *, study_factory=Study, sensor="q"):
     """One stream. Keep at most the longest training prefix for additive fitting."""
     trial = Trial(model["reference"], model["seed"], True)
+    trial.model["sensor"] = sensor
     pending, batch, released = deque(), [], []
     studies = {}
     last = max(cuts)
