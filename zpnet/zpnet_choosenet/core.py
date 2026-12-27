@@ -6,17 +6,19 @@ there is no Internet service. The gateway can be a home router or a phone
 hotspot: a local laptop-to-Pi SSH connection must not be disrupted because
 an external ping fails.
 
-If Wi-Fi loses its route, recheck once after a short settling interval before
-invoking choosenet.sh to look for another configured network. Successful
-script invocations retain the CHOOSENET_SUCCESS event.
+If Wi-Fi loses its route, confirm the loss after a short settling interval.
+Motion at either end of that interval vetoes network selection for this
+attempt. A stranded Pi without GNSS can still recover its network.
 
 Author: The Mule
 """
 
 import logging
+import math
 import subprocess
 import time
 
+from zpnet.processes.processes import send_command
 from zpnet.shared.logger import setup_logging
 from zpnet.shared.events import create_event
 from zpnet.shared.constants import (
@@ -42,6 +44,34 @@ def get_ssid() -> str:
 
 
 GATEWAY_CONFIRM_DELAY_S = 10
+MOVING_MPH = 0.5
+MAX_FIX_AGE_S = 3.0
+
+
+def moving() -> bool:
+    """Use the local receiver's measured speed, independent of site and campaign."""
+    try:
+        # REPORT can briefly omit navigation between RMC and GNS. Our two
+        # gateway checks are an integer number of receiver seconds apart.
+        for attempt in range(2):
+            if attempt:
+                time.sleep(0.2)
+            report = send_command(machine="PI", subsystem="GNSS", command="REPORT",
+                                  retries=1, timeout_s=1.0)
+            if not report["success"]:
+                return False
+            nav = report["payload"].get("navigation")
+            if nav:
+                break
+        else:
+            return False
+        age, knots = nav["oldest_age_s"], nav["speed_knots"]
+        return (type(age) in (int, float) and 0 <= age <= MAX_FIX_AGE_S
+                and type(knots) in (int, float) and math.isfinite(knots)
+                and knots * (1852 / 1609.344) >= MOVING_MPH)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        # The GNSS process may be starting, offline or between fixes.
+        return False
 
 
 def wifi_gateway_available() -> bool:
@@ -111,7 +141,8 @@ def run() -> None:
             time.sleep(CHOOSENET_RETRY_INTERVAL_S)
             continue
 
-        # Allow association/DHCP transitions to settle before bouncing Wi-Fi.
+        # Don't lose a motion observation if GNSS drops out during DHCP.
+        moving_at_loss = moving()
         logging.warning(
             f"⚠️ No Wi-Fi default gateway on SSID '{previous_ssid}'; "
             f"rechecking in {GATEWAY_CONFIRM_DELAY_S}s before recovery."
@@ -120,6 +151,14 @@ def run() -> None:
         if wifi_gateway_available():
             previous_ssid = get_ssid()
             logging.info(f"✅ Wi-Fi gateway recovered on SSID '{previous_ssid}'.")
+            time.sleep(CHOOSENET_RETRY_INTERVAL_S)
+            continue
+
+        # Also catch a departure during the wait. Skip the entire script,
+        # including any wpa_supplicant teardown, until the next normal check.
+        if moving_at_loss or moving():
+            logging.info("[choosenet] GNSS motion detected, leaving Wi-Fi alone. "
+                         "Rechecking in %ds.", CHOOSENET_RETRY_INTERVAL_S)
             time.sleep(CHOOSENET_RETRY_INTERVAL_S)
             continue
 

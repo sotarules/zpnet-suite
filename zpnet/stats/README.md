@@ -17,6 +17,49 @@ METRICS, acquisition, campaign math and the REST API are unchanged.
   header/body text from loopback 8766, now showing STATS. None of these
   routes is the public feed.
 
+## Phone access without cell service
+
+With the Pi and phone on the same Wi-Fi, bookmark **http://zpnet.local:8080/**.
+The page reads the Pi directly, even if Mule Corpus is unreachable. It polls
+again after a dropped connection and refreshes when the tab becomes visible.
+The optional 3270 font comes from the Pi. Without that file the browser uses
+its own monospace font.
+
+If the hotspot does not resolve `zpnet.local`, run `ip -4 -br addr` on the Pi
+and substitute its current Wi-Fi address for the hostname. Leave off the
+subnet suffix. The hotspot must allow the phone to reach the Pi. Keep these
+ports on trusted networks and do not forward them to the Internet.
+
+Run `zt road_connectivity_test -v` from the Pi, then restart only these two
+services and check the local listener.
+
+```sh
+sudo systemctl restart zpnet-stats.service zpnet-choosenet.service
+ss -ltn 'sport = :8080'
+curl -fsS http://127.0.0.1:8080/display.json
+```
+
+The default listener is `0.0.0.0:8080`. If it shows only `127.0.0.1`, inspect
+`systemctl cat zpnet-stats.service` for a local override. Use `--host 0.0.0.0`
+on the existing command for both Dashboard and phone access. Keep the token
+file setting for the remote viewer. A custom `--port` also changes the URL.
+
+## Wi-Fi recovery on the road
+
+CHOOSENET leaves an associated Wi-Fi network alone when it has a default
+IPv4 gateway, even if the cellular uplink is down. If that gateway disappears,
+it checks local GNSS speed and confirms the route loss after 10 seconds.
+Motion at either check (at least 0.5 mph, fix age at most 3 seconds) skips
+`choosenet.sh` for this attempt. The next normal check is 120 seconds later.
+This works without a campaign. If neither check shows motion, including
+when GNSS stays unavailable, the usual unattended recovery can proceed.
+
+To test while parked, keep the hotspot running, disable its mobile data and
+open the bookmark. SYSTEM TIME should keep advancing if the instruments are
+live. Restore mobile data and verify the remote viewer reconnects. Check
+`journalctl -u zpnet-choosenet.service -b -g 'motion detected'` for skipped
+recoveries after a drive. No log entry is expected if the gateway stayed up.
+
 ## Check locally before publishing
 
 Run from the suite root with the Pi's Python environment:

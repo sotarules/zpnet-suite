@@ -3,9 +3,12 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import math
 import os
 from pathlib import Path
+from socket import gethostname
+from socketserver import TCPServer
 import threading
 import time
 
@@ -248,24 +251,69 @@ def _run_relay(read_frame):
     asyncio.run(serve(read_frame))
 
 
+class PhoneServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally looks up our FQDN here. A hotspot with no upstream
+        # DNS must not delay the listener, and no response needs that name.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+def phone_server(address, font_path, read_snapshot, read_frame):
+    """One same-origin phone page and feed, also used by the local Dashboard."""
+    assets = {
+        "/": ("text/html; charset=utf-8", Path(__file__).with_name("index.html").read_bytes()),
+    }
+    try:
+        assets["/3270.ttf"] = ("font/ttf", font_path.read_bytes())
+    except OSError as exc:
+        logging.warning("STATS using the phone's monospace font: %s", exc)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.partition("?")[0]
+            if path == "/display.json":
+                content_type = "application/json"
+                body = json.dumps(display_model(read_snapshot()), ensure_ascii=False,
+                                  separators=(",", ":")).encode()
+            elif path == "/stats.json":
+                content_type = "application/json"
+                body = read_frame().encode()
+            elif path in assets:
+                content_type, body = assets[path]
+            else:
+                self.send_error(404)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "max-age=86400" if path == "/3270.ttf" else "no-store")
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # Tab suspended or Wi-Fi dropped while sending this snapshot.
+                self.close_connection = True
+
+        def log_request(self, code="-", size="-"):
+            if self.path not in ("/stats.json", "/display.json") or code != 200:
+                super().log_request(code, size)
+
+    return PhoneServer(address, Handler)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--host", default="0.0.0.0", help="HTTP bind address (default: all IPv4 interfaces)")
+    parser.add_argument("--port", type=int, default=8080, help="Local phone and Dashboard port (default: 8080)")
     parser.add_argument("--font", type=Path, default=FONT, help="IBM 3270 Regular TTF")
     parser.add_argument("--publish-token-file", type=Path,
                         default=os.environ.get("ZPNET_STATS_TOKEN_FILE") or None,
                         help="Opt in to Mule Corpus with a token file (or ZPNET_STATS_TOKEN_FILE)")
     args = parser.parse_args()
 
-    try:
-        font = args.font.read_bytes()
-    except OSError as exc:
-        parser.error(f"IBM 3270 font unavailable: {exc}. Install fonts-3270 or use --font.")
-    assets = {
-        "/": ("text/html; charset=utf-8", Path(__file__).with_name("index.html").read_bytes()),
-        "/3270.ttf": ("font/ttf", font),
-    }
+    cache = create_pubsub_cache("CLOCKS", "PHOTONS")
 
     def read_snapshot():
         return snapshot(cache)
@@ -276,34 +324,7 @@ def main():
         frame["photons_panel"] = photons_section(frame)
         return json.dumps(frame)
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/display.json":
-                content_type = "application/json"
-                body = json.dumps(display_model(read_snapshot()), ensure_ascii=False,
-                                  separators=(",", ":")).encode()
-            elif self.path == "/stats.json":
-                content_type = "application/json"
-                body = read_frame().encode()
-            elif self.path in assets:
-                content_type, body = assets[self.path]
-            else:
-                self.send_error(404)
-                return
-
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "max-age=86400" if self.path == "/3270.ttf" else "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_request(self, code="-", size="-"):
-            if self.path not in ("/stats.json", "/display.json") or code != 200:
-                super().log_request(code, size)
-
-    cache = create_pubsub_cache("CLOCKS", "PHOTONS")
-    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+    with phone_server((args.host, args.port), args.font, read_snapshot, read_frame) as server:
         threading.Thread(target=_watch_recovery, name="stats-recovery", daemon=True).start()
         threading.Thread(target=_run_relay, args=(read_frame,),
                          name="stats-websocket", daemon=True).start()
@@ -312,4 +333,7 @@ def main():
             threading.Thread(target=publisher.run, args=(read_snapshot, args.publish_token_file),
                              name="stats-publisher", daemon=True).start()
         print(f"ZPNet STATS listening on {args.host}:{server.server_port}", flush=True)
+        if args.host == "0.0.0.0":
+            host = gethostname().split(".")[0]
+            print(f"ZPNet local phone: http://{host}.local:{server.server_port}/", flush=True)
         server.serve_forever()
