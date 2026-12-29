@@ -48,6 +48,9 @@ SELECT d.sequence, p.campaign AS run, p.published_at_utc AS utc,
  (p.measurement #>> '{raw_flight_ns,mean}')::float8 AS raw,
  (p.measurement #>> '{normalized_flight_ns,mean}')::float8 AS lap,
  (p.rtd ->> 'raw_temperature_c')::float8 AS rtd,
+ (p.environment #>> '{pd,raw_temperature_c}')::float8 AS bme_pd,
+ (p.environment #>> '{pi,raw_temperature_c}')::float8 AS bme_pi,
+ (p.environment #>> '{out,raw_temperature_c}')::float8 AS bme_out,
  COALESCE(p.environment #>> '{pd,heater,status}', p.rtd #>> '{heater,status}') AS heater,
  COALESCE(p.environment #>> '{pd,heater,relay_on}', p.rtd #>> '{heater,relay_on}') AS relay,
  (p.optical_fan ->> 'duty_percent')::float8 AS duty,
@@ -128,6 +131,7 @@ def summary(rows, a, b):
     print('  HIGH1/LOW1/delta mV', fields('hi lo delta'), 'samples', fields('nh nl', True),
           'raw/published ns', fields('raw lap'), 'RTD C', fields('rtd'),
           'duty%/RPM', fields('duty rpm'))
+    print('  BME PD/PI/OUT C', fields('bme_pd bme_pi bme_out'))
     print('  mean within-second SD high/low mV', fields('high_sd low_sd'),
           'ISR entry to ADC start ns', fields('start_ns'),
           'ISR rejects/excursions/core inputs', fields('isr excursion core_in', True))
@@ -179,12 +183,12 @@ def report(campaign, sec, campaign_id, first, last, rows):
     print('Observed settings by SEC: heater / relay / fan % / DAC V / capture minimum ns / pulse ns / reset count')
     compact(spans(lambda k: ' / '.join(show(rows.get(k, {}).get(name))
                                      for name in ('heater', 'relay', 'duty', 'dac', 'gate', 'pulse', 'epoch'))))
-    print('Adjacent LAP observations: SEC, UTC, HIGH1/LOW1 mV, raw/published ns, RTD C, heater, duty %, RPM')
+    print('Adjacent LAP observations: SEC, UTC, HIGH1/LOW1 mV, raw/published ns, RTD C, BME PD/PI/OUT C, heater, duty %, RPM')
     before = [k for k in rows if k <= sec and rows[k]['n']]
     after = [k for k in rows if k > sec and rows[k]['n']]
     for k in sorted({sec, *before[-1:], *after[:1]}):
         r = rows.get(k, {})
-        print(' ', k, *(show(r.get(n)) for n in ('utc', 'hi', 'lo', 'raw', 'lap', 'rtd', 'heater', 'duty', 'rpm')))
+        print(' ', k, *(show(r.get(n)) for n in ('utc', 'hi', 'lo', 'raw', 'lap', 'rtd', 'bme_pd', 'bme_pi', 'bme_out', 'heater', 'duty', 'rpm')))
 
 
 def main(argv):
