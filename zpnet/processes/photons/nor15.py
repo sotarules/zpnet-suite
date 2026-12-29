@@ -52,10 +52,8 @@ def reason(row, edge, high, low, delta, pd, rtd):
         return "CROSSOVER" if abs(delta) < 1 else "OTHER_SIDE"
     if high is None or low is None or not low < THRESHOLD < high:
         return "SIGNAL"
-    for key, value in (("pd", pd), ("rtd", rtd)):
-        lo, hi = PIN[key+"_range_c"]
-        if value is None or not lo <= value <= hi:
-            return key.upper()+"_TEMP"
+    # Thermal qualification belongs to SCIENCE_READY,
+    # not provisional measurement availability.
     return "PROVISIONAL"
 
 

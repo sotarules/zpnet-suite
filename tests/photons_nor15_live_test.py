@@ -82,7 +82,6 @@ class Live(unittest.TestCase):
 
     def test_holds_no_fallback(self):
         for key, change in (("laser_dac",dict(readback_input_code=45875)),
-                            ("rtd",dict(age_ms=5000)), ("rtd",dict(raw_temperature_c=33)),
                             ("campaign",dict(nor14_pin=None))):
             row = fragment()
             row.setdefault(key, {}).update(change)
@@ -91,6 +90,16 @@ class Live(unittest.TestCase):
             row = fragment()
             row["photons"]["nor14"].update(change)
             self.assertEqual(self.publish(row)["source"], "UNAVAILABLE")
+
+    def test_temperature_does_not_withhold_provisional_lap(self):
+        for pd, rtd, age in ((25, 30, 20), (30, 33, 20),
+                             (30, 30, 5000)):
+            row = fragment()
+            row["environment"]["pd"]["raw_temperature_c"] = pd
+            row["rtd"].update(raw_temperature_c=rtd, age_ms=age)
+            lap = self.publish(row)
+            self.assertEqual(lap["source"], "PROVISIONAL")
+            self.assertAlmostEqual(lap["lap_ns"], 5140+5*nor15.WF)
 
     def test_switch_back_isolates_rolling_means(self):
         row = fragment()

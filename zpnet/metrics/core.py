@@ -41,7 +41,7 @@ from typing import Callable
 
 from zpnet.shared.logger import setup_logging
 from zpnet.metrics.nor14 import PanelLine, WeightPage
-from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, RtdTemperatureWarning, status_header
+from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, status_header
 
 # ---------------------------------------------------------------------
 # Configuration
@@ -315,9 +315,6 @@ def _main(stdscr: curses.window) -> None:
                     color = {"red": curses.color_pair(4), "amber": COLOR_WARNING,
                              "idle": COLOR_HEADER, "green": COLOR_NORMAL}[line.tone]
                     stdscr.chgat(row, line.lamp_start, len(text)-line.lamp_start, color | curses.A_BOLD)
-                if isinstance(line, RtdTemperatureWarning) and len(text) > line.now_start:
-                    width = min(len(text), line.now_end) - line.now_start
-                    stdscr.chgat(row, line.now_start, width, COLOR_WARNING)
             except curses.error:
                 pass
 

@@ -1018,12 +1018,6 @@ def status_header(width: int | None = None) -> str:
         return " STATUS: UNAVAILABLE"
 
 
-class RtdTemperatureWarning(str):
-    """Temperature row whose 1-SEC field needs the advisory color."""
-    now_start = 9  # Eight-character sensor label plus separator
-    now_end = now_start + PHOTONS_MEAN_WIDTH
-
-
 def _photons_delta_mv(high, low):
     high, low = _to_float(high), _to_float(low)
     return high - low if high is not None and low is not None else None
@@ -1056,10 +1050,7 @@ def photons_temperature_block(snapshot: dict, *, clocks=False) -> list[str]:
             continue
         reading = rtd if key == "rtd" else environment.get(key) or {}
         temp = _to_float(reading.get("temperature_c")) if reading.get("status") == "OK" else None
-        row = period_row(label, temp, key, "mean_c", 4)
-        if key == "rtd" and temp is not None and math.isfinite(temp) and (temp < 25.0 or temp >= 34.0):
-            row = RtdTemperatureWarning(row)
-        lines.append(row)
+        lines.append(period_row(label, temp, key, "mean_c", 4))
 
     pd_out = _path_get(snapshot, "photons.pd_out", {})
     if not clocks:

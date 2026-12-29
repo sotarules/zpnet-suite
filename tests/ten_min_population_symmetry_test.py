@@ -715,7 +715,7 @@ def test_photons_detail_lap_source():
 def test_photons_temperature_windows():
     tree = ast.parse(source("zpnet/metrics/readout_blocks.py"))
     ns = isolate(tree, ["photons_temperature_block", "_photons_delta_mv", "_to_float", "_path_get", "_photons_summary_header"], {
-        "math": math, "PHOTONS_MEAN_WIDTH": 14, "RtdTemperatureWarning": str,
+        "math": math, "PHOTONS_MEAN_WIDTH": 14,
         "_altitude_text": lambda value: "---",
     })
     probes = ("pi", "pd", "out", "rtd")
