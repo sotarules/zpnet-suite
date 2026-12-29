@@ -72,7 +72,7 @@ def photons_section(frame):
             if grade not in ("PRIOR", "ENDPOINT", "BRIDGE", "WEAK", "LEGACY",
                               "DIRECT", "SINGLE", "REPEATED"):
                 grade = "---"
-            high = frame["lap_model"] == HIGH1_MODEL
+            high = frame["lap_model"] in (HIGH1_MODEL, "NOR15")
             axis = "HIGH1" if high else "q"
             signal = {"label": axis if unit else axis + " · " + label,
                       "value": reading("lap_high1_mv" if high else "lap_q")}
@@ -99,6 +99,12 @@ def photons_section(frame):
     status = frame.get("photons_cal_status")
     revision = frame.get("lap_revision")
     rev = f" · REV {revision}" if type(revision) is int else ""
+    if mode == "NOR15":
+        ready = frame.get("science_ready") == "NOMINAL"
+        timed = frame.get("lap_source") == "PROVISIONAL"
+        badge = "SCIENCE READY" if ready and timed else "SCIENCE READY · HOLD"
+        return panel(badge, "green" if ready and timed else "amber" if timed else "red",
+                     "NOR15 PROVISIONAL" if timed else frame.get("lap_reason") or "NO LAP")
     if mode not in ("AUTO", "FROZEN"):
         return panel("MODE UNKNOWN", "idle", "NOR14")
 
@@ -120,7 +126,7 @@ def photons_section(frame):
             return panel("TRAINING · HOLD", "red", "NO ACCEPTED LAPS")
         # Only legacy q runs could lose LOW1 while continuing to train HIGH1.
         if status in ("ADC", "THRESHOLD"):
-            if frame.get("lap_model") == HIGH1_MODEL:
+            if frame.get("lap_model") in (HIGH1_MODEL, "NOR15"):
                 return panel("TRAINING · HOLD", "amber", "VOLTAGE MISSING")
             return panel("TRAINING · PARTIAL", "amber", "HIGH1 ONLY")
         model = frame.get("lap_model")

@@ -50,6 +50,7 @@ from zpnet.processes.system.temperature import (
     feature_status as temperature_feature_status,
 )
 from zpnet.shared.temperature import BME280_DEVICES, TEMPERATURE_POLICY
+from zpnet.shared import photons_readiness
 from zpnet.shared.constants import (
     ZPNET_REMOTE_HOST,
     HTTP_TIMEOUT,
@@ -245,6 +246,7 @@ FEATURE_STATUSES = {"INITIALIZING", "NOMINAL", "HOLD", "ANOMALY"}
 # independently meaningful Pi readiness leaves; it does not publish a
 # self-referential PI.SYSTEM.FEATURE_STATUS aggregate.
 
+_PHOTONS_TAP = None
 _FEATURE_LOCK = threading.Lock()
 _PI_FEATURES: Dict[str, Dict[str, Dict[str, str]]] = {"PI": {}}
 
@@ -405,7 +407,11 @@ def _feature_tree_snapshot(temperature_context=None) -> Dict[str, Dict[str, Dict
     for field in ("rtd", "temperature"):
         set_pi_feature("SYSTEM", field.upper(),
                        temperature_feature_status(temperature_context[field]["status"]))
+    # Pull all eight leaves together. No command round trip on the race path.
     with _FEATURE_LOCK:
+        if _PHOTONS_TAP is not None:
+            _PI_FEATURES["PI"].setdefault("PHOTONS", {}).update(
+                photons_readiness.system_features(_PHOTONS_TAP))
         return _copy_feature_tree(_PI_FEATURES)
 
 
@@ -2099,6 +2105,9 @@ def run() -> None:
     set_pi_feature("SYSTEM", "RTD", "INITIALIZING")
     set_pi_feature("SYSTEM", "TEMPERATURE", "INITIALIZING")
     set_pi_feature("PUBSUB", "TEENSY_RPC", "INITIALIZING")
+    global _PHOTONS_TAP
+    from zpnet.processes.processes import create_pubsub_cache
+    _PHOTONS_TAP = create_pubsub_cache("PHOTONS")
 
     # Expose SYSTEM before touching PostgreSQL.  Database startup/restart is a
     # normal infrastructure state underneath this long-lived application process.

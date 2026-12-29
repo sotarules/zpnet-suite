@@ -1,0 +1,116 @@
+"""zt photons_nor15_live_test -v. No devices or database required."""
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from zpnet.processes.photons import core, nor15, nor12r, nor14_alpha
+from zpnet.shared.photons_voltage import HIGH1_VOLTAGE_SOURCE
+from zpnet.metrics import nor14
+
+
+def fragment():
+    # 800 paired rising and falling edges at 5140 and 5145 ns.
+    edge = dict(schema=nor14_alpha.QFI_SCHEMA, population=nor14_alpha.POPULATION,
+                changes=0, enabled=1, n=800, input=800, cps=600000000,
+                r=5140*480, f2=5145*960, missing_fall=0, delayed_fall=0,
+                width_outlier=0, tx_outlier=0)
+    pd = dict(high_delay_target_ns=4700, sample_count=800,
+              high_sum_counts=575*800, high_sum_squares_counts=575**2*800,
+              high1_mv=575*3300/4095, low_acquisition="PRELAUNCH_MEDIAN3_V1",
+              low_sample_count=800, low_sum_counts=370*800,
+              low_sum_squares_counts=370**2*800, low1_mv=370*3300/4095)
+    ph = dict(nor14=edge, pd_out=pd, snapshot_ok=True, fragment_period_ns=1000000000,
+        core=dict(input_count=800, dwt_cycles_per_second=600000000),
+        stats=dict(acquisition_id=nor15.QFI4_ACQUISITION_ID, update_count=1, reset_count=0,
+                   lap_buckets={"10_min":dict(mean_lap_ns=5141)},
+                   rolling_ppb_checkpoint={"10_min":dict(anchor=dict(sequence=0))}),
+        race=dict(applied_laps_per_second=1000, pulse_ns=4000, pulse_changes_this_fragment=0,
+                  missed_this_fragment=0, flight_ns=dict(n=800, mean=5141)),
+        science=dict(excluded=dict(count_this_fragment=0)),
+        voltage_normalization=dict(model_id=nor15.NOR11_MODEL, voltage_source=HIGH1_VOLTAGE_SOURCE,
+                                   high_mv=pd["high1_mv"], adc_sample_count=800))
+    sensor = dict(status="OK", age_ms=20, raw_temperature_c=30)
+    return dict(sequence=1, photons=ph, environment=dict(pd=sensor), rtd=sensor.copy(),
+                nor12=dict(status="PAUSED"), nor12r=dict(raw_ns=5141),
+                laser_dac=dict(mode="MANUAL", state="CONFIGURED", commanded_code=48496,
+                               readback_input_code=48496))
+
+
+class Live(unittest.TestCase):
+    def publish(self, row):
+        nor15.apply(row)
+        return nor12r.q_result(row, model="NOR15")
+
+    def test_select(self):
+        with patch.multiple(core, _active_campaign=None, _closing_campaigns=[],
+                            _campaign_control_gate=lambda name: None,
+                            _nor15_enabled=False, _laser_dac=Mock()):
+            core._laser_dac.snapshot.return_value = fragment()["laser_dac"]
+            start = core.COMMANDS["NOR15_START"]
+            self.assertFalse(start({})["success"])
+            self.assertTrue(start(dict(threshold_mv="349"))["success"])
+            core._active_campaign = dict(campaign="live")
+            self.assertFalse(core.COMMANDS["NOR15_STOP"]({})["success"])
+            core._active_campaign = None
+            self.assertTrue(core.COMMANDS["NOR15_STOP"]({})["success"])
+            core._laser_dac.set_code.assert_not_called()
+
+    def test_published_campaign_and_recovery(self):
+        row = fragment()
+        row["campaign"] = dict(lap_model="NOR15", nor14_pin=dict(nor15.PIN),
+                               stats=dict(mean_lap_ns=5141), public_count=1, final=True,
+                               lap_bookend_window="10_min")
+        state = core.AnalysisState()
+        saved = state.memory()
+        calibration = Mock()
+        with patch.object(core, "_cadence_mark"), patch.object(core.TemperatureAccumulator, "preflight"), \
+             patch.object(core.TemperatureAccumulator, "ingest"), patch.object(core.StabilityAccumulator, "ingest"):
+            _, image = state.finish_live(row, saved, None, calibration)
+        calibration.apply.assert_not_called()
+        calibration.save_lookup.assert_not_called()
+        lap = row["nor12r"]
+        self.assertEqual((lap["model"], lap["source"], lap["raw_ns"]), ("NOR15","PROVISIONAL",5141))
+        self.assertAlmostEqual(lap["lap_ns"], 5140+5*nor15.WF)
+        self.assertAlmostEqual(row["campaign"]["end_lap_ns"], lap["lap_ns"], places=5)
+        self.assertEqual(row["campaign"]["nor14_population"]["provisional_seconds"], 1)
+        core.LapScatter().restore(row, image)
+        self.assertIn("NOR15", str(nor14.render(row, False, None)))
+
+    def test_holds_no_fallback(self):
+        for key, change in (("laser_dac",dict(readback_input_code=45875)),
+                            ("rtd",dict(age_ms=5000)), ("rtd",dict(raw_temperature_c=33)),
+                            ("campaign",dict(nor14_pin=None))):
+            row = fragment()
+            row.setdefault(key, {}).update(change)
+            self.assertIsNone(self.publish(row)["lap_ns"])
+        for change in (dict(n=799,missing_fall=1), dict(f2=5140*960), dict(f2=5135*960)):
+            row = fragment()
+            row["photons"]["nor14"].update(change)
+            self.assertEqual(self.publish(row)["source"], "UNAVAILABLE")
+
+    def test_switch_back_isolates_rolling_means(self):
+        row = fragment()
+        state = core.LapScatter()
+        row["nor12r"] = self.publish(row)
+        state.ingest(row)
+        self.assertEqual(state.current.provisional_seconds, 1)
+        row["sequence"] = row["photons"]["stats"]["update_count"] = 2
+        row["nor12r"].update(model=nor12r.HIGH1_MODEL, source="APPLIED",
+                             profile="Peninsula3", revision=17015)
+        state.ingest(row)
+        self.assertEqual((state.current.provisional_seconds, state.current.applied_seconds), (0,1))
+        self.assertEqual(state.identity["axis"], "high1")
+
+    def test_common_delay(self):
+        row = fragment()
+        before = self.publish(row)["lap_ns"]
+        row["photons"]["nor14"].update(r=5141*480, f2=5146*960)
+        self.assertAlmostEqual(self.publish(row)["lap_ns"]-before, 1.)
+
+
+if __name__ == "__main__":
+    unittest.main()

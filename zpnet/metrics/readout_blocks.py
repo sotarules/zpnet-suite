@@ -63,6 +63,7 @@ from zpnet.shared.display_format import (
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.nor14_grid import POLICY as GRID_POLICY
+from zpnet.shared.photons_readiness import LABELS as SCIENCE_LABELS
 from zpnet.shared.photons_advisory import (
     advisory, nor12_control, q_revision_note, recovery_status, _photons_race_health,
 )
@@ -1064,7 +1065,7 @@ def photons_temperature_block(snapshot: dict, *, clocks=False) -> list[str]:
     if not clocks:
         lines.extend(["", f"{'mV':<8} {columns}"])
         model = (snapshot.get("nor12r") or {}).get("model")
-        if model == HIGH1_MODEL or model not in Q_MODELS:
+        if model in (HIGH1_MODEL, "NOR15") or model not in Q_MODELS:
             lines.append(period_row("HIGH1", pd_out.get("high1_mv"), "high1", "mean_mv", 3))
         lines.extend([period_row("LOW1", pd_out.get("low1_mv"), "low1", "mean_mv", 3),
                       "", f"{'BARO hPa':<8} {columns}"])
@@ -1998,7 +1999,7 @@ def _get_lantern_campaign_summaries() -> list[dict]:
                    master.payload ->> 'start_lap_ns' AS start_lap_ns,
                    CASE
                        WHEN master.payload #> '{report,nor12r}' IS NOT NULL
-                            OR master.payload ->> 'lap_bookend_window' = '60_min'
+                            OR master.payload ->> 'lap_bookend_window' IN ('10_min', '60_min')
                            THEN master.payload ->> (CASE WHEN master.active THEN 'latest_lap_ns'
                                                          ELSE 'end_lap_ns' END)
                        ELSE COALESCE(
@@ -2356,6 +2357,21 @@ class NormalizationLine(str):
         return line
 
 
+def _science_lamps(lines, live, stale):
+    """Use the eight existing LAP rows, preserving their text and the live tail."""
+    checks = live.get("science_ready", {}).get("checks", {})
+    start = 3
+    column = max(map(len, lines[start:start+len(SCIENCE_LABELS)])) + 5
+    for i, (key, title) in enumerate(SCIENCE_LABELS.items(), start):
+        check = {} if stale else checks.get(key, {})
+        status = check.get("status")
+        label = check.get("label", "STALE" if stale else "WAITING")
+        tone = "many" if status == "NOMINAL" else "error" if status == "HOLD" else "warning"
+        lines[i] = nor14.PanelLine((None, lines[i].ljust(column)),
+            ("title" if key == "SCIENCE_READY" else None, f"{title:<20}"),
+            (tone, "● "+label), (None, " " * max(2, 13-len(label)) + check.get("detail", "")))
+
+
 def photons_detail_readout() -> list[str]:
     """Show selected population means/scatter above individual cadence cells."""
     gnss_line = _gnss_status_line(_get_system_snapshot())
@@ -2400,12 +2416,14 @@ def photons_detail_readout() -> list[str]:
     line = NormalizationLine(line, tone, note)
     raw = normalization == "RAW"
     q = normalization in Q_MODELS
-    counter = "H1 SEC" if normalization == HIGH1_MODEL else "Q SEC" if q else "RAW SEC" if raw else "SEC"
+    counter = "N15 SEC" if normalization == "NOR15" else "H1 SEC" if normalization == HIGH1_MODEL else "Q SEC" if q else "RAW SEC" if raw else "SEC"
     lines = [line, "", _photons_summary_header(counter),
              _photons_summary_line(summary, rolling_rows[-1]["normalized_mean"])]
     if not (raw or q):
         lines.append("")
     lines.extend(_photons_lap_scatter_lines(live))
+    if normalization == "NOR15":
+        _science_lamps(lines, live, _PHOTONS_LIVE_TAP.stale())
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
     if raw or q:
         lines.extend(alpha_panel.table(rolling_rows, PHOTONS_MEAN_WIDTH))
@@ -2443,7 +2461,7 @@ def photons_detail_readout() -> list[str]:
                                 end_alt, _campaign_mean_lap(footer))
         start, start_alt, lap, altitude, mean, delta, delta_alt = cells
         lap_heading = label if reading == "LIVE" else f"{reading} LAP"
-        if reading != "LIVE" and window == "60_min":
+        if reading != "LIVE" and window in ("10_min", "60_min"):
             lap_heading += f" {label}"
         if q and not campaign and footer.get("lap_model") != normalization:
             lap_heading += " " + (footer.get("lap_model") or "LEGACY")
@@ -2547,7 +2565,7 @@ def photons_campaigns_readout() -> list[str]:
             delta += " " + note
         table.append((_campaign_cell(name, active, 18).rstrip(), _fmt(seconds, "d", 0),
                       _window_label(window), start_cell, start_alt, end_cell, end_alt,
-                      delta if window in ("60_sec", "60_min") else "---", delta_alt, camp))
+                      delta if window in ("60_sec", "10_min", "60_min") else "---", delta_alt, camp))
         if show_model:
             table[-1] += (model or "---", *counts) if show_sources else (model or "---",)
     for index, line in enumerate(_campaign_table_lines(table, 1, separator="  ")):

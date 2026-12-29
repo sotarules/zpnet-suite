@@ -6,14 +6,14 @@ QFI4. Preserve the earlier models for archived data and open campaigns.
 import math
 
 from zpnet.shared.photons_voltage import (
-    HIGH1_MODEL, LEGACY_Q_MODEL, NOR12_SECONDS, NOR12_THRESHOLD_MV, Q_MODEL, Q_MODELS,
+    HIGH1_MODEL, NOR15_MODEL, LEGACY_Q_MODEL, NOR12_SECONDS, NOR12_THRESHOLD_MV, Q_MODEL, Q_MODELS,
 )
 
 RAW_SCHEMA = "PI_PHOTONS_RAW_V1"
 RAW_MODEL = "RAW"
 Q_SCHEMA = "PI_PHOTONS_NOR14Q_V1"
 # Both axes use the existing paired population and checkpoint format.
-PAIRED_MODELS = (Q_MODEL, HIGH1_MODEL)
+PAIRED_MODELS = (Q_MODEL, HIGH1_MODEL, NOR15_MODEL)
 
 
 def raw_result(row):
@@ -64,7 +64,7 @@ def q_result(row, *, model=None):
         flight = dict(n=n, mean=lap)
     return dict(schema=Q_SCHEMA, sequence=row["sequence"], model=model,
                 source=source, reason=reason,
-                **({k: cal.get(k) for k in ("high1_mv", "delta_ns", "crossover")} if high else {}),
+                **({k: cal.get(k) for k in ("high1_mv", "delta_ns", "crossover")} if high or model == NOR15_MODEL else {}),
                 **({k: cal[k] for k in ("application", "quality", "lookup")}
                    if lap is not None and cal.get("application") else {}),
                 profile=cal["profile"], revision=cal["revision"],

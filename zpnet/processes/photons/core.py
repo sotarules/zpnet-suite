@@ -1,7 +1,7 @@
 """PHOTONS QFI4 paired interrupt timing at fixed drive.
 
 The Teensy owns physical races, admission, GNSS projection, campaign boundaries
-and RAW means. The Pi applies NOR14-HIGH1 to the paired population.
+and RAW means. The Pi selects the paired LAP model at the live boundary.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from zpnet.processes.processes import (
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
 from zpnet.processes.photons.nor12 import Nor12Servo
-from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r, nor14_alpha
+from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r, nor14_alpha, nor15
 from zpnet.processes.photons.nor14_auto import Automatic, DEFAULT_SEED
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
 from zpnet.processes.photons.persistence_queue import PersistenceQueue
@@ -1833,16 +1833,22 @@ class AnalysisState:
         """Select the Pi LAP once, after admission and before sealing any totals."""
         # Calibration observes the untouched RAW witness, with the campaign
         # and pin already attached. No actuator, update or SQL runs on replay.
-        calibration.apply(row)
         campaign = row.get("campaign")
+        use15 = (_nor15_enabled if campaign is None else
+                 campaign.get("lap_model") == nor15.NOR15_MODEL)
+        if use15:
+            nor15.apply(row)
+        else:
+            calibration.apply(row)
         if campaign is None or campaign.get("lap_model") in nor12r.PAIRED_MODELS:
             # A live QFI4 row owns one population. Discard the provisional
             # admission, including RAW scatter, before counting these pairs.
             self._restore_populations(saved)
-            row["nor12r"] = nor12r.q_result(row)
+            row["nor12r"] = nor12r.q_result(row, model=nor15.NOR15_MODEL if use15 else None)
             self._accumulate(row, timing, "nor14q_")
         thermal, scatter = self.finish_nor12r(row, saved, timing)
-        calibration.save_lookup(row, scatter)
+        if not use15:
+            calibration.save_lookup(row, scatter)
         return thermal, scatter
 
     def finish_nor12r(self, row, saved, timing):
@@ -2002,6 +2008,7 @@ _checkpoint_store = CheckpointStore(open_db)
 
 _state_lock = threading.Lock()
 _calibration = Automatic(open_db)
+_nor15_enabled = False
 
 _campaign_lock = threading.Lock()
 _recovery_lock = threading.RLock()
@@ -7537,7 +7544,7 @@ def _rehydrate_pi_campaign(
     live_report: Optional[Dict[str, Any]],
     allow_first_public_count_splice: bool,
 ) -> None:
-    global _active_campaign
+    global _active_campaign, _nor15_enabled
     global _closing_campaigns
 
     with _campaign_lock:
@@ -7619,7 +7626,8 @@ def _rehydrate_pi_campaign(
         # Adopt once on upgrade. Subsequent recovery must use this exact pin.
         if master_payload.get("nor14_pin") is not None:
             window["nor14_pin"] = master_payload["nor14_pin"]
-            _calibration.restore_pin(window["nor14_pin"])
+            if master_payload.get("lap_model") != nor15.NOR15_MODEL:
+                _calibration.restore_pin(window["nor14_pin"])
         elif master_payload.get("lap_model") in nor12r.PAIRED_MODELS:
             # A damaged Q pin must remain visible as a calibration fault.
             window["nor14_pin"] = None
@@ -7632,6 +7640,8 @@ def _rehydrate_pi_campaign(
                 window[key] = master_payload[key]
         if allow_first_public_count_splice:
             window["restart_public_count_splice_pending"] = True
+        if window.get("lap_model") == nor15.NOR15_MODEL:
+            _nor15_enabled = True
         _active_campaign = window
 
 
@@ -10235,6 +10245,14 @@ def _state_loop() -> None:
                     logging.exception("[photons] Pi LAP publication failed")
                     continue
 
+                # An advisory failure cannot discard an already admitted timing observation.
+                if (photons.get("nor12r") or {}).get("model") == nor15.NOR15_MODEL:
+                    try:
+                        photons["science_ready"] = nor15.readiness(photons)
+                    except Exception:
+                        logging.exception("[photons] readiness unavailable")
+                        photons["science_ready"] = dict(status="HOLD", blockers=["UNAVAILABLE"], checks={})
+
                 with _state_lock:
                     _cadence_mark(timing, "latest_state_lock")
                     _latest_photons = copy.deepcopy(photons)
@@ -11137,6 +11155,9 @@ def cmd_start(args: Optional[dict]) -> dict:
     # Preserve the QFI4 acquisition check. Optical coverage is reported
     # separately and cannot prevent collecting a RAW control measurement.
     latest_lap = latest_photons.get("nor12r", {})
+    use15 = latest_lap.get("model") == nor15.NOR15_MODEL
+    if use15 and latest_lap.get("lap_ns") is None:
+        return dict(success=False, message="NOR15 unavailable: " + latest_lap["reason"])
     if latest_lap.get("schema") == nor12r.Q_SCHEMA:
         raw = latest_lap["raw_ns"]
         anchor = _lap_bookend(latest_photons, LANTERN_LAP_BOOKEND_WINDOW, raw=True)
@@ -11149,6 +11170,8 @@ def cmd_start(args: Optional[dict]) -> dict:
         return {"success": False, "message": "Wait for a current RAW LAP before START"}
 
     with _campaign_lock:
+        if use15 != _nor15_enabled:
+            return dict(success=False, message="Wait for the selected LAP model to publish")
         if _closing_campaigns:
             return {
                 "success": False,
@@ -11241,7 +11264,7 @@ def cmd_start(args: Optional[dict]) -> dict:
                     if cur.rowcount != 1:
                         raise RuntimeError("hot START did not retire exactly one active LANTERN master")
 
-                pin = _calibration.pin()
+                pin = dict(nor15.PIN) if use15 else _calibration.pin()
                 master_payload = {
                     "schema": LANTERN_MASTER_SCHEMA,
                     "campaign_type": CAMPAIGN_TYPE_LANTERN,
@@ -11249,8 +11272,9 @@ def cmd_start(args: Optional[dict]) -> dict:
                     "started_at": started_at,
                     "boundary_contract": "TEENSY_AUTHORED_PUBLISHED_FRAGMENT_BOUNDARY",
                     "start_boundary_pending": True,
-                    "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
-                    "lap_model": nor12r.HIGH1_MODEL if pin.get("sensor") == "high1" else nor12r.Q_MODEL,
+                    "lap_bookend_window": "10_min" if use15 else LANTERN_LAP_BOOKEND_WINDOW,
+                    "lap_model": (nor15.NOR15_MODEL if use15 else
+                                  nor12r.HIGH1_MODEL if pin.get("sensor") == "high1" else nor12r.Q_MODEL),
                     "instrument_always_on": True,
                     "starts_physical_measurement": False,
                     "location": start_location,
@@ -11304,7 +11328,7 @@ def cmd_start(args: Optional[dict]) -> dict:
             "started_at": started_at,
             "start_after_sequence": None,
             "firmware_public_count": 0,
-            "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
+            "lap_bookend_window": master_payload["lap_bookend_window"],
             "lap_model": master_payload["lap_model"],
             "temperature_monitor": temperature_monitor,
             **({"flash_cut_from": previous["campaign"]} if flash_cut else {}),
@@ -13445,7 +13469,27 @@ def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": settings}
 
 
+def _select_nor15(enabled, args):
+    global _nor15_enabled
+    busy = _campaign_control_gate("NOR15")
+    if busy is not None:
+        return busy
+    with _campaign_lock:
+        if _active_campaign is not None or _closing_campaigns:
+            return dict(success=False, message="Stop LANTERN and wait for STOP to close")
+        if enabled:
+            if str((args or {}).get("threshold_mv")) != str(nor15.THRESHOLD):
+                return dict(success=False, message="Confirm physical comparator with threshold_mv=349")
+            if not nor15.drive_ok(_laser_dac.snapshot()):
+                return dict(success=False, message="NOR15 requires manual DAC code 48496")
+        _nor15_enabled = enabled
+        return dict(success=True, message="Selection applies on next fragment. DAC unchanged.",
+                    payload=dict(enabled=enabled, pin=dict(nor15.PIN) if enabled else None))
+
+
 COMMANDS = {
+    "NOR15_START": lambda args: _select_nor15(True, args),
+    "NOR15_STOP": lambda args: _select_nor15(False, args),
     "TEMPERATURE_TARGET": cmd_temperature_target,
     "NOR12_START": cmd_nor12_start,
     "NOR12_STOP": cmd_nor12_stop,

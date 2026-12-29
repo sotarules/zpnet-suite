@@ -83,7 +83,7 @@ def table(rows, width):
 
 def _q_table(rows, width):
     """Show each second's original decision, with all time terms in ns."""
-    high = rows[-1]["canonical_q"]["model"] == HIGH1_MODEL
+    high = rows[-1]["canonical_q"]["model"] in (HIGH1_MODEL, "NOR15")
     layout = (("LAP", width), ("RL (ns)", 12), ("FL (ns)", 12), ("D=FL-RL", 10),
               ("HIGH1 mV" if high else "q", 8), ("wF", 11), ("wF*D", 10), ("b (ns)", 9),
               ("ADJ=wF*D+b", 10), ("PAIRS/IN", 9), ("RAW LAP", width))

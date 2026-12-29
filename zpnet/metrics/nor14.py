@@ -419,6 +419,8 @@ class WeightPage:
         if not row or stale:
             return [title, "Waiting for live PHOTONS data."]
         c = row.get("nor14_calibration")
+        if c and c.get("mode") == "NOR15":
+            return _nor15_panel(row, width)
         if not c or c.get("sensor") not in ("q", "high1") or not c.get("gate"):
             return [title, "No automatic calibration on this feed."]
         if c["status"] == "FAULT" or c["revision"] is None:
@@ -616,12 +618,23 @@ def _visits(grids):
     return rows
 
 
+def _nor15_panel(row, width):
+    c = row["nor14_calibration"]
+    return [_title("NOR15   FIXED DRIVE   PROVISIONAL"), "",
+            f"Revision {c['revision']}   DAC code {c['dac_code']}   wF {c['fall_weight']:.9f}",
+            f"Assumed threshold {c['threshold_mv']} mV   HIGH1 {_num(c['high1_mv'])}   LOW1 {_num(c['low1_mv'])}",
+            f"PD {_num(c['pd_c'])} C   RTD {_num(c['rtd_c'])} C   FL-RL {_num(c['delta_ns'])} ns",
+            "No feedback or training. Science readiness unverified.", "", *_timing(row["nor12r"], width)]
+
+
 def render(row, stale, cache, width=120):
     if not row or stale:
         return [_title("NOR14   TRAINING"), "",
                 PanelLine(("warning", "Waiting for live PHOTONS data." if not row
                            else "PHOTONS feed paused. Waiting for fresh readings."))]
     c = row.get("nor14_calibration")
+    if c and c.get("mode") == "NOR15":
+        return _nor15_panel(row, width)
     if not c or c.get("sensor") not in ("q", "high1") or not c.get("gate"):
         return [_title("NOR14   TRAINING"), "", "No automatic calibration report on this feed."]
 

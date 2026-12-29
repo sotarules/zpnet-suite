@@ -204,6 +204,7 @@ def snapshot(cache):
         # Only this live observation knows the learning gate. The LANTERN
         # bookends below can belong to an earlier, completed campaign.
         "photons_mode": field(calibration, "mode"),
+        "science_ready": field(photons, "science_ready", "status"),
         "photons_gate": field(gate, "reason"),
         "photons_dwell_s": field(gate, "dwell_s"),
         "photons_required_s": field(gate, "required_s"),
