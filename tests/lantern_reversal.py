@@ -4,6 +4,7 @@
     zt lantern_reversal Lorentz3 --from 18:45 --to 19:50 --every 60
     zt lantern_reversal Lorentz3 --from 19:08:00 --to 19:10:00 --every 1 --detail
     zt lantern_reversal Lorentz3 --every 300 --clocks
+    zt lantern_reversal Lorentz3 --every 600 --detail --environment
 
 Times are Pacific. --every groups consecutive campaign seconds, never subsamples
 the optics. A one-second block shows the actual calculator inputs. No refit,
@@ -53,12 +54,33 @@ SELECT d.id, d.sequence, COALESCE(p.published_at_utc, d.ts) AS stamp,
             ELSE (p.nor12r#>>'{lap_buckets,60_min,mean_lap_ns}')::float8 END AS hour,
        (p.nor12r#>>'{lap_buckets,60_min,sample_count}')::bigint AS pairs,
        (p.nor12r#>>'{lap_buckets,60_min,span_seconds}')::int AS span,
-       p.nor12r#>>'{lap_buckets,60_min,applied_revision}' AS hrev
+       p.nor12r#>>'{lap_buckets,60_min,applied_revision}' AS hrev,
+       CASE WHEN p.environment#>>'{pd,status}' = 'OK'
+                 AND (p.environment#>>'{pd,age_ms}')::float8 BETWEEN 0 AND 3000
+            THEN (p.environment#>>'{pd,raw_temperature_c}')::float8 END AS bme_pd,
+       CASE WHEN p.environment#>>'{pi,status}' = 'OK'
+                 AND (p.environment#>>'{pi,age_ms}')::float8 BETWEEN 0 AND 3000
+            THEN (p.environment#>>'{pi,raw_temperature_c}')::float8 END AS bme_pi,
+       CASE WHEN p.environment#>>'{out,status}' = 'OK'
+                 AND (p.environment#>>'{out,age_ms}')::float8 BETWEEN 0 AND 3000
+            THEN (p.environment#>>'{out,raw_temperature_c}')::float8 END AS bme_out,
+       CASE WHEN p.rtd->>'status' = 'OK'
+                 AND (p.rtd->>'age_ms')::float8 BETWEEN 0 AND 3000
+            THEN (p.rtd->>'raw_temperature_c')::float8 END AS rtd_c,
+       CASE WHEN p.environment#>>'{pd,status}' = 'OK'
+                 AND (p.environment#>>'{pd,age_ms}')::float8 BETWEEN 0 AND 3000
+            THEN (p.environment#>>'{pd,pressure_hpa}')::float8 END AS pd_hpa,
+       CASE WHEN p.environment#>>'{out,status}' = 'OK'
+                 AND (p.environment#>>'{out,age_ms}')::float8 BETWEEN 0 AND 3000
+            THEN (p.environment#>>'{out,pressure_hpa}')::float8 END AS out_hpa,
+       (p.measurement#>>'{thermal,values,pd.lag_120_c}')::float8 AS pd_lag,
+       (p.laser_dac->>'commanded_dac_v')::float8 AS dac_v
 FROM campaign_detail AS d
 CROSS JOIN LATERAL jsonb_to_record(d.payload) AS p(
     schema text, campaign jsonb, published_at_utc timestamptz, gnss jsonb,
     photons jsonb, nor12r jsonb, nor14_alpha jsonb, nor14_calibration jsonb,
-    temperature_monitor jsonb)
+    temperature_monitor jsonb, environment jsonb, rtd jsonb,
+    measurement jsonb, laser_dac jsonb)
 WHERE d.campaign_type='LANTERN' AND d.campaign=%s AND d.viable
   AND p.schema='PHOTONS_V1' AND p.campaign->>'public_count' IS NOT NULL
 ORDER BY d.id
@@ -217,6 +239,33 @@ def optics(part):
         raw_adj=mean(lambda r: diff(r.lap, r.raw, 1000)))
 
 
+def environmental_fields(part):
+    """Match environmental means to the same seconds and weights as optics."""
+    admitted = [r for r in part if r.n]
+    n = sum(r.n for r in admitted)
+
+    def values(name):
+        return [getattr(r, name) for r in admitted]
+
+    def mean(name):
+        x = values(name)
+        return (fsum(r.n * v for r, v in zip(admitted, x)) / n
+                if n and None not in x else None)
+
+    dac = values("dac_v")
+    dac_min = min(dac) if dac and None not in dac else None
+    dac_max = max(dac) if dac and None not in dac else None
+    return [
+        ("ALTmean", mean("alt"), "7.1f"), ("mphMean", mean("mph"), "7.1f"),
+        ("BME_PD", mean("bme_pd"), "6.3f"), ("BME_PI", mean("bme_pi"), "6.3f"),
+        ("BME_OUT", mean("bme_out"), "7.3f"), ("RTD_C", mean("rtd_c"), "6.3f"),
+        ("PD_hPa", mean("pd_hpa"), "7.2f"), ("OUT_hPa", mean("out_hpa"), "7.2f"),
+        ("PDlag_C", mean("pd_lag"), "+8.4f"),
+        ("H-L_mV", diff(mean("high"), mean("low")), "7.3f"),
+        ("DACmin", dac_min, "8.6f"), ("DACmax", dac_max, "8.6f"),
+    ]
+
+
 def extrema(rows, start):
     available = [r for r in rows if r.hour is not None]
     if not available:
@@ -257,7 +306,7 @@ def report(args, meta, rows, duplicates):
         (r.evidence or r.source) if r.n else 'UNAVAILABLE/' + str(r.reason) for r in rows).items()))
     print("Comparator mV", ", ".join(map(str, sorted({r.threshold for r in rows if r.threshold is not None}))) or "--",
           "   q=(threshold-LOW1)/(HIGH1-LOW1)   HIGH1 and LOW1 in mV")
-    print("End of block: Pacific, campaign SEC, altitude m, mph, PD C and saved rolling LAPs."
+    print("End of block: Pacific, campaign SEC, altitude m, mph, temperature-monitor C and saved rolling LAPs."
           " dLAP, d60s, d10m = each mean minus START in ps.")
     print("Lppb = 1e9*(1h-START)/START (optical duration). IN + OUT = movement of the 1h mean in ps,"
           " new pairs and inferred expiration. -- = unavailable.")
@@ -267,6 +316,12 @@ def report(args, meta, rows, duplicates):
     if args.detail:
         print("Detail: RAW and RAWadj=LAP-RAW use the same admitted seconds and pair weights."
               " PairN and HourN count pairs in the block and hour. Span is in seconds.")
+    if args.environment:
+        print("Environment: ALTmean, mphMean, BME_PD/PI/OUT and RTD_C (C), PD/OUT pressure (hPa),"
+              " archived PDlag_C and H-L (mV) use the same admitted seconds and pair weights as LAP.")
+        print("DACmin/max are commanded volts over those seconds. Sensors require OK and age 0..3000 ms."
+              " Missing context is --, never filled."
+              " PD_C remains the end-of-block temperature-monitor reading.")
     worst = max((abs(r.lap - (r.rl + r.wf*(r.fl-r.rl) + r.b)) * 1000
                  for r in rows if r.n), default=None)
     date = None
@@ -291,6 +346,8 @@ def report(args, meta, rows, duplicates):
         if args.detail:
             fields.extend([("RAW_ns", v.raw, "11.6f"), ("RAWadj_ps", v.raw_adj, "+9.2f"),
                            ("PairN", v.n, "7d"), ("HourN", r.pairs, "8d"), ("span", r.span, "4d")])
+        if args.environment:
+            fields.extend(environmental_fields(part))
         if date != r.stamp.date() or i % 35 == 0 or mark:
             date = r.stamp.date()
             print(f"{date}  {r.profile} rev {r.rev}")
@@ -329,6 +386,8 @@ def main(argv=None):
     parser.add_argument("--to", dest="stop", type=clock, metavar="HH:MM:SS",
                         help="inclusive Pacific time of day, may cross midnight")
     parser.add_argument("--detail", action="store_true", help="also show RAW, its signed adjustment and pair counts")
+    parser.add_argument("--environment", action="store_true",
+                        help="append block-matched temperatures, pressures, lag, signal swing and DAC bounds")
     parser.add_argument("--clocks", action="store_true", help="append independent TEMPEST PPB table")
     args = parser.parse_args(argv)
     if not 1 <= args.every <= 1800:

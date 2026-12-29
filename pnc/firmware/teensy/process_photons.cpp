@@ -170,6 +170,10 @@ static uint32_t g_photons_quiet_last_blocker_mask = 0U;
 
 static constexpr uint32_t PHOTONS_RACE_SEED_HISTORY = 8U;
 static constexpr uint32_t PHOTONS_RACE_SEED_QUORUM = 3U;
+// 32 cycles = 53 ns at 600 MHz. The 10% science gate is much too
+// permissive for deciding whether independent arrivals agree.
+static constexpr uint32_t PHOTONS_SEED_SPAN = 32U;
+static constexpr uint32_t PHOTONS_RELOCK_RUN = 32U;
 
 struct photons_race_batch_t {
   uint64_t accepted_count = 0ULL;
@@ -204,6 +208,10 @@ struct photons_race_runtime_t {
   uint64_t skipped_projection_count = 0ULL;
   uint64_t invalid_endpoint_count = 0ULL;
   uint64_t enqueue_failure_count = 0ULL;
+  uint64_t challenger_attempt = 0ULL;
+  uint32_t challenger_count = 0U;
+  uint32_t challenger_min = 0U;
+  uint32_t challenger_max = 0U;
   uint32_t seed_cycles[PHOTONS_RACE_SEED_HISTORY]{};
   uint32_t seed_count = 0U;
   bool reference_valid = false;
@@ -2666,6 +2674,16 @@ static void photons_race_note_delay(interrupt_delay_cause_t cause) {
   }
 }
 
+static bool photons_reference_candidate(uint32_t cycles) {
+  // Constant-fold the commissioned time bounds. No division per arrival.
+  constexpr uint64_t cps = DWT_EXPECTED_PER_PPS;
+  const uint64_t t = (uint64_t)cycles * PHOTONS_NS_PER_SECOND;
+  return (t >= cps * PHOTONS_SHORT_SPOOL_MIN_NS &&
+          t <= cps * PHOTONS_SHORT_SPOOL_MAX_NS) ||
+         (t >= cps * PHOTONS_LONG_SPOOL_MIN_NS &&
+          t <= cps * PHOTONS_LONG_SPOOL_MAX_NS);
+}
+
 static bool photons_race_try_lock_reference(void) {
   const uint32_t count = g_photons_race.seed_count;
   if (count < PHOTONS_RACE_SEED_QUORUM) return false;
@@ -2682,8 +2700,7 @@ static bool photons_race_try_lock_reference(void) {
   for (uint32_t i = 0U; i + PHOTONS_RACE_SEED_QUORUM <= count; ++i) {
     const uint32_t low = ordered[i];
     const uint32_t high = ordered[i + PHOTONS_RACE_SEED_QUORUM - 1U];
-    const uint32_t gate = photons_lap_science_gate_cycles(low);
-    if ((uint64_t)(high - low) > (uint64_t)gate) continue;
+    if (high - low > PHOTONS_SEED_SPAN) continue;
     g_photons_race.reference_cycles = ordered[i + 1U];
     g_photons_race.reference_gate_cycles =
         photons_lap_science_gate_cycles(g_photons_race.reference_cycles);
@@ -2694,6 +2711,7 @@ static bool photons_race_try_lock_reference(void) {
 }
 
 static void photons_race_seed_observe(uint32_t raw_cycles) {
+  if (!photons_reference_candidate(raw_cycles)) return;
   if (g_photons_race.seed_count < PHOTONS_RACE_SEED_HISTORY) {
     g_photons_race.seed_cycles[g_photons_race.seed_count++] = raw_cycles;
   } else {
@@ -2703,6 +2721,30 @@ static void photons_race_seed_observe(uint32_t raw_cycles) {
     g_photons_race.seed_cycles[PHOTONS_RACE_SEED_HISTORY - 1U] = raw_cycles;
   }
   (void)photons_race_try_lock_reference();
+}
+
+// Called only for clean coarse-gate rejects. An accepted return, miss,
+// delayed IRQ, stretched launch or off-path capture breaks the attempt run.
+// Never replay these exclusions into RAW, CORE or NOR14. Switch only in
+// a fragment with no accepted flights, so two references cannot mix.
+static bool photons_race_challenge(uint32_t cycles, uint64_t accepted) {
+  auto& r = g_photons_race;
+  if (accepted != 0ULL || !photons_reference_candidate(cycles)) return false;
+  if (r.challenger_count == 0U ||
+      r.attempt_count - r.challenger_attempt != 1ULL ||
+      cycles > r.challenger_min + PHOTONS_SEED_SPAN ||
+      r.challenger_max > cycles + PHOTONS_SEED_SPAN) {
+    r.challenger_min = r.challenger_max = cycles;
+    r.challenger_count = 0U;
+  }
+  r.challenger_attempt = r.attempt_count;
+  if (cycles < r.challenger_min) r.challenger_min = cycles;
+  if (cycles > r.challenger_max) r.challenger_max = cycles;
+  if (++r.challenger_count < PHOTONS_RELOCK_RUN) return false;
+  r.reference_cycles = (r.challenger_min + r.challenger_max) / 2U;
+  r.reference_gate_cycles = photons_lap_science_gate_cycles(r.reference_cycles);
+  r.challenger_count = 0U;
+  return true;
 }
 
 // Physical first-edge capture opens before MOD HIGH. The ISR queues the DWT
@@ -2811,6 +2853,8 @@ static void photons_race_observe_edge(
     } else {
       g_photons_race.rejected_excursion_count++;
       g_photons_race_batch.rejected_excursion++;
+      if (photons_race_challenge(raw_cycles, g_photons_envelope.live.count))
+        g_photons_envelope.next_center_cycles = g_photons_race.reference_cycles;
     }
   }
 

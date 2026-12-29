@@ -19,6 +19,7 @@ def test_cold_start():
     code = "\n".join([
         r'''
 #include <cassert>
+#include <initializer_list>
 #include "config.h"
 #include "process_interrupt.h"
 #define F_CPU_ACTUAL DWT_EXPECTED_PER_PPS
@@ -39,6 +40,8 @@ static void photodiode_guard_exit(bool) {}
         definition(ph, "static uint32_t photons_receive_upper_cycles("),
         definition(ph, "static void photons_arm_receive_window("),
         definition(ph, "static uint32_t photons_lap_science_gate_cycles("),
+        definition(ph, "static bool photons_reference_candidate("),
+        definition(ph, "static bool photons_race_challenge("),
         definition(ph, "static bool photons_race_try_lock_reference("),
         definition(ph, "static void photons_race_seed_observe("),
         r'''
@@ -64,12 +67,48 @@ int main() {
   assert(capture(60000) && capture(120000) && !capture(120001));
   assert(capture(44, Kind::PULSE) && capture(44, Kind::WAVE));
 
+  // The observed false return is visible to diagnostics, never a seed.
+  assert(capture(109516));
+  for (int i = 0; i < 100; ++i) photons_race_seed_observe(109516);
+  assert(!g_photons_race.reference_valid && g_photons_race.seed_count == 0);
+  // Three within 10% but with excessive dispersion cannot lock.
+  for (auto dt : {3000U, 3100U, 3200U}) photons_race_seed_observe(dt);
+  assert(!g_photons_race.reference_valid);
+  g_photons_race = {};
   // After warmup, only admitted arrivals can reach the seed learner.
   const uint32_t arrivals[] = {43, 44, 45, 3088, 3090, 3089};
   for (auto dt : arrivals)
     if (capture(dt) && !g_photons_race.reference_valid) photons_race_seed_observe(dt);
   assert(g_photons_race.reference_valid && g_photons_race.reference_cycles == 3089);
   assert(g_photons_race.reference_gate_cycles == 308);
+
+  auto& r = g_photons_race;
+  r = {};
+  for (auto dt : {61799U, 61800U, 61801U}) photons_race_seed_observe(dt);
+  assert(r.reference_valid && r.reference_cycles == 61800);
+  // Simulate the field lock. Only clean, consecutive rejections count.
+  r.reference_cycles = 109516;
+  r.reference_gate_cycles = 10951;
+  auto reject = [&](uint32_t cycles, uint64_t accepted = 0) {
+    ++r.attempt_count;
+    ++r.rejected_excursion_count;
+    return photons_race_challenge(cycles, accepted);
+  };
+  for (int i = 0; i < 50; ++i) assert(!reject(3086, 1));
+  for (int i = 0; i < 31; ++i) assert(!reject(3086));
+  ++r.attempt_count; // miss or non-challenging attempt
+  for (int i = 0; i < 31; ++i) assert(!reject(3086));
+  assert(!reject(3200)); // incompatible cluster
+  for (int i = 0; i < 31; ++i) assert(!reject(3086));
+  assert(!reject(5000)); // off-path
+  for (int i = 0; i < 31; ++i) assert(!reject(3085 + i % 3));
+  assert(r.reference_cycles == 109516);
+  assert(reject(3086));
+  assert(r.reference_valid && r.reference_cycles == 3086);
+  assert(r.reference_gate_cycles == 308 && r.challenger_count == 0);
+  assert(r.rejected_excursion_count == 177);
+  for (int i = 0; i < 100; ++i) assert(!reject(109516));
+  assert(r.reference_cycles == 3086);
 }
 ''',
     ])

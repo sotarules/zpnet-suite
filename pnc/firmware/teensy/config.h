@@ -40,6 +40,12 @@ static constexpr uint64_t PHOTONS_RACE_PULSE_NS = 4000ULL;
 static constexpr uint32_t PHOTONS_FALL_WINDOW_NS = 5000U;
 static constexpr uint32_t PHOTONS_RECEIVE_MIN_NS = 4000U;
 static constexpr uint32_t PHOTONS_RECEIVE_MAX_NS = 200000U;
+// Coarse reference eligibility only. Keep the wider diagnostic capture
+// window above. Recommission these bands for other optical paths.
+static constexpr uint32_t PHOTONS_SHORT_SPOOL_MIN_NS = 4500U;
+static constexpr uint32_t PHOTONS_SHORT_SPOOL_MAX_NS = 6000U;
+static constexpr uint32_t PHOTONS_LONG_SPOOL_MIN_NS = 90000U;
+static constexpr uint32_t PHOTONS_LONG_SPOOL_MAX_NS = 115000U;
 // Conservative HIGH capture residence, also reserved by CLOCKS quiet admission.
 static constexpr uint32_t PHOTONS_PD_OUT_ISR_BUDGET_NS = 35000U;
 
