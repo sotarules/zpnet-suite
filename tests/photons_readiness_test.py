@@ -88,6 +88,45 @@ class Ready(unittest.TestCase):
             cache.get.return_value = {}
             self.assertEqual(system.cmd_features({})["payload"]["PI"]["PHOTONS"]["SCIENCE_READY"], "HOLD")
 
+    def test_nor15_seconds(self):
+        def observation(second):
+            r = sample()
+            ph = r["photons"]
+            r["nor12"]["enabled"] = False
+            ph["stats"]["update_count"] = second
+            ph["race"]["accounting"] = "TIMEPOP_CADENCE_V1"
+            flight = ph["race"]["flight_ns"]
+            flight.update(m2=0, stddev=0, stderr=0)
+            ph["science"]["accepted"] = dict(count_this_fragment=800)
+            ph["projected_laps_this_fragment"] = 800
+            ph["voltage_normalization"].update(raw_flight_ns=flight, published_flight_ns=flight,
+                                               reference_mv=349, adjustment_ns=0)
+            return r
+
+        a, b, c = map(observation, (1, 2, 3))
+        a["rtd"]["raw_temperature_c"] = 29.25
+        score(a)
+        a["lap_scatter"]["windows"]["10_min"]["mean_ns"] = a["nor12r"]["lap_ns"] - .125
+        b["lap_scatter"]["windows"]["10_min"].update(n=599, mean_ns=5100)
+        score(b)
+        c["rtd"]["age_ms"] = 4000
+        score(c)
+        rows = metrics._photons_rolling_rows([a, b, c])
+        header, first, gap, held = metrics.alpha_panel.table(rows, 14)
+        self.assertIn("PAIRS/IN", header)
+        self.assertNotIn("wF", header)
+        self.assertLessEqual(max(map(len, (header, first, gap, held))), 190)
+        self.assertEqual(first.split()[2], "+125.0")
+        self.assertIn("165.201", first)
+        self.assertIn("+50.832", first)
+        self.assertTrue(first.endswith("+0.7500  READY"))
+        self.assertEqual(gap.split()[2], "---")
+        self.assertTrue(gap.endswith("HOLD GAPS"))
+        self.assertEqual(held.split()[1:3], ["---", "---"])
+        self.assertTrue(held.endswith("HOLD RTD_TEMP"))
+        rows[0]["canonical_q"]["model"] = nor12r.HIGH1_MODEL
+        self.assertIn("wF*D", next(metrics.alpha_panel.table(rows[:1], 14)))
+
     def test_metrics_and_stats(self):
         r = sample()
         score(r)

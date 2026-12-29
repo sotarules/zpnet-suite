@@ -2171,6 +2171,9 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
             cells = {"alpha": alpha_panel.sample(current), "calibration": current.get("nor14_calibration")}
             if q:
                 cells["canonical_q"] = result
+                if result["model"] == "NOR15":
+                    cells["science_ready"] = current.get("science_ready")
+                    cells["ten_min"] = (current.get("lap_scatter") or {}).get("windows", {}).get("10_min")
         else:
             # Preserve historical voltage witnesses and published corrections.
             servo = nor12_control(current)

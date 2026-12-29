@@ -46,7 +46,10 @@ def _value(number, spec=".6f"):
 def table(rows, width):
     """Pair counts belong to one second, independently of RAW race selection."""
     if rows and "canonical_q" in rows[-1]:
-        yield from _q_table(rows, width)
+        if rows[-1]["canonical_q"]["model"] == "NOR15":
+            yield from _nor15_table(rows, width)
+        else:
+            yield from _q_table(rows, width)
         return
     labels = ("RAW LAP", "RISE", "FALL", "MID", "NOR14-ALPHA")
     gap = "  "
@@ -79,6 +82,51 @@ def table(rows, width):
             line += gap + _value(high.get("lap_ns"), ",.6f").rjust(width)
             line += gap + (high.get("application") or high.get("status", "---")).ljust(12)
         yield line
+
+
+def _nor15_table(rows, width):
+    """Each comparison uses only telemetry published with that second."""
+    layout = (("LAP (ns)", width), ("LAP-10M ps", 10), ("RL (ns)", 12),
+              ("FL (ns)", 12), ("FL-RL ns", 10), ("PAIRS/IN", 9),
+              ("HIGH1 mV", 8), ("LOW1 mV", 8), ("SPAN mV", 8), ("MARGIN mV", 9),
+              ("PD C", 7), ("RTD C", 7), ("PD-RTD C", 8))
+
+    def line(second, values, state):
+        cells = "  ".join(v.rjust(w) for v, (_, w) in zip(values, layout))
+        return f"{second:<8} {cells}  {state}"
+
+    yield line("SEC", (label for label, _ in layout), "SCIENCE")
+    for row in rows:
+        lap, edge = row["canonical_q"], row["alpha"]
+        cal = row.get("calibration") or {}
+        ready = row.get("science_ready") or {}
+        window = row.get("ten_min") or {}
+        ns, mean = lap["lap_ns"], window.get("mean_ns")
+        residual = None
+        if ns is not None and mean is not None and window.get("n") == window.get("span_seconds") == 600:
+            residual = (ns - mean) * 1000
+        high, low, threshold = (cal.get(k) for k in ("high1_mv", "low1_mv", "threshold_mv"))
+        span = high - low if None not in (high, low) else None
+        margin = min(high - threshold, threshold - low) if None not in (span, threshold) else None
+        pd, rtd = cal.get("pd_c"), cal.get("rtd_c")
+        gradient = pd - rtd if None not in (pd, rtd) else None
+        pairs = f"{edge['n']}/{edge['input']}" if "n" in edge else "---"
+        if ns is None:
+            state = "HOLD " + lap["reason"]
+        elif ready.get("status") == "NOMINAL":
+            state = "READY"
+        elif ready.get("blockers"):
+            key = ready["blockers"][0]
+            state = "HOLD " + ready.get("checks", {}).get(key, {}).get("label", key)
+        else:
+            state = "---"
+        yield line(row["second"], (
+            _value(ns, ",.6f"), _value(residual, "+.1f"),
+            _value(edge.get("rise_ns"), ",.6f"), _value(edge.get("fall_ns"), ",.6f"),
+            _value(lap.get("delta_ns"), "+.6f"), pairs,
+            _value(high, ".3f"), _value(low, ".3f"), _value(span, ".3f"),
+            _value(margin, "+.3f"), _value(pd, ".4f"), _value(rtd, ".4f"),
+            _value(gradient, "+.4f")), state)
 
 
 def _q_table(rows, width):
