@@ -36,7 +36,7 @@ def fragment():
     sensor = dict(status="OK", age_ms=20, raw_temperature_c=30)
     return dict(sequence=1, photons=ph, environment=dict(pd=sensor), rtd=sensor.copy(),
                 nor12=dict(status="PAUSED"), nor12r=dict(raw_ns=5141),
-                laser_dac=dict(mode="MANUAL", state="CONFIGURED", commanded_code=48496,
+                laser_dac=dict(mode="MANUAL", state="CONFIGURED", threshold_mv=349, commanded_code=48496,
                                readback_input_code=48496))
 
 
@@ -58,6 +58,44 @@ class Live(unittest.TestCase):
             core._active_campaign = None
             self.assertTrue(core.COMMANDS["NOR15_STOP"]({})["success"])
             core._laser_dac.set_code.assert_not_called()
+
+    def test_coyote(self):
+        from tests.photons_voltage_witness import check_nor12r
+        row = fragment()
+        dac = row["laser_dac"]
+        dac["threshold_mv"] = 375.
+        with patch.multiple(core, _active_campaign=None, _closing_campaigns=[],
+                            _campaign_control_gate=lambda name: None,
+                            _nor15_enabled=False, _laser_dac=Mock()):
+            core._laser_dac.snapshot.return_value = dac
+            start = core.COMMANDS["NOR15_START"]
+            self.assertFalse(start(dict(threshold_mv=349))["success"])
+            dac["readback_input_code"] = 45875
+            self.assertFalse(start(dict(threshold_mv=375))["success"])
+            dac["readback_input_code"] = 48496
+            pin = start(dict(threshold_mv="375"))["payload"]["pin"]
+            self.assertEqual(pin["revision"], 3)
+            core._laser_dac.set_code.assert_not_called()
+        row["campaign"] = dict(nor14_pin=pin)
+        edge = row["photons"]["nor14"]
+        edge.update(r=5154*480, f2=5124*960)
+        lap = row["nor12r"] = self.publish(row)
+        expected = 5154 - 30*.698693 + 10.629809
+        self.assertAlmostEqual(lap["lap_ns"], expected)
+        self.assertEqual(lap["raw_ns"], 5141)
+        self.assertIn("+10.629809 ns", str(nor14.render(row, False, None)))
+        row.update(servo={}, measurement=dict(normalization_id=nor15.NOR11_MODEL))
+        check_nor12r(row, dict(n=800, mean=5141))
+        lap["b_ns"] = 0.
+        with self.assertRaises(ValueError):
+            check_nor12r(row, dict(n=800, mean=5141))
+        edge.update(r=5155*480, f2=5125*960)
+        self.assertAlmostEqual(self.publish(row)["lap_ns"], expected + 1)
+        for f, reason in ((5155, "CROSSOVER"), (5157, "OTHER_SIDE")):
+            edge.update(f2=f*960)
+            self.assertEqual(self.publish(row)["reason"], reason)
+        dac.update(mode="SERVO", servo_target_mv=430)
+        self.assertEqual(self.publish(row)["reason"], "DRIVE")
 
     def test_published_campaign_and_recovery(self):
         row = fragment()

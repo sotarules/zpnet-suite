@@ -2103,12 +2103,16 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
     if payloads:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
         controlled = bool(nor12_control(payloads[-1]))
+        threshold = (payloads[-1].get("laser_dac") or {}).get("threshold_mv")
+        tracking = bool((payloads[-1].get("servo") or {}).get("enabled"))
         # Keep older q decisions out of the HIGH1 voltage column and vice versa.
         last_lap = payloads[-1].get("nor12r") or {}
         schema, lap_model = last_lap.get("schema"), last_lap.get("model")
         while (start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model
                and (payloads[start - 1].get("nor12r") or {}).get("schema") == schema
                and (payloads[start - 1].get("nor12r") or {}).get("model") == lap_model
+               and (payloads[start - 1].get("laser_dac") or {}).get("threshold_mv") == threshold
+               and bool((payloads[start - 1].get("servo") or {}).get("enabled")) == tracking
                and bool(nor12_control(payloads[start - 1])) == controlled):
             start -= 1
     rows = []
@@ -2178,6 +2182,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         lap = result["lap_ns"] if result else stats["mean"]
         rows.append({
             "second": seconds,
+            "servo": current.get("servo"),
             "health": _photons_race_health(stats, current["photons"]["race"]),
             "normalized_mean": lap if q or n else None,
             "adjustment_ns": (result["adjustment_ns"] if result else adjustment) if q or n else None,
@@ -2360,10 +2365,11 @@ def _science_lamps(lines, live, stale):
         check = {} if stale else checks.get(key, {})
         status = check.get("status")
         label = check.get("label", "STALE" if stale else "WAITING")
+        detail = check.get("detail", "")
         tone = "many" if status == "NOMINAL" else "error" if status == "HOLD" else "warning"
         lines[i] = nor14.PanelLine((None, lines[i].ljust(column)),
             ("title" if key == "SCIENCE_READY" else None, f"{title:<20}"),
-            (tone, "● "+label), (None, " " * max(2, 13-len(label)) + check.get("detail", "")))
+            (tone, "● "+label), (None, " " * max(2, 13-len(label)) + detail))
 
 
 def photons_detail_readout() -> list[str]:
@@ -2406,7 +2412,21 @@ def photons_detail_readout() -> list[str]:
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")
     line += f"  RECOVERABLE: {str(recoverable).upper()}"
-    tone, note = ("idle", "STALE") if _PHOTONS_LIVE_TAP.stale() else advisory(live)
+    stale = _PHOTONS_LIVE_TAP.stale()
+    drive = live.get("servo")
+    if drive:
+        state = "ON" if drive["enabled"] else "OFF"
+        if drive["status"] == "FAULT":
+            state = "FAULT " + drive["reason"]
+        elif drive["enabled"]:
+            state += f"  {drive['target_mv']:g} mV  {drive['status']}"
+        elif drive["reason"]:
+            state += " " + drive["reason"]
+        line += "  SERVO: " + ("STALE" if stale else state)
+    threshold = (live.get("laser_dac") or {}).get("threshold_mv")
+    if threshold is not None and not stale:
+        line += f"  THRESHOLD: {threshold:g} mV"
+    tone, note = ("idle", "STALE") if stale else advisory(live)
     line = NormalizationLine(line, tone, note)
     raw = normalization == "RAW"
     q = normalization in Q_MODELS
@@ -2417,9 +2437,9 @@ def photons_detail_readout() -> list[str]:
         lines.append("")
     lines.extend(_photons_lap_scatter_lines(live))
     if normalization == "NOR15":
-        _science_lamps(lines, live, _PHOTONS_LIVE_TAP.stale())
+        _science_lamps(lines, live, stale)
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
-    if raw or q:
+    if raw or q or (drive and drive["enabled"]):
         lines.extend(alpha_panel.table(rolling_rows, PHOTONS_MEAN_WIDTH))
     else:
         gap = "    "

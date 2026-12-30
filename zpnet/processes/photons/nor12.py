@@ -1,4 +1,4 @@
-"""QFI4 fixed drive. NOR12 rolling optics are diagnostic only."""
+"""Shared Pi drive lifecycle and the original fixed NOR12 policy."""
 import logging
 import math
 import os
@@ -24,7 +24,7 @@ DEADBAND_MV = 0.25
 MAX_AGE_S = 0.75
 
 
-class Nor12Servo:
+class DriveOwner:
     """One owner for manual override, readback and live feedback decisions."""
 
     def __init__(self, dac, ready, latest, clock=time.monotonic, *, hold_path):
@@ -51,17 +51,17 @@ class Nor12Servo:
             except FileNotFoundError:
                 return
             except (OSError, UnicodeError):
-                logging.exception("[photons/nor12] cannot read hold; remaining disarmed")
+                logging.exception("[photons/drive] cannot read hold; remaining disarmed")
                 reason = "STORAGE"
             if reason not in ("OPERATOR", "MANUAL", "CONTROL", "NOT RAW", "DAC", "DAC RANGE"):
                 reason = "STORAGE"
             self.last = self._inhibition(reason)
-            logging.warning("[photons/nor12] restored %s: %s", self.last["status"], reason)
+            logging.warning("[photons/drive] restored %s: %s", self.last["status"], reason)
 
     def startup_dac(self):
         """Adopt retained input. Never commission a zero input through a stop."""
         with self.lock:
-            state = self.dac.startup(commission=not self._inhibited)
+            state = self.dac.startup(commission=not self._inhibited, retain=self.retain)
             if state["state"] == "FAULT":
                 self.fault("DAC")
 
@@ -87,30 +87,13 @@ class Nor12Servo:
         finally:
             os.close(fd)
 
-    @property
-    def _step_in_window(self):
-        return any(transition for _, _, transition in self.pairs)
-
-    def info(self):
-        with self.lock:
-            out = dict(self.last, enabled=self.enabled, writes=self.writes,
-                       threshold_mv=NOR12_THRESHOLD_MV, deadband_mv=DEADBAND_MV,
-                       min_code=MIN_CODE, max_code=MAX_CODE, max_step_codes=STEP_CODES,
-                       response_fraction=RESPONSE,
-                       gain_mv_per_v=NOR12_GAIN_MV_PER_V)
-            if self.enabled:
-                out["age_s"] = self.clock() - self.last_received
-                if out["age_s"] > 2.5:
-                    out.update(status="HOLD", reason="STALE")
-            return out
-
     def start(self):
-        """Explicit resume. There are no selectable modes or targets."""
+        """Explicit resume after lifecycle and DAC readback checks."""
         with self.lock:
             if self.ready() and not self.enabled:
                 self._arm()
             if not self.enabled:
-                raise RuntimeError("NOR12 requires running PHOTONS on RAW")
+                raise RuntimeError("Drive control requires running PHOTONS on RAW")
             return self.info()
 
     def _arm(self, seq=None):
@@ -125,11 +108,11 @@ class Nor12Servo:
         if state["state"] != "CONFIGURED":
             self.fault("DAC")
             raise RuntimeError("DAC not configured; check DAC_INFO and use SET_DAC")
-        if not MIN_CODE <= state["commanded_code"] <= MAX_CODE:
+        if not MIN_CODE <= state["commanded_code"] <= self.ceiling:
             self.fault("DAC RANGE")
-            raise ValueError("NOR12 requires an initial DAC setting in 1.05..1.80 V")
+            raise ValueError(f"Drive requires an initial DAC code in {MIN_CODE}..{self.ceiling}")
         target = requested_code({"volts": STARTUP_DAC_V})
-        if state["commanded_code"] != target:
+        if not self.retain and state["commanded_code"] != target:
             try:
                 state = self.dac.set_code(target)
             except Exception:
@@ -148,9 +131,9 @@ class Nor12Servo:
         self.verified_at = self.armed_at
         self.settling = True  # the first cut may include pre-arm/manual races
         self.enabled = True
-        self.dac.set_automatic(True)
+        self.dac.set_automatic(True, self.target_mv)
         self.last = self._decision(seq, "WARMUP", state)
-        logging.info("[photons/nor12] rolling on RAW code=%d", state["commanded_code"])
+        logging.info("[photons/drive] rolling on RAW code=%d", state["commanded_code"])
 
     def suspend(self, reason):
         """Temporary lifecycle pause; do not erase a stop or a fault."""
@@ -158,7 +141,7 @@ class Nor12Servo:
             if self._inhibited:
                 return
             if self.enabled:
-                logging.info("[photons/nor12] suspended: %s", reason)
+                logging.info("[photons/drive] suspended: %s", reason)
                 self.dac.set_automatic(False)
             self.enabled = False
             self.pairs.clear()
@@ -176,26 +159,11 @@ class Nor12Servo:
                 raise
             return self.info()
 
-    def _decision(self, seq, status, state, reason="", **fields):
-        return {
-            "schema": "PI_PHOTONS_NOR12_V1", "sequence": seq, "enabled": self.enabled,
-            "status": status, "reason": reason, "samples": len(self.pairs),
-            "mode": "rolling", "step_in_window": self._step_in_window,
-            "threshold_mv": NOR12_THRESHOLD_MV, "deadband_mv": DEADBAND_MV,
-            "gain_mv_per_v": NOR12_GAIN_MV_PER_V,
-            "low5_mv": None, "high5_mv": None, "midpoint_mv": None,
-            "error_mv": None, "target_high5_mv": None,
-            "delta_v": 0.0 if state else None,
-            "next_dac_v": state["commanded_dac_v"] if state else None,
-            "next_code": state["commanded_code"] if state else None,
-            "writes": self.writes, **fields,
-        }
-
     def fault(self, reason, seq=None):
         try:
             self.stop(reason, seq)
         except OSError:
-            logging.exception("[photons/nor12] stopped but could not persist fault %s", reason)
+            logging.exception("[photons/drive] stopped but could not persist fault %s", reason)
 
     def _live(self, received):
         return (received == self.latest() and 0 <= self.clock() - received <= MAX_AGE_S
@@ -212,7 +180,7 @@ class Nor12Servo:
                     self.last = self._step(row, received)
                 except Exception:
                     # A failed actuator must not cost us the accepted science row.
-                    logging.exception("[photons/nor12] feedback failed; disarming")
+                    logging.exception("[photons/drive] feedback failed; disarming")
                     if not self._inhibited:
                         self.fault("DAC" if self.dac.snapshot()["state"] == "FAULT" else "CONTROL",
                                    row["sequence"])
@@ -238,8 +206,8 @@ class Nor12Servo:
 
         self.last_received = received
         state = self.dac.snapshot()
-        if (state["state"] != "CONFIGURED" or state["mode"] != "NOR12"
-                or not MIN_CODE <= state["commanded_code"] <= MAX_CODE):
+        if (state["state"] != "CONFIGURED" or state["mode"] != self.mode
+                or not MIN_CODE <= state["commanded_code"] <= self.ceiling):
             self.fault("DAC", seq)
             return self.last
 
@@ -250,7 +218,9 @@ class Nor12Servo:
         if not self._fresh(received):
             return hold("STALE")
         receipt = row.get("laser_dac") or {}
-        if any(receipt.get(k) != state[k] for k in ("state", "mode", "commanded_code", "write_count")):
+        keys = ("state", "mode", "commanded_code", "readback_input_code", "write_count",
+                "servo_target_mv", "threshold_mv")
+        if any(receipt.get(k) != state.get(k) for k in keys):
             return hold("DAC CHANGED")
         if self.previous is not None:
             prior, update, reset, when = self.previous
@@ -277,6 +247,50 @@ class Nor12Servo:
         # The first cut after arming may include the previous DAC setting.
         if transition and not self.pairs:
             return self._decision(seq, "SETTLING", state)
+        return self._control(row, state, received, transition, hold)
+
+
+class Nor12Servo(DriveOwner):
+    """Original diagnostic-only fixed-drive policy."""
+    mode = "NOR12"
+    ceiling = MAX_CODE
+    retain = False
+    target_mv = None
+
+    @property
+    def _step_in_window(self):
+        return any(transition for _, _, transition in self.pairs)
+
+    def info(self):
+        with self.lock:
+            out = dict(self.last, enabled=self.enabled, writes=self.writes,
+                       threshold_mv=NOR12_THRESHOLD_MV, deadband_mv=DEADBAND_MV,
+                       min_code=MIN_CODE, max_code=MAX_CODE, max_step_codes=STEP_CODES,
+                       response_fraction=RESPONSE,
+                       gain_mv_per_v=NOR12_GAIN_MV_PER_V)
+            if self.enabled:
+                out["age_s"] = self.clock() - self.last_received
+                if out["age_s"] > 2.5:
+                    out.update(status="HOLD", reason="STALE")
+            return out
+
+    def _decision(self, seq, status, state, reason="", **fields):
+        return {
+            "schema": "PI_PHOTONS_NOR12_V1", "sequence": seq, "enabled": self.enabled,
+            "status": status, "reason": reason, "samples": len(self.pairs),
+            "mode": "rolling", "step_in_window": self._step_in_window,
+            "threshold_mv": NOR12_THRESHOLD_MV, "deadband_mv": DEADBAND_MV,
+            "gain_mv_per_v": NOR12_GAIN_MV_PER_V,
+            "low5_mv": None, "high5_mv": None, "midpoint_mv": None,
+            "error_mv": None, "target_high5_mv": None,
+            "delta_v": 0.0 if state else None,
+            "next_dac_v": state["commanded_dac_v"] if state else None,
+            "next_code": state["commanded_code"] if state else None,
+            "writes": self.writes, **fields,
+        }
+
+    def _control(self, row, state, received, transition, hold):
+        seq = row["sequence"]
         # Even a sampled falling edge or a railed ADC is useful testimony.
         # A gap breaks the paired mean, not the drive state or flight data.
         levels = row["pd_out_statistics"]

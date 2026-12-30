@@ -36,7 +36,7 @@ class Loop(unittest.TestCase):
         self.addCleanup(storage.cleanup)
         self.hold = Path(storage.name) / "state" / "nor12-hold"
         selected = patch.multiple(
-            core, _nor12=None, _laser_dac=None, _operational_state={"state": "RUNNING"})
+            core, _servo=None, _laser_dac=None, _operational_state={"state": "RUNNING"})
         selected.start()
         self.addCleanup(selected.stop)
         for event in (core._subsystem_lifecycle_known, core._subsystem_enabled, core._campaign_control_ready):
@@ -50,8 +50,8 @@ class Loop(unittest.TestCase):
         self.dac = core._laser_dac = LaserDac()
         self.dac._read = lambda: self.register
         self.dac._write = self.write
-        self.loop = core._nor12 = Nor12Servo(
-            self.dac, core._nor12_ready, lambda: self.received, lambda: self.now,
+        self.loop = core._servo = Nor12Servo(
+            self.dac, core._servo_ready, lambda: self.received, lambda: self.now,
             hold_path=self.hold)
         # Capture expected startup warnings for simulated stop/fault cases.
         with self.assertLogs(level="WARNING") if self.hold.exists() else nullcontext():
@@ -66,7 +66,8 @@ class Loop(unittest.TestCase):
         self.register = code
 
     def command(self, name, ok=True, **args):
-        reply = core.COMMANDS[name](args)
+        # Exercise the historical fixed policy through the shared drive API.
+        reply = core.COMMANDS[name.replace("NOR12_", "SERVO_")](args)
         self.assertEqual(reply["success"], ok, reply)
         return reply.get("payload")
 

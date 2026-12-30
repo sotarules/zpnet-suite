@@ -278,6 +278,8 @@ def run_sweep(call, tap, predictor, codes, args, writer):
     original = call("DAC_INFO")
     code = original["commanded_code"]
     verified(original, code)
+    if original["mode"] == "SERVO":
+        raise RuntimeError("SERVO owns the DAC. Stop it explicitly before a fixed-drive sweep.")
     servo = call("NOR12_INFO")
     if original["mode"] not in ("MANUAL", "NOR12") or servo["enabled"] != (original["mode"] == "NOR12"):
         raise RuntimeError("Unsupported initial DAC ownership")

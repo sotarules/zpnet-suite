@@ -620,11 +620,14 @@ def _visits(grids):
 
 def _nor15_panel(row, width):
     c = row["nor14_calibration"]
-    return [_title("NOR15   FIXED DRIVE   PROVISIONAL"), "",
-            f"Revision {c['revision']}   DAC code {c['dac_code']}   wF {c['fall_weight']:.9f}",
+    dac = row.get("laser_dac") or {}
+    drive = "SERVO" if dac.get("mode") == "SERVO" else "FIXED DRIVE"
+    code = dac.get("commanded_code", c["dac_code"])
+    return [_title(f"NOR15   {drive}   PROVISIONAL"), "",
+            f"Revision {c['revision']}   DAC code {code}   wF {c['fall_weight']:.9f}   b {c['b_ns']:+.6f} ns",
             f"Assumed threshold {c['threshold_mv']} mV   HIGH1 {_num(c['high1_mv'])}   LOW1 {_num(c['low1_mv'])}",
             f"PD {_num(c['pd_c'])} C   RTD {_num(c['rtd_c'])} C   FL-RL {_num(c['delta_ns'])} ns",
-            "No feedback or training. Science readiness unverified.", "", *_timing(row["nor12r"], width)]
+            "Fixed weight. See PHOTONS for science readiness.", "", *_timing(row["nor12r"], width)]
 
 
 def render(row, stale, cache, width=120):
@@ -645,6 +648,10 @@ def render(row, stale, cache, width=120):
     predictor = lap_model if lap_model in Q_MODELS else HIGH1_MODEL if high else "q"
     banner = (f"NOR14   TRAINING    {predictor}   {c['profile']}   "
               f"{'Pinned rev' if frozen else 'Rev'} {_num(c['revision'], 'd')}   Seq {row['sequence']}")
+    if c.get("threshold_mv") is not None:
+        setting = f"   THRESHOLD {c['threshold_mv']:g} mV"
+        if len(banner) + len(setting) <= width:
+            banner += setting
     if len(banner) + 17 <= width:
         banner += "    PgUp / PgDn"
     if len(banner) + 13 <= width:

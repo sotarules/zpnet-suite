@@ -1,4 +1,4 @@
-"""Pooled calibration for NOR14-HIGH1 and historical NOR14-QFI revisions.
+"""Pooled calibration for NOR14-HIGH1 and NOR14-QFI.
 
 The live path reads one immutable snapshot. The persistence owner offers
 committed seconds to the learner. Only the calibration worker writes models.
@@ -17,7 +17,7 @@ from zpnet.processes.photons import nor14_alpha, nor14_offsets
 from zpnet.shared import nor14_grid
 from zpnet.shared.photons_voltage import (
     QFI4_ACQUISITION_ID, NOR11_MODEL, fragment_high1, photons_race_health,
-    NOR12_THRESHOLD_MV as THRESHOLD_MV, pd_low_statistics,
+    NOR12_THRESHOLD_MV as THRESHOLD_MV, SERVO_THRESHOLD_MV, pd_low_statistics,
 )
 
 
@@ -141,10 +141,34 @@ def configuration(row):
             or row["nor12r"]["model"] != "RAW" or row["nor12r"]["adjustment_ns"] != 0
             or dac["state"] != "CONFIGURED" or dac["commanded_code"] is None):
         raise ValueError("expected matching NOR14 acquisition, pulse, RAW and configured DAC")
-    return dict(acquisition_id=acquisition, edge_schema=protocol[0], pulse_ns=protocol[1],
-                cadence=ph["race"]["applied_laps_per_second"],
-                delay_ns=ph["pd_out"]["high_delay_target_ns"],
-                dac=dac["commanded_code"], drive=dac["mode"])
+    # SERVO changes the code by design. Its HIGH1 curve belongs to its own
+    # drive mode, never to a fixed-code profile that happens to match today.
+    servo = dac["mode"] == "SERVO"
+    if servo and dac["readback_input_code"] != dac["commanded_code"]:
+        raise ValueError("SERVO DAC readback mismatch")
+    settings = dict(acquisition_id=acquisition, edge_schema=protocol[0], pulse_ns=protocol[1],
+                    cadence=ph["race"]["applied_laps_per_second"],
+                    delay_ns=ph["pd_out"]["high_delay_target_ns"],
+                    dac=None if servo else dac["commanded_code"], drive=dac["mode"])
+    if "threshold_mv" in dac:
+        if dac["threshold_mv"] is None:
+            raise ValueError("Missing comparator setting. Use SET_COMPARATOR.")
+        settings["threshold_mv"] = dac["threshold_mv"]
+    return settings
+
+
+def threshold_mv(settings):
+    # Only pre-command receipts lack the operator's declaration. Preserve
+    # the exact fraction computed at the time, including old manual runs.
+    legacy = SERVO_THRESHOLD_MV if settings.get("drive") == "SERVO" else THRESHOLD_MV
+    return settings.get("threshold_mv", legacy)
+
+
+def compatible(settings, model):
+    saved = model["settings"]
+    # Compare the effective thresholds without rewriting archived settings.
+    return (dict(settings, threshold_mv=threshold_mv(settings)) ==
+            dict(saved, threshold_mv=model["q_settings"]["threshold_mv"]))
 
 
 def profile_name(profile):
@@ -176,8 +200,8 @@ def _voltage_settings():
     return dict(step_mv=1 / HIGH1.scale, reversal_mv=HIGH1.reversal, max_step_mv=HIGH1.max_step)
 
 
-def _q_settings():
-    return dict(threshold_mv=THRESHOLD_MV, step_q=1 / Q.scale, reversal_q=Q.reversal,
+def _q_settings(settings):
+    return dict(threshold_mv=threshold_mv(settings), step_q=1 / Q.scale, reversal_q=Q.reversal,
                 max_step_q=Q.max_step, window_seconds=SECONDS)
 
 
@@ -185,8 +209,9 @@ def initial(sensor, row, seed, *, pooled=False):
     if sensor != "q" and not (sensor == "high1" and pooled):
         raise ValueError("HIGH1 requires a pooled calibration")
     legs = (POOLED,) if pooled else Q.legs
-    model = dict(schema=POOLED_SCHEMA if pooled else Q_SCHEMA, sensor=sensor, q_settings=_q_settings(),
-                settings=configuration(row), seed=seed, revision=0, reference=None,
+    settings = configuration(row)
+    model = dict(schema=POOLED_SCHEMA if pooled else Q_SCHEMA, sensor=sensor, q_settings=_q_settings(settings),
+                settings=settings, seed=seed, revision=0, reference=None,
                 trained_on=[], curves={d: {} for d in legs},
                 high1=dict(_voltage_settings(), curves={d: {} for d in legs}))
     if sensor == "high1":
@@ -581,7 +606,7 @@ class Store:
         if model["schema"] in Q_SCHEMAS:
             sensors = ("q", "high1") if model["schema"] == POOLED_SCHEMA else ("q",)
             if (model["sensor"] not in sensors or "high1" not in model
-                    or model.get("q_settings") != _q_settings()):
+                    or model.get("q_settings") != _q_settings(model["settings"])):
                 raise ValueError("incompatible q threshold or grid settings")
         elif (model["sensor"] not in ("pd", "rtd") or
               model["schema"] != (DUAL_SCHEMA if "high1" in model else SCHEMA)):
@@ -621,8 +646,15 @@ class Store:
 
 def epoch(row):
     stats = row["photons"]["stats"]
-    return (stats["reset_count"], row["laser_dac"]["write_count"],
-            (row["photons"].get("recovery") or {}).get("generation"))
+    dac = row["laser_dac"]
+    generation = (row["photons"].get("recovery") or {}).get("generation")
+    # A target change cuts training and lookup history. Ordinary corrections
+    # must not restart the parked dwell clock every second.
+    if dac["mode"] == "SERVO":
+        identity = (stats["reset_count"], "SERVO", generation, dac["servo_target_mv"])
+    else:
+        identity = (stats["reset_count"], dac["write_count"], generation)
+    return identity + (dac["threshold_mv"],) if "threshold_mv" in dac else identity
 
 
 def _local_estimate(curve, provisional, x):
@@ -750,10 +782,10 @@ def _low1(pd):
         return None
 
 
-def threshold_fraction(high_mv, low_mv):
+def threshold_fraction(high_mv, low_mv, threshold_mv=THRESHOLD_MV):
     """Fraction of this fragment's measured swing below the comparator."""
-    if low_mv < THRESHOLD_MV < high_mv:
-        return (THRESHOLD_MV - low_mv) / (high_mv - low_mv)
+    if low_mv < threshold_mv < high_mv:
+        return (threshold_mv - low_mv) / (high_mv - low_mv)
 
 
 class Comparison:
@@ -868,7 +900,8 @@ class Run:
         pooled = model["schema"] == POOLED_SCHEMA
         c.update(schema=POOLED_SCHEMA if pooled else Q_SCHEMA, source_schema=model["schema"],
                  sensor=model["sensor"], direction=POOLED if pooled else "STEADY",
-                 q=None, threshold_mv=THRESHOLD_MV, low1_mv=None, weight_sd=None, weight_se=None,
+                 q=None, threshold_mv=model["q_settings"]["threshold_mv"], low1_mv=None,
+                 weight_sd=None, weight_se=None,
                  segment=self.segment, fall_weight=None, lap_ns=None, policy=POLICY,
                  status="FAULT", fixed_ns=p["lap_ns"], seed=model["seed"], **_counts(model))
         c["comparison"] = report["comparison"]
@@ -892,7 +925,7 @@ class Run:
         row["nor14_calibration"] = c
         # A failed persistence worker pauses updates. The last committed
         # snapshot remains available for prediction.
-        if epoch(row) != self.epoch or configuration(row) != model["settings"]:
+        if epoch(row) != self.epoch or not compatible(configuration(row), model):
             raise ValueError("acquisition, reset or drive changed")
         pair = row["sequence"], row["photons"]["stats"]["update_count"]
         if self.last and pair != (self.last[0] + 1, self.last[1] + 1):
@@ -932,7 +965,7 @@ class Run:
 
         if mv is None or low is None:
             q_item["status"] = "ADC"
-        elif (q := threshold_fraction(mv, low)) is None:
+        elif (q := threshold_fraction(mv, low, c["threshold_mv"])) is None:
             q_item["status"] = "THRESHOLD"
         else:
             c["q"] = q

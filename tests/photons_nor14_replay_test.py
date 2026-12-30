@@ -135,6 +135,23 @@ class Replay(unittest.TestCase):
         for k in ("revision", "scores", "comparison", "comparison_seconds"):
             self.assertEqual(old[k], new[k])
 
+    def test_replay_threshold_belongs_to_the_capture(self):
+        data = list(islice(projected(), 60))
+        for row in data:
+            row["nor12r"]["model"] = "NOR15"
+        with redirect_stdout(StringIO()) as out:
+            report.replay_q(data)
+        self.assertIn("q = (349 mV", out.getvalue())
+        for row in data:
+            row["nor12r"]["model"] = "NOR14-QFI"
+            row["laser_dac"]["threshold_mv"] = 375.25
+        with redirect_stdout(StringIO()) as out:
+            report.replay_q(data)
+        self.assertIn("q = (375.25 mV", out.getvalue())
+        data[-1]["laser_dac"]["threshold_mv"] = 375
+        with self.assertRaisesRegex(ValueError, "settings changed"):
+            report.replay_q(data)
+
     def test_historical_capture_replay(self):
         data = list(islice(projected(), 120))
         for row in data:

@@ -36,9 +36,10 @@ def _pin_key(pin, sites):
 
 
 def _drive_startup(row):
-    # NOR12 runs before calibration, but laser_dac is the ingress witness.
+    # Ownership may have changed after this fragment entered the Pi.
+    drive = row.get("servo") or row.get("nor12") or {}
     return (row["laser_dac"]["mode"] == "MANUAL"
-            and (row.get("nor12") or {}).get("status") in ("WAITING", "WARMUP", "SETTLING"))
+            and (drive.get("enabled") or drive.get("status") in ("WAITING", "WARMUP", "SETTLING")))
 
 
 def _lookup_owner(row, offset=0):
@@ -76,7 +77,8 @@ class Parking:
         # The Pi-local DAC write count starts over on a service restart.
         ph = row["photons"]
         return (ph["stats"]["acquisition_id"], ph["stats"]["reset_count"],
-                (ph.get("recovery") or {}).get("generation"))
+                (ph.get("recovery") or {}).get("generation"), row["laser_dac"].get("servo_target_mv"),
+                row["laser_dac"].get("threshold_mv"))
 
     def restore(self, row, site, model, profile):
         """Stage earned dwell from the last committed AUTO observation only."""
@@ -233,9 +235,10 @@ class Automatic:
                     del self.pins[next(iter(self.pins))]
             pin = dict(profile=self.profile, revision=revision, seed=DEFAULT_SEED,
                        policy=cal.POLICY, lookup=cal.nor14_grid.POLICY)
-            # Old zero pins have no revision from which to recover the axis.
-            if not model or model["sensor"] == "high1":
-                pin["sensor"] = "high1"
+            # Old pins omit the q axis. New pins identify it even at revision zero.
+            pin["sensor"] = model["sensor"] if model else "high1"
+            if model:
+                pin["threshold_mv"] = model["q_settings"]["threshold_mv"]
             if revision and model["schema"] == cal.POOLED_SCHEMA:
                 # Store both centers in the existing durable campaign pin.
                 pin["endpoint_medians"] = {
@@ -316,7 +319,13 @@ class Automatic:
         run = self.active
         model = run.snapshot[0]
         settings = cal.configuration(row)
-        if settings != model["settings"]:
+        threshold = cal.threshold_mv(settings)
+        if campaign is not None and "threshold_mv" in pin and pin["threshold_mv"] != threshold:
+            raise ValueError("Comparator threshold differs from NOR14 campaign pin")
+        if not cal.compatible(settings, model):
+            saved = model["q_settings"]["threshold_mv"]
+            if saved != threshold:
+                raise ValueError(f"{run.profile} uses {saved:g} mV. Select a profile for {threshold:g} mV.")
             raise ValueError(
                 f"acquisition or DAC differs from {run.profile}: "
                 f"expected={model['settings']!r}, observed={settings!r}"
@@ -382,7 +391,7 @@ class Automatic:
             drive_startup = _drive_startup(row)
             try:
                 if drive_startup:
-                    raise RuntimeError("Awaiting NOR12 DAC ownership at fragment ingress")
+                    raise RuntimeError("Awaiting automatic DAC ownership at fragment ingress")
                 run = self._select(row)
                 if image and science and image["owner"] == _lookup_owner(row, -1):
                     run.primary.restore(image["q"])
@@ -424,6 +433,7 @@ class Automatic:
                     mode="FROZEN" if science else "AUTO", profile=cal.profile_name(pin.get("profile", self.profile)),
                     schema=cal.POOLED_SCHEMA, policy=cal.POLICY, seed=DEFAULT_SEED, revision=None,
                     gate=self.gate, status=status, direction=cal.POOLED, sensor=sensor,
+                    threshold_mv=row["laser_dac"].get("threshold_mv"),
                     error=str(exc), fixed_ns=fixed.get("lap_ns"), q=None, lap_ns=None,
                     fall_weight=None, high1=dict(status=status, direction=cal.POOLED,
                     high1_mv=None, lap_ns=None, fall_weight=None))
@@ -482,8 +492,8 @@ class Automatic:
                 logging.exception("[photons/nor14] calibration paused after detail commit")
 
     @staticmethod
-    def _blank(profile, row):
-        return cal.initial("high1", row, DEFAULT_SEED, pooled=True)
+    def _blank(profile, row, sensor="high1"):
+        return cal.initial(sensor, row, DEFAULT_SEED, pooled=True)
 
     def _boundary(self, row):
         if self.closed or row.get("campaign") is not None:
@@ -527,10 +537,13 @@ class Automatic:
             if self.error:
                 raise ValueError(self.error)
             name = cal.profile_name(args.get("profile"))
-            if ("lap" not in args or set(args) - {"profile", "site", "lap"} or not isinstance(name, str)
+            if ("lap" not in args or set(args) - {"profile", "site", "lap", "sensor"} or not isinstance(name, str)
                     or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name)
                     or name.lower() in (cal.BRACKET_PROFILE.lower(), cal.LEGACY_PROFILE.lower())):
-                raise ValueError("Expected profile=NAME lap=PROFILE|NS [site=LOCATION] for NOR14-HIGH1")
+                raise ValueError("Expected profile=NAME lap=PROFILE|NS [site=LOCATION] [sensor=q|high1]")
+            sensor = str(args["sensor"]).lower() if "sensor" in args else None
+            if sensor is not None and sensor not in ("q", "high1"):
+                raise ValueError("Expected sensor=q for NOR14-QFI or sensor=high1 for NOR14-HIGH1")
             name = next((k for k in self.sites if k.lower() == name.lower()), name)
             location = self.sites.get(name, args.get("site", SITE))
             if not isinstance(location, str) or not location:
@@ -546,13 +559,17 @@ class Automatic:
             baseline = cal.nor14_grid.baseline_ns(model) if model else None
             if baseline is not None and lap != baseline:
                 raise ValueError(f"{name} has baseline LAP {baseline!r} ns. Use lap={name} or a new profile.")
+            # Each primary has its own crossover evidence. Switching profiles
+            # selects the primary without reinterpreting a single learned cell.
+            if model and sensor and model["sensor"] != sensor:
+                raise ValueError(f"{name} uses sensor={model['sensor']}. Select a matching or new profile.")
+            if model and not cal.compatible(cal.configuration(row), model):
+                raise ValueError(f"Acquisition, comparator or DAC differs from {name}. Select a matching or new profile.")
             if name != self.profile or baseline is None:
                 site = self._site(location)
                 if evidence({}, site)["reason"] == "NO_SITE":
                     raise ValueError(f"Unknown or invalid training location {location}")
-                model = model or self._blank(name, row)
-                if cal.configuration(row) != model["settings"]:
-                    raise ValueError(f"Acquisition or DAC differs from {name}")
+                model = model or self._blank(name, row, sensor or "high1")
                 if baseline is None:
                     model = dict(model, target_ns=lap, revision=model["revision"] + 1)
                 run = cal.Run("AUTO", name, model, row)
@@ -575,6 +592,8 @@ class Automatic:
                     self.parking.name = location
                 self.profile, self.sites, self.site, self.site_error = name, sites, site, None
             return dict(profile=name, site=location, created=created, lap_ns=lap,
+                        sensor=model["sensor"], threshold_mv=model["q_settings"]["threshold_mv"],
+                        model=nor12r.Q_MODEL if model["sensor"] == "q" else nor12r.HIGH1_MODEL,
                         revision=model["revision"], reference=model["reference"])
 
     def reset(self, row):
@@ -584,8 +603,8 @@ class Automatic:
 
             # Rebind to the actual acquisition/DAC witness at the command
             # boundary. Do not copy the old reference, curves or Welford sums.
-            model = self._blank(self.profile, row)
             old = self.store.load(self.profile, create=True)
+            model = self._blank(self.profile, row, old["sensor"] if old else "high1")
             if old and "target_ns" in old:
                 model["target_ns"] = old["target_ns"]
             previous = old["revision"] if old else 0

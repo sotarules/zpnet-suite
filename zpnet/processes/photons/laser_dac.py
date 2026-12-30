@@ -1,7 +1,7 @@
 """DRV200 amplitude via the Pi-owned AD5693R.
 
-Construction performs no I/O. Startup adopts the input and applies the NOR13
-setting unless inhibited. Explicit SET_DAC remains available.
+Construction performs no I/O. SERVO adopts retained inputs and commissions
+a cold zero only when automatic control is allowed.
 The input register describes a digital setting, independent of analog VOUT.
 """
 
@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from zpnet.shared.ad5693r import read_input, write_register
 from zpnet.shared.i2c_identity import I2C_BUS_EXPANDED
+from zpnet.shared.photons_voltage import SERVO_THRESHOLD_MV
 
 DAC_BUS = I2C_BUS_EXPANDED
 DAC_ADDRESS = 0x4C
@@ -39,6 +40,7 @@ class LaserDac:
             "bus": DAC_BUS,
             "address": "0x4C",
             "mode": "MANUAL",
+            "threshold_mv": SERVO_THRESHOLD_MV,
             "reference_v": REFERENCE_V,
             "gain": 1,
             "max_output_v": MAX_OUTPUT_V,
@@ -59,9 +61,14 @@ class LaserDac:
         with self._lock:
             return copy.deepcopy(self._state)
 
-    def set_automatic(self, enabled):
+    def set_automatic(self, enabled, target_mv=None):
         """Ownership at ingress. This changes no register."""
-        self._update(mode="NOR12" if enabled else "MANUAL")
+        mode = ("SERVO" if target_mv is not None else "NOR12") if enabled else "MANUAL"
+        self._update(mode=mode, servo_target_mv=target_mv if enabled else None)
+
+    def set_threshold(self, mv):
+        """Capture the declared PD200T setting alongside the drive at ingress."""
+        self._update(threshold_mv=mv)
 
     def _update(self, **changes):
         with self._lock:
@@ -75,14 +82,14 @@ class LaserDac:
     def _read():
         return read_input(DAC_BUS, DAC_ADDRESS)
 
-    def startup(self, *, commission=True):
+    def startup(self, *, commission=True, retain=False):
         """Serialize adoption and commissioning against an early SET_DAC."""
         with self._io_lock:
             if self._state["state"] != "UNCONFIGURED":
                 return self.snapshot()
             try:
                 state = self.adopt_live_input()
-                if not commission:
+                if not commission or (retain and state is not None):
                     return self.snapshot()
                 target = requested_code({"volts": STARTUP_DAC_V})
                 if state is None or state["commanded_code"] != target:
@@ -144,7 +151,7 @@ class LaserDac:
             raise ValueError(f"code must be an integer in 0..{MAX_CODE}")
         with self._io_lock:
             initialize = self._state["state"] != "CONFIGURED"
-            if initialize and self._state["mode"] == "NOR12":
+            if initialize and self._state["mode"] != "MANUAL":
                 raise RuntimeError("Automatic DAC control cannot commission hardware")
             self._update(state="APPLYING")
             try:

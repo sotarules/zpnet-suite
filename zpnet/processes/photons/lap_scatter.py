@@ -125,6 +125,12 @@ def lap_scatter_identity(canonical):
             identity["axis"] = "high1"
         elif canonical["nor12r"].get("model") == NOR15_MODEL:
             identity["axis"] = f"nor15-{canonical['nor12r']['revision']}"
+        dac = canonical.get("laser_dac") or {}
+        if "threshold_mv" in dac:
+            identity["threshold_mv"] = dac["threshold_mv"]
+        if dac.get("mode") == "SERVO":
+            # Refill at a new setpoint, never on the individual DAC corrections.
+            identity["axis"] = f"{identity.get('axis', 'q')}/servo/{float(dac['servo_target_mv'])!r}"
     return identity
 
 
@@ -177,6 +183,7 @@ class LapScatter:
         if (previous is None or update <= previous["update_count"]
                 or identity.get("pi_model") != previous.get("pi_model")
                 or identity.get("axis") != previous.get("axis")
+                or identity.get("threshold_mv") != previous.get("threshold_mv")
                 or identity["sequence"] - previous["sequence"] != update - previous["update_count"]
                 or any(identity[key] != previous[key]
                        for key in ("reset_count", "acquisition_id", "model_id"))):

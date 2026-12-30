@@ -126,6 +126,14 @@ class SweepTest(unittest.TestCase):
             self.assertEqual(f.writes, [48000,45875])
             self.assertEqual(f.state["mode"], "NOR12")
 
+    def test_servo_ownership_refused_before_any_write(self):
+        f = Fake()
+        f.state["mode"] = "SERVO"
+        with self.assertRaisesRegex(RuntimeError, "SERVO owns"):
+            execute(f)
+        self.assertFalse(f.writes)
+        self.assertTrue(f.enabled)
+
     def test_manual_original_restores_manual(self):
         f = Fake()
         f.enabled = False

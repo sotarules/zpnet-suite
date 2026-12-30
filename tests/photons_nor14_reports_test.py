@@ -133,7 +133,7 @@ class Reports(unittest.TestCase):
                       q_ps=entry(-1.), high1_ps=entry(0.))
         gate = dict(reason="LEARNING", site="Peninsula", distance_m=3., speed_mph=.01,
                     dwell_s=300, required_s=300, pending=True)
-        latest = dict(revision=10, direction="ALL", q=.275, status="PROVISIONAL",
+        latest = dict(revision=10, direction="ALL", q=.275, threshold_mv=349.25, status="PROVISIONAL",
                       fall_weight=.315, lap_ns=5000., high1=dict(direction="ALL",
                       high1_mv=374., status="NO_COVERAGE"))
         p = dict(mode="AUTO", profile="ClosedQH1FI", revision=11, campaign=[None,0,None],
@@ -150,7 +150,7 @@ class Reports(unittest.TestCase):
             rpc.assert_called_once_with(machine="PI", subsystem="PHOTONS", command="NOR14_CAL_INFO",
                                         retries=1, timeout_s=5)
             scan.assert_not_called()
-        for field in ("WELFORD_MEAN", "seed 0.330000", "LEARNING", "300/300 s", "pending yes",
+        for field in ("WELFORD_MEAN", "seed 0.330000", "THRESHOLD 349.25 mV", "LEARNING", "300/300 s", "pending yes",
                       "revision 10", "0.315000", "NO_COVERAGE", "INTERPOLATED q 20  HIGH1 30",
                       "CLAMPED q 7  HIGH1 11", "PROVISIONAL q 3  HIGH1 5", "no coverage q 30  HIGH1 74",
                       "precision through seq 240", "Last PROVISIONAL update at seq 260",
@@ -259,12 +259,14 @@ class Reports(unittest.TestCase):
 
         # A model change must not pool equal revision numbers or invent a polling phase.
         fi = dict(row, sequence=2, upd="2", edge=observation(qfi=True)["photons"]["nor14"],
-                  pi_model="NOR14-QFI", acq=str(QFI4_ACQUISITION_ID), pulse="4000")
+                  pi_model="NOR14-QFI", acq=str(QFI4_ACQUISITION_ID), pulse="4000", threshold_mv="349.25")
         with patch.object(report.sd, "scan", return_value=(x for x in [row, fi])), \
                 redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             self.assertEqual(report.main(["zt", "Test", "--csv"]), 0)
         legacy, irq = list(csv.DictReader(StringIO(out.getvalue())))
         self.assertNotEqual(legacy["segment"], irq["segment"])
+        self.assertEqual((legacy["threshold_mv"], irq["threshold_mv"]), ("", "349.25"))
+        self.assertIn("THRESHOLD 349.25 mV", err.getvalue())
         self.assertEqual((legacy["missing_fall"], irq["missing_fall"]), ("", "1"))
         self.assertEqual((irq["phase_gap_ns"], irq["bracket_ns"]), ("", ""))
         self.assertIn("Recorded NOR14-Q  #7", err.getvalue())

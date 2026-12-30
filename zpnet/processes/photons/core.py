@@ -1,4 +1,4 @@
-"""PHOTONS QFI4 paired interrupt timing at fixed drive.
+"""PHOTONS QFI4 paired interrupt timing with independent HIGH1 feedback.
 
 The Teensy owns physical races, admission, GNSS projection, campaign boundaries
 and RAW means. The Pi selects the paired LAP model at the live boundary.
@@ -29,7 +29,7 @@ from zpnet.processes.processes import (
     server_setup,
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
-from zpnet.processes.photons.nor12 import Nor12Servo
+from zpnet.processes.photons.servo import High1Servo
 from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r, nor14_alpha, nor15
 from zpnet.processes.photons.nor14_auto import Automatic, DEFAULT_SEED
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
@@ -1856,7 +1856,7 @@ class AnalysisState:
         # observation from its savepoint even when the true B correction is zero.
         # No replay of the normalizer, firmware proofs, campaign cursor or DAC.
         schema = row["nor12r"]["schema"]
-        if (schema, row["nor12"]["status"]) in (
+        if (schema, (row.get("nor12") or {}).get("status")) in (
                 (nor12r.B_SCHEMA, "FIXED"), (nor12r.SCHEMA, "LIMIT LOW")):
             self._restore_populations(saved)
             self.populations(row, timing)
@@ -2295,7 +2295,7 @@ def _repair_active() -> bool:
     return _repair_event.is_set()
 
 
-def _nor12_ready():
+def _servo_ready():
     # No lifecycle/state locks under the command lock. Maintenance first
     # closes admission, then disarms before it takes ownership of the stream.
     return (_subsystem_lifecycle_known.is_set() and _subsystem_enabled.is_set()
@@ -2305,7 +2305,7 @@ def _nor12_ready():
                      or _stats_reset_in_progress.is_set() or _repair_active() or _hard_failure_active()))
 
 
-_nor12 = Nor12Servo(_laser_dac, _nor12_ready, lambda: _latest_fragment_received_monotonic,
+_servo = High1Servo(_laser_dac, _servo_ready, lambda: _latest_fragment_received_monotonic,
                     hold_path=ZPNET_ROOT.parent / ".local/state/zpnet/photons-nor12-hold")
 
 
@@ -2396,7 +2396,7 @@ def _enter_hard_failure(
         }
 
         _hard_failure_event.set()
-        _nor12.suspend("HARD FAILURE")
+        _servo.suspend("HARD FAILURE")
         _campaign_control_ready.clear()
         _hard_failure_entries += 1
         snapshot = _set_operational_state(
@@ -9590,7 +9590,7 @@ def _lantern_report_from_photons(photons: Payload) -> Dict[str, Any]:
         "receiver": copy.deepcopy(photons.get("receiver") or {}),
         "rtd": copy.deepcopy(photons.get("rtd") or {}),
         "temperature": copy.deepcopy(photons.get("temperature") or {}),
-        **{key: copy.deepcopy(photons[key]) for key in ("nor12", "nor12r", "nor14_alpha", "nor14_calibration")
+        **{key: copy.deepcopy(photons[key]) for key in ("servo", "nor12", "nor12r", "nor14_alpha", "nor14_calibration")
            if key in photons},
         **({"normalization": copy.deepcopy(photons["normalization"])}
            if "normalization" in photons else {}),
@@ -9947,7 +9947,7 @@ def _retire_persist_queue_via_owner(reason: str) -> int:
 def _enter_maintenance_queue_hold(reason: str) -> None:
     reason = str(reason or "maintenance")
     _maintenance_queue_hold.set()
-    _nor12.suspend(reason)
+    _servo.suspend(reason)
     try:
         if _state_worker_started.is_set():
             _wait_for_queue_owner_event(
@@ -10228,9 +10228,9 @@ def _state_loop() -> None:
 
                 # Act only on a fully admitted live row, outside rollback and
                 # never during replay. Keep the ingress DAC witness untouched.
-                photons["nor12"] = _nor12.step(photons, fragment["_pi_ingress"]["monotonic"])
+                photons["servo"] = _servo.step(photons, fragment["_pi_ingress"]["monotonic"])
                 try:
-                    _cadence_mark(timing, "nor12")
+                    _cadence_mark(timing, "servo")
                     temperature_rolling, lap_scatter = _analysis.finish_live(
                         photons, savepoint[0], timing, _calibration
                     )
@@ -10507,7 +10507,7 @@ def _runtime_reconcile_teensy_generation(previous_generation: int,
 
     _runtime_recovery_hold.set()
     _campaign_control_ready.clear()
-    _nor12.suspend("RECOVERY")
+    _servo.suspend("RECOVERY")
     _set_operational_state(
         OPERATIONAL_STATE_RECOVERING,
         reason="teensy_rpc_generation_changed",
@@ -11172,6 +11172,8 @@ def cmd_start(args: Optional[dict]) -> dict:
     with _campaign_lock:
         if use15 != _nor15_enabled:
             return dict(success=False, message="Wait for the selected LAP model to publish")
+        if not _current_drive_receipt(latest_photons):
+            return dict(success=False, message="Wait for a fragment with the current drive and comparator")
         if _closing_campaigns:
             return {
                 "success": False,
@@ -11186,6 +11188,10 @@ def cmd_start(args: Optional[dict]) -> dict:
                 "message": f"Campaign '{campaign_name}' is already active — choose a new name",
             }
 
+        pin = nor15.pin(latest_photons["laser_dac"]) if use15 else _calibration.pin()
+        threshold = latest_photons["laser_dac"]["threshold_mv"]
+        if pin.setdefault("threshold_mv", threshold) != threshold:
+            return dict(success=False, message="Select a calibration matching the current comparator before START")
         started_at = _utc_now_z()
         start_location = copy.deepcopy(latest_photons.get("location") or {})
         temperature_monitor = new_campaign_temperature(None, _pd_settings())
@@ -11264,7 +11270,6 @@ def cmd_start(args: Optional[dict]) -> dict:
                     if cur.rowcount != 1:
                         raise RuntimeError("hot START did not retire exactly one active LANTERN master")
 
-                pin = dict(nor15.PIN) if use15 else _calibration.pin()
                 master_payload = {
                     "schema": LANTERN_MASTER_SCHEMA,
                     "campaign_type": CAMPAIGN_TYPE_LANTERN,
@@ -12840,7 +12845,7 @@ def cmd_stats_reset(_: Optional[dict]) -> Dict[str, Any]:
             "completion_report": "PHOTONS_INFO.last_maintenance",
         }
         _stats_reset_in_progress.set()
-        _nor12.suspend("STATS RESET")
+        _servo.suspend("STATS RESET")
         with _state_lock:
             _last_maintenance = copy.deepcopy(accepted)
         threading.Thread(
@@ -13289,7 +13294,7 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
             _repair_requests += 1
             _last_repair = copy.deepcopy(record)
         _repair_event.set()
-        _nor12.suspend("REPAIR")
+        _servo.suspend("REPAIR")
         try:
             threading.Thread(
                 target=_repair_worker,
@@ -13321,25 +13326,53 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
     }
 
 
-def cmd_nor12_start(args: Optional[dict]) -> Dict[str, Any]:
+def cmd_servo_start(args: Optional[dict]) -> Dict[str, Any]:
     if args:
-        return {"success": False, "message": "NOR12_START takes no arguments"}
+        return {"success": False, "message": "SERVO_START takes no arguments"}
     try:
-        payload = _nor12.start()
-        return {"success": True, "message": "NOR12 running on RAW", "payload": payload}
+        payload = _servo.start()
+        return {"success": True, "message": "SERVO enabled", "payload": payload}
     except Exception as exc:
-        return {"success": False, "message": str(exc), "payload": _nor12.info()}
+        return {"success": False, "message": str(exc), "payload": _servo.info()}
 
 
-def cmd_nor12_stop(_: Optional[dict]) -> Dict[str, Any]:
+def cmd_servo_stop(_: Optional[dict]) -> Dict[str, Any]:
     try:
-        return {"success": True, "message": "NOR12 paused; DAC unchanged", "payload": _nor12.stop()}
+        return {"success": True, "message": "SERVO off; DAC unchanged", "payload": _servo.stop()}
     except OSError as exc:
-        return {"success": False, "message": str(exc), "payload": _nor12.info()}
+        return {"success": False, "message": str(exc), "payload": _servo.info()}
 
 
-def cmd_nor12_info(_: Optional[dict]) -> Dict[str, Any]:
-    return {"success": True, "message": "OK", "payload": _nor12.info()}
+def cmd_servo_info(_: Optional[dict]) -> Dict[str, Any]:
+    return {"success": True, "message": "OK", "payload": _servo.info()}
+
+
+def cmd_set_comparator(args: Optional[dict]) -> Dict[str, Any]:
+    """Record the physical PD200T setting for subsequent ingress receipts."""
+    if not args or set(args) != {"threshold_mv"}:
+        return dict(success=False, message="SET_COMPARATOR requires threshold_mv=<mV>")
+    busy = _campaign_control_gate("SET_COMPARATOR")
+    if busy is not None:
+        return busy
+    with _campaign_lock:
+        if _active_campaign is not None or _closing_campaigns:
+            return dict(success=False, message="SET_COMPARATOR requires no active or closing LANTERN campaign")
+        if _nor15_enabled:
+            return dict(success=False, message="Use NOR15_STOP before changing the comparator.")
+        try:
+            payload = _servo.set_threshold(args["threshold_mv"])
+        except (TypeError, ValueError, OverflowError, OSError) as exc:
+            return dict(success=False, message=str(exc))
+    return dict(success=True, message="Comparator setting recorded. Hardware unchanged.", payload=payload)
+
+
+def cmd_servo_target(args: Optional[dict]) -> Dict[str, Any]:
+    if not args or set(args) != {"target_mv"}:
+        return dict(success=False, message="SERVO_TARGET requires target_mv=<mV>")
+    try:
+        return dict(success=True, message="HIGH1 target saved", payload=_servo.retarget(args["target_mv"]))
+    except (TypeError, ValueError, OverflowError, OSError) as exc:
+        return dict(success=False, message=str(exc), payload=_servo.info())
 
 
 def _alpha_report_locked():
@@ -13406,6 +13439,18 @@ def cmd_set_calibration(args: Optional[dict]) -> Dict[str, Any]:
     return _change_calibration("SET_CALIBRATION", lambda row: _calibration.select(row, args or {}))
 
 
+def _current_drive_receipt(row):
+    """Do not bind a new selection to the last fragment before a command."""
+    observed = row.get("laser_dac") or {}
+    if observed.get("threshold_mv") is None:
+        return False  # A restored pre-upgrade checkpoint cannot authorize a new selection.
+    live = _laser_dac.snapshot()
+    keys = ("state", "threshold_mv", "mode", "servo_target_mv")
+    if observed["mode"] != "SERVO":
+        keys += ("commanded_code",)
+    return all(observed.get(k) == live.get(k) for k in keys)
+
+
 def _change_calibration(command, change):
     busy = _campaign_control_gate(command)
     if busy is not None:
@@ -13419,6 +13464,10 @@ def _change_calibration(command, change):
             if _active_campaign is not None or _closing_campaigns:
                 return dict(success=False,
                             message=f"{command} requires no active or closing LANTERN campaign")
+            if _nor15_enabled:
+                return dict(success=False, message="Use NOR15_STOP before selecting a NOR14 profile")
+            if not _current_drive_receipt(row):
+                return dict(success=False, message="Wait for a fragment with the current drive and comparator")
             payload = change(row)
         logging.info("[photons/nor14] %s %s", command, payload)
         message = "NOR14 calibration reset" if command == "NOR14_CAL_RESET" else "NOR14 calibration selected"
@@ -13428,11 +13477,11 @@ def _change_calibration(command, change):
 
 
 def cmd_dac_info(_: Optional[dict]) -> Dict[str, Any]:
-    with _nor12.lock:
+    with _servo.lock:
         try:
             payload = _laser_dac.readback()
         except Exception as exc:
-            _nor12.fault("DAC")
+            _servo.fault("DAC")
             return {"success": False, "message": str(exc),
                     "payload": _laser_dac.snapshot()}
     return {"success": True, "message": "OK", "payload": payload}
@@ -13444,12 +13493,12 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
     except (ValueError, TypeError, OverflowError) as exc:
         return {"success": False, "message": str(exc)}
     try:
-        with _nor12.lock:
-            _nor12.stop("MANUAL")
+        with _servo.lock:
+            _servo.stop("MANUAL")
             try:
                 payload = _laser_dac.set_code(code)
             except Exception:
-                _nor12.fault("DAC")
+                _servo.fault("DAC")
                 raise
     except Exception as exc:
         logging.exception("[photons/dac] explicit laser DAC command failed")
@@ -13478,22 +13527,37 @@ def _select_nor15(enabled, args):
         if _active_campaign is not None or _closing_campaigns:
             return dict(success=False, message="Stop LANTERN and wait for STOP to close")
         if enabled:
-            if str((args or {}).get("threshold_mv")) != str(nor15.THRESHOLD):
-                return dict(success=False, message="Confirm physical comparator with threshold_mv=349")
-            if not nor15.drive_ok(_laser_dac.snapshot()):
-                return dict(success=False, message="NOR15 requires manual DAC code 48496")
+            dac = _laser_dac.snapshot()
+            threshold = nor15.pin(dac)["threshold_mv"]
+            if dac.get("threshold_mv") != threshold:
+                return dict(success=False, message="NOR15 requires 375 mV or legacy 349 mV")
+            try:
+                confirmed = float((args or {}).get("threshold_mv"))
+            except (TypeError, ValueError, OverflowError):
+                confirmed = None
+            if confirmed != threshold:
+                return dict(success=False, message=f"Confirm physical comparator with threshold_mv={threshold:g}")
+            if not nor15.drive_ok(dac):
+                return dict(success=False, message="NOR15 requires manual DAC code 48496 (SERVO only at 349 mV)")
         _nor15_enabled = enabled
         return dict(success=True, message="Selection applies on next fragment. DAC unchanged.",
-                    payload=dict(enabled=enabled, pin=dict(nor15.PIN) if enabled else None))
+                    payload=dict(enabled=enabled, pin=nor15.pin(dac) if enabled else None))
 
 
 COMMANDS = {
     "NOR15_START": lambda args: _select_nor15(True, args),
     "NOR15_STOP": lambda args: _select_nor15(False, args),
     "TEMPERATURE_TARGET": cmd_temperature_target,
-    "NOR12_START": cmd_nor12_start,
-    "NOR12_STOP": cmd_nor12_stop,
-    "NOR12_INFO": cmd_nor12_info,
+    "SET_COMPARATOR": cmd_set_comparator,
+    "SERVO_START": cmd_servo_start,
+    "SERVO_STOP": cmd_servo_stop,
+    "SERVO_INFO": cmd_servo_info,
+    "SERVO_TARGET": cmd_servo_target,
+    # Historical sweep clients can query/stop. Never let an old fixed-drive
+    # resume command silently start a moving actuator.
+    "NOR12_START": lambda _: dict(success=False, message="Use SET_DAC volts=1.75 for fixed drive or SERVO_START"),
+    "NOR12_STOP": cmd_servo_stop,
+    "NOR12_INFO": cmd_servo_info,
     "NOR14_ALPHA_INFO": cmd_nor14_alpha_info,
     "NOR14_CAL_INFO": cmd_nor14_cal_info,
     "NOR14_CAL_BACKFILL": cmd_nor14_cal_backfill,
@@ -13523,7 +13587,7 @@ COMMANDS = {
 
 _HARD_FAILURE_READ_ONLY_COMMANDS = {
     "DAC_INFO",
-    "NOR12_INFO",
+    "SERVO_INFO", "NOR12_INFO",
     "NOR14_ALPHA_INFO",
     "NOR14_CAL_INFO",
     "REPORT_HISTOGRAM",
@@ -13537,7 +13601,7 @@ _HARD_FAILURE_READ_ONLY_COMMANDS = {
 
 
 _STATS_RESET_ALLOWED_COMMANDS = _HARD_FAILURE_READ_ONLY_COMMANDS | {
-    "NOR14_CAL_STOP", "STATS_RESET", "REPAIR", "NOR12_STOP",
+    "NOR14_CAL_STOP", "STATS_RESET", "REPAIR", "NOR12_STOP", "SERVO_STOP",
 }
 
 
@@ -13571,7 +13635,7 @@ def _hard_failure_guard_command(
         if (
             _hard_failure_active()
             and command not in _HARD_FAILURE_READ_ONLY_COMMANDS
-            and command not in {"NOR14_CAL_STOP", "REPAIR", "DISABLE", "NOR12_STOP"}
+            and command not in {"NOR14_CAL_STOP", "REPAIR", "DISABLE", "NOR12_STOP", "SERVO_STOP"}
         ):
             return {
                 "success": False,
@@ -14010,7 +14074,7 @@ def run() -> None:
         _run()
     finally:
         _campaign_control_ready.clear()
-        _nor12.suspend("SHUTDOWN")
+        _servo.suspend("SHUTDOWN")
         _calibration.close()
 
 
@@ -14041,7 +14105,7 @@ def _run() -> None:
     )
 
     # Commands may arrive before DAC adoption. Read any durable stop first.
-    _nor12.restore_hold()
+    _servo.restore_hold()
     server_setup(
         subsystem=SUBSYSTEM,
         commands=COMMANDS,
@@ -14060,7 +14124,7 @@ def _run() -> None:
 
     # Adopt an existing DAC setting before recovery may need returning photons.
     # A DAC fault remains observable and needs an explicit SET_DAC to recover.
-    _nor12.startup_dac()
+    _servo.startup_dac()
 
     # ENABLE/DISABLE is a system-level authority boundary. A normal Teensy boot
     # initializes PHOTONS enabled; a Pi-only restart may find an explicit DISABLE.

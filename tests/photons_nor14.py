@@ -18,8 +18,15 @@
     zt photons_nor14 --coefficients ClosedQH1FI
     zt photons_nor14 --coefficients ClosedQH1
 
+For live operation, declare the measured PD200T setting between campaigns
+with pc photons set_comparator threshold_mv=375 (example in mV).
+After a fresh fragment, pc photons set_calibration accepts sensor=q for
+NOR14-QFI or sensor=high1 for NOR14-HIGH1. New profiles default to HIGH1.
+Use separate profiles for different thresholds, drive modes and primaries.
+The --q option below is for offline replay only.
+
 Campaign reports show recorded LAP sources before thermal exclusions.
-Use the same threshold, optical path and fixed DAC throughout the cycle.
+Keep the same threshold and optical path. SERVO segments use the HIGH1 target.
 The Pi stores photons.nor14 in campaign_detail alongside both thermal sensors.
 R and F are paired edge intervals relative to their respective MOD writes.
 They have different electronic delays. Compare movement, not absolute offsets.
@@ -51,7 +58,7 @@ else:
 from zpnet.shared.display_format import nor14_baseline
 from zpnet.shared.nor14_grid import Surface, rating
 from zpnet.processes.photons import nor12r, nor14_alpha as alpha
-from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID
+from zpnet.shared.photons_voltage import RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID, NOR15_MODEL, SERVO_THRESHOLD_MV
 
 CAPTURES = {
     schema: (acq, pulse, nor12r.PAIRED_MODELS if acq == QFI4_ACQUISITION_ID else (nor12r.LEGACY_Q_MODEL,), losses)
@@ -123,11 +130,15 @@ SELECT id, ts, name, sequence, schema #>> '{}' AS report_schema,
        nor12r->>'revision' AS lap_revision, nor12r->>'fall_weight' AS lap_wf,
        nor12r->>'n' AS lap_n, nor12r->>'lap_ns' AS lap_ns,
        nor14_calibration->>'q' AS q,
-       nor14_calibration #>> '{q_prediction,status}' AS q_status,
-       nor14_calibration #>> '{q_prediction,lap_ns}' AS q_lap_ns,
+       CASE WHEN nor14_calibration->>'sensor' = 'q' THEN nor14_calibration->>'status'
+            ELSE nor14_calibration #>> '{q_prediction,status}' END AS q_status,
+       CASE WHEN nor14_calibration->>'sensor' = 'q' THEN nor14_calibration->>'lap_ns'
+            ELSE nor14_calibration #>> '{q_prediction,lap_ns}' END AS q_lap_ns,
        nor14_calibration #>> '{high1,status}' AS high1_status,
        nor14_calibration #>> '{high1,lap_ns}' AS high1_lap_ns,
+       laser_dac->>'threshold_mv' AS threshold_mv,
        laser_dac->>'state' AS dac_state, laser_dac->>'commanded_code' AS dac,
+       laser_dac->>'servo_target_mv' AS servo_target, laser_dac->>'readback_input_code' AS readback,
        laser_dac->>'write_count' AS writes, laser_dac->>'mode' AS dac_mode,
        photons #>> '{pd_out,high_delay_target_ns}' AS target,
        photons #>> '{pd_out,high1_mv}' AS high, photons #>> '{pd_out,low1_mv}' AS low,
@@ -307,6 +318,9 @@ def replay_q(source, seed=.33):
             # A fresh replay begins at the original firmware observation.
             # The recorded weight source does not train the replay.
             raw = ph['race']['flight_ns']
+            if row['nor12r']['model'] == NOR15_MODEL and 'threshold_mv' not in row['laser_dac']:
+                # Fixed NOR15 was pinned at 349 mV before the DAC receipt included it.
+                row = dict(row, laser_dac=dict(row['laser_dac'], threshold_mv=SERVO_THRESHOLD_MV))
             row = dict(row, nor12r=nor12r.raw_result(dict(sequence=seq, measurement=dict(raw_flight_ns=raw))))
         if run is None:
             model = cal.initial('q', row, seed, pooled=ph['stats']['acquisition_id'] == QFI4_ACQUISITION_ID)
@@ -336,7 +350,7 @@ def replay_q(source, seed=.33):
     print(f"{model['settings']['edge_schema']}  MOD {model['settings']['pulse_ns']} ns")
     print('Precision baseline only. Replay uses complete minutes without provisional discovery.')
     print('Exploratory estimates before each update. No held-out validation or saved changes.')
-    print(f'q = ({cal.THRESHOLD_MV:g} mV - LOW1) / (HIGH1 - LOW1). ' +
+    print(f"q = ({model['q_settings']['threshold_mv']:g} mV - LOW1) / (HIGH1 - LOW1). " +
           ('All visits pooled.' if model['schema'] == cal.POOLED_SCHEMA else 'ASC and DESC follow each index independently.'))
     counts = info['received_seconds']
     print(f"Prediction seconds  {prediction_counts(counts)}  Blocks {info['blocks']}")
@@ -377,6 +391,8 @@ def saved_coefficients(profile):
     profile = cal.profile_name(profile or model["profile"])
     print(f"Saved NOR14 coefficients  {profile}  revision {model['revision']}  seed {model['seed']}")
     print(nor14_baseline(model))
+    if model.get('q_settings'):
+        print(f"PROFILE THRESHOLD {model['q_settings']['threshold_mv']:g} mV")
     if not model['revision']:
         print("Waiting for the first calibration revision.")
         return
@@ -474,6 +490,8 @@ def campaign_readiness(low, high, revision, mv_min=None, mv_max=None):
         origin = 'empty profile, startup seed only'
     print(f"NOR14 CAMPAIGN READINESS  {profile}  revision {model['revision']}  ({origin})")
     print(nor14_baseline(model))
+    if model.get('q_settings'):
+        print(f"PROFILE THRESHOLD {model['q_settings']['threshold_mv']:g} mV")
     print(f"{label} {q_text(low)} through {q_text(high)}   step {1 / axis.scale:g}   {sum(counts.values())} grid levels")
     print(f"Precision visits at {counts['SINGLE'] + counts['REPEATED']} levels   Repeat visits at {repeat} levels")
     if mv == (primary == "high1"):
@@ -714,6 +732,8 @@ def live_status():
     primary = 'HIGH1' if info.get("sensor", (latest or {}).get("sensor")) == "high1" else "q"
     if latest:
         print(f"Latest predictions at revision {latest['revision']}   Primary {primary}")
+        if latest.get('threshold_mv') is not None:
+            print(f"THRESHOLD {latest['threshold_mv']:g} mV")
         if primary == 'HIGH1':
             if latest.get("delta_ns") is not None:
                 print(f"FL-RL {latest['delta_ns']:+.6f} ns   Crossover {'YES' if latest['crossover'] else 'NO'}")
@@ -777,7 +797,11 @@ def exclusion(row):
         return 'acquisition_or_model_mismatch'
     if int(row['pulse']) != pulse or int(row['changes']):
         return 'pulse_change'
-    if row['dac_state'] != 'CONFIGURED' or row['dac'] != '45875':
+    if row['dac_mode'] == 'SERVO':
+        if (row['dac_state'] != 'CONFIGURED' or row.get('servo_target') is None
+                or row['dac'] is None or row['dac'] != row.get('readback')):
+            return 'servo_drive'
+    elif row['dac_state'] != 'CONFIGURED' or row['dac'] != '45875':
         return 'not_fixed_drive'
     if (b['input'] != int(row['inp']) or b['cps'] != int(row['cps']) or
             b['n'] + sum(b[x] for x in losses) > b['input']):
@@ -799,6 +823,8 @@ def decode(row, weight):
                   campaign_id=row['campaign_id'], sequence=int(row['sequence']), update=int(row['upd']),
                   reset=row['reset'], cadence=row['cadence'], high_delay_ns=row['target'],
                   dac_code=row['dac'], dac_mode=row['dac_mode'], dac_writes=row['writes'],
+                  servo_target_mv=sd.num(row.get('servo_target')),
+                  threshold_mv=sd.num(row.get('threshold_mv')),
                   elapsed_ms=row['elapsed_ms'], cps=b['cps'], pairs=b['n'], inputs=b['input'],
                   yield_pct=100*b['n']/b['input'],
                   raw_n=int(row['raw_n']) if row['raw_n'] is not None else None, raw_ns=raw,
@@ -841,8 +867,9 @@ def add_models(x, args):
 
 
 def regime(x):
-    return tuple(x[k] for k in ('campaign','campaign_id','capture','lap_model','lap_revision','reset','cadence','high_delay_ns',
-                                 'dac_code','dac_mode','dac_writes'))
+    drive = ('servo_target_mv',) if x['dac_mode'] == 'SERVO' else ('dac_code', 'dac_writes')
+    return tuple(x[k] for k in ('campaign','campaign_id','capture','lap_model','lap_revision','reset','cadence',
+                                 'high_delay_ns','dac_mode','threshold_mv', *drive))
 
 
 def slope(xs, ys):
@@ -953,9 +980,15 @@ def summary(rows, args):
     n = sum(column(rows,'pairs'))
     gaps = sum(a['sequence']+1 != b['sequence'] or a['update']+1 != b['update']
                for a,b in zip(rows,rows[1:]))
+    if first['dac_mode'] == 'SERVO':
+        codes = [int(r['dac_code']) for r in rows]
+        drive = f"SERVO HIGH1 {first['servo_target_mv']:g} mV  DAC {min(codes)}..{max(codes)}"
+    else:
+        drive = f"DAC {first['dac_code']} ({first['dac_mode']}, writes={first['dac_writes']})"
+    if first['threshold_mv'] is not None:
+        drive += f"  THRESHOLD {first['threshold_mv']:g} mV"
     print(f"\n{first['campaign']} #{first['campaign_id']}  seq {first['sequence']}..{last['sequence']}"
-          f"  reset {first['reset']}  cadence {first['cadence']}/s  HIGH_DELAY {first['high_delay_ns']} ns"
-          f"  DAC {first['dac_code']} ({first['dac_mode']}, writes={first['dac_writes']})")
+          f"  reset {first['reset']}  cadence {first['cadence']}/s  HIGH_DELAY {first['high_delay_ns']} ns  {drive}")
     print(f'{len(rows):,} seconds, {gaps} gaps, {n:,}/{total:,} pairs ({100*n/total:.3f}%)')
     print(f"{first['capture']}  MOD {first['pulse_ns']} ns")
     losses = CAPTURES[first['capture']][3]
@@ -1076,6 +1109,8 @@ def noise_report(rows):
     print(f"NOR14 noise  {first['campaign']} #{first['campaign_id']}  first {len(rows)} s"
           f"  seq {first['sequence']}..{last['sequence']}"
           f"  {sum(column(rows,'pairs')):,}/{sum(column(rows,'inputs')):,} pairs")
+    if first.get('threshold_mv') is not None:
+        print(f"THRESHOLD {first['threshold_mv']:g} mV")
     print('SD of nonoverlapping block means in ps, including drift. Complete blocks only.')
     qfi = first['capture'] == alpha.QFI_SCHEMA
     print(f"{first['capture']}  MOD {first['pulse_ns']} ns. iid_mid_ps assumes independent seconds.")
@@ -1136,8 +1171,9 @@ class PublishedLaps:
         n = self.samples[key]
         return fmt(self.total_fs[key] / (n * 1_000_000) if n else None, 6)
 
-    def report(self, model, campaign, revision, out):
-        print(f"Recorded {model}  #{campaign}  revision {revision}  before diagnostic cuts", file=out)
+    def report(self, model, campaign, revision, out, threshold=None):
+        setting = f"  THRESHOLD {threshold:g} mV" if threshold is not None else ""
+        print(f"Recorded {model}  #{campaign}  revision {revision}{setting}  before diagnostic cuts", file=out)
         print('Seconds  ' + '  '.join(f"{s} {self.sources[s]}" for s in PREDICTIONS)
               + f"  FIXED 0.33 {self.sources['FIXED']}"
               f"  UNAVAILABLE {self.sources['UNAVAILABLE']}", file=out)
@@ -1166,7 +1202,8 @@ def analyze(source, args):
         print(f'Requested sequence {lo}..{hi} inclusive. Counts cover this selection only.', file=out)
     for row in source:
         if row['pi_model'] in nor12r.Q_MODELS:
-            published[row['pi_model'], row['campaign_id'], row['lap_revision']].observe(row)
+            key = row['pi_model'], row['campaign_id'], row['lap_revision'], sd.num(row.get('threshold_mv'))
+            published[key].observe(row)
         b = row['edge']
         if b and b.get('schema') in CAPTURES:
             losses = CAPTURES[b['schema']][3]
@@ -1195,8 +1232,8 @@ def analyze(source, args):
         groups[-1].append(x)
 
     groups = [g for g in groups if g]
-    for (model, campaign, revision), laps in published.items():
-        laps.report(model, campaign, revision, out)
+    for (model, campaign, revision, threshold), laps in published.items():
+        laps.report(model, campaign, revision, out, threshold)
     for schema, totals in all_counts.items():
         print(f'{schema} including transitions:', dict(totals), file=out)
     print('Excluded rows:', dict(excluded), file=out)
@@ -1307,6 +1344,14 @@ def self_test():
     assert exclusion(row) is None and decode(row, None)['high_mv'] is None
     assert exclusion(dict(row,edge=None)) and exclusion(dict(row,edge=dict(b,changes=1)))
     assert exclusion(dict(row,changes='1')) and exclusion(dict(row,dac='45874'))
+    servo = dict(row, dac_mode='SERVO', servo_target='410', readback='45875')
+    assert exclusion(servo) is None and exclusion(dict(servo, readback='45876')) == 'servo_drive'
+    decoded = decode(servo, None)
+    assert regime(decoded) == regime(dict(decoded, dac_code='45876', dac_writes='1'))
+    assert regime(decoded) != regime(dict(decoded, servo_target_mv=411))
+    tagged = decode(dict(servo, threshold_mv='375.25'), None)
+    assert decoded['threshold_mv'] is None and tagged['threshold_mv'] == 375.25
+    assert regime(decoded) != regime(tagged) != regime(dict(tagged, threshold_mv=375))
     assert exclusion(dict(row,pi_adjustment='0.01')) and exclusion(dict(row,edge=dict(b,n=0)))
     assert temperature(dict(row,rtd=dict(row['rtd'],age_ms=2991)), 'rtd') is None
     assert regime(decode(row,None)) != regime(decode(dict(row,target='4800'),None))

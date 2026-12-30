@@ -1,7 +1,7 @@
 """Display NOR14-HIGH1, NOR14-QFI, NOR14-Q and earlier preview publications."""
 import math
 
-from zpnet.shared.photons_voltage import HIGH1_MODEL, Q_MODELS
+from zpnet.shared.photons_voltage import HIGH1_MODEL, Q_MODEL, Q_MODELS
 
 
 def sample(payload):
@@ -45,6 +45,9 @@ def _value(number, spec=".6f"):
 
 def table(rows, width):
     """Pair counts belong to one second, independently of RAW race selection."""
+    if rows and (rows[-1].get("servo") or {}).get("enabled"):
+        yield from _servo_table(rows, width)
+        return
     if rows and "canonical_q" in rows[-1]:
         if rows[-1]["canonical_q"]["model"] == "NOR15":
             yield from _nor15_table(rows, width)
@@ -82,6 +85,50 @@ def table(rows, width):
             line += gap + _value(high.get("lap_ns"), ",.6f").rjust(width)
             line += gap + (high.get("application") or high.get("status", "---")).ljust(12)
         yield line
+
+
+def _servo_action(s):
+    """HIGH1 relative to target, one mV per cell. The center mark is zero."""
+    action = s["action"]
+    if action == "HOLD" and s["reason"]:
+        return "HOLD " + s["reason"]
+    if s["high1_mv"] is None:
+        return action
+    delta = s["high1_mv"] - s["target_mv"]
+    scale = list("     |     ")
+    scale[5 + round(max(-5, min(5, delta)))] = "<" if delta < -5 else ">" if delta > 5 else "●"
+    return "".join(scale) + "  " + action.rjust(10)
+
+
+def _servo_table(rows, width):
+    """Display the decision made on each cut, including its original setpoint."""
+    qfi = rows[-1].get("canonical_q", {}).get("model") == Q_MODEL
+    gap = " " if qfi else "  "
+    layout = (("LAP (ns)", width), ("TARGET mV", 9), ("HIGH1 mV", 8),
+              ("LOW  | HIGH       SERVO", 23), ("ERR mV", 9), ("AVG5 mV", 8), ("CODES", 5),
+              ("DAC V", 8), ("NEXT V", 8), ("LOW1 mV", 8), ("MARGIN mV", 9),
+              ("FL-RL ns", 10), ("PAIRS/IN", 9), ("RAW LAP", width), ("wF", 8))
+    if qfi:
+        layout += (("Q", 8),)
+
+    def line(second, *values):
+        return f"{second:<8} " + gap.join(v.rjust(w) for v, (_, w) in zip(values, layout))
+
+    yield line("SEC", *(label for label, _ in layout))
+    for row in rows:
+        s, edge = row["servo"], row.get("alpha", {})
+        high, low, threshold = s["high1_mv"], s["low1_mv"], s["threshold_mv"]
+        margin = min(high - threshold, threshold - low) if None not in (high, low) else None
+        delta = edge["fall_ns"] - edge["rise_ns"] if edge.get("status") == "OK" else None
+        pairs = f"{edge['n']}/{edge['input']}" if "n" in edge else "---"
+        lap = row.get("canonical_q", {})
+        position = (_value(lap.get("q")),) if qfi else ()
+        yield line(row["second"], _value(row["normalized_mean"], ",.6f"),
+                   _value(s["target_mv"], ".3f"), _value(high, ".3f"), _servo_action(s),
+                   _value(s["error_mv"], "+.3f"), _value(s["mean_mv"], ".3f"), _value(s["step_codes"], "+d"),
+                   _value(s["dac_v"]), _value(s["next_dac_v"]), _value(low, ".3f"),
+                   _value(margin, "+.3f"), _value(delta, "+.6f"), pairs, _value(row["raw_mean"], ",.6f"),
+                   _value(lap.get("fall_weight")), *position)
 
 
 def _nor15_table(rows, width):

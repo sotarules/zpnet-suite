@@ -20,6 +20,7 @@ without an upper limit. Earlier NOR9 records may carry a HIGH5 diagnostic.
 NOR10 records its lagged synthetic input and the fraction of warming correction applied.
 NOR11 publishes the measured LAP and records HIGH1 as telemetry.
 NOR12 records a Pi DAC decision beside that same unchanged RAW witness.
+SERVO records HIGH1 target, signed error and DAC movement independently of the LAP model.
 NOR12R and NOR13-B record their Pi corrections separately from RAW timing.
 R500 and QFI4 preserve RAW. NOR14-Q, NOR14-QFI and NOR14-HIGH1 combine measured
 pairs using the recorded coefficient and applied offset. INTERPOLATED bridges
@@ -63,7 +64,7 @@ SCHEMA = 'PHOTONS_V1'
 FIRMWARE_SCHEMA = 'PHOTONS_VOLTAGE_NORMALIZATION_V1'
 from zpnet.shared.photons_voltage import (
     H10T_MODEL, h10t_terms, check_h10t_cut, RAW500_ACQUISITION_ID, QFI4_ACQUISITION_ID,
-    Q_MODEL, LEGACY_Q_MODEL, HIGH1_MODEL, Q_MODELS,
+    Q_MODEL, LEGACY_Q_MODEL, HIGH1_MODEL, Q_MODELS, NOR15_MODEL, SERVO_THRESHOLD_MV,
     NONE_MODEL, THERMAL_MODEL, THERMAL_MODELS, NOR9_MODEL, NOR9_1_MODEL, NOR10_MODEL, NOR11_MODEL,
     Q355_MODEL, NOR_H_WINDOWS, ROLLING_H, nor_h_label, NOR_H_COEFFICIENTS, RTD_MODELS, HIGH1_VOLTAGE_SOURCE, VOLTAGE_MODELS, VOLTAGE_WINDOWS,
     fragment_high1, pd_low_statistics, voltage_adjustment, voltage_application, voltage_local_slope,
@@ -135,9 +136,11 @@ class Observation:
     voltage_term_ns: float | None = None
     thermal_term_ns: float | None = None
     nor12: dict | None = None
+    servo: dict | None = None
     nor12r: dict | None = None
     raw_60s_ns: float | None = None
     acquisition_id: int | None = None
+    threshold_mv: float | None = None
 
     @property
     def pi_model(self):
@@ -149,6 +152,8 @@ class Observation:
 
     @property
     def servo_mode(self):
+        if self.servo:
+            return f"HIGH1 {self.servo['target_mv']} mV" if self.servo['enabled'] else 'OFF'
         # Paused/manual or waiting rows are RAW but not under feedback.
         if self.nor12 and self.nor12.get("enabled") is False:
             return self.nor12["status"].lower()
@@ -196,8 +201,12 @@ def database_rows(args):
                    'published_at_utc', published_at_utc,
                    'normalization', normalization,
                    'nor12', nor12,
+                   'servo', servo,
+                   'drive', laser_dac -> 'mode',
+                   'threshold_mv', laser_dac -> 'threshold_mv',
                    'nor12r', nor12r,
                    'code', laser_dac -> 'commanded_code',
+                   'readback', laser_dac -> 'readback_input_code',
                    'measurement', measurement,
                    'photons', jsonb_build_object(
                        'fragment_elapsed_ms', photons #> '{fragment_elapsed_ms}',
@@ -295,7 +304,11 @@ def check_nor13b(payload, raw, result, d):
         finite(bucket['mean_lap_ns'], 'NOR13-B ' + key)
 
 
-def check_nor14q(photons, raw, result):
+def recorded_threshold(payload):
+    return payload.get('threshold_mv', (payload.get('laser_dac') or {}).get('threshold_mv'))
+
+
+def check_nor14q(photons, raw, result, threshold=270):
     """Reconstruct LAP with the recorded weight without refitting history."""
     qfi = photons['stats']['acquisition_id'] == QFI4_ACQUISITION_ID
     model = result['model']
@@ -319,30 +332,42 @@ def check_nor14q(photons, raw, result):
     elif (source not in Q_PREDICTIONS or (source == 'PROVISIONAL' and not qfi)
           or result['reason'] != source or not 0 <= w <= 1):
         raise ValueError(f'unexpected {model} source or weight')
-    if model == HIGH1_MODEL:
+    pd = photons['pd_out']
+    if model in (HIGH1_MODEL, NOR15_MODEL):
         if source != 'FIXED':
-            pd = photons['pd_out']
             if not pd['sample_count'] or pd.get('busy_edges'):
                 raise ValueError('HIGH1 applied without a current amplitude')
-            expect_close(result['high1_mv'], pd['high1_mv'], 'NOR14-HIGH1 mV', 1e-9)
+            expect_close(result['high1_mv'], pd['high1_mv'], f'{model} HIGH1 mV', 1e-9)
+        if model == NOR15_MODEL:
+            if (source != 'PROVISIONAL' or result['q'] is not None or not pd_low_statistics(pd)['count']
+                    or not pd['low1_mv'] < threshold < pd['high1_mv']):
+                raise ValueError('NOR15 crossing or source mismatch')
+            inputs = photons['nor14']['input']
+            if result['revision'] == 3:
+                if (threshold != 375 or result['policy'] != 'FIXED_PAIR_V2'
+                        or w != 0.698693 or result.get('b_ns') != 10.629809
+                        or result['delta_ns'] > -1 or 100 * result['n'] < 99 * inputs):
+                    raise ValueError('NOR15 revision 3 mismatch')
+            elif (result['revision'] not in (1, 2) or threshold != SERVO_THRESHOLD_MV
+                  or result['n'] != inputs or result['delta_ns'] < 1 or result.get('b_ns', 0.)):
+                raise ValueError('Legacy NOR15 mismatch')
     elif result['reason'] not in ('ADC', 'THRESHOLD'):
-        pd = photons['pd_out']
         low, high = pd['low1_mv'], pd['high1_mv']
-        if not (pd_low_statistics(pd)['count'] and low < 270 < high):
+        if not (pd_low_statistics(pd)['count'] and low < threshold < high):
             raise ValueError(f'{model} requires an observed threshold crossing')
-        expect_close(result['q'], (270 - low) / (high - low), f'{model} threshold fraction', 1e-9)
+        expect_close(result['q'], (threshold - low) / (high - low), f'{model} threshold fraction', 1e-9)
     edge = photons['nor14']
     n = edge['n']
     if (not raw['n'] or not n or result['n'] != n or edge['cps'] != photons['core']['dwt_cycles_per_second']
             or edge['population'] != 'POST_SEED_PRE_CORE' or result['normalized_flight_ns']['n'] != n):
         raise ValueError(f'{model} pair population disagrees with firmware')
     lap = ((1 - w) * edge['r'] + w * edge['f2'] / 2) * 1e9 / (n * edge['cps'])
-    if model == HIGH1_MODEL:
+    if model in (HIGH1_MODEL, NOR15_MODEL):
         delta = (edge['f2'] / 2 - edge['r']) * 1e9 / (n * edge['cps'])
         expect_close(result['delta_ns'], delta, 'HIGH1 FL-RL', 1e-9)
         if result['crossover'] != (abs(result['delta_ns']) < MIN_SEPARATION_NS):
             raise ValueError('HIGH1 crossover differs from recorded FL-RL')
-        if not result['crossover'] and result.get('b_ns', 0.):
+        if model == HIGH1_MODEL and not result['crossover'] and result.get('b_ns', 0.):
             raise ValueError('HIGH1 offset outside crossover')
     if qfi and source != 'FIXED':
         lap += finite(result.get('b_ns', 0.), f'{model} b')
@@ -364,21 +389,53 @@ def check_qfi_capture(photons):
         raise ValueError('NOR14-QFI interrupt pair or loss accounting mismatch')
 
 
+def check_servo(d, pd):
+    target = finite(d['target_mv'], 'SERVO target')
+    high, step = d['high1_mv'], d['step_codes']
+    if (d['schema'] != 'PI_PHOTONS_SERVO_V1' or type(d['enabled']) is not bool
+            or not isinstance(d['status'], str) or type(step) is not int
+            or (step and (not d['enabled'] or d['action'] != ('UP' if step > 0 else 'DOWN')))
+            or high != pd.get('high1_mv') or d['low1_mv'] != pd.get('low1_mv')):
+        raise ValueError('SERVO decision mismatch')
+    if high is not None:
+        expect_close(d['error_mv'], target - high, 'SERVO target minus HIGH1', CLOSURE_MV)
+    elif d['error_mv'] is not None or step:
+        raise ValueError('SERVO action or error without HIGH1')
+    expect_close(d['delta_v'], step * 2.5 / 65536, 'SERVO DAC step', 1e-9)
+    if step:
+        expect_close(d['next_dac_v'], d['dac_v'] + d['delta_v'], 'SERVO next DAC', 1e-9)
+
+
 def check_nor12r(payload, raw):
     """Independent per-second reconstruction. Never substitute a corrected LAP for RAW."""
     result = payload['nor12r']
-    d = payload['nor12']
+    d = payload.get('nor12')
+    servo = payload.get('servo')
     if (not isinstance(result, dict) or result['schema'] not in (NOR12R_SCHEMA, NOR13B_SCHEMA, RAW_SCHEMA, Q_SCHEMA)
             or result['sequence'] != payload['sequence']
             or payload['measurement']['normalization_id'] != NOR11_MODEL
-            or not isinstance(d, dict) or d['schema'] != 'PI_PHOTONS_NOR12_V1'
-            or type(d['enabled']) is not bool or not isinstance(d['status'], str)):
+            or (servo is not None and result['schema'] not in (RAW_SCHEMA, Q_SCHEMA))):
+        raise ValueError('Pi result or controller decision identity mismatch')
+    if servo is None and (not isinstance(d, dict) or d['schema'] != 'PI_PHOTONS_NOR12_V1'
+                          or type(d['enabled']) is not bool or not isinstance(d['status'], str)):
         raise ValueError('Pi result or controller decision identity mismatch')
     stats = payload['photons']['stats']
     if (result['schema'] in (RAW_SCHEMA, Q_SCHEMA)) != (stats['acquisition_id'] in alpha.PROTOCOLS):
         raise ValueError('Pi policy and acquisition epoch disagree')
     if result['schema'] == Q_SCHEMA:
-        return check_nor14q(payload['photons'], raw, result)
+        threshold = recorded_threshold(payload)
+        if (result['model'] == NOR15_MODEL and result['revision'] == 3
+                and result['source'] != 'UNAVAILABLE'):
+            dac = payload.get('laser_dac') or {}
+            if (payload.get('drive', dac.get('mode')) != 'MANUAL'
+                    or payload.get('code', dac.get('commanded_code')) != 48496
+                    or payload.get('readback', dac.get('readback_input_code')) != 48496):
+                raise ValueError('NOR15 revision 3 drive mismatch')
+        if threshold is None:
+            # Historical manual q used 270 even when a paused SERVO receipt said 349.
+            drive = payload.get('drive', (payload.get('laser_dac') or {}).get('mode'))
+            threshold = SERVO_THRESHOLD_MV if drive == 'SERVO' or result['model'] == NOR15_MODEL else 270
+        return check_nor14q(payload['photons'], raw, result, threshold)
     if result['schema'] == RAW_SCHEMA:
         mean = raw['mean'] if raw['n'] else None
         if (result['model'] != 'RAW' or result['adjustment_ns'] != 0
@@ -529,6 +586,15 @@ def parse_row(row_id, campaign, payload):
     if raw_mode and (adjustment != 0.0 or raw != published):
         raise ValueError('raw acquisition must preserve the measured flight distribution exactly')
     decision = payload.get('nor12')
+    servo = payload.get('servo')
+    threshold = recorded_threshold(payload)
+    if servo is not None:
+        if (decision is not None or acquisition_id != QFI4_ACQUISITION_ID
+                or servo['sequence'] != payload['sequence']):
+            raise ValueError('SERVO requires a matching QFI4 fragment and exclusive control')
+        check_servo(servo, pd)
+        if threshold is not None and servo['threshold_mv'] != threshold:
+            raise ValueError('SERVO threshold differs from DAC receipt')
     if decision is not None and (fw['model_id'] != NOR11_MODEL
                                  or decision['sequence'] != payload['sequence']):
         raise ValueError('NOR12 requires a matching RAW fragment')
@@ -578,7 +644,8 @@ def parse_row(row_id, campaign, payload):
         applied_temperature_c=(float(fw['temperature_c']) if thermal or fw['model_id'] in THERMAL_MODELS else None),
         temperature_age_ms=fw['temperature_age_ms'] if thermal else None,
         temperature_sequence=fw['temperature_sequence'] if thermal else None,
-        voltage_term_ns=terms[0], thermal_term_ns=terms[1], nor12=decision, nor12r=residual,
+        voltage_term_ns=terms[0], thermal_term_ns=terms[1], nor12=decision, servo=servo, nor12r=residual,
+        threshold_mv=threshold,
         raw_60s_ns=((stats['lap_buckets'].get('60_sec') or {}).get('mean_lap_ns') if residual else None),
         applied_rtd_temperature_c=(float(fw['rtd_temperature_c']) if fw['model_id'] in RTD_MODELS else None),
         lagged_temperature_c=(float(fw['lagged_temperature_c']) if fw['model_id'] == NOR10_MODEL else None),
@@ -622,6 +689,7 @@ def summary(rows):
         'fragments': len(rows), 'accepted_races': sum(r.races for r in rows),
         'adc_samples': sum(r.adc_n for r in rows),
         'voltage_source': rows[0].voltage_source,
+        'threshold_mv': rows[0].threshold_mv,
         'window_full_rows': sum(r.window_complete for r in rows),
         'window_n_range': [min(r.window_n for r in rows), max(r.window_n for r in rows)],
         'high_range_mv': [min(volts), max(volts)] if volts else None,
@@ -648,7 +716,7 @@ def summary(rows):
         laps = [r['lap_ns'] for r in admitted]
         info['nor12r'] = {
             'model': rows[0].pi_model, 'admitted': len(admitted),
-            'limit_low': sum(r.nor12['status'] == 'LIMIT LOW' for r in rows),
+            'limit_low': sum((r.nor12 or r.servo)['status'] == 'LIMIT LOW' for r in rows),
             'adjusted': sum(v != 0 for v in additions),
             'adjustment_range_ns': [min(additions), max(additions)] if laps else None,
             'lap_range_ns': [min(laps), max(laps)] if laps else None,
@@ -668,6 +736,7 @@ def split_epochs(rows):
                 or row.reset != groups[-1][-1].reset
                 or row.acquisition_id != groups[-1][-1].acquisition_id
                 or row.servo_mode != groups[-1][-1].servo_mode
+                or row.threshold_mv != groups[-1][-1].threshold_mv
                 or row.pi_model != groups[-1][-1].pi_model
                 or row.model != groups[-1][-1].model
                 or row.voltage_source != groups[-1][-1].voltage_source):
@@ -773,14 +842,23 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
         print('No usable voltage and LAP observations in the selected database tail.')
         return
     epochs = split_epochs(rows)
-    print(f'Continuous segments: {len(epochs)} (split on model/controller/Pi policy/reset/sequence discontinuity)')
+    print(f'Continuous segments: {len(epochs)} (split on model/controller/threshold/Pi policy/reset/sequence discontinuity)')
     for i, group in enumerate(epochs, 1):
         info = summary(group)
         print(f'\nSEGMENT {i}: rows={info["fragments"]} ids={info["first_id"]}..{info["last_id"]} '
               f'sequence={info["first_sequence"]}..{info["last_sequence"]} '
               f'accepted={info["accepted_races"]:,} ADC={info["adc_samples"]:,}')
         print(f'  Voltage source:   {info["voltage_source"]}  model={group[0].model}')
-        if group[0].nor12:
+        if group[0].threshold_mv is not None:
+            print(f'  THRESHOLD: {group[0].threshold_mv:g} mV')
+        if group[0].servo:
+            moves = sum(bool(r.servo['step_codes']) for r in group)
+            errors = [r.servo['error_mv'] for r in group if r.servo['error_mv'] is not None]
+            print(f'  SERVO: {group[0].servo_mode} writes={moves}')
+            if errors:
+                rms = math.sqrt(statistics.fmean(e * e for e in errors))
+                print(f'  TARGET - HIGH1 mV: mean={statistics.fmean(errors):+.4f} RMS={rms:.4f}')
+        elif group[0].nor12:
             states = [r.nor12['status'] for r in group]
             moves = sum(bool(r.nor12['delta_v']) for r in group)
             print(f'  NOR12 (RAW) servo: mode={group[0].servo_mode} writes={moves} ' + ' '.join(
@@ -794,7 +872,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
             r = info['nor12r']
             tested = '' if r['adjusted'] else ' (nonzero correction not exercised)'
             if r['model'] == 'RAW':
-                print(f'  Pi RAW: unchanged={r["admitted"]}/{len(group)}; HIGH1 is diagnostic only')
+                print(f'  Pi RAW: unchanged={r["admitted"]}/{len(group)}; no HIGH1 correction to LAP')
             elif r['model'] in Q_MODELS:
                 print(f"  Pi {r['model']} seconds  " + ' '.join(f'{k}={v}' for k, v in r['seconds'].items()))
             elif r['model'] == 'NOR13-B':
@@ -866,10 +944,15 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print(' ID       SEQ    HIGH_mV    RAW_ns    ADJUST_ns   PUB_ns  N_RACE N_ADC N_WINDOW WINDOW  FIT')
     for r in rows[-args.show:] if args.show else []:
         fit_range = MODEL_FIT_RANGES_MV[r.model]
-        if r.nor12:
-            d = r.nor12
-            fit_label = f"NOR12 {d['status']} {d['reason']}".rstrip()
-            if d['midpoint_mv'] is not None:
+        if r.nor12 or r.servo:
+            d = r.nor12 or r.servo
+            if r.servo:
+                fit_label = f"SERVO {d['action']} {d['reason']}".rstrip() + f" TARGET={d['target_mv']:g}mV"
+                if d['error_mv'] is not None:
+                    fit_label += f" ERR={d['error_mv']:+.3f}mV"
+            else:
+                fit_label = f"NOR12 {d['status']} {d['reason']}".rstrip()
+            if r.nor12 and d['midpoint_mv'] is not None:
                 fit_label += f" MID={d['midpoint_mv']:.3f} ERR={d['error_mv']:+.3f}mV"
             if d['next_dac_v'] is not None:
                 fit_label += f" dDAC={d['delta_v']:+.6f} NEXT={d['next_dac_v']:.6f}V"
@@ -984,6 +1067,7 @@ def main(argv):
                           'nor14q_60s_checked': checked_windows[LEGACY_Q_MODEL],
                           'nor14qfi_60s_checked': checked_windows[Q_MODEL],
                           'nor14high1_60s_checked': checked_windows[HIGH1_MODEL],
+                          'nor15_60s_checked': checked_windows[NOR15_MODEL],
                           'raw_60s_checked': checked_windows['RAW'],
                           'errors': [{'id': rid, 'reason': reason} for rid, reason in failures]}, separators=(',', ':')))
     else:

@@ -31,6 +31,7 @@ NOR11_MODEL = "RAW_FLIGHT_V1"
 # Shared by the hypothetical calculator and the physical RAW controller.
 NOR12_SECONDS = 5
 NOR12_THRESHOLD_MV = 270.0
+SERVO_THRESHOLD_MV = 349  # Default PD200T declaration and original SERVO / NOR15 calibration.
 NOR12_GAIN_MV_PER_V = 87.35  # (347.55 - 330.08) mV / (1.80 - 1.60) V, provisional
 NOR_H_MODEL = "PD200T_HIGH1_LINEAR_V1"
 NOR_H5_MODEL = "PD200T_HIGH1_MEAN5_LINEAR_V1"

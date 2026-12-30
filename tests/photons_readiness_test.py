@@ -43,6 +43,18 @@ class Ready(unittest.TestCase):
         self.assertEqual(r["nor12r"]["source"], "PROVISIONAL")
         self.assertEqual(a["blockers"], [])
 
+    def test_coyote_pair_boundary(self):
+        r = sample()
+        r["laser_dac"]["threshold_mv"] = 375
+        r["environment"]["pd"]["raw_temperature_c"] = 30.7
+        r["rtd"]["raw_temperature_c"] = 33.2
+        edge = r["photons"]["nor14"]
+        for lost in (0, 8, 9):
+            n = 800 - lost
+            edge.update(n=n, delayed_fall=lost, r=3090*n, f2=6150*n)
+            self.assertEqual(score(r)["blockers"], ["PAIR_ACQUISITION"] if lost else [])
+            self.assertEqual(r["nor12r"]["lap_ns"] is None, lost > 8)
+
     def test_simultaneous_faults(self):
         r = sample()
         r["laser_dac"]["mode"] = "NOR12"
@@ -122,10 +134,55 @@ class Ready(unittest.TestCase):
         self.assertTrue(first.endswith("+0.7500  READY"))
         self.assertEqual(gap.split()[2], "---")
         self.assertTrue(gap.endswith("HOLD GAPS"))
-        self.assertEqual(held.split()[1:3], ["---", "---"])
-        self.assertTrue(held.endswith("HOLD RTD_TEMP"))
+        # Missing temperature withholds readiness only. Keep the measured LAP.
+        self.assertEqual(held.split()[1:3], [f"{c['nor12r']['lap_ns']:,.6f}", "---"])
+        self.assertEqual(c["nor12r"]["source"], "PROVISIONAL")
+        self.assertTrue(held.endswith("HOLD RTD HOLD"))
         rows[0]["canonical_q"]["model"] = nor12r.HIGH1_MODEL
         self.assertIn("wF*D", next(metrics.alpha_panel.table(rows[:1], 14)))
+
+    def test_rtd_only_envelope(self):
+        r = sample()
+        r["laser_dac"]["threshold_mv"] = 375
+        r["photons"]["nor14"].update(r=5154*480, f2=5124*960)
+        r["rtd"]["raw_temperature_c"] = 32.
+        pin = nor15.pin(r["laser_dac"])
+        self.assertNotIn("pd_range_c", pin)
+        saved = dict(pin, pd_range_c=[30., 33.])
+        r["campaign"] = dict(nor14_pin=saved)
+        for pd in (27., 36., None):
+            r["environment"]["pd"]["raw_temperature_c"] = pd
+            self.assertEqual(score(r)["blockers"], [])
+            self.assertEqual(r["nor14_calibration"]["pd_c"], pd)
+        self.assertIn("pd_range_c", saved)
+        r["temperature_stats"]["windows"]["60"]["pd"]["mean_c"] = 30.3
+        self.assertEqual(score(r)["blockers"], ["THERMAL_STABILITY"])
+        saved["fall_weight"] = 0.5
+        score(r)
+        self.assertEqual(r["nor14_calibration"]["status"], "PIN_MISMATCH")
+
+    def test_thermal_envelope_display(self):
+        r = sample()
+
+        def render(stale=False):
+            score(r)
+            lines = [" " * 98] * (3 + len(LABELS))
+            metrics._science_lamps(lines, r, stale)
+            line = next(s for s in lines if "THERMAL ENVELOPE" in s)
+            self.assertLessEqual(len(line), 190)
+            self.assertNotIn("PD", line)
+            return line
+
+        self.assertIn("RTD 30.0000 IN [28,31.5] C", render())
+        r["laser_dac"]["threshold_mv"] = 375
+        r["environment"]["pd"]["raw_temperature_c"] = 27.17
+        r["rtd"]["raw_temperature_c"] = 34.5001
+        self.assertIn("RTD 34.5001  > [32,34.5] C", render())
+        r["rtd"]["raw_temperature_c"] = 34.5
+        self.assertIn("RTD 34.5000 IN [32,34.5] C", render())
+        r["rtd"]["age_ms"] = 4000
+        self.assertIn("RTD     ---    [32,34.5] C", render())
+        self.assertTrue(render(stale=True).rstrip().endswith("● STALE"))
 
     def test_metrics_and_stats(self):
         r = sample()

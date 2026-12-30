@@ -62,6 +62,25 @@ def records(*, qfi=False):
 
 
 class Witness(unittest.TestCase):
+    def test_qfi_uses_recorded_threshold_and_isolates_changes(self):
+        rows = records(qfi=True)
+        early, late = next(rows), next(rows)
+        for data, threshold in ((early, 349), (late, 375.25)):
+            row = data[2]
+            pd = row['photons']['pd_out']
+            row['nor12r']['q'] = (threshold - pd['low1_mv']) / (pd['high1_mv'] - pd['low1_mv'])
+            row['laser_dac'] = dict(mode='MANUAL', threshold_mv=threshold)
+            self.assertEqual(witness.parse_row(*data).threshold_mv, threshold)
+            # The SQL projection carries these as top-level fields.
+            row.update(drive='SERVO', threshold_mv=threshold)
+        cuts = [witness.parse_row(*x) for x in (early, late)]
+        self.assertEqual(len(witness.split_epochs(cuts)), 2)
+        late[2]['threshold_mv'] = 349
+        with self.assertRaisesRegex(ValueError, "threshold fraction"):
+            witness.parse_row(*late)
+        del early[2]['laser_dac'], early[2]['threshold_mv']
+        self.assertIsNone(witness.parse_row(*early).threshold_mv)
+
     def test_qfi_closure_and_provenance(self):
         data = list(records(qfi=True))
         with patch.object(witness, 'database_rows', return_value=reversed(data)), redirect_stdout(io.StringIO()) as out:

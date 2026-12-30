@@ -1,22 +1,45 @@
-"""NOR15 revision 1. Fixed-drive paired LAP, no feedback and no learning."""
+"""NOR15 paired LAP. The fixed weight never operates the drive."""
 from zpnet.processes.photons import nor14_alpha, nor14_calibration as cal
+from zpnet.processes.photons.servo import MIN_CODE
 from zpnet.shared.photons_voltage import (
-    NOR15_MODEL, QFI4_ACQUISITION_ID, NOR11_MODEL, photons_race_health,
+    NOR15_MODEL, QFI4_ACQUISITION_ID, NOR11_MODEL, photons_race_health, SERVO_THRESHOLD_MV,
 )
 
 # Prior 1.85 V step 1 only. Threshold is an operator-confirmed physical setting.
 CODE = 48496
 WF = 0.43821969510601977
-THRESHOLD = 349
+THRESHOLD = SERVO_THRESHOLD_MV
 PIN = dict(profile=NOR15_MODEL, revision=1, policy="FIXED_PAIR_V1", sensor="paired",
            fall_weight=WF, threshold_mv=THRESHOLD, dac_code=CODE,
-           pd_range_c=[28., 32.], rtd_range_c=[28., 31.5], min_delta_ns=1.,
+           rtd_range_c=[28., 31.5], min_delta_ns=1.,
            high_delay_ns=4700, cadence_hz=1000)
 
 
+# Keep the original campaign pin immutable. Applying its weight across
+# multiple drive codes is a separate provisional experiment.
+SERVO_PIN = dict(PIN, revision=2, policy="SERVO_PAIR_V1", dac_code=None)
+
+
+# Coyote375, sequences 710724..711323. Two constants, no live refit.
+COYOTE = dict(PIN, revision=3, policy="FIXED_PAIR_V2", threshold_mv=375,
+              fall_weight=0.698693, b_ns=10.629809, edge_sign=-1, min_pair_pct=99,
+              rtd_range_c=[32., 34.5])
+
+
+def pin(dac):
+    if dac.get("threshold_mv") == COYOTE["threshold_mv"]:
+        return dict(COYOTE)
+    return dict(SERVO_PIN if dac.get("mode") == "SERVO" else PIN)
+
+
 def drive_ok(dac):
-    return (dac.get("mode") == "MANUAL" and dac.get("state") == "CONFIGURED"
-            and dac.get("commanded_code") == dac.get("readback_input_code") == CODE)
+    code = dac.get("commanded_code")
+    return (dac.get("state") == "CONFIGURED" and code is not None
+            and code == dac.get("readback_input_code")
+            and ((dac.get("mode") == "MANUAL" and code == CODE)
+                 or (dac.get("mode") == "SERVO" and dac.get("threshold_mv") == THRESHOLD
+                     and dac.get("servo_target_mv") is not None
+                     and MIN_CODE <= code <= CODE)))
 
 
 def temperature(sensor):
@@ -31,26 +54,36 @@ def race_health(ph):
         excluded=ph["science"]["excluded"]["count_this_fragment"]), race)
 
 
-def reason(row, edge, high, low, delta, pd, rtd):
+def separated(cfg, delta):
+    return delta is not None and cfg.get("edge_sign", 1) * delta >= cfg["min_delta_ns"]
+
+
+def reason(row, edge, high, low, delta, cfg):
+    dac = row.get("laser_dac") or {}
     campaign = row.get("campaign")
-    if campaign is not None and campaign.get("nor14_pin") != PIN:
-        return "PIN_MISMATCH"
-    if not drive_ok(row.get("laser_dac") or {}):
+    if campaign is not None:
+        saved = dict(campaign.get("nor14_pin") or {})
+        saved.pop("pd_range_c", None)  # Retired advisory field on older campaigns.
+        if saved != cfg:
+            return "PIN_MISMATCH"
+    if dac.get("threshold_mv") != cfg["threshold_mv"]:
+        return "CONFIGURATION"
+    if not drive_ok(dac):
         return "DRIVE"
     ph = row["photons"]
     race = ph["race"]
     if (ph["stats"]["acquisition_id"] != QFI4_ACQUISITION_ID
             or ph["voltage_normalization"]["model_id"] != NOR11_MODEL
-            or ph["pd_out"].get("high_delay_target_ns") != PIN["high_delay_ns"]
-            or race.get("applied_laps_per_second") != PIN["cadence_hz"]):
+            or ph["pd_out"].get("high_delay_target_ns") != cfg["high_delay_ns"]
+            or race.get("applied_laps_per_second") != cfg["cadence_hz"]):
         return "CONFIGURATION"
-    if edge["status"] != "OK" or edge["n"] != edge["input"]:
+    if edge["status"] != "OK" or 100 * edge["n"] < cfg.get("min_pair_pct", 100) * edge["input"]:
         return "PAIRS"
     if race_health(ph) != "NOMINAL":
         return "HEALTH"
-    if delta < PIN["min_delta_ns"]:
+    if not separated(cfg, delta):
         return "CROSSOVER" if abs(delta) < 1 else "OTHER_SIDE"
-    if high is None or low is None or not low < THRESHOLD < high:
+    if high is None or low is None or not low < cfg["threshold_mv"] < high:
         return "SIGNAL"
     # Thermal qualification belongs to SCIENCE_READY,
     # not provisional measurement availability.
@@ -59,18 +92,20 @@ def reason(row, edge, high, low, delta, pd, rtd):
 
 def apply(row):
     ph = row["photons"]
-    edge = row["nor14_alpha"] = nor14_alpha.preview(ph, WF)
+    cfg = pin(row.get("laser_dac") or {})
+    edge = row["nor14_alpha"] = nor14_alpha.preview(ph, cfg["fall_weight"])
     delta = edge["fall_ns"] - edge["rise_ns"] if edge["status"] == "OK" else None
     high, low = cal._high1(ph), cal._low1(ph["pd_out"])
     pd = temperature((row.get("environment") or {}).get("pd"))
     rtd = temperature(row.get("rtd"))
-    status = reason(row, edge, high, low, delta, pd, rtd)
-    lap = edge["lap_ns"] if status == "PROVISIONAL" else None
-    row["nor14_calibration"] = dict(PIN, schema="PI_PHOTONS_NOR15_V1", mode=NOR15_MODEL,
+    status = reason(row, edge, high, low, delta, cfg)
+    b = cfg.get("b_ns", 0.)
+    lap = edge["lap_ns"] + b if status == "PROVISIONAL" else None
+    row["nor14_calibration"] = dict(cfg, schema="PI_PHOTONS_NOR15_V1", mode=NOR15_MODEL,
         q=None, direction="ALL", status=status, gate=dict(reason=status),
         high1_mv=high, low1_mv=low, delta_ns=delta, pd_c=pd, rtd_c=rtd,
         crossover=abs(delta) < 1 if delta is not None else None,
-        b_ns=0., lap_ns=lap, high1=dict(high1_mv=high, status="DIAGNOSTIC"))
+        b_ns=b, lap_ns=lap, high1=dict(high1_mv=high, status="DIAGNOSTIC"))
 
 
 # Operational advisory only. This never admits/rejects a LAP or changes the pin.
@@ -86,24 +121,33 @@ def readiness(row):
                            label=good if ok else bad, detail=detail)
 
     dac = row.get("laser_dac") or {}
-    lamp("LASER_DRIVE", drive_ok(dac), "FIXED", "CHECK DAC",
+    servo = row.get("servo") or {}
+    active = dac.get("mode") == "SERVO"
+    on_target = (servo.get("enabled") and servo.get("status") == "LOCKED"
+                 and servo.get("target_mv") == dac.get("servo_target_mv"))
+    ready = drive_ok(dac) and (on_target if active else not servo.get("enabled"))
+    label = servo.get("status", "HOLD") if active and drive_ok(dac) else "CHECK DAC"
+    lamp("LASER_DRIVE", ready, "LOCKED" if active else "FIXED", label,
          f"{dac['commanded_dac_v']:.3f} V" if dac.get("commanded_dac_v") is not None else "")
     high, low, d = c["high1_mv"], c["low1_mv"], c["delta_ns"]
     measured = None not in (high, low)
-    lamp("OPTICAL_SIGNAL", measured and low < THRESHOLD < high, "NOMINAL",
+    threshold = dac.get("threshold_mv")
+    lamp("OPTICAL_SIGNAL", measured and threshold == c["threshold_mv"] and low < threshold < high, "NOMINAL",
          "THRESHOLD" if measured else "NO SIGNAL",
-         f"{low:.1f} / {THRESHOLD} / {high:.1f} mV" if measured else "")
-    lamp("EDGE_SEPARATION", d is not None and d >= PIN["min_delta_ns"], "NOMINAL",
+         f"{low:.1f} / {threshold:g} / {high:.1f} mV" if measured and threshold is not None else "")
+    lamp("EDGE_SEPARATION", separated(c, d), "NOMINAL",
          "NO EDGES" if d is None else "CROSSOVER" if abs(d) < 1 else "OTHER SIDE",
          f"{d:+.3f} ns" if d is not None else "")
-    sensors = (("pd", c["pd_c"]), ("rtd", c["rtd_c"]))
-    outside = []
-    for key, value in sensors:
-        lo, hi = PIN[key+"_range_c"]
-        if value is None or not lo <= value <= hi:
-            outside.append(key.upper())
-    lamp("THERMAL_ENVELOPE", not outside, "NOMINAL", "/".join(outside)+" HOLD",
-         "  ".join(k.upper()+" "+(f"{v:.2f} C" if v is not None else "---") for k,v in sensors))
+    rtd = c["rtd_c"]
+    lo, hi = c["rtd_range_c"]
+    inside = rtd is not None and lo <= rtd <= hi
+    if rtd is None:
+        reading, side = "---", ""
+    else:
+        reading = f"{rtd:.4f}"
+        side = "IN" if inside else "<" if rtd < lo else ">"
+    lamp("THERMAL_ENVELOPE", inside, "NOMINAL", "RTD HOLD",
+         f"RTD {reading:>7} {side:>2} [{lo:g},{hi:g}] C")
     pairs = edge["status"] == "OK" and edge["n"] == edge["input"]
     health = race_health(row["photons"])
     fault = lap["reason"] in ("PIN_MISMATCH", "CONFIGURATION", "NO_ACCEPTED_RACES")
@@ -113,7 +157,7 @@ def readiness(row):
 
     windows = row["temperature_stats"]["windows"]
     diffs = {}
-    for key, _ in sensors:
+    for key in ("pd", "rtd"):
         a, b = (windows.get(span, {}).get(key, {}) for span in ("60", "600"))
         if a.get("complete") and b.get("complete"):
             diffs[key] = a["mean_c"] - b["mean_c"]

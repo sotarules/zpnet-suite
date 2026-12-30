@@ -209,11 +209,11 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.gate(), "NO_SITE")
         self.assertEqual(self.svc.info(None)["revision"], 0)
 
-    def save_profile(self, revision, q_weight, high_weight, *, pooled=True, step=0., lap=5126.8):
+    def save_profile(self, revision, q_weight, high_weight, *, pooled=True, step=0., lap=5126.8, sensor="q"):
         # Make the last visit distinctly different from the mean on both
         # sides of each interpolation interval.
         self.store.load(cal.DEFAULT_PROFILE, create=True)
-        model = cal.initial("q", row(1), .33, pooled=pooled)
+        model = cal.initial(sensor, row(1), .33, pooled=pooled)
         model.update(revision=revision, reference=dict(lap_ns=lap, raw_ns=5140., sequence=1))
         for part, leg, keys, mean in ((model, "ASC", (55, 56), q_weight),
                                      (model["high1"], "DESC", (378, 379), high_weight)):
@@ -618,19 +618,25 @@ class AutomaticTest(unittest.TestCase):
         cur = db.return_value.__enter__.return_value.cursor.return_value
         cur.fetchone.side_effect = [None, None, {"id": 201}, None, {"id": 202}]
         cur.rowcount = 1
-        latest = dict(nor12r=dict(schema=core.nor12r.RAW_SCHEMA, lap_ns=5140.))
+        dac = dict(state="CONFIGURED", mode="MANUAL", threshold_mv=270, commanded_code=45875)
+        latest = dict(nor12r=dict(schema=core.nor12r.RAW_SCHEMA, lap_ns=5140.), laser_dac=dac)
+        self.enterContext(patch.object(core._laser_dac, "snapshot", return_value=dac))
         with patch.multiple(core, _calibration=self.svc, open_db=db, _active_campaign=None,
                             _closing_campaigns=[], _campaign_start_count=0, _flash_cut_count=0,
                             _last_campaign_transition=None, _campaign_control_gate=lambda action: None,
                             _latest_canonical_photons_snapshot=lambda: latest,
                             _lap_bookend=lambda *a, **kw: 5140.,
                             _request_teensy_campaign_command=lambda *a, **kw: {}):
+            with patch.dict(dac, threshold_mv=375):
+                self.assertFalse(core.cmd_start(dict(campaign="WrongThreshold"))["success"])
+                db.assert_not_called()
             first = core.cmd_start(dict(campaign="NOR14Cal1"))
             self.assertTrue(first["success"], first)
             master = json.loads(cur.execute.call_args.args[1][-1])
             self.assertEqual(first["payload"]["nor14_pin"], master["nor14_pin"])
             self.assertEqual(first["payload"]["lap_model"], "NOR14-QFI")
             self.assertEqual(master["nor14_pin"]["revision"], 1)
+            self.assertEqual(master["nor14_pin"]["threshold_mv"], 270)
             self.assertTrue(core.cmd_start(dict(campaign="Summit"))["success"])
             self.assertEqual(core._closing_campaigns[0]["nor14_pin"], master["nor14_pin"])
             self.assertEqual(core._active_campaign["campaign"], "Summit")
@@ -736,9 +742,9 @@ class AutomaticTest(unittest.TestCase):
         self.assertEqual(self.store.load(cal.DEFAULT_PROFILE)["revision"], 2)
 
     def test_reset_is_durable_and_restarts_both_learners(self):
-        old = self.save_profile(7, .34, .36)
+        old = self.save_profile(7, .34, .36, sensor="high1")
         self.boot()
-        last = self.feed(419, 30.165)
+        last = self.feed(360, 30.165)  # First held minute, before any HIGH1 release.
         self.assertTrue(self.svc.info()["gate"]["pending"])
         old_session = self.svc.ambient.token
         old_pin = self.svc.pin()
@@ -916,6 +922,8 @@ class AutomaticTest(unittest.TestCase):
         self.save_profile(1, .34, .36)
         self.boot()
         x = self.feed(315)
+        x["laser_dac"]["threshold_mv"] = 270
+        self.enterContext(patch.object(core._laser_dac, "snapshot", return_value=x["laser_dac"]))
         x["measurement"] = dict(raw_flight_ns=dict(n=800, mean=x["nor12r"]["raw_ns"]))
         x["nor12r"] = core.nor12r.q_result(x)
         with self.database() as db:
@@ -964,6 +972,8 @@ class AutomaticTest(unittest.TestCase):
         self.save_profile(3, .34, .36)
         self.boot()
         x = self.feed(1)
+        x["laser_dac"]["threshold_mv"] = 270
+        self.enterContext(patch.object(core._laser_dac, "snapshot", return_value=x["laser_dac"]))
         x["measurement"] = dict(raw_flight_ns=dict(n=800, mean=x["nor12r"]["raw_ns"]))
         x["nor12r"] = core.nor12r.q_result(x)
         with patch.multiple(core, _calibration=self.svc, _active_campaign=None,

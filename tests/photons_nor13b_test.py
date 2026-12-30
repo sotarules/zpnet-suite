@@ -130,7 +130,9 @@ class Fixed(unittest.TestCase):
         db, command = MagicMock(), MagicMock(return_value={"payload": {"status": "START_PENDING"}})
         cur = db.return_value.__enter__.return_value.cursor.return_value
         cur.fetchone.side_effect = [None, None, {"id": 7}]
-        args, latest = {"campaign": "R500"}, {"nor12r": {"schema": nor12r.SCHEMA}}
+        dac = dict(state="CONFIGURED", mode="MANUAL", threshold_mv=349, commanded_code=45875)
+        args, latest = {"campaign": "R500"}, {"nor12r": {"schema": nor12r.SCHEMA}, "laser_dac": dac}
+        self.enterContext(patch.object(core._laser_dac, "snapshot", return_value=dac))
         with patch.multiple(core, _active_campaign=None, _closing_campaigns=[],
                             _last_campaign_transition=None, _campaign_start_count=0,
                             _campaign_control_gate=lambda *_: None, open_db=db,
