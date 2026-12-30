@@ -77,7 +77,8 @@ class Parking:
         # The Pi-local DAC write count starts over on a service restart.
         ph = row["photons"]
         return (ph["stats"]["acquisition_id"], ph["stats"]["reset_count"],
-                (ph.get("recovery") or {}).get("generation"), row["laser_dac"].get("servo_target_mv"),
+                (ph.get("recovery") or {}).get("generation"),
+                row["laser_dac"].get("servo_target_q") or row["laser_dac"].get("servo_target_mv"),
                 row["laser_dac"].get("threshold_mv"))
 
     def restore(self, row, site, model, profile):

@@ -201,6 +201,42 @@ class Ready(unittest.TestCase):
         self.assertIn("RTD     ---    [32,34.5] C", render())
         self.assertTrue(render(stale=True).rstrip().endswith("● STALE"))
 
+    def test_servo_q_display_only(self):
+        r = sample()
+        r["laser_dac"].update(mode="SERVO_Q", threshold_mv=375, servo_target_q=.610)
+        r["photons"]["nor14"].update(r=5154*480, f2=5124*960)
+        r["rtd"]["raw_temperature_c"] = 33.
+        r["servo"] = dict(enabled=True, target_q=.610, status="LOCKED", samples=30, mean_q=.610)
+        score(r)
+        r["lap_scatter"]["raw_windows"] = {"10_min": dict(n=600)}
+        r["nor12r"]["lap_buckets"]["60_min"] = dict(applied_seconds=0, fixed_seconds=0,
+            provisional_seconds=600, unavailable_seconds=0, missing_seconds=0)
+        self.assertEqual(metrics.advisory(r), ("green", "NOMINAL"))
+        lines = metrics._photons_lap_scatter_lines(r)
+        self.assertEqual(len(lines), 7)
+        self.assertIn("RAW N", lines[3])
+        self.assertIn("600", lines[3])
+        self.assertIn("SPAN S", lines[4])
+        self.assertNotIn("PROV", str(lines + metrics.nor14.render(r, False, None)))
+        cache = Mock()
+        cache.age_s.side_effect = {"PHOTONS": 1, "CLOCKS": None}.get
+        cache.get.return_value = r
+        with patch.object(stats.last_lantern, "get", return_value=None), \
+             patch.object(stats.last_tempest, "get", return_value=None):
+            for status, tone in (("NOMINAL", "green"), ("HOLD", "amber")):
+                r["science_ready"]["status"] = status
+                frame = stats.snapshot(cache)
+                _, panel, lantern, _ = stats.display_model(frame)["sections"]
+                self.assertEqual(frame["lap_source"], "PROVISIONAL")
+                self.assertEqual(panel["tone"], tone)
+                self.assertIn("NOR15 NOMINAL", panel["rows"][0]["label"])
+                self.assertEqual(panel["rows"][1]["label"], "wF · FIXED")
+                self.assertEqual((lantern["tone"], lantern["badge"]), ("green", "NORM: ● NOMINAL"))
+            r["photons"]["nor14"].update(f2=5154*960)
+            score(r)
+            self.assertEqual(metrics.advisory(r)[0], "red")
+            self.assertEqual(photons_section(stats.snapshot(cache))["tone"], "red")
+
     def test_coyote_production_display(self):
         r = sample()
         r["laser_dac"]["threshold_mv"] = 375
@@ -224,6 +260,48 @@ class Ready(unittest.TestCase):
             score(r)
             self.assertEqual(photons_section(stats.snapshot(cache))["tone"], "red")
             self.assertEqual(metrics.advisory(r)[0], "red")
+
+    def test_science_hold_reason(self):
+        r = sample()
+        r["laser_dac"].update(mode="SERVO_Q", threshold_mv=375, servo_target_q=.610)
+        r["rtd"]["raw_temperature_c"] = 33.
+        r["photons"]["nor14"].update(r=3090*800, f2=6150*800)
+        r["servo"] = dict(enabled=True, target_q=.610, status="TRACKING", samples=30, mean_q=.616)
+
+        def render(stale=False):
+            score(r)
+            lines = [""] * (3 + len(LABELS))
+            metrics._science_lamps(lines, r, stale)
+            return lines[-1].rstrip()
+
+        self.assertIn("SERVO-Q OUTSIDE SCIENCE BAND", render())
+        servo = r["servo"]
+        for mean in (.60499, .61501):
+            servo["mean_q"] = mean
+            self.assertIn("OUTSIDE SCIENCE BAND", render())
+        for mean in (.605, .607, .61273, .61308, .61324, .615):
+            servo["mean_q"] = mean
+            self.assertTrue(render().endswith("READY"))
+            drive = r["science_ready"]["checks"]["LASER_DRIVE"]
+            self.assertEqual((drive["status"], drive["label"]), ("NOMINAL", "TRACKING"))
+        servo["samples"] = 29
+        self.assertIn("WAITING FOR FULL Q30", render())
+        servo.update(samples=30, mean_q=.610)
+        for status in ("FAULT", "WARMUP", "HOLD", "LIMIT LOW"):
+            servo["status"] = status
+            self.assertIn("● HOLD", render())
+        servo.update(status="TRACKING", target_q=.640)
+        self.assertIn("CHECK LASER DRIVE", render())
+        servo["target_q"] = .610
+        self.assertTrue(render(True).endswith("STALE"))
+        r["servo"]["status"] = "LIMIT HIGH"
+        self.assertIn("DAC AT UPPER LIMIT", render())
+        r["servo"]["status"] = "LOCKED"
+        self.assertTrue(render().endswith("READY"))
+        r["lap_scatter"]["windows"]["10_min"].update(n=42, span_seconds=42)
+        self.assertIn("FILLING 10-MIN WINDOW", render())
+        r["rtd"]["raw_temperature_c"] = 31.
+        self.assertIn("LASER TEMPERATURE OUT OF RANGE", render())
 
     def test_metrics_and_stats(self):
         r = sample()

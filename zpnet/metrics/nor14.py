@@ -6,7 +6,7 @@ from itertools import zip_longest
 
 from zpnet.shared.display_format import nor14_baseline
 from zpnet.shared.nor14_grid import Surface, POLICY
-from zpnet.shared.photons_advisory import advisory
+from zpnet.shared.photons_advisory import NOR15_SERVO_Q_REVISION, advisory, nor15_nominal
 from zpnet.shared.photons_voltage import HIGH1_MODEL, Q_MODELS
 
 
@@ -180,9 +180,12 @@ def _timing(lap, width):
     if lap.get("model") not in Q_MODELS:
         return [f"Timing model   {lap.get('model') or 'Unavailable'}   /   No paired LAP for this observation."]
     source = lap["source"]
+    servo_q = lap["model"] == "NOR15" and lap.get("revision") == NOR15_SERVO_Q_REVISION
     if lap.get("application"):
         role = _EVIDENCE_ROLE[lap["quality"]]
         label = f"APPLIED  Weight {_num(lap['fall_weight'])}   Evidence {lap['quality']}"
+    elif servo_q and nor15_nominal(lap["revision"], source):
+        role, label = "many", f"NOMINAL  Using fixed weight {_num(lap['fall_weight'])}"
     elif source == "APPLIED":
         kind = "fixed" if lap["model"] == "NOR15" else "learned"
         role, label = "many", f"APPLIED  Using {kind} weight {_num(lap['fall_weight'])}"
@@ -205,7 +208,7 @@ def _timing(lap, width):
         clamped = hour.get("clamped_seconds", 0)
         provisional = hour.get("provisional_seconds", 0)
         timed = applied + interpolated + clamped + provisional + fixed
-        if lap.get("application"):
+        if lap.get("application") or servo_q:
             lines.append(f"Last hour (s)  Timed {timed}  Unavailable {hour['unavailable_seconds']}  "
                          f"Missing {hour['missing_seconds']}")
             return lines
@@ -623,7 +626,7 @@ def _visits(grids):
 def _nor15_panel(row, width):
     c = row["nor14_calibration"]
     dac = row.get("laser_dac") or {}
-    drive = "SERVO" if dac.get("mode") == "SERVO" else "FIXED DRIVE"
+    drive = {"SERVO": "SERVO", "SERVO_Q": "SERVO-Q"}.get(dac.get("mode"), "FIXED DRIVE")
     code = dac.get("commanded_code", c["dac_code"])
     return [_title(f"NOR15   {drive}   {advisory(row)[1]}"), "",
             f"Revision {c['revision']}   DAC code {code}   wF {c['fall_weight']:.9f}   b {c['b_ns']:+.6f} ns",

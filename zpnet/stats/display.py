@@ -2,6 +2,7 @@
 
 import re
 
+from zpnet.shared.photons_advisory import nor15_nominal
 from zpnet.shared.photons_voltage import HIGH1_MODEL, Q_MODELS
 
 
@@ -57,6 +58,9 @@ def _norm_note(note, tone):
 
 def photons_section(frame):
     """Report training eligibility or campaign measurement on this second."""
+    nominal = frame.get("lap_model") == "NOR15" and nor15_nominal(
+        frame.get("lap_revision"), frame.get("lap_source"))
+
     def panel(badge, tone, label, value=None, unit=""):
         row = {"label": label, "value": str(value) if type(value) is int else "---"}
         if unit:
@@ -72,7 +76,7 @@ def photons_section(frame):
             if grade not in ("PRIOR", "ENDPOINT", "BRIDGE", "WEAK", "LEGACY",
                               "DIRECT", "SINGLE", "REPEATED"):
                 grade = "---"
-            if frame["lap_model"] == "NOR15" and frame.get("lap_source") == "APPLIED":
+            if nominal:
                 grade = "FIXED"
             high = frame["lap_model"] in (HIGH1_MODEL, "NOR15")
             axis = "HIGH1" if high else "q"
@@ -105,7 +109,7 @@ def photons_section(frame):
         ready = frame.get("science_ready") == "NOMINAL"
         source = frame.get("lap_source")
         timed = source in ("APPLIED", "PROVISIONAL")
-        label = "NOR15 NOMINAL" if source == "APPLIED" else "NOR15 PROVISIONAL"
+        label = "NOR15 NOMINAL" if nominal else "NOR15 PROVISIONAL"
         badge = "SCIENCE READY" if ready and timed else "SCIENCE READY · HOLD"
         return panel(badge, "green" if ready and timed else "amber" if timed else "red",
                      label if timed else frame.get("lap_reason") or "NO LAP")

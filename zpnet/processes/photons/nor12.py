@@ -27,6 +27,9 @@ MAX_AGE_S = 0.75
 class DriveOwner:
     """One owner for manual override, readback and live feedback decisions."""
 
+    minimum = MIN_CODE
+    explicit_restart = False
+
     def __init__(self, dac, ready, latest, clock=time.monotonic, *, hold_path):
         self.dac = dac
         self.ready = ready
@@ -108,9 +111,9 @@ class DriveOwner:
         if state["state"] != "CONFIGURED":
             self.fault("DAC")
             raise RuntimeError("DAC not configured; check DAC_INFO and use SET_DAC")
-        if not MIN_CODE <= state["commanded_code"] <= self.ceiling:
+        if not self.minimum <= state["commanded_code"] <= self.ceiling:
             self.fault("DAC RANGE")
-            raise ValueError(f"Drive requires an initial DAC code in {MIN_CODE}..{self.ceiling}")
+            raise ValueError(f"Drive requires an initial DAC code in {self.minimum}..{self.ceiling}")
         target = requested_code({"volts": STARTUP_DAC_V})
         if not self.retain and state["commanded_code"] != target:
             try:
@@ -118,9 +121,10 @@ class DriveOwner:
             except Exception:
                 self.fault("DAC")
                 raise
-        if self._inhibited:  # Only an explicit START can reach this branch.
+        # An experimental session keeps a persistent stop across restarts.
+        if self.explicit_restart or self._inhibited:
             try:
-                self._save_hold(None)
+                self._save_hold("OPERATOR" if self.explicit_restart else None)
             except OSError:
                 self.fault("STORAGE")
                 raise
@@ -131,7 +135,10 @@ class DriveOwner:
         self.verified_at = self.armed_at
         self.settling = True  # the first cut may include pre-arm/manual races
         self.enabled = True
-        self.dac.set_automatic(True, self.target_mv)
+        if self.mode == "SERVO_Q":
+            self.dac.set_automatic(True, target_q=self.target_q)
+        else:
+            self.dac.set_automatic(True, self.target_mv)
         self.last = self._decision(seq, "WARMUP", state)
         logging.info("[photons/drive] rolling on RAW code=%d", state["commanded_code"])
 
@@ -207,7 +214,7 @@ class DriveOwner:
         self.last_received = received
         state = self.dac.snapshot()
         if (state["state"] != "CONFIGURED" or state["mode"] != self.mode
-                or not MIN_CODE <= state["commanded_code"] <= self.ceiling):
+                or not self.minimum <= state["commanded_code"] <= self.ceiling):
             self.fault("DAC", seq)
             return self.last
 
@@ -219,7 +226,7 @@ class DriveOwner:
             return hold("STALE")
         receipt = row.get("laser_dac") or {}
         keys = ("state", "mode", "commanded_code", "readback_input_code", "write_count",
-                "servo_target_mv", "threshold_mv")
+                "servo_target_mv", "servo_target_q", "threshold_mv")
         if any(receipt.get(k) != state.get(k) for k in keys):
             return hold("DAC CHANGED")
         if self.previous is not None:

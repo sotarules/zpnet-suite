@@ -92,9 +92,14 @@ def _servo_action(s):
     action = s["action"]
     if action == "HOLD" and s["reason"]:
         return "HOLD " + s["reason"]
-    if s["high1_mv"] is None:
+    if s.get("target_q") is not None:
+        if s["mean_q"] is None:
+            return action
+        delta = (s["mean_q"] - s["target_q"]) / .0025
+    elif s["high1_mv"] is None:
         return action
-    delta = s["high1_mv"] - s["target_mv"]
+    else:
+        delta = s["high1_mv"] - s["target_mv"]
     scale = list("     |     ")
     scale[5 + round(max(-5, min(5, delta)))] = "<" if delta < -5 else ">" if delta > 5 else "●"
     return "".join(scale) + "  " + action.rjust(10)
@@ -108,7 +113,15 @@ def _servo_table(rows, width):
               ("LOW  | HIGH       SERVO", 23), ("ERR mV", 9), ("AVG5 mV", 8), ("CODES", 5),
               ("DAC V", 8), ("NEXT V", 8), ("LOW1 mV", 8), ("MARGIN mV", 9),
               ("FL-RL ns", 10), ("PAIRS/IN", 9), ("RAW LAP", width), ("wF", 8))
-    if qfi:
+    servo_q = rows[-1]["servo"].get("target_q") is not None
+    if servo_q:
+        gap = " "
+        layout = (("LAP (ns)", width), ("TARGET Q", 8), ("Q1", 7), ("Q30", 7),
+                  ("ERR Q30", 8), ("LOW  | HIGH       SERVO", 23), ("N", 2),
+                  ("CODES", 5), ("DAC V", 8), ("NEXT V", 8), ("HIGH1 mV", 8),
+                  ("LOW1 mV", 8), ("MARGIN mV", 9), ("FL-RL ns", 10),
+                  ("PAIRS/IN", 9), ("RAW LAP", width), ("wF", 8))
+    elif qfi:
         layout += (("Q", 8),)
 
     def line(second, *values):
@@ -122,6 +135,15 @@ def _servo_table(rows, width):
         delta = edge["fall_ns"] - edge["rise_ns"] if edge.get("status") == "OK" else None
         pairs = f"{edge['n']}/{edge['input']}" if "n" in edge else "---"
         lap = row.get("canonical_q", {})
+        if servo_q:
+            yield line(row["second"], _value(row["normalized_mean"], ",.6f"),
+                       _value(s["target_q"], ".5f"), _value(s["q1"], ".5f"),
+                       _value(s["mean_q"], ".5f"), _value(s["control_error_q"], "+.5f"),
+                       _servo_action(s), str(s["samples"]), _value(s["step_codes"], "+d"),
+                       _value(s["dac_v"]), _value(s["next_dac_v"]), _value(high, ".3f"),
+                       _value(low, ".3f"), _value(margin, "+.3f"), _value(delta, "+.6f"),
+                       pairs, _value(row["raw_mean"], ",.6f"), _value(lap.get("fall_weight")))
+            continue
         position = (_value(lap.get("q")),) if qfi else ()
         yield line(row["second"], _value(row["normalized_mean"], ",.6f"),
                    _value(s["target_mv"], ".3f"), _value(high, ".3f"), _servo_action(s),

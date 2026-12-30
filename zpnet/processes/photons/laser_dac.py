@@ -61,10 +61,12 @@ class LaserDac:
         with self._lock:
             return copy.deepcopy(self._state)
 
-    def set_automatic(self, enabled, target_mv=None):
+    def set_automatic(self, enabled, target_mv=None, *, target_q=None):
         """Ownership at ingress. This changes no register."""
         mode = ("SERVO" if target_mv is not None else "NOR12") if enabled else "MANUAL"
-        self._update(mode=mode, servo_target_mv=target_mv if enabled else None)
+        self._update(mode="SERVO_Q" if enabled and target_q is not None else mode,
+                     servo_target_mv=target_mv if enabled else None,
+                     servo_target_q=target_q if enabled else None)
 
     def set_threshold(self, mv):
         """Capture the declared PD200T setting alongside the drive at ingress."""

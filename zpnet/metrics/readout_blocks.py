@@ -65,7 +65,7 @@ from zpnet.shared.db import open_db
 from zpnet.shared.nor14_grid import POLICY as GRID_POLICY
 from zpnet.shared.photons_readiness import LABELS as SCIENCE_LABELS
 from zpnet.shared.photons_advisory import (
-    advisory, nor12_control, q_revision_note, recovery_status, _photons_race_health,
+    NOR15_SERVO_Q_REVISION, advisory, nor12_control, q_revision_note, recovery_status, _photons_race_health,
 )
 from zpnet.shared.photons_voltage import (
     HIGH1_VOLTAGE_SOURCE, NOR10_MODEL, NOR11_MODEL, fragment_high1, voltage_adjustment,
@@ -2101,6 +2101,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         model = payloads[-1]["photons"]["voltage_normalization"]["model_id"]
         controlled = bool(nor12_control(payloads[-1]))
         threshold = (payloads[-1].get("laser_dac") or {}).get("threshold_mv")
+        target_q = (payloads[-1].get("servo") or {}).get("target_q")
         tracking = bool((payloads[-1].get("servo") or {}).get("enabled"))
         # Keep older q decisions out of the HIGH1 voltage column and vice versa.
         last_lap = payloads[-1].get("nor12r") or {}
@@ -2109,6 +2110,7 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
                and (payloads[start - 1].get("nor12r") or {}).get("schema") == schema
                and (payloads[start - 1].get("nor12r") or {}).get("model") == lap_model
                and (payloads[start - 1].get("laser_dac") or {}).get("threshold_mv") == threshold
+               and (payloads[start - 1].get("servo") or {}).get("target_q") == target_q
                and bool((payloads[start - 1].get("servo") or {}).get("enabled")) == tracking
                and bool(nor12_control(payloads[start - 1])) == controlled):
             start -= 1
@@ -2197,16 +2199,22 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
     show_sources = ((payload.get("nor12r") or {}).get("model") in Q_MODELS and
                     (payload.get("nor14_calibration") or {}).get("lookup") != GRID_POLICY)
     if show_sources and payload["nor12r"]["model"] == "NOR15":
-        fields.extend([("APPLIED", "applied_seconds", ",d"), ("PROV N", "provisional_seconds", ",d"),
-                       ("UNAVAIL", "unavailable_seconds", ",d"), ("MISSING", "missing_seconds", ",d")])
+        if payload["nor12r"].get("revision") == NOR15_SERVO_Q_REVISION:
+            fields.extend([("RAW N", "raw_n", ",d"), ("SPAN S", "span_seconds", ",d")])
+        else:
+            fields.extend([("APPLIED", "applied_seconds", ",d"), ("PROV N", "provisional_seconds", ",d")])
+        fields.extend([("UNAVAIL", "unavailable_seconds", ",d"), ("MISSING", "missing_seconds", ",d")])
     elif show_sources:
         fields.append(("FIXED N", "fixed_seconds", ",d"))
         fields.append(("INTERP N", "interpolated_seconds", ",d"))
         fields.append(("CLAMP N", "clamped_seconds", ",d"))
         fields.append(("PROV N", "provisional_seconds", ",d"))
     lines = []
-    windows = (payload.get("lap_scatter") or {}).get("windows", {})
+    scatter = payload.get("lap_scatter") or {}
     for label, field, spec in fields:
+        windows = scatter.get("raw_windows" if field == "raw_n" else "windows", {})
+        if field == "raw_n":
+            field = "n"
         cells = []
         for key in keys:
             window = windows.get(key, {})
@@ -2356,6 +2364,49 @@ class NormalizationLine(str):
         return line
 
 
+def _science_hold_reason(live):
+    """Explain the current producer decision without applying a second set of gates."""
+    ready = live["science_ready"]
+    checks = ready["checks"]
+    blockers = ready.get("blockers") or []
+    if not blockers:
+        return "CHECK READINESS"
+    key = blockers[0]
+    label = checks.get(key, {}).get("label", key).replace("_", " ")
+    if key == "LASER_DRIVE":
+        servo = live.get("servo") or {}
+        name = "SERVO-Q" if servo.get("target_q") is not None else "HIGH1 SERVO"
+        if label == "CHECK DAC":
+            return "CHECK LASER DRIVE"
+        if label == "OUT OF BAND":
+            return "SERVO-Q OUTSIDE SCIENCE BAND"
+        if label == "NO Q30":
+            return "WAITING FOR FULL Q30"
+        if label == "TRACKING":
+            return name + " OUTSIDE LOCK BAND"
+        if label in ("LIMIT HIGH", "LIMIT LOW"):
+            return "DAC AT " + ("UPPER" if label == "LIMIT HIGH" else "LOWER") + " LIMIT"
+        if label == "LOCKED":
+            return "CHECK SERVO TARGET"
+        reason = servo.get("reason") or label
+        return name + " " + reason.replace("_", " ")
+    if key == "POPULATION":
+        return "FILLING 10-MIN WINDOW" if label == "FILLING" else "GAPS IN 10-MIN WINDOW"
+    if key == "THERMAL_ENVELOPE":
+        temp = (live.get("nor14_calibration") or {}).get("rtd_c")
+        return "LASER TEMPERATURE MISSING" if temp is None else "LASER TEMPERATURE OUT OF RANGE"
+    return {
+        "NO SIGNAL": "OPTICAL SIGNAL MISSING",
+        "THRESHOLD": "CHECK COMPARATOR THRESHOLD",
+        "CROSSOVER": "EDGES TOO CLOSE",
+        "OTHER SIDE": "EDGES IN REVERSE ORDER",
+        "NO EDGES": "EDGE TIMING UNAVAILABLE",
+        "PAIR LOSS": "INCOMPLETE EDGE PAIRS",
+        "PIN MISMATCH": "CAMPAIGN CALIBRATION MISMATCH",
+        "CONFIGURATION": "CHECK CAPTURE SETTINGS",
+    }.get(label, label)
+
+
 def _science_lamps(lines, live, stale):
     """Use the eight existing LAP rows, preserving their text and the live tail."""
     checks = live.get("science_ready", {}).get("checks", {})
@@ -2366,6 +2417,8 @@ def _science_lamps(lines, live, stale):
         status = check.get("status")
         label = check.get("label", "STALE" if stale else "WAITING")
         detail = check.get("detail", "")
+        if key == "SCIENCE_READY" and status == "HOLD":
+            detail = _science_hold_reason(live)
         tone = "many" if status == "NOMINAL" else "error" if status == "HOLD" else "warning"
         if key == "THERMAL_STABILITY" and check:
             tone = "many"  # Live witness only, including DRIFT and WARMUP.
@@ -2421,6 +2474,8 @@ def photons_detail_readout() -> list[str]:
         state = "ON" if drive["enabled"] else "OFF"
         if drive["status"] == "FAULT":
             state = "FAULT " + drive["reason"]
+        elif drive["enabled"] and drive.get("target_q") is not None:
+            state = f"Q  TARGET {drive['target_q']:.4f}  {drive['status']}"
         elif drive["enabled"]:
             state += f"  {drive['target_mv']:g} mV  {drive['status']}"
         elif drive["reason"]:

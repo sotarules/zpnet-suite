@@ -153,6 +153,8 @@ class Observation:
     @property
     def servo_mode(self):
         if self.servo:
+            if self.servo.get("target_q") is not None:
+                return f"Q {self.servo['target_q']}" if self.servo["enabled"] else "OFF Q"
             return f"HIGH1 {self.servo['target_mv']} mV" if self.servo['enabled'] else 'OFF'
         # Paused/manual or waiting rows are RAW but not under feedback.
         if self.nor12 and self.nor12.get("enabled") is False:
@@ -345,11 +347,12 @@ def check_nor14q(photons, raw, result, threshold=270):
                     or not pd['low1_mv'] < threshold < pd['high1_mv']):
                 raise ValueError('NOR15 crossing or source mismatch')
             inputs = photons['nor14']['input']
-            if result['revision'] == 3:
-                if (threshold != 375 or result['policy'] != 'FIXED_PAIR_V2'
+            if result['revision'] in (3, 4):
+                policy = 'FIXED_PAIR_V2' if result['revision'] == 3 else 'SERVO_Q_PAIR_V1'
+                if (threshold != 375 or result['policy'] != policy
                         or w != 0.698693 or result.get('b_ns') != 10.629809
                         or result['delta_ns'] > -1 or 100 * result['n'] < 99 * inputs):
-                    raise ValueError('NOR15 revision 3 mismatch')
+                    raise ValueError('NOR15 Coyote coefficient mismatch')
             elif (result['revision'] not in (1, 2) or threshold != SERVO_THRESHOLD_MV
                   or result['n'] != inputs or result['delta_ns'] < 1 or result.get('b_ns', 0.)):
                 raise ValueError('Legacy NOR15 mismatch')
@@ -392,14 +395,28 @@ def check_qfi_capture(photons):
 
 
 def check_servo(d, pd):
-    target = finite(d['target_mv'], 'SERVO target')
+    q_mode = d.get('target_q') is not None
+    target = finite(d['target_q' if q_mode else 'target_mv'], 'SERVO target')
     high, step = d['high1_mv'], d['step_codes']
     if (d['schema'] != 'PI_PHOTONS_SERVO_V1' or type(d['enabled']) is not bool
             or not isinstance(d['status'], str) or type(step) is not int
             or (step and (not d['enabled'] or d['action'] != ('UP' if step > 0 else 'DOWN')))
             or high != pd.get('high1_mv') or d['low1_mv'] != pd.get('low1_mv')):
         raise ValueError('SERVO decision mismatch')
-    if high is not None:
+    if q_mode:
+        low, threshold = d['low1_mv'], d['threshold_mv']
+        if not 0 < target < 1 or abs(step) > 80:
+            raise ValueError('SERVO-Q target or step mismatch')
+        if None not in (low, high, threshold) and 0 < low < threshold < high:
+            q = (threshold - low) / (high - low)
+            expect_close(d['q1'], q, 'SERVO-Q crossing', 1e-9)
+            expect_close(d['error_q'], target - q, 'SERVO-Q error', 1e-9)
+        elif d['q1'] is not None or step:
+            raise ValueError('SERVO-Q missing crossing')
+        if step and (threshold != 375 or not 46531 <= d['next_code'] <= 48496
+                     or step * (d['mean_q'] - target) <= 0):
+            raise ValueError('SERVO-Q movement mismatch')
+    elif high is not None:
         expect_close(d['error_mv'], target - high, 'SERVO target minus HIGH1', CLOSURE_MV)
     elif d['error_mv'] is not None or step:
         raise ValueError('SERVO action or error without HIGH1')
@@ -426,6 +443,14 @@ def check_nor12r(payload, raw):
         raise ValueError('Pi policy and acquisition epoch disagree')
     if result['schema'] == Q_SCHEMA:
         threshold = recorded_threshold(payload)
+        if (result['model'] == NOR15_MODEL and result['revision'] == 4
+                and result['source'] != 'UNAVAILABLE'):
+            dac = payload.get('laser_dac') or {}
+            code = payload.get('code', dac.get('commanded_code'))
+            if (payload.get('drive', dac.get('mode')) != 'SERVO_Q'
+                    or code != payload.get('readback', dac.get('readback_input_code'))
+                    or code is None or not 46531 <= code <= 48496):
+                raise ValueError('NOR15 revision 4 drive mismatch')
         if (result['model'] == NOR15_MODEL and result['revision'] == 3
                 and result['source'] != 'UNAVAILABLE'):
             dac = payload.get('laser_dac') or {}
@@ -855,11 +880,14 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
             print(f'  THRESHOLD: {group[0].threshold_mv:g} mV')
         if group[0].servo:
             moves = sum(bool(r.servo['step_codes']) for r in group)
-            errors = [r.servo['error_mv'] for r in group if r.servo['error_mv'] is not None]
+            q_mode = group[0].servo.get('target_q') is not None
+            key = 'error_q' if q_mode else 'error_mv'
+            errors = [r.servo[key] for r in group if r.servo[key] is not None]
             print(f'  SERVO: {group[0].servo_mode} writes={moves}')
             if errors:
                 rms = math.sqrt(statistics.fmean(e * e for e in errors))
-                print(f'  TARGET - HIGH1 mV: mean={statistics.fmean(errors):+.4f} RMS={rms:.4f}')
+                label = 'Q1' if q_mode else 'HIGH1 mV'
+                print(f'  TARGET - {label}: mean={statistics.fmean(errors):+.4f} RMS={rms:.4f}')
         elif group[0].nor12:
             states = [r.nor12['status'] for r in group]
             moves = sum(bool(r.nor12['delta_v']) for r in group)
@@ -949,7 +977,8 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
         if r.nor12 or r.servo:
             d = r.nor12 or r.servo
             if r.servo:
-                fit_label = f"SERVO {d['action']} {d['reason']}".rstrip() + f" TARGET={d['target_mv']:g}mV"
+                target = f"Q={d['target_q']:g}" if d.get('target_q') is not None else f"{d['target_mv']:g}mV"
+                fit_label = f"SERVO {d['action']} {d['reason']}".rstrip() + f" TARGET={target}"
                 if d['error_mv'] is not None:
                     fit_label += f" ERR={d['error_mv']:+.3f}mV"
             else:

@@ -1,6 +1,6 @@
 """NOR15 paired LAP. The fixed weight never operates the drive."""
 from zpnet.processes.photons import nor14_alpha, nor14_calibration as cal
-from zpnet.processes.photons.servo import MIN_CODE
+from zpnet.processes.photons.servo import MIN_CODE, Q_MIN_CODE, Q_WINDOW
 from zpnet.shared.photons_voltage import (
     NOR15_MODEL, QFI4_ACQUISITION_ID, NOR11_MODEL, photons_race_health, SERVO_THRESHOLD_MV,
 )
@@ -28,6 +28,9 @@ COYOTE = dict(PIN, revision=3, policy="FIXED_PAIR_V2", threshold_mv=375,
 
 def pin(dac):
     if dac.get("threshold_mv") == COYOTE["threshold_mv"]:
+        if dac.get("mode") == "SERVO_Q":
+            return dict(COYOTE, revision=4, policy="SERVO_Q_PAIR_V1", dac_code=None,
+                        target_q=dac["servo_target_q"])
         return dict(COYOTE)
     return dict(SERVO_PIN if dac.get("mode") == "SERVO" else PIN)
 
@@ -37,6 +40,8 @@ def drive_ok(dac):
     return (dac.get("state") == "CONFIGURED" and code is not None
             and code == dac.get("readback_input_code")
             and ((dac.get("mode") == "MANUAL" and code == CODE)
+                 or (dac.get("mode") == "SERVO_Q" and dac.get("threshold_mv") == 375
+                     and 0 < (dac.get("servo_target_q") or 0) < 1 and Q_MIN_CODE <= code <= CODE)
                  or (dac.get("mode") == "SERVO" and dac.get("threshold_mv") == THRESHOLD
                      and dac.get("servo_target_mv") is not None
                      and MIN_CODE <= code <= CODE)))
@@ -109,6 +114,7 @@ def apply(row):
 
 # Operational advisory only. This never admits/rejects a LAP or changes the pin.
 STABILITY_LIMIT_C = 0.20
+SCIENCE_Q_TOLERANCE = .0050  # Operational trial, independent of the actuator deadband.
 
 
 def readiness(row):
@@ -121,12 +127,29 @@ def readiness(row):
 
     dac = row.get("laser_dac") or {}
     servo = row.get("servo") or {}
-    active = dac.get("mode") == "SERVO"
-    on_target = (servo.get("enabled") and servo.get("status") == "LOCKED"
-                 and servo.get("target_mv") == dac.get("servo_target_mv"))
-    ready = drive_ok(dac) and (on_target if active else not servo.get("enabled"))
-    label = servo.get("status", "HOLD") if active and drive_ok(dac) else "CHECK DAC"
-    lamp("LASER_DRIVE", ready, "LOCKED" if active else "FIXED", label,
+    active = dac.get("mode") in ("SERVO", "SERVO_Q")
+    status = servo.get("status", "HOLD")
+    matched = (servo.get("enabled") and servo.get("target_mv") == dac.get("servo_target_mv")
+               and servo.get("target_q") == dac.get("servo_target_q"))
+    label = status if active else "FIXED"
+    ready = not servo.get("enabled")
+    if not drive_ok(dac) or (active and not matched) or (not active and not ready):
+        ready, label = False, "CHECK DAC"
+    elif dac.get("mode") == "SERVO_Q":
+        # WAIT, UP and DOWN can all be healthy tracking. Rails, warmup and
+        # faults remain holds even when the last error was small.
+        ready = False
+        if status in ("LOCKED", "TRACKING"):
+            mean = servo.get("mean_q")
+            if servo.get("samples") != Q_WINDOW or mean is None:
+                label = "NO Q30"
+            elif abs(mean - dac["servo_target_q"]) <= SCIENCE_Q_TOLERANCE + 1e-12:
+                ready = True
+            else:
+                label = "OUT OF BAND"
+    elif active:
+        ready = status == "LOCKED"
+    lamp("LASER_DRIVE", ready, label, label,
          f"{dac['commanded_dac_v']:.3f} V" if dac.get("commanded_dac_v") is not None else "")
     high, low, d = c["high1_mv"], c["low1_mv"], c["delta_ns"]
     measured = None not in (high, low)
@@ -177,5 +200,6 @@ def readiness(row):
         blocked.append(lap["reason"])
     lamp("SCIENCE_READY", not blocked, "READY", "HOLD")
     return dict(status=checks["SCIENCE_READY"]["status"], checks=checks,
-                blockers=blocked, stability_limit_c=STABILITY_LIMIT_C,
+                blockers=blocked, science_q_tolerance=SCIENCE_Q_TOLERANCE,
+                stability_limit_c=STABILITY_LIMIT_C,
                 mean_60_minus_600_c=diffs)

@@ -13327,10 +13327,15 @@ def cmd_repair(_: Optional[dict]) -> Dict[str, Any]:
 
 
 def cmd_servo_start(args: Optional[dict]) -> Dict[str, Any]:
-    if args:
-        return {"success": False, "message": "SERVO_START takes no arguments"}
+    args = args or {}
+    if set(args) - {"mode", "target_q"}:
+        return dict(success=False, message="Use SERVO_START or SERVO_START mode=Q target_q=0.640")
     try:
-        payload = _servo.start()
+        mode = str(args.get("mode", "HIGH1")).upper()
+        with _campaign_lock:
+            if mode == "Q" and (_active_campaign is not None or _closing_campaigns):
+                return dict(success=False, message="Stop LANTERN and wait for STOP to close")
+            payload = _servo.start(mode, args.get("target_q"))
         return {"success": True, "message": "SERVO enabled", "payload": payload}
     except Exception as exc:
         return {"success": False, "message": str(exc), "payload": _servo.info()}
@@ -13367,8 +13372,17 @@ def cmd_set_comparator(args: Optional[dict]) -> Dict[str, Any]:
 
 
 def cmd_servo_target(args: Optional[dict]) -> Dict[str, Any]:
+    if args and set(args) == {"target_q"}:
+        with _campaign_lock:
+            if _active_campaign is not None or _closing_campaigns:
+                return dict(success=False, message="Stop LANTERN and wait for STOP to close")
+            try:
+                return dict(success=True, message="Q target changed for this session",
+                            payload=_servo.retarget_q(args["target_q"]))
+            except (TypeError, ValueError, OverflowError) as exc:
+                return dict(success=False, message=str(exc), payload=_servo.info())
     if not args or set(args) != {"target_mv"}:
-        return dict(success=False, message="SERVO_TARGET requires target_mv=<mV>")
+        return dict(success=False, message="SERVO_TARGET requires target_mv=<mV> or target_q=<fraction>")
     try:
         return dict(success=True, message="HIGH1 target saved", payload=_servo.retarget(args["target_mv"]))
     except (TypeError, ValueError, OverflowError, OSError) as exc:
@@ -13445,8 +13459,8 @@ def _current_drive_receipt(row):
     if observed.get("threshold_mv") is None:
         return False  # A restored pre-upgrade checkpoint cannot authorize a new selection.
     live = _laser_dac.snapshot()
-    keys = ("state", "threshold_mv", "mode", "servo_target_mv")
-    if observed["mode"] != "SERVO":
+    keys = ("state", "threshold_mv", "mode", "servo_target_mv", "servo_target_q")
+    if observed["mode"] not in ("SERVO", "SERVO_Q"):
         keys += ("commanded_code",)
     return all(observed.get(k) == live.get(k) for k in keys)
 
@@ -13538,7 +13552,7 @@ def _select_nor15(enabled, args):
             if confirmed != threshold:
                 return dict(success=False, message=f"Confirm physical comparator with threshold_mv={threshold:g}")
             if not nor15.drive_ok(dac):
-                return dict(success=False, message="NOR15 requires manual DAC code 48496 (SERVO only at 349 mV)")
+                return dict(success=False, message="NOR15 requires manual DAC code 48496, HIGH1 at 349 mV or SERVO-Q at 375 mV")
         _nor15_enabled = enabled
         return dict(success=True, message="Selection applies on next fragment. DAC unchanged.",
                     payload=dict(enabled=enabled, pin=nor15.pin(dac) if enabled else None))

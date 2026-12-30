@@ -143,13 +143,15 @@ def configuration(row):
         raise ValueError("expected matching NOR14 acquisition, pulse, RAW and configured DAC")
     # SERVO changes the code by design. Its HIGH1 curve belongs to its own
     # drive mode, never to a fixed-code profile that happens to match today.
-    servo = dac["mode"] == "SERVO"
+    servo = dac["mode"] in ("SERVO", "SERVO_Q")
     if servo and dac["readback_input_code"] != dac["commanded_code"]:
         raise ValueError("SERVO DAC readback mismatch")
     settings = dict(acquisition_id=acquisition, edge_schema=protocol[0], pulse_ns=protocol[1],
                     cadence=ph["race"]["applied_laps_per_second"],
                     delay_ns=ph["pd_out"]["high_delay_target_ns"],
                     dac=None if servo else dac["commanded_code"], drive=dac["mode"])
+    if dac["mode"] == "SERVO_Q":
+        settings["target_q"] = dac["servo_target_q"]
     if "threshold_mv" in dac:
         if dac["threshold_mv"] is None:
             raise ValueError("Missing comparator setting. Use SET_COMPARATOR.")
@@ -650,7 +652,9 @@ def epoch(row):
     generation = (row["photons"].get("recovery") or {}).get("generation")
     # A target change cuts training and lookup history. Ordinary corrections
     # must not restart the parked dwell clock every second.
-    if dac["mode"] == "SERVO":
+    if dac["mode"] == "SERVO_Q":
+        identity = (stats["reset_count"], "SERVO_Q", generation, dac["servo_target_q"])
+    elif dac["mode"] == "SERVO":
         identity = (stats["reset_count"], "SERVO", generation, dac["servo_target_mv"])
     else:
         identity = (stats["reset_count"], dac["write_count"], generation)

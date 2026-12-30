@@ -128,7 +128,9 @@ def lap_scatter_identity(canonical):
         dac = canonical.get("laser_dac") or {}
         if "threshold_mv" in dac:
             identity["threshold_mv"] = dac["threshold_mv"]
-        if dac.get("mode") == "SERVO":
+        if dac.get("mode") == "SERVO_Q":
+            identity["axis"] = f"{identity.get('axis', 'q')}/servo-q/{float(dac['servo_target_q'])!r}"
+        elif dac.get("mode") == "SERVO":
             # Refill at a new setpoint, never on the individual DAC corrections.
             identity["axis"] = f"{identity.get('axis', 'q')}/servo/{float(dac['servo_target_mv'])!r}"
     return identity

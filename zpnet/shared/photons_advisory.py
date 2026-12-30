@@ -106,6 +106,14 @@ def q_revision_note(pin, *applied_revisions):
     return None
 
 
+NOR15_SERVO_Q_REVISION = 4
+
+
+def nor15_nominal(revision, source):
+    """SERVO-Q uses a fixed weight. Keep its trial designation in recorded data."""
+    return source == "APPLIED" or (revision == NOR15_SERVO_Q_REVISION and source == "PROVISIONAL")
+
+
 def advisory(payload):
     """Return a severity and operator label for this exact publication."""
     data = (payload or {}).get("photons") or {}
@@ -119,7 +127,7 @@ def advisory(payload):
     # The controller's FIXED describes laser drive. Only the Pi LAP
     # publication identifies the weight source.
     result = payload.get("nor12r") or {}
-    if result.get("model") == NOR15_MODEL and result["source"] == "APPLIED":
+    if result.get("model") == NOR15_MODEL and nor15_nominal(result.get("revision"), result["source"]):
         return "green", "NOMINAL"
     if result.get("model") in Q_MODELS:
         source = result.get("application", result["source"])

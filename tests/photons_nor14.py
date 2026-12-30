@@ -138,6 +138,7 @@ SELECT id, ts, name, sequence, schema #>> '{}' AS report_schema,
        nor14_calibration #>> '{high1,lap_ns}' AS high1_lap_ns,
        laser_dac->>'threshold_mv' AS threshold_mv,
        laser_dac->>'state' AS dac_state, laser_dac->>'commanded_code' AS dac,
+       laser_dac->>'servo_target_q' AS target_q,
        laser_dac->>'servo_target_mv' AS servo_target, laser_dac->>'readback_input_code' AS readback,
        laser_dac->>'write_count' AS writes, laser_dac->>'mode' AS dac_mode,
        photons #>> '{pd_out,high_delay_target_ns}' AS target,
@@ -797,8 +798,9 @@ def exclusion(row):
         return 'acquisition_or_model_mismatch'
     if int(row['pulse']) != pulse or int(row['changes']):
         return 'pulse_change'
-    if row['dac_mode'] == 'SERVO':
-        if (row['dac_state'] != 'CONFIGURED' or row.get('servo_target') is None
+    if row['dac_mode'] in ('SERVO', 'SERVO_Q'):
+        target = 'target_q' if row['dac_mode'] == 'SERVO_Q' else 'servo_target'
+        if (row['dac_state'] != 'CONFIGURED' or row.get(target) is None
                 or row['dac'] is None or row['dac'] != row.get('readback')):
             return 'servo_drive'
     elif row['dac_state'] != 'CONFIGURED' or row['dac'] != '45875':
@@ -823,6 +825,7 @@ def decode(row, weight):
                   campaign_id=row['campaign_id'], sequence=int(row['sequence']), update=int(row['upd']),
                   reset=row['reset'], cadence=row['cadence'], high_delay_ns=row['target'],
                   dac_code=row['dac'], dac_mode=row['dac_mode'], dac_writes=row['writes'],
+                  servo_target_q=sd.num(row.get('target_q')),
                   servo_target_mv=sd.num(row.get('servo_target')),
                   threshold_mv=sd.num(row.get('threshold_mv')),
                   elapsed_ms=row['elapsed_ms'], cps=b['cps'], pairs=b['n'], inputs=b['input'],
@@ -867,7 +870,8 @@ def add_models(x, args):
 
 
 def regime(x):
-    drive = ('servo_target_mv',) if x['dac_mode'] == 'SERVO' else ('dac_code', 'dac_writes')
+    drive = {'SERVO': ('servo_target_mv',), 'SERVO_Q': ('servo_target_q',)}.get(
+        x['dac_mode'], ('dac_code', 'dac_writes'))
     return tuple(x[k] for k in ('campaign','campaign_id','capture','lap_model','lap_revision','reset','cadence',
                                  'high_delay_ns','dac_mode','threshold_mv', *drive))
 
@@ -980,7 +984,10 @@ def summary(rows, args):
     n = sum(column(rows,'pairs'))
     gaps = sum(a['sequence']+1 != b['sequence'] or a['update']+1 != b['update']
                for a,b in zip(rows,rows[1:]))
-    if first['dac_mode'] == 'SERVO':
+    if first['dac_mode'] == 'SERVO_Q':
+        codes = [int(r['dac_code']) for r in rows]
+        drive = f"SERVO Q {first['servo_target_q']:.5f}  DAC {min(codes)}..{max(codes)}"
+    elif first['dac_mode'] == 'SERVO':
         codes = [int(r['dac_code']) for r in rows]
         drive = f"SERVO HIGH1 {first['servo_target_mv']:g} mV  DAC {min(codes)}..{max(codes)}"
     else:
