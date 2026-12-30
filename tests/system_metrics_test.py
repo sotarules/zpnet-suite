@@ -117,15 +117,20 @@ class SystemIntegration(unittest.TestCase):
         self.assertNotIn("NOMINAL", "\n".join(metrics.system_readout()))
 
     def test_clocks_no_longer_renders_readiness_grid(self):
-        with patch.object(metrics, "_recoverable_status", return_value="YES"), \
+        with patch.object(metrics, "_recoverable_status", return_value="NOMINAL") as recovery, \
                 patch.object(metrics.last_tempest, "get", return_value=None), \
                 patch.object(metrics._PHOTONS_LIVE_TAP, "latest", return_value={}):
             for snapshot in (self.live.get.return_value, {}):
                 self.live.get.return_value = snapshot
                 text = "\n".join(metrics.clocks_combined_readout())
                 self.assertIn("OCXO1", text)
+                self.assertNotIn("RECOVERABLE", text)
                 self.assertNotRegex(text, r"OBS_EDGE|QTIMER_CNT|CTR32_LINE|PPS/V_AUTH|"
                                           r"ALPHA_EPOCH|DWT_CAL|STATIC_PRED|OCXO_ORIGIN")
+
+            recovery.return_value = "HOLD"
+            self.live.get.return_value = dict(telemetry(12.25), clocks={})
+            self.assertIn("RECOVERABLE: HOLD", metrics.clocks_combined_readout()[0])
 
     def test_system_shortcuts_lock_scroll_and_resize(self):
         self.assertEqual(metrics.READOUTS[-1], ("SYSTEM", metrics.system_readout, True))

@@ -143,17 +143,17 @@ class Fixed(unittest.TestCase):
             latest["nor12r"] = nor12r.fixed_result(fixed(1, 200., 340.))
             self.assertFalse(core.cmd_start(args)["success"])
             b = latest["nor12r"] = nor12r.raw_result(fixed(1))
-            b["lap_buckets"] = {"60_min": None}
+            b["lap_buckets"] = {"60_min": {"mean_lap_ns": 5151.}}
             self.assertFalse(core.cmd_start(args)["success"])
-            b["lap_buckets"]["60_min"] = {"mean_lap_ns": 5150.}
+            b["lap_buckets"] = {"10_min": {"mean_lap_ns": 5150.}}
             with patch.dict(b, lap_ns=None, adjustment_ns=None):
-                self.assertFalse(core.cmd_start(args)["success"])  # stale hour while on HOLD
+                self.assertFalse(core.cmd_start(args)["success"])  # stale mean while on HOLD
             db.assert_not_called()
             command.assert_not_called()
             self.assertTrue(core.cmd_start(args)["success"])  # zero addition, not a missing LAP
             self.assertEqual(core._active_campaign["lap_model"], "NOR14-HIGH1")
             master = json.loads(cur.execute.call_args.args[1][2])
-            self.assertEqual((master["lap_model"], master["lap_bookend_window"]), ("NOR14-HIGH1", "60_min"))
+            self.assertEqual((master["lap_model"], master["lap_bookend_window"]), ("NOR14-HIGH1", "10_min"))
 
     def test_campaign_unequal_races_mid_run_restart_and_missing_pair(self):
         analysis, counts = core.AnalysisState(), {}

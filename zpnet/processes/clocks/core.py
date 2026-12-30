@@ -14196,7 +14196,6 @@ def _build_canonical_clocks_state(
     if "end_campaign" in clocks_fragment:
         state["end_campaign"] = clocks_fragment["end_campaign"]
         state["end_public_count"] = clocks_fragment["end_public_count"]
-        state["end_ppb_window"] = TEMPEST_PPB_BOOKEND_WINDOW
         state["end_ratio"] = _tempest_ratio(clocks_fragment["end_ratio"])
         if "end_campaign_start_sequence" in clocks_fragment:
             state["end_campaign_start_sequence"] = clocks_fragment["end_campaign_start_sequence"]
@@ -14241,9 +14240,9 @@ def _set_clocks_persistence_worker_phase(
     _diag["clocks_persistence_worker"] = snapshot
 
 
-# The live hour supplies both boundaries. Resumed campaigns retain their original START.
-TEMPEST_PPB_START_WINDOW = "60_min"
-TEMPEST_PPB_BOOKEND_WINDOW = "60_min"
+# Freeze the same rolling population for START, live DELTA and STOP.
+TEMPEST_PPB_BOOKEND_WINDOW = "10_min"
+TEMPEST_PPB_START_WINDOW = TEMPEST_PPB_BOOKEND_WINDOW
 _TEMPEST_WINDOW_SECONDS = {"60_sec": PPB_60_SEC_SECONDS, "10_min": PPB_10_MIN_SECONDS,
                            "60_min": PPB_60_MIN_SECONDS}
 
@@ -15251,6 +15250,9 @@ def _clocks_state_loop(active_master=None) -> None:
                         thermal_endpoints.append((pps, state["temperature_monitor"]["current_c"]))
                     means.publish(state, _ocxo_history_source, startup=startup_unresolved,
                                   ingress_utc=ingress_utc)
+                # A flash cut closes the outgoing campaign before selecting the new window.
+                if "end_campaign" in state and state["end_campaign"] == start_name:
+                    state["end_ppb_window"] = start_window
                 campaign = _state_campaign(state)
                 if campaign and not preclassification_newborn:
                     campaign.update(ratio_start)
@@ -15286,7 +15288,7 @@ def _clocks_state_loop(active_master=None) -> None:
                     campaign["start_ppb"] = start_ppb if name == start_name else None
                     campaign["start_altitude_m"] = start_alt if name == start_name else None
                     campaign["ppb_start_window"] = start_window
-                    campaign["ppb_bookend_window"] = TEMPEST_PPB_BOOKEND_WINDOW
+                    campaign["ppb_bookend_window"] = start_window
                 if preclassification_newborn:
                     _diag["startup_preclassification_rows_non_authoritative"] = (
                         _diag.get("startup_preclassification_rows_non_authoritative", 0) + 1

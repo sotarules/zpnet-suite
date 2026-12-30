@@ -89,16 +89,16 @@ class TestClocksRatio(unittest.TestCase):
         first = {"sequence": 1001, "campaign": {"public_count": 1}}
         with patch("zpnet.processes.clocks.core._latest_clocks", prior):
             start = _tempest_start_boundary(first, checkpoint, TEMPEST_PPB_START_WINDOW)
-            self.assertEqual(start, ({"ocxo1": 2.0, "ocxo2": -3.0}, 77, None, prior["published_at_utc"]))
+            self.assertEqual(start, ({"ocxo1": 5.0, "ocxo2": 6.0}, 77, None, prior["published_at_utc"]))
             self.assertEqual(_tempest_start_boundary(first, checkpoint, "60_sec")[0], {"ocxo1": 0.0, "ocxo2": -1.0})
-            historic = _tempest_start_boundary(first, checkpoint, "10_min")
-            self.assertEqual(historic[0], {"ocxo1": 5.0, "ocxo2": 6.0})
+            historic = _tempest_start_boundary(first, checkpoint, "60_min")
+            self.assertEqual(historic[0], {"ocxo1": 2.0, "ocxo2": -3.0})
             later = {"sequence": 1002, "campaign": {"public_count": 2}}
             self.assertEqual(_tempest_start_boundary(later, checkpoint, "60_sec"), (None,) * 4)
             later["campaign"]["start_after_sequence"] = 1000
             self.assertEqual(_tempest_start_boundary(later, checkpoint, TEMPEST_PPB_START_WINDOW), start)
 
-    def test_missed_hour_start_uses_the_producer_minute_anchor(self):
+    def test_missed_start_uses_the_matching_producer_anchor(self):
         def endpoint(seq, error=0):
             return dict(rolling_sequence=seq, interval_count=seq, reference_ns=seq * 10**9,
                         ocxo1_error_ns=error, ocxo2_error_ns=-2 * error)
@@ -111,8 +111,11 @@ class TestClocksRatio(unittest.TestCase):
         prior = {"sequence": 4029, "clocks": {"stats": {"reset_count": 2, "update_count": 4029}}}
         first = {"sequence": 4031, "campaign": {"public_count": 1, "start_after_sequence": 4030}}
         with patch("zpnet.processes.clocks.core._latest_clocks", prior):
-            self.assertEqual(_tempest_start_boundary(first, checkpoint, TEMPEST_PPB_START_WINDOW),
+            self.assertEqual(_tempest_start_boundary(first, checkpoint, "60_min"),
                              ({"ocxo1": 1.0, "ocxo2": -2.0}, None, None, None))
+            checkpoint["second_history"].insert(0, endpoint(3430, 2349))
+            self.assertEqual(_tempest_start_boundary(first, checkpoint, TEMPEST_PPB_START_WINDOW),
+                             ({"ocxo1": 2.0, "ocxo2": -4.0}, None, None, None))
 
     def test_handoff_preserves_reference_without_seeding_counts(self):
         elapsed = 9000 * 10**9

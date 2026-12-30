@@ -221,8 +221,8 @@ class Residual(unittest.TestCase):
                     self.assertEqual(report["nor12r"], row["nor12r"])
                     self.assertEqual(report["campaign_stats"]["mean_lap_ns"], 5150.)
                     self.assertEqual(boundary["raw_latest_lap_ns"], 5150.)
-                    self.assertEqual(boundary["lap_bookend_window"], "60_min")
-                    self.assertEqual(boundary["latest_lap_ns"], core._lap_bookend(row, "60_min"))
+                    self.assertEqual(boundary["lap_bookend_window"], "10_min")
+                    self.assertEqual(boundary["latest_lap_ns"], core._lap_bookend(row, "10_min"))
                     self.assertEqual(boundary["mean_lap_ns"], row["campaign"]["mean_lap_ns"])
                 if seq == 2:
                     snapshot = dict(temperature_rolling=thermal, lap_scatter=scatter,

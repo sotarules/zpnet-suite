@@ -1907,7 +1907,7 @@ PHOTONS_EMPTY_HEARTBEAT_LEGACY_LAUNCH_SURROGATE = "LD_ON_FALLING_EDGE"
 PHOTONS_LAP_SEMANTICS = "MEAN_LAP_NS_V1"
 PHOTONS_LEGACY_PPB_SEMANTICS = "LAP_BASELINE_NS_OFFSET_V1"
 # Freeze at START. Keep 60_sec as the historical default for untagged campaigns.
-LANTERN_LAP_BOOKEND_WINDOW = "60_min"
+LANTERN_LAP_BOOKEND_WINDOW = "10_min"
 
 PHOTONS_RECOVERY_SCHEMA_VERSION = 1
 PHOTONS_RECOVERY_CHUNK_MAX_ENDPOINTS = 4
@@ -11277,7 +11277,7 @@ def cmd_start(args: Optional[dict]) -> dict:
                     "started_at": started_at,
                     "boundary_contract": "TEENSY_AUTHORED_PUBLISHED_FRAGMENT_BOUNDARY",
                     "start_boundary_pending": True,
-                    "lap_bookend_window": "10_min" if use15 else LANTERN_LAP_BOOKEND_WINDOW,
+                    "lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW,
                     "lap_model": (nor15.NOR15_MODEL if use15 else
                                   nor12r.HIGH1_MODEL if pin.get("sensor") == "high1" else nor12r.Q_MODEL),
                     "instrument_always_on": True,

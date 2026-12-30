@@ -1218,19 +1218,21 @@ def _get_campaign_rows() -> list[dict]:
                 """
                 WITH runs AS (
                     SELECT id, ts, campaign, active, payload,
-                           COALESCE(payload->>'ppb_bookend_window', '60_sec') AS win
+                           COALESCE(payload->>'ppb_bookend_window', '60_sec') AS win,
+                           payload->>'ppb_bookend_window' = '10_min'
+                               AND NOT (payload ? 'ppb_start_window') AS legacy_ten
                     FROM campaign_master WHERE campaign_type = 'TEMPEST'
                 )
                 SELECT r.id, r.campaign, r.active,
-                       CASE WHEN r.win = '10_min' THEN '60_sec' ELSE r.win END AS ppb_bookend_window,
-                       CASE WHEN r.win = '10_min' THEN '60_sec'
+                       CASE WHEN r.legacy_ten THEN '60_sec' ELSE r.win END AS ppb_bookend_window,
+                       CASE WHEN r.legacy_ten THEN '60_sec'
                             ELSE COALESCE(r.payload->>'ppb_start_window', r.win) END AS ppb_start_window,
                        r.payload ->> 'start_altitude_m' AS start_altitude_m,
                        CASE WHEN r.active THEN r.payload ->> 'latest_altitude_m'
                             ELSE r.payload ->> 'end_altitude_m' END AS end_altitude_m,
-                       CASE WHEN r.win = '10_min' THEN archive.minutes->'start'
+                       CASE WHEN r.legacy_ten THEN archive.minutes->'start'
                             ELSE r.payload->'start_ppb' END AS start_ppb,
-                       CASE WHEN r.win = '10_min' THEN archive.minutes->'end'
+                       CASE WHEN r.legacy_ten THEN archive.minutes->'end'
                             ELSE r.payload->(CASE WHEN r.active THEN 'latest_ppb' ELSE 'end_ppb' END) END AS end_ppb,
                        r.payload -> 'mean_ppb' AS mean_ppb,
                        COALESCE(CASE WHEN NOT r.active THEN NULLIF(r.payload->'end_ratio', 'null'::jsonb) END,
@@ -1275,7 +1277,7 @@ def _get_campaign_rows() -> list[dict]:
                            AND id >= (SELECT max(id) FROM campaign_detail) - 64
                          ORDER BY id DESC LIMIT 1)
                     ) d
-                    WHERE r.win = '10_min'
+                    WHERE r.legacy_ten
                       AND d.payload->>'schema' = 'CLOCKS_V4'
                       AND NOT (d.payload @> '{"holistic_restore_superseded":true}'
                                OR d.payload @> '{"startup_lifetime_unclassified":true}')
@@ -1479,21 +1481,16 @@ def clocks_combined_readout() -> list[str]:
     elapsed = r.get("campaign_elapsed") or "00:00:00"
     instrument_elapsed = r.get("instrument_elapsed") or "00:00:00"
 
-    servo_state = _servo_state(r)
-
-    servo_str = servo_state
-    recoverable_str = _recoverable_status(CLOCKS_RECOVERY_CONFIG_KEY)
-
     active = state == "STARTED"
     if active:
         identity = f"CAMPAIGN: {campaign}  ELAPSED: {elapsed}"
     else:
         identity = f"CAMPAIGN: STOPPED  INSTRUMENT: {instrument_elapsed}"
-    lines.append(
-        identity
-        + f"    SERVO: {servo_str}"
-        + f"    RECOVERABLE: {recoverable_str}"
-    )
+    line = identity + f"    SERVO: {_servo_state(r)}"
+    recoverable = _recoverable_status(CLOCKS_RECOVERY_CONFIG_KEY)
+    if recoverable != "NOMINAL":
+        line += f"    RECOVERABLE: {recoverable}"
+    lines.append(line)
     lines.append("")
 
     # Span the first two LIVE buckets including their separator.

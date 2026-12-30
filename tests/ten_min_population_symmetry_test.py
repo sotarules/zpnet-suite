@@ -36,6 +36,7 @@ def function(tree, name):
 
 def isolate(tree, names, namespace):
     namespace["Q_MODELS"] = voltage.Q_MODELS
+    namespace["HIGH1_MODEL"] = voltage.HIGH1_MODEL
     nodes = [function(tree, name) for name in names]
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     module = ast.fix_missing_locations(ast.Module(body=[future, *nodes], type_ignores=[]))
@@ -124,7 +125,7 @@ def test_photons_bookends():
     assert ns["_master_campaign_mean_lap"]({"report": {"instrument_stats": stats}}) is None
 
     code = source("zpnet/processes/photons/core.py")
-    for required in ('LANTERN_LAP_BOOKEND_WINDOW = "60_min"',
+    for required in ('LANTERN_LAP_BOOKEND_WINDOW = "10_min"',
                      '"lap_bookend_window": LANTERN_LAP_BOOKEND_WINDOW',
                      '"lap_bookend_window": master_payload.get("lap_bookend_window", "60_sec")',
                      '"latest_lap_ns": _lap_bookend(',
@@ -900,6 +901,11 @@ def test_photons_campaign_metrics_decoder():
     assert listed_rows()[0][5:8] == ["5,155.250000", "5.4", "+7.850000"]
     assert namespace["_photons_summary"](live)["buckets"]["10_min"] is None
     for record in (rows[0], live["campaign"]):
+        record["lap_bookend_window"] = "10_min"
+    assert listed_rows()[0][5:8] == ["---", "5.4", "---"]
+    live["nor12r"]["lap_buckets"]["10_min"] = {"sample_count": 600, "mean_lap_ns": 5147.75}
+    assert listed_rows()[0][2:8] == ["10-MIN", "5,147.400000", "5.2", "5,147.750000", "5.4", "+0.350000"]
+    for record in (rows[0], live["campaign"]):
         record["lap_bookend_window"] = "60_min"
     assert listed_rows()[0][5:8] == ["---", "5.4", "---"]
     live["nor12r"]["lap_buckets"]["60_min"] = {"sample_count": 8000, "mean_lap_ns": 5148.25}
@@ -935,11 +941,10 @@ def test_photons_campaign_metrics_decoder():
     assert stopped == ["Drive", "13", "60-SEC", "5,147.400000", "5.2", "5,148.500000",
                        "7.2", "+1.100000", "2.0", "5,150.100000"], stopped
 
-    # A ten-minute historical START can accompany a recovered one-minute
-    # END, but they must never be subtracted as if they were the same window.
-    rows[1]["lap_bookend_window"] = "10_min"
-    assert listed_rows()[1] == ["Previous60", "61", "10-MIN", "5,146.500000", "5.0",
-                                "5,147.900000", "5.3", "---", "0.3", "5,147.000000"]
+    # A stopped campaign keeps its own window and final LAP.
+    rows[0]["lap_bookend_window"] = "10_min"
+    assert listed_rows()[0][2:8] == ["10-MIN", "5,147.400000", "5.2", "5,148.500000", "7.2", "+1.100000"]
+    assert listed_rows()[1] == closed
 
 
 def main(argv):
@@ -950,7 +955,7 @@ def main(argv):
         test_photons_detail_lap_source()
         test_photons_temperature_windows()
         test_photons_campaign_metrics_decoder()
-        print("PHOTONS: hour bookends, RAW, NOR12R, NOR13-B and NOR14-alpha Metrics/Stats PASS")
+        print("PHOTONS: 10-MIN bookends, RAW, NOR12R, NOR13-B and NOR14-alpha Metrics/Stats PASS")
         return 0
     assert len(argv) == 1, "usage: zt ten_min_population_symmetry_test [--nor12]"
     test_photons_bookends()

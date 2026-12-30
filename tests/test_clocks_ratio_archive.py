@@ -112,8 +112,8 @@ class TestClocksRatioArchive(unittest.TestCase):
             # Ratio2 has a ten-minute endpoint, but its detail has no one-minute reading.
             self.assertIsNone(listed["Ratio2"]["end_ppb"])
 
-            # The first hourly LIVE reading upgrades the open master, preserving its frozen start.
-            live = row("Ratio3", 2, second, TEMPEST_PPB_BOOKEND_WINDOW, 3, 6, 2400)
+            # Replay an hourly campaign with its original frozen start.
+            live = row("Ratio3", 2, second, "60_min", 3, 6, 2400)
             live["campaign"]["ppb_start_window"] = "60_min"
             live["clocks"]["stats"]["ocxo1"]["ppb_buckets"].update({"60_sec": 90, "60_min": 1.25})
             live["clocks"]["stats"]["ocxo2"]["ppb_buckets"]["60_min"] = 0.0
@@ -128,7 +128,7 @@ class TestClocksRatioArchive(unittest.TestCase):
             # It owns its own PPS, including its altitude, and is idempotent.
             marker = row("Ratio3", 3, second, "60_sec", -2, 4, 2530)
             del marker["campaign"]
-            marker.update(sequence=1004, end_campaign="Ratio3", end_public_count=3, end_ppb_window=TEMPEST_PPB_BOOKEND_WINDOW,
+            marker.update(sequence=1004, end_campaign="Ratio3", end_public_count=3, end_ppb_window="60_min",
                           end_ratio=second, published_at_utc="2026-12-01T08:00:04Z")
             marker["clocks"]["stats"]["ocxo1"]["ppb_buckets"].update({"60_sec": -0.75, "60_min": -0.5})
             marker["clocks"]["stats"]["ocxo2"]["ppb_buckets"]["60_min"] = 2.0
@@ -155,3 +155,19 @@ class TestClocksRatioArchive(unittest.TestCase):
             self.assertEqual(at_upgrade["ppb_bookend_window"], "60_min")
             self.assertEqual(at_upgrade["start_ppb"], {"ocxo1": 2, "ocxo2": 1})
             self.assertEqual(at_upgrade["end_ppb"], stopped["end_ppb"])
+
+            # Current ten-minute campaigns carry both window keys, unlike Ratio2.
+            window = TEMPEST_PPB_BOOKEND_WINDOW
+            conn.execute("INSERT INTO campaign_master (campaign_type,campaign,active,payload) "
+                         "VALUES ('TEMPEST','Ten',true,%s)", (Jsonb(
+                             {"ppb_start_window": window, "ppb_bookend_window": window}),))
+            with conn.cursor() as cur:
+                _persist_tempest_endpoints(cur, row("Ten", 1, newborn, window, 3, 6, 2200))
+                current = campaign_list()["Ten"]
+                self.assertEqual(current["ppb_start_window"], "10_min")
+                self.assertEqual(current["end_ppb"], {"ocxo1": 3, "ocxo2": 6})
+                _persist_tempest_endpoints(cur, dict(marker, end_campaign="Ten", end_ppb_window=window))
+            closed = campaign_list()["Ten"]
+            self.assertEqual(closed["ppb_bookend_window"], "10_min")
+            self.assertEqual(closed["start_ppb"], {"ocxo1": 7, "ocxo2": -7})
+            self.assertEqual(closed["end_ppb"], {"ocxo1": -2, "ocxo2": 4})
