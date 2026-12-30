@@ -6,6 +6,7 @@ from itertools import zip_longest
 
 from zpnet.shared.display_format import nor14_baseline
 from zpnet.shared.nor14_grid import Surface, POLICY
+from zpnet.shared.photons_advisory import advisory
 from zpnet.shared.photons_voltage import HIGH1_MODEL, Q_MODELS
 
 
@@ -183,7 +184,8 @@ def _timing(lap, width):
         role = _EVIDENCE_ROLE[lap["quality"]]
         label = f"APPLIED  Weight {_num(lap['fall_weight'])}   Evidence {lap['quality']}"
     elif source == "APPLIED":
-        role, label = "many", f"APPLIED  Using learned weight {_num(lap['fall_weight'])}"
+        kind = "fixed" if lap["model"] == "NOR15" else "learned"
+        role, label = "many", f"APPLIED  Using {kind} weight {_num(lap['fall_weight'])}"
     elif source == "PROVISIONAL":
         role, label = "warning", f"PROVISIONAL  Early estimate {_num(lap['fall_weight'])}"
     elif source == "INTERPOLATED":
@@ -623,7 +625,7 @@ def _nor15_panel(row, width):
     dac = row.get("laser_dac") or {}
     drive = "SERVO" if dac.get("mode") == "SERVO" else "FIXED DRIVE"
     code = dac.get("commanded_code", c["dac_code"])
-    return [_title(f"NOR15   {drive}   PROVISIONAL"), "",
+    return [_title(f"NOR15   {drive}   {advisory(row)[1]}"), "",
             f"Revision {c['revision']}   DAC code {code}   wF {c['fall_weight']:.9f}   b {c['b_ns']:+.6f} ns",
             f"Assumed threshold {c['threshold_mv']} mV   HIGH1 {_num(c['high1_mv'])}   LOW1 {_num(c['low1_mv'])}",
             f"PD {_num(c['pd_c'])} C   RTD {_num(c['rtd_c'])} C   FL-RL {_num(c['delta_ns'])} ns",

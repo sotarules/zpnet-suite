@@ -2199,7 +2199,10 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
     fields = [("LAP N", "n", ",d"), ("SD PS", "sd_ps", ",.3f"), ("SE PS", "se_ps", ",.3f")]
     show_sources = ((payload.get("nor12r") or {}).get("model") in Q_MODELS and
                     (payload.get("nor14_calibration") or {}).get("lookup") != GRID_POLICY)
-    if show_sources:
+    if show_sources and payload["nor12r"]["model"] == "NOR15":
+        fields.extend([("APPLIED", "applied_seconds", ",d"), ("PROV N", "provisional_seconds", ",d"),
+                       ("UNAVAIL", "unavailable_seconds", ",d"), ("MISSING", "missing_seconds", ",d")])
+    elif show_sources:
         fields.append(("FIXED N", "fixed_seconds", ",d"))
         fields.append(("INTERP N", "interpolated_seconds", ",d"))
         fields.append(("CLAMP N", "clamped_seconds", ",d"))
@@ -2367,6 +2370,8 @@ def _science_lamps(lines, live, stale):
         label = check.get("label", "STALE" if stale else "WAITING")
         detail = check.get("detail", "")
         tone = "many" if status == "NOMINAL" else "error" if status == "HOLD" else "warning"
+        if key == "THERMAL_STABILITY" and check:
+            tone = "many"  # Live witness only, including DRIFT and WARMUP.
         lines[i] = nor14.PanelLine((None, lines[i].ljust(column)),
             ("title" if key == "SCIENCE_READY" else None, f"{title:<20}"),
             (tone, "● "+label), (None, " " * max(2, 13-len(label)) + detail))
@@ -2411,7 +2416,8 @@ def photons_detail_readout() -> list[str]:
     rolling_rows = _photons_rolling_rows(payloads)
     line = (f"CAMPAIGN: {name}  NORMALIZATION: {normalization}"
             f"  ELAPSED: {_seconds_to_hms(summary['seconds'])}")
-    line += f"  RECOVERABLE: {str(recoverable).upper()}"
+    if recoverable != "NOMINAL":
+        line += f"  RECOVERABLE: {str(recoverable).upper()}"
     stale = _PHOTONS_LIVE_TAP.stale()
     drive = live.get("servo")
     if drive:

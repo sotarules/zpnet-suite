@@ -102,6 +102,7 @@ class AlphaMetrics(unittest.TestCase):
                 patch.object(metrics._PHOTONS_LIVE_TAP, "stale", return_value=False):
             lines = metrics.photons_detail_readout()
             self.assertIn("NORMALIZATION: NOR14-QFI", lines[0])
+            self.assertNotIn("RECOVERABLE:", lines[0])
             self.assertIn("FIXED 0.33 NO_COVERAGE", lines[0])
             self.assertEqual(lines[0].tone, "amber")
             self.assertEqual(lines[3].split()[1:5], ["5,130.000000", "---", "---", "5,130.250000"])

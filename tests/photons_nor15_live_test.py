@@ -83,9 +83,15 @@ class Live(unittest.TestCase):
         expected = 5154 - 30*.698693 + 10.629809
         self.assertAlmostEqual(lap["lap_ns"], expected)
         self.assertEqual(lap["raw_ns"], 5141)
+        self.assertEqual((lap["source"], lap["reason"]), ("APPLIED", "APPLIED"))
+        window = core.LapScatter().ingest(row)["windows"]["1_sec"]
+        self.assertEqual((window["applied_seconds"], window["provisional_seconds"]), (1, 0))
+        self.assertIn("NOMINAL", nor14.render(row, False, None)[0])
         self.assertIn("+10.629809 ns", str(nor14.render(row, False, None)))
         row.update(servo={}, measurement=dict(normalization_id=nor15.NOR11_MODEL))
         check_nor12r(row, dict(n=800, mean=5141))
+        old = dict(lap, source="PROVISIONAL", reason="PROVISIONAL")
+        check_nor12r(dict(row, nor12r=old), dict(n=800, mean=5141))
         lap["b_ns"] = 0.
         with self.assertRaises(ValueError):
             check_nor12r(row, dict(n=800, mean=5141))

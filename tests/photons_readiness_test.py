@@ -64,7 +64,10 @@ class Ready(unittest.TestCase):
         r["temperature_stats"]["windows"]["600"]["rtd"]["complete"] = False
         r["lap_scatter"]["windows"]["10_min"]["n"] = 599
         a = score(r)
-        self.assertEqual(a["blockers"], list(LABELS)[:-1])
+        self.assertEqual(a["blockers"], [
+            "LASER_DRIVE", "OPTICAL_SIGNAL", "EDGE_SEPARATION", "THERMAL_ENVELOPE",
+            "PAIR_ACQUISITION", "POPULATION",
+        ])
         self.assertEqual(a["status"], "HOLD")
         self.assertEqual(a["checks"]["POPULATION"]["label"], "GAPS")
 
@@ -73,10 +76,15 @@ class Ready(unittest.TestCase):
         r["temperature_stats"]["windows"]["60"]["pd"]["mean_c"] = 30.2
         r["temperature_stats"]["windows"]["60"]["rtd"]["mean_c"] = 29.8
         self.assertEqual(score(r)["status"], "NOMINAL")
+        self.assertEqual(r["science_ready"]["checks"]["THERMAL_STABILITY"]["label"], "STABLE")
         lap = r["nor12r"].copy()
         r["temperature_stats"]["windows"]["60"]["rtd"]["mean_c"] = 29.799
+        a = nor15.readiness(r)
+        self.assertEqual(a["checks"]["THERMAL_STABILITY"]["label"], "DRIFT")
+        self.assertEqual(a["status"], "NOMINAL")
+        self.assertEqual(a["blockers"], [])
         r["lap_scatter"]["windows"]["10_min"].update(n=599, span_seconds=599)
-        self.assertEqual(nor15.readiness(r)["blockers"], ["THERMAL_STABILITY", "POPULATION"])
+        self.assertEqual(nor15.readiness(r)["blockers"], ["POPULATION"])
         self.assertEqual(r["nor12r"], lap)
 
     def test_system_snapshot_and_expiry(self):
@@ -156,7 +164,16 @@ class Ready(unittest.TestCase):
             self.assertEqual(r["nor14_calibration"]["pd_c"], pd)
         self.assertIn("pd_range_c", saved)
         r["temperature_stats"]["windows"]["60"]["pd"]["mean_c"] = 30.3
-        self.assertEqual(score(r)["blockers"], ["THERMAL_STABILITY"])
+        for complete, label in ((True, "DRIFT"), (False, "WARMUP")):
+            r["temperature_stats"]["windows"]["600"]["pd"]["complete"] = complete
+            a = score(r)
+            self.assertEqual(a["status"], "NOMINAL")
+            self.assertEqual(a["blockers"], [])
+            lines = [""] * (3 + len(LABELS))
+            metrics._science_lamps(lines, r, False)
+            line = next(s for s in lines if "THERMAL STABILITY" in s)
+            self.assertIn("● " + label, line)
+            self.assertEqual(line.spans[-1][2], "many")
         saved["fall_weight"] = 0.5
         score(r)
         self.assertEqual(r["nor14_calibration"]["status"], "PIN_MISMATCH")
@@ -183,6 +200,30 @@ class Ready(unittest.TestCase):
         r["rtd"]["age_ms"] = 4000
         self.assertIn("RTD     ---    [32,34.5] C", render())
         self.assertTrue(render(stale=True).rstrip().endswith("● STALE"))
+
+    def test_coyote_production_display(self):
+        r = sample()
+        r["laser_dac"]["threshold_mv"] = 375
+        r["photons"]["nor14"].update(r=5154*480, f2=5124*960)
+        r["rtd"]["raw_temperature_c"] = 33.
+        cache = Mock()
+        cache.age_s.side_effect = {"PHOTONS": 1, "CLOCKS": None}.get
+        cache.get.return_value = r
+        with patch.object(stats.last_lantern, "get", return_value=None), \
+             patch.object(stats.last_tempest, "get", return_value=None):
+            for n, tone in ((600, "green"), (599, "amber")):
+                r["lap_scatter"]["windows"]["10_min"]["n"] = n
+                score(r)
+                frame = stats.snapshot(cache)
+                _, panel, lantern, _ = stats.display_model(frame)["sections"]
+                self.assertEqual(panel["tone"], tone)
+                self.assertIn("NOR15 NOMINAL", panel["rows"][0]["label"])
+                self.assertEqual(panel["rows"][1]["label"], "wF · FIXED")
+                self.assertEqual((lantern["tone"], lantern["badge"]), ("green", "NORM: ● NOMINAL"))
+            r["photons"]["nor14"].update(f2=5154*960)
+            score(r)
+            self.assertEqual(photons_section(stats.snapshot(cache))["tone"], "red")
+            self.assertEqual(metrics.advisory(r)[0], "red")
 
     def test_metrics_and_stats(self):
         r = sample()

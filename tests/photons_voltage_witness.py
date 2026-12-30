@@ -339,7 +339,9 @@ def check_nor14q(photons, raw, result, threshold=270):
                 raise ValueError('HIGH1 applied without a current amplitude')
             expect_close(result['high1_mv'], pd['high1_mv'], f'{model} HIGH1 mV', 1e-9)
         if model == NOR15_MODEL:
-            if (source != 'PROVISIONAL' or result['q'] is not None or not pd_low_statistics(pd)['count']
+            # Pre-promotion Coyote records retain their original source.
+            sources = ('APPLIED', 'PROVISIONAL') if result['revision'] == 3 else ('PROVISIONAL',)
+            if (source not in sources or result['q'] is not None or not pd_low_statistics(pd)['count']
                     or not pd['low1_mv'] < threshold < pd['high1_mv']):
                 raise ValueError('NOR15 crossing or source mismatch')
             inputs = photons['nor14']['input']

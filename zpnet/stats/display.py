@@ -72,6 +72,8 @@ def photons_section(frame):
             if grade not in ("PRIOR", "ENDPOINT", "BRIDGE", "WEAK", "LEGACY",
                               "DIRECT", "SINGLE", "REPEATED"):
                 grade = "---"
+            if frame["lap_model"] == "NOR15" and frame.get("lap_source") == "APPLIED":
+                grade = "FIXED"
             high = frame["lap_model"] in (HIGH1_MODEL, "NOR15")
             axis = "HIGH1" if high else "q"
             signal = {"label": axis if unit else axis + " · " + label,
@@ -101,10 +103,12 @@ def photons_section(frame):
     rev = f" · REV {revision}" if type(revision) is int else ""
     if mode == "NOR15":
         ready = frame.get("science_ready") == "NOMINAL"
-        timed = frame.get("lap_source") == "PROVISIONAL"
+        source = frame.get("lap_source")
+        timed = source in ("APPLIED", "PROVISIONAL")
+        label = "NOR15 NOMINAL" if source == "APPLIED" else "NOR15 PROVISIONAL"
         badge = "SCIENCE READY" if ready and timed else "SCIENCE READY · HOLD"
         return panel(badge, "green" if ready and timed else "amber" if timed else "red",
-                     "NOR15 PROVISIONAL" if timed else frame.get("lap_reason") or "NO LAP")
+                     label if timed else frame.get("lap_reason") or "NO LAP")
     if mode not in ("AUTO", "FROZEN"):
         return panel("MODE UNKNOWN", "idle", "NOR14")
 

@@ -85,9 +85,8 @@ def reason(row, edge, high, low, delta, cfg):
         return "CROSSOVER" if abs(delta) < 1 else "OTHER_SIDE"
     if high is None or low is None or not low < cfg["threshold_mv"] < high:
         return "SIGNAL"
-    # Thermal qualification belongs to SCIENCE_READY,
-    # not provisional measurement availability.
-    return "PROVISIONAL"
+    # Science readiness is independent of applying the fixed calibration.
+    return "APPLIED" if cfg["revision"] == COYOTE["revision"] else "PROVISIONAL"
 
 
 def apply(row):
@@ -100,7 +99,7 @@ def apply(row):
     rtd = temperature(row.get("rtd"))
     status = reason(row, edge, high, low, delta, cfg)
     b = cfg.get("b_ns", 0.)
-    lap = edge["lap_ns"] + b if status == "PROVISIONAL" else None
+    lap = edge["lap_ns"] + b if status in ("APPLIED", "PROVISIONAL") else None
     row["nor14_calibration"] = dict(cfg, schema="PI_PHOTONS_NOR15_V1", mode=NOR15_MODEL,
         q=None, direction="ALL", status=status, gate=dict(reason=status),
         high1_mv=high, low1_mv=low, delta_ns=delta, pd_c=pd, rtd_c=rtd,
@@ -171,7 +170,9 @@ def readiness(row):
     lamp("POPULATION", mature, "MATURE", "FILLING" if window["span_seconds"] < 600 else "GAPS",
          f"{n}/600 s", window["span_seconds"] < 600)
 
-    blocked = [k for k, value in checks.items() if value["status"] != "NOMINAL"]
+    # Keep the stability diagnostic available to SYSTEM without gating science.
+    blocked = [k for k, value in checks.items()
+               if k != "THERMAL_STABILITY" and value["status"] != "NOMINAL"]
     if lap["lap_ns"] is None and not blocked:
         blocked.append(lap["reason"])
     lamp("SCIENCE_READY", not blocked, "READY", "HOLD")
