@@ -31,16 +31,16 @@ def temp(sensor):
         return sensor["raw_temperature_c"]
 
 
-def sample(row, code):
+def sample(row, code, expected_mv=375, expected_hz=1000):
     dac, ph, edge = row["laser_dac"], row["photons"], row["nor14_alpha"]
     threshold = dac["threshold_mv"]
     if (dac["mode"], dac["state"], dac["commanded_code"], dac["readback_input_code"], threshold) != (
-            "MANUAL", "CONFIGURED", code, code, 375):
-        raise ValueError(f"Expected MANUAL code/readback {code} at 375 mV, got {dac['mode']} "
+            "MANUAL", "CONFIGURED", code, code, expected_mv):
+        raise ValueError(f"Expected MANUAL code/readback {code} at {expected_mv} mV, got {dac['mode']} "
                          f"{dac['commanded_code']}/{dac['readback_input_code']} at {threshold} mV.")
     race, pd = ph["race"], ph["pd_out"]
-    if (race["pulse_ns"], race["applied_laps_per_second"], pd["high_delay_target_ns"]) != (4000, 1000, 4700):
-        raise ValueError("Expected 4000 ns pulse, 1000 Hz, 4700 ns HIGH1 request.")
+    if (race["pulse_ns"], race["applied_laps_per_second"], pd["high_delay_target_ns"]) != (4000, expected_hz, 4700):
+        raise ValueError(f"Expected 4000 ns pulse, {expected_hz} Hz, 4700 ns HIGH1 request.")
     high, low = pd.get("high1_mv"), pd.get("low1_mv")
     q = (threshold-low)/(high-low) if None not in (high, low) and low < threshold < high else None
     r, f = edge["rise_ns"], edge["fall_ns"]
