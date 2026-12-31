@@ -29,6 +29,20 @@ struct photons_nor14_t {
   uint64_t tx = 0, tx_sq = 0, rx2_sq = 0;
   uint32_t rx2_min = 0, rx2_max = 0;
 
+  // Pool joint moments only for the selected rise bins at the fragment cut.
+  void merge(const photons_nor14_t& b) {
+    missing_fall += b.missing_fall;
+    delayed_fall += b.delayed_fall;
+    width_outlier += b.width_outlier;
+    tx_outlier += b.tx_outlier;
+    if (!b.n) return;
+    if (!n || b.rx2_min < rx2_min) rx2_min = b.rx2_min;
+    if (b.rx2_max > rx2_max) rx2_max = b.rx2_max;
+    n += b.n;
+    r += b.r; f2 += b.f2; rr += b.rr; ff4 += b.ff4; rf2 += b.rf2;
+    tx += b.tx; tx_sq += b.tx_sq; rx2_sq += b.rx2_sq;
+  }
+
   void observe(uint32_t rise, uint32_t tx_cycles, nor14_tail_t tail) {
     switch (tail.result) {
       case nor14_result_t::OFF: return;

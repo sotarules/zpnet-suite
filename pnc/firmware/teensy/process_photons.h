@@ -155,6 +155,10 @@
 //                           shot replaces the prior report; rejections preserve it.
 //   • REPORT_PHOTONS      — compact always-on instrument + current CAMP report
 //   • REPORT_STATS        — detailed statistical/court/Better-Buckets report
+//   • REPORT_RACES       — last 60 completed fragments, 12 per page, oldest first.
+//                           Optional end=<sequence> is inclusive. Follow older_end.
+//                           Pre-CORE ranks, paired extrema and physical early misses.
+//                           Resets on physical recovery, survives STATS_RESET.
 //   • REPORT_HISTOGRAM    — boot-lifetime raw-cycle histogram: 64 one-cycle bins
 //                           per population, with midpoint inferred from 65 seeds.
 //                           Returns the latest completed SPSC snapshot and requests
@@ -264,7 +268,12 @@ enum class photons_core_state_t : uint8_t {
   FILTERED
 };
 
+enum class draconian_state_t : uint8_t { EMPTY, THIN, CLIPPED, WIDE, JUMP, SPLIT, KEEP };
+
 struct photons_core_snapshot_t {
+  draconian_state_t selection = draconian_state_t::EMPTY;
+  uint32_t before_count = 0, peak_lo = 0, peak_hi = 0;
+  Double before_mean_cycles = 0_D;
   photons_core_state_t state = photons_core_state_t::NO_SAMPLES;
   uint32_t sequence = 0U;
   uint32_t dwt_cycles_per_second = 0U;

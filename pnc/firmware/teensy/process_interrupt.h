@@ -1402,6 +1402,10 @@ enum class interrupt_photodiode_launch_kind_t : uint8_t {
   PULSE,
 };
 
+// Foreground only, after boundary_begin drains and withdraws the shot.
+bool interrupt_photodiode_early_miss(uint32_t launch_dwt, int32_t& rise,
+                                      nor14_tail_t& tail);
+
 void interrupt_photodiode_arm_window(uint32_t launch_dwt,
                                      uint32_t minimum_cycles,
                                      uint32_t maximum_cycles,

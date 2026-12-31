@@ -45,6 +45,19 @@ class Live(unittest.TestCase):
         nor15.apply(row)
         return nor12r.q_result(row, model="NOR15")
 
+    def test_draconian_health(self):
+        ph = fragment()["photons"]
+        race = ph["race"]
+        race["flight_ns"]["n"] = 160
+        ph["science"]["excluded"]["count_this_fragment"] = 640
+        self.assertEqual(nor15.race_health(ph), "LAPS EXCLUDED")
+        race["draconian_excluded_this_fragment"] = 640
+        self.assertEqual(nor15.race_health(ph), "NOMINAL")
+        race["draconian_excluded_this_fragment"] = 600
+        self.assertEqual(nor15.race_health(ph), "LAPS EXCLUDED")
+        race["flight_ns"]["n"] = 0
+        self.assertEqual(nor15.race_health(ph), "NO ACCEPTED LAPS")
+
     def test_select(self):
         with patch.multiple(core, _active_campaign=None, _closing_campaigns=[],
                             _campaign_control_gate=lambda name: None,

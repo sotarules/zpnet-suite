@@ -20,7 +20,7 @@ constexpr uint32_t RREF_OHMS = 4300;
 constexpr uint32_t R0_OHMS = 1000;
 static_assert(MAX31865_SPI_BUS_INDEX == 1, "RTD driver owns SPI1");
 
-enum class Phase : uint8_t { START, OFF_SETTLE, SETTLE, CONVERT };
+enum class Phase : uint8_t { START, OFF_SETTLE, SETTLE, DRAIN, CONVERT, RECOVERY_CONVERT };
 Phase phase = Phase::START;
 uint32_t deadline_ms = 0;
 uint32_t cycle_started_ms = 0;
@@ -189,20 +189,37 @@ void service(void*) {
     deadline_ms = millis() + BIAS_SETTLE_MS;
     return;
   }
-  if (phase == Phase::SETTLE) {
-    snapshot.registers[0] = read_config(&check_spi);
-    snapshot.checked_config = snapshot.registers[0];
-    snapshot.config_trace[snapshot.trace_count++] = snapshot.registers[0];
+  if (phase == Phase::SETTLE || phase == Phase::DRAIN) {
+    const bool recovery = phase == Phase::DRAIN;
+    const uint8_t config = read_config(&check_spi);
+    if (!recovery) {
+      snapshot.config_trace[snapshot.trace_count++] = config;
+      if (config == (CONFIG | BIAS | ONE_SHOT)) {
+        // D5 was already set before our trigger. Leave bias on for one
+        // conversion interval, with CS released and no foreground blocking.
+        phase = Phase::DRAIN;
+        deadline_ms = millis() + CONVERSION_MS;
+        return;
+      }
+    } else {
+      ++snapshot.bias_waits;
+      snapshot.last_wait_attempt = snapshot.attempts;
+      snapshot.last_wait_config = config;
+      snapshot.last_wait_pre_fault = pre_clear_registers[7] & 0xfc;
+    }
+    snapshot.registers[0] = config;
+    snapshot.checked_config = config;
     snapshot.register_count = 1;
     snapshot.check_attempt = snapshot.attempts;
-    snapshot.check = "BIAS_CONFIG";
-    if (snapshot.registers[0] != (CONFIG | BIAS)) {
+    snapshot.check = recovery ? "BIAS_RECHECK" : "BIAS_CONFIG";
+    if (config != (CONFIG | BIAS)) {
       finish(rtd_status_t::SPI_ERROR);
       return;
     }
+    // Discard any old conversion. Only a new one may advance the sequence.
     write_config(CONFIG | BIAS | ONE_SHOT);
     snapshot.config_trace[snapshot.trace_count++] = read_config();
-    phase = Phase::CONVERT;
+    phase = recovery ? Phase::RECOVERY_CONVERT : Phase::CONVERT;
     deadline_ms = millis() + CONVERSION_MS;
     return;
   }
@@ -240,6 +257,13 @@ void service(void*) {
     finish(rtd_status_t::RTD_FAULT);
     return;
   }
+  if (phase == Phase::RECOVERY_CONVERT &&
+      snapshot.config_trace[5] != (CONFIG | BIAS | ONE_SHOT)) {
+    // Require evidence of a fresh trigger even if D5 now reads clear.
+    snapshot.check = "RECOVERY_TRIGGER";
+    finish(rtd_status_t::SPI_ERROR);
+    return;
+  }
   const Double resistance = Double(snapshot.raw_code) * Double(RREF_OHMS) / 32768_D;
   Double temperature;
   if (!temperature_from_ratio(resistance / Double(R0_OHMS), temperature)) {
@@ -251,6 +275,7 @@ void service(void*) {
   snapshot.temperature_c = temperature;
   snapshot.sampled_at_ms = millis();
   ++snapshot.sample_sequence;
+  if (phase == Phase::RECOVERY_CONVERT) ++snapshot.bias_recoveries;
   snapshot.check = "OK";
   finish(rtd_status_t::OK);
 }

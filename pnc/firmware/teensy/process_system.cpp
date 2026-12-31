@@ -2826,7 +2826,14 @@ static FLASHMEM Payload cmd_rtd_report(const Payload& /*args*/) {
   p.add("filter_hz", 60U);
   p.add("sample_period_ms", 1000U);
   Payload diagnostic;
-  diagnostic.add("driver_revision", "2026-10-10.1");
+  diagnostic.add("driver_revision", "2026-12-30.1");
+  diagnostic.add("bias_waits", rtd.bias_waits);
+  diagnostic.add("bias_recoveries", rtd.bias_recoveries);
+  if (rtd.bias_waits) {
+    diagnostic.add("last_wait_attempt", rtd.last_wait_attempt);
+    diagnostic.add_fmt("last_wait_config_hex", "%02X", (unsigned)rtd.last_wait_config);
+    diagnostic.add("last_wait_pre_fault", (uint32_t)rtd.last_wait_pre_fault);
+  }
   diagnostic.add("failure_episodes", rtd.failure_episodes);
   diagnostic.add("cs_guard_ns", 1000U);
   diagnostic.add("off_settle_ms", 65U);

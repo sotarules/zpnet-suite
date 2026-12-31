@@ -58,6 +58,12 @@ struct rtd_snapshot_t {
   rtd_failure_t first_failure;
   rtd_failure_t latest_failure_episode; // Onset after boot or a successful sample
   uint32_t failure_episodes = 0;
+  // Retain the last completed bias wait across normal samples.
+  uint32_t bias_waits = 0;
+  uint32_t bias_recoveries = 0;
+  uint32_t last_wait_attempt = 0;
+  uint8_t last_wait_config = 0;
+  uint8_t last_wait_pre_fault = 0;
   // Current attempt trace; count identifies the populated prefix.
   uint32_t trace_attempt = 0;
   uint8_t trace_count = 0;

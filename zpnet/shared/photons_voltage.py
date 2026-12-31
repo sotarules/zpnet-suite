@@ -201,7 +201,12 @@ def photons_race_health(stats: dict, race: dict) -> str:
     outcomes = stats["n"] + stats["excluded"] + stats["missed"]
     if 20 * stats["missed"] >= outcomes:
         return "MISSED RETURNS"
-    if 20 * stats["excluded"] >= outcomes:
+    # Keep the original denominator. Intentional selection is counted in
+    # exclusions for custody, but is not an acquisition failure.
+    selected_out = race.get("draconian_excluded_this_fragment", 0)
+    if not 0 <= selected_out <= stats["excluded"]:
+        raise ValueError("DRACONIAN exclusions exceed total exclusions")
+    if 20 * (stats["excluded"] - selected_out) >= outcomes:
         return "LAPS EXCLUDED"
     if 20 * (stats["spurious"] or 0) >= outcomes:
         return "SPURIOUS EDGES"

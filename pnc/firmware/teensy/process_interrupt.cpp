@@ -626,6 +626,7 @@ struct photodiode_early_window_t {
   uint32_t first_irq_count;
   interrupt_arrival_capture_t first_arrival;
   photodiode_capture_kind_t first_kind;
+  nor14_tail_t first_tail;
   uint32_t captured_count;
   uint32_t captured_entry_dwt;
 };
@@ -649,6 +650,20 @@ struct photodiode_early_trace_t {
 // Only foreground writes this completed-record ring. Reporting never reads the
 // ISR's live accumulator, so it needs no new interrupt mask or retry protocol.
 static photodiode_early_trace_t g_photodiode_early_trace{};
+
+bool interrupt_photodiode_early_miss(uint32_t launch_dwt, int32_t& rise,
+                                      nor14_tail_t& tail) {
+  const auto& t = g_photodiode_early_trace;
+  if (!t.recorded_windows) return false;
+  const auto& r = t.records[(t.recorded_windows - 1U) % PHOTODIODE_EARLY_TRACE_CAPACITY];
+  // Match the arm serial too. A DWT stamp alone repeats every 7.16 s.
+  if (r.window.trace_sequence != t.armed_windows || r.window.launch_dwt != launch_dwt ||
+      r.window.launch_kind != interrupt_photodiode_launch_kind_t::CADENCE ||
+      r.edges.first_kind != photodiode_capture_kind_t::PHYSICAL) return false;
+  rise = (int32_t)(r.edges.first_entry_dwt - launch_dwt);
+  tail = r.edges.first_tail;
+  return true;
+}
 
 static constexpr uint32_t PHOTODIODE_LAUNCH_TRACE_CAPACITY = 8U;
 struct photodiode_launch_trace_t {
@@ -6810,6 +6825,7 @@ static bool photodiode_admit_raw(const photodiode_raw_packet_t& packet) {
       early.first_irq_count = packet.irq_count;
       early.first_arrival = packet.arrival;
       early.first_kind = packet.kind;
+      early.first_tail = packet.tail;
     }
     early.last_entry_dwt = entry_dwt;
     // The physical first-edge gate is already closed. An early first edge
