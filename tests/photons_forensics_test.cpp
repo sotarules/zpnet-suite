@@ -1,0 +1,61 @@
+#include "../pnc/firmware/teensy/photons_forensics.h"
+#include <cassert>
+using namespace pf;
+static Collector c{};
+int main() {
+  Frame r{}, f{};
+  assert(context(r)==NONE && verdict(r,true)==UNKNOWN);
+  r.flags=Frame::SEEN|Frame::THREAD|Frame::SPIN;
+  assert(context(r)==SPIN && verdict(r,true)==ON_TIME && verdict(r,false)==ELIGIBLE);
+  r.flags |= Frame::LAUNCH;
+  assert(context(r)==LAUNCH && verdict(r,true)==ELIGIBLE);
+  f.flags=Frame::SEEN|Frame::PEER;
+  f.exception=33;
+  assert(context(f)==HANDLER && verdict(f,true)==DELAYED);
+  f.flags=Frame::SEEN;
+  Second s;
+  c.cut(s,1,true);
+  assert(!s.enabled && c.live.enabled);
+  for (unsigned i=0;i<2;++i) {
+    c.observe(0,r,ELIGIBLE);
+    c.observe(1,f,ELIGIBLE);
+    c.pair(0,r,ELIGIBLE,i?3086:3041,i?85:40);
+    c.pair(1,f,ELIGIBLE,3085,i?85:40);
+  }
+  c.select(85);
+  c.cut(s,2,true);
+  const auto& t=c.pages[c.active^1];
+  assert(t.sequence==2 && t.enabled && t.edge[0].rows[0].low==3041);
+  assert(t.edge[0].rows[0].high==3086 && t.edge[1].rows[0].timing.n==2);
+  assert(s.edge[0].pairs[ELIGIBLE].sum==6127 && s.edge[1].peak[ELIGIBLE]==1);
+  c.select(85);
+  assert(!c.live.edge[0].peak[ELIGIBLE]);
+  for(unsigned i=0;i<512;++i) {
+    f.pc=i*2;
+    c.pair(1,f,ELIGIBLE,3100,128);
+  }
+  c.cut(s,3,false);
+  unsigned total=0;
+  const auto& table=c.pages[c.active^1].edge[1];
+  for(const auto& row:table.rows) total+=row.timing.n;
+  assert(table.overflow && table.overflow+total==512);
+  assert(s.edge[1].pairs[ELIGIBLE].n==512 && !s.edge[1].peak[ELIGIBLE]);
+  assert(!c.live.enabled && !c.pages[c.active].edge[0].rows[0].timing.n);
+  c.targets={{0x1000,148},{0x2000,56}};
+  c.cut(s,4,true);
+  r.r0=0x1000;
+  r.lr=0x1080;
+  c.pair(0,r,ELIGIBLE,3080,80);
+  c.pair(0,r,ELIGIBLE,3080,80);
+  r.r0=0x2014;
+  r.lr=0x2020;
+  c.pair(0,r,ELIGIBLE,3079,79);
+  c.pair(1,r,ELIGIBLE,3077,79);
+  c.cut(s,5,true);
+  const auto& page=c.pages[c.active^1];
+  const auto& row=page.edge[0].rows[0];
+  assert(row.timing.n==3 && row.foreground_n==2 && row.launch_n==1);
+  assert(row.r0_changes==1 && row.lr_changes==1 && row.last.lr==0x2020);
+  assert(page.edge[1].rows[0].launch_n==1 && !page.edge[1].rows[0].r0_changes);
+  assert(!c.targets.launch.contains(0x2038) && !c.targets.foreground.contains(0xfff));
+}

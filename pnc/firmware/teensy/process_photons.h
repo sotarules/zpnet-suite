@@ -3,6 +3,7 @@
 #include "double.h"
 #include "photons_pd_out.h"
 #include "photons_nor14.h"
+#include "photons_forensics.h"
 #include <stdint.h>
 
 // ============================================================================
@@ -611,12 +612,24 @@ struct photons_fragment_recovery_snapshot_t {
 };
 
 
+// Each completed race contributes one rise and one fall verdict before cuts.
+struct photons_pathology_t {
+  struct causes_t {
+    uint32_t pps, ocxo1, ocxo2, qtimer, cont, pd, adc, other;
+  } rise, fall;
+  uint32_t on_time, unknown, off, missing, irq, masked, rearm, high_pin, pending, budget;
+  uint32_t early_miss, launch, spin, preempt, basepri;
+  uint32_t pairs, launch_pairs, peak_pairs, launch_peak;
+};
+
 // Canonical once-per-second PHOTONS handoff.  The always-on instrument subtree
 // remains authoritative and campaign-independent.  Optional campaign testimony
 // is a recording-relative sibling authored by firmware, matching CLOCKS_FRAGMENT:
 // Pi adds durable campaign identity and the environmental observations.
 // Firmware CAMP and all restore statistics remain raw GNSS-projected values.
 struct photons_fragment_snapshot_t {
+  photons_pathology_t pathology{};
+  pf::Second forensic{};
   // SPURIOUS is a count of active-detector arrivals rejected before raw queue
   // admission, not a count of flights. One flight may have spurious arrivals
   // and still complete or be MISSED. Totals are boot-lifetime ISR testimony;

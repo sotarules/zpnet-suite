@@ -1859,11 +1859,13 @@ static Double draconian_center;
 struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) draconian_store_t {
   photons_envelope_histogram_t input;
   photons_nor14_t pairs[PHOTONS_ENVELOPE_BINS];
+  uint32_t launch_pairs[PHOTONS_ENVELOPE_BINS];
 };
 static draconian_store_t g_draconian DMAMEM;
 
 static FLASHMEM void draconian_clear_pairs() {
   for (auto& b : g_draconian.pairs) b = {};
+  for (auto& n : g_draconian.launch_pairs) n = 0;
 }
 
 static FLASHMEM const char* draconian_name(draconian_state_t state) {
@@ -2151,6 +2153,54 @@ struct race_row_t {
 };
 static constexpr uint32_t RACE_HISTORY = 60U, RACE_PAGE = 12U;
 static race_row_t g_race_live{};
+static photons_pathology_t g_pathology{};
+static_assert(PHOTONS_ENVELOPE_BINS == 128);
+alignas(32) static pf::Collector pilot DMAMEM;
+static bool pf_requested = false;
+
+static void pathology_blocker(photons_pathology_t::causes_t& b, interrupt_delay_cause_t c) {
+  using C = interrupt_delay_cause_t;
+  switch (c) {
+    case C::PPS: ++b.pps; break;
+    case C::OCXO1: ++b.ocxo1; break;
+    case C::OCXO2: ++b.ocxo2; break;
+    case C::VCLOCK_TIMEPOP: ++b.qtimer; break;
+    case C::CONTINUATION: ++b.cont; break;
+    case C::PHOTODIODE: ++b.pd; break;
+    case C::ADC_HIGH: ++b.adc; break;
+    default: ++b.other; break;
+  }
+}
+
+static void pathology_observe(const interrupt_photodiode_edge_t& e, uint32_t basepri) {
+  auto& p = g_pathology;
+  const auto& d = e.interrupt_delay;
+  if (!d.valid) ++p.unknown;
+  else if (!d.delayed) ++p.on_time;
+  else pathology_blocker(p.rise, d.delayed_by);
+  // Context counters can overlap. None alone establishes a delay.
+  p.launch += e.during_launch;
+  p.spin += e.spin_shadow;
+  p.preempt += e.lower_active;
+  p.basepri += basepri != 0;
+  using F = fall_witness_t;
+  switch (e.tail.result) {
+    case nor14_result_t::OFF: ++p.off; break;
+    case nor14_result_t::MISSING: ++p.missing; break;
+    case nor14_result_t::IRQ: ++p.irq; break;
+    case nor14_result_t::DELAYED:
+      switch (e.fall) {
+        case F::MASKED: ++p.masked; break;
+        case F::REARM: ++p.rearm; break;
+        case F::PEER: pathology_blocker(p.fall, e.fall_peer); break;
+        case F::HIGH_PIN: ++p.high_pin; break;
+        case F::PENDING: ++p.pending; break;
+        case F::BUDGET: ++p.budget; break;
+        case F::NONE: ++p.fall.other; break;
+      }
+  }
+}
+
 struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) race_history_t {
   race_row_t rows[RACE_HISTORY];
 };
@@ -2271,11 +2321,16 @@ static FLASHMEM void draconian_cut(photons_race_batch_t& batch,
   for (uint32_t i = 0; i < PHOTONS_ENVELOPE_BINS; ++i) {
     const auto& b = g_draconian.pairs[i];
     g_nor14.merge(b);
-    if (i >= lo && i <= hi) selected.merge(b);
+    if (i >= lo && i <= hi) {
+      selected.merge(b);
+      if (pilot.live.enabled) pilot.select(i);
+      g_pathology.launch_peak += g_draconian.launch_pairs[i];
+    }
   }
   g_race_live.r_sum = g_nor14.r;
   g_race_live.f_sum = g_nor14.f2 / 2U;
   g_race_live.tx_sum = g_nor14.tx;
+  g_pathology.peak_pairs = selected.n;
   g_nor14 = selected;
   draconian_clear_pairs();
   if (!keep && h.count) {
@@ -2671,19 +2726,19 @@ static uint32_t g_photons_histogram_snapshot_requested = 1U; // consumer writer
 //
 // This scratch is foreground-only, not a DMA or transport-owned buffer. The
 // transport copies serialized Payload bytes into its separate wire allocation.
-// Place these 27 KiB in DTCM (RAM1) to leave RAM2 available for persistent
+// Place these 29 KiB in DTCM (RAM1) to leave RAM2 available for persistent
 // histories and transport wire allocations.
 // Recheck RAM1 stack margin and RAM2 heap after every firmware build.
 struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) photons_serialization_store_t {
   // COMMAND reports and the canonical instrument serializer take turns borrowing root.
-  // One additional KiB for the bounded NOR14 child. The guarded 25 KiB
+  // NOR14 and the pilot share scratch space. The guarded 27 KiB
   // publication root still has room for the campaign and fragment headers.
-  alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t root[21504];
+  alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t root[23552];
   alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t population[2048];
   alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) uint8_t bins[4096];
 };
 static photons_serialization_store_t g_photons_serialization_store;
-static_assert(sizeof(photons_serialization_store_t) == 27648U,
+static_assert(sizeof(photons_serialization_store_t) == 29696U,
               "Review the shared serialization RAM1 budget after layout changes");
 
 static void photons_histogram_initialize_handoffs(void) {
@@ -3068,6 +3123,13 @@ static void photons_race_observe_edge(
   g_photons_race.primed = false;
   const uint32_t raw_cycles = edge.dwt_at_edge - g_photons_race.launch_dwt;
   g_photons_race.completed_count++;
+  pathology_observe(edge, basepri);
+  const auto rv = pf::verdict(edge.saved[0],edge.fresh_spin);
+  const auto fv = pf::verdict(edge.saved[1],false);
+  if (pilot.live.enabled) {
+    pilot.observe(0,edge.saved[0],rv);
+    pilot.observe(1,edge.saved[1],fv);
+  }
   if (shot.launch_bracket_cycles > g_race_live.bracket_max)
     g_race_live.bracket_max = shot.launch_bracket_cycles;
   // A long write bracket does not locate the interruption on either side of
@@ -3114,7 +3176,17 @@ static void photons_race_observe_edge(
       auto& pairs = bin < PHOTONS_ENVELOPE_BINS ? g_draconian.pairs[bin] : g_nor14;
       const uint32_t before = pairs.n;
       pairs.observe(raw_cycles, shot.tx_cycles, edge.tail);
-      if (pairs.n != before) race_pair(shot, raw_cycles, edge, basepri);
+      if (pairs.n != before) {
+        race_pair(shot, raw_cycles, edge, basepri);
+        if (pilot.live.enabled) {
+          pilot.pair(0,edge.saved[0],rv,raw_cycles,bin);
+          pilot.pair(1,edge.saved[1],fv,raw_cycles-shot.tx_cycles+edge.tail.rx_cycles,bin);
+        }
+        if (edge.during_launch) {
+          ++g_pathology.launch_pairs;
+          if (bin < PHOTONS_ENVELOPE_BINS) ++g_draconian.launch_pairs[bin];
+        }
+      }
     } else {
       g_photons_race.rejected_excursion_count++;
       g_photons_race_batch.rejected_excursion++;
@@ -3340,6 +3412,11 @@ static void photons_race_prepare(void) {
   photons_envelope_reset();
   photons_core_reset();
   g_race_live = {};
+  g_pathology = {};
+  memset(&pilot,0,sizeof(pilot)); // RAM2 is NOLOAD
+  pilot.targets = {photodiode_foreground_record_range(),
+                   {uintptr_t(&g_photons_race_launch),sizeof(g_photons_race_launch)}};
+  pilot.live.enabled = photodiode_forensics_enabled = pf_requested;
   g_race_count = g_race_next = 0; // RAM2 is NOLOAD. Read only overwritten slots.
   g_nor14 = photons_nor14_t{};
 }
@@ -3812,7 +3889,7 @@ static const photons_fragment_snapshot_t& photons_report_fragment_snapshot(void)
       sizeof(name##_storage))
 
 // Guarded store for the complete canonical fragment.
-static constexpr size_t PHOTONS_FRAGMENT_ROOT_CAPACITY = 25600U;
+static constexpr size_t PHOTONS_FRAGMENT_ROOT_CAPACITY = 27648U;
 static constexpr size_t PHOTONS_FRAGMENT_ROOT_GUARD_WORDS =
     PHOTONS_RAM2_CACHE_LINE_BYTES / sizeof(uint32_t);
 static constexpr size_t PHOTONS_FRAGMENT_ROOT_SECTOR_BYTES = 1024U;
@@ -4473,6 +4550,109 @@ static FLASHMEM void photons_payload_add_core(Payload& parent, const char* name,
   p.clear();
 }
 
+// Exact per-second table, top six by population per polarity. Build stamp is
+// embedded in the flashed ELF as a searchable string, independent of Git state.
+static constexpr char PF_BUILD[] = "PF2 " __DATE__ " " __TIME__;
+static FLASHMEM Payload cmd_report_forensics(const Payload& args) {
+  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
+  auto& store = g_photons_serialization_store;
+  Payload out(Payload::StorageMode::FIXED, store.root, sizeof(store.root));
+  if (args.has("enable")) {
+    uint32_t mode;
+    if (!args.tryGetUInt("enable", mode) || mode > 1 ||
+        g_photons_campaign_state != photons_campaign_state_t::STOPPED) {
+      out.add("error", "enable=0 or 1 requires stopped campaign");
+      return Payload(out);
+    }
+    pf_requested = mode != 0;
+  }
+  const auto& page = pilot.pages[pilot.active ^ 1U];
+  out.add("schema","PHOTONS_FORENSICS_V1");
+  out.add("build", PF_BUILD);
+  auto hex32 = [](Payload& dst, const char* key, uint32_t x) {
+    char buf[11];
+    snprintf(buf,sizeof(buf),"0x%08lX",(unsigned long)x);
+    dst.add(key,buf);
+  };
+  hex32(out,"memset_pc",uintptr_t(&memset) & ~uintptr_t(1));
+  hex32(out,"foreground_base",pilot.targets.foreground.base);
+  out.add("foreground_bytes",pilot.targets.foreground.bytes);
+  hex32(out,"launch_base",pilot.targets.launch.base);
+  out.add("launch_bytes",pilot.targets.launch.bytes);
+  out.add("seq",page.sequence);
+  out.add("sample_enabled",page.enabled);
+  out.add("enabled",pilot.live.enabled);
+  out.add("next",pf_requested);
+  out.add("scope","Last cut, pairs BEFORE DRACONIAN. DWT cycles. PC is resume address.");
+  out.add("flags","Last sample: seen=1 thread=2 spin=4 launch=8 recent_peer=16");
+  for (unsigned side=0; side<2; ++side) {
+    const auto& t = page.edge[side];
+    out.add(side ? "fall_overflow" : "rise_overflow",t.overflow);
+    const pf::Row* top[6]{};
+    for (const auto& r : t.rows) {
+      if (!r.timing.n) continue;
+      for (int i=0; i<6; ++i) {
+        if (top[i] && top[i]->timing.n >= r.timing.n) continue;
+        for (int j=5; j>i; --j) top[j]=top[j-1];
+        top[i]=&r;
+        break;
+      }
+    }
+    for (unsigned i=0; i<6 && top[i]; ++i) {
+      const auto& r = *top[i];
+      Payload p(Payload::StorageMode::FIXED,store.bins,sizeof(store.bins));
+      char key[12];
+      snprintf(key,sizeof(key),"%s_%u",side ? "fall":"rise",i);
+      hex32(p,"pc",r.last.pc);
+      hex32(p,"last_r0",r.last.r0);
+      hex32(p,"last_lr",r.last.lr);
+      p.add("r0_foreground_n",r.foreground_n);
+      p.add("r0_launch_n",r.launch_n);
+      p.add("r0_changes",r.r0_changes);
+      p.add("lr_changes",r.lr_changes);
+      p.add("exception",(uint32_t)r.last.exception);
+      p.add("n",r.timing.n);
+      p.add("min",r.low); p.add("max",r.high);
+      p.add("sum",r.timing.sum); p.add("squares",r.timing.squares);
+      p.add("delayed",r.delayed);
+      p.add("last_flags",(uint32_t)r.last.flags);
+      p.add("last_basepri",(uint32_t)r.last.basepri);
+      p.add("last_pending_mask",r.last.pending);
+      p.add("last_spin_age",r.last.shadow_age);
+      out.add_object(key,p);
+    }
+  }
+  return Payload(out);
+}
+
+static FLASHMEM void pf_publish(Payload& instrument, const pf::Second& s) {
+  auto& store=g_photons_serialization_store;
+  Payload p(Payload::StorageMode::FIXED,store.bins,sizeof(store.bins));
+  p.add("schema","PHOTONS_FORENSICS_V1");
+  p.add("build",PF_BUILD);
+  p.add("enabled",s.enabled);
+  if (s.enabled) for (unsigned i=0; i<2; ++i) {
+    Payload a(Payload::StorageMode::FIXED,store.population,sizeof(store.population));
+    const auto& e=s.edge[i];
+    a.add("none",e.contexts[pf::NONE]); a.add("thread",e.contexts[pf::THREAD]);
+    a.add("launch",e.contexts[pf::LAUNCH]); a.add("spin",e.contexts[pf::SPIN]);
+    a.add("handler",e.contexts[pf::HANDLER]);
+    // Keys u/e/o/d = unknown, eligible, on time, delayed. Integer moments
+    // keep the observer off the floating-point path and support later pooling.
+    for (unsigned v=0; v<pf::VERDICTS; ++v) {
+      char key[]="u0";
+      key[0]="ueod"[v];
+      a.add(key,e.events[v]);
+      key[1]='n'; a.add(key,e.pairs[v].n);
+      key[1]='s'; a.add(key,e.pairs[v].sum);
+      key[1]='q'; a.add(key,e.pairs[v].squares);
+      key[1]='k'; a.add(key,e.peak[v]);
+    }
+    p.add_object(i ? "fall":"rise",a);
+  }
+  instrument.add_object("forensics",p);
+}
+
 static FLASHMEM Payload cmd_report_races(const Payload& args) {
   const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
   auto& store = g_photons_serialization_store;
@@ -4902,6 +5082,40 @@ static Payload& photons_fragment_payload(
   instrument.add_object("pd_out", pd_out);
   pd_out.clear();
   photons_payload_add_nor14(instrument, f);
+  {
+    Payload p(Payload::StorageMode::FIXED, store.population, sizeof(store.population));
+    const auto& v = f.pathology;
+    p.add("schema", "PHOTONS_PATHOLOGY_V1");
+    p.add("on_time", v.on_time);
+    p.add("unknown", v.unknown);
+    p.add("off", v.off);
+    p.add("missing", v.missing);
+    p.add("irq", v.irq);
+    p.add("masked", v.masked);
+    p.add("rearm", v.rearm);
+    p.add("high_pin", v.high_pin);
+    p.add("pending", v.pending);
+    p.add("budget", v.budget);
+    p.add("early_miss", v.early_miss);
+    p.add("launch", v.launch);
+    p.add("spin", v.spin);
+    p.add("preempt", v.preempt);
+    p.add("basepri", v.basepri);
+    p.add("pairs", v.pairs);
+    p.add("launch_pairs", v.launch_pairs);
+    p.add("peak_pairs", v.peak_pairs);
+    p.add("launch_peak", v.launch_peak);
+    p.add("r_pps", v.rise.pps); p.add("f_pps", v.fall.pps);
+    p.add("r_ocxo1", v.rise.ocxo1); p.add("f_ocxo1", v.fall.ocxo1);
+    p.add("r_ocxo2", v.rise.ocxo2); p.add("f_ocxo2", v.fall.ocxo2);
+    p.add("r_qtimer", v.rise.qtimer); p.add("f_qtimer", v.fall.qtimer);
+    p.add("r_cont", v.rise.cont); p.add("f_cont", v.fall.cont);
+    p.add("r_pd", v.rise.pd); p.add("f_pd", v.fall.pd);
+    p.add("r_adc", v.rise.adc); p.add("f_adc", v.fall.adc);
+    p.add("r_other", v.rise.other); p.add("f_other", v.fall.other);
+    instrument.add_object("pathology", p);
+  }
+  pf_publish(instrument, f.forensic);
   instrument.add("edge_count_total", f.edge_count_total);
   instrument.add("edges_this_fragment", f.edges_this_fragment);
   // Legacy wire fields remain zero while downstream callers migrate naming.
@@ -5573,6 +5787,12 @@ static FLASHMEM void photons_fragment_tick(
   g_nor14 = photons_nor14_t{};
   fragment.envelope = g_photons_envelope.latest;
   fragment.core = g_photons_core.latest;
+  g_pathology.early_miss = g_race_live.early_miss;
+  g_pathology.pairs = g_race_live.pairs;
+  fragment.pathology = g_pathology;
+  pilot.cut(fragment.forensic, fragment.sequence, pf_requested);
+  photodiode_forensics_enabled = pf_requested;
+  g_pathology = {};
   race_freeze(fragment, fragment_cut_ms);
 
   fragment.raw_cycles = g_raw_cycles_state;
@@ -8367,6 +8587,7 @@ static FLASHMEM Payload cmd_off(const Payload& /*args*/) {
 
 static const process_command_entry_t PHOTONS_COMMANDS[] = {
   { "REPORT_RACES",        cmd_report_races        },
+  { "REPORT_FORENSICS",    cmd_report_forensics    },
   { "REPORT_HISTOGRAM",    cmd_report_histogram    },
   { "REPORT_ENVELOPE",     cmd_report_envelope     },
   { "DRACONIAN",           cmd_draconian           },

@@ -1224,7 +1224,19 @@ interrupt_pps_edge_heartbeat_t interrupt_pps_edge_heartbeat(void);
 // PD200T GPIO path has its own measured floor calibration, the correction is
 // zero; isr_entry_dwt_raw is always preserved so later calibration cannot erase
 // the original observation.
+enum class fall_witness_t : uint8_t { NONE, MASKED, REARM, PEER, HIGH_PIN, PENDING, BUDGET };
+
+#include "photons_forensics.h"
+extern volatile bool photodiode_forensics_enabled;
+pf::Range photodiode_foreground_record_range();
 struct interrupt_photodiode_edge_t {
+  pf::Frame saved[2]{};
+  bool fresh_spin = false;
+  bool during_launch = false;
+  bool spin_shadow = false;
+  bool lower_active = false;
+  fall_witness_t fall = fall_witness_t::NONE;
+  interrupt_delay_cause_t fall_peer = interrupt_delay_cause_t::NONE;
   nor14_tail_t tail{};
   uint32_t sequence = 0;
   uint32_t dwt_at_edge = 0;
