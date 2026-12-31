@@ -277,6 +277,7 @@ struct photons_core_snapshot_t {
   photons_core_state_t state = photons_core_state_t::NO_SAMPLES;
   uint32_t sequence = 0U;
   uint32_t dwt_cycles_per_second = 0U;
+  uint32_t skipped_peak_races = 0; // Supported peaks below the tracking window
   uint64_t input_count = 0ULL;
   uint64_t retained_count = 0ULL;
   uint64_t rejected_early_count = 0ULL;

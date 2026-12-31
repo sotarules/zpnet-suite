@@ -1908,13 +1908,20 @@ static FLASHMEM draconian_state_t draconian_pick(
     }
     if (first < 3 || last + 3 >= PHOTONS_ENVELOPE_BINS) return S::CLIPPED;
     if (last - first > 8) return S::WIDE;
-    if (draconian_center != 0_D &&
-        (mean + 6_D < draconian_center || mean > draconian_center + 6_D))
-      return S::JUMP;
+    // Acquire the earliest supported peak as before. Once tracking, an
+    // earlier independent peak cannot veto a later match in this fragment.
+    if (draconian_center != 0_D) {
+      if (mean + 6_D < draconian_center) {
+        s.skipped_peak_races += (uint32_t)n;
+        continue;
+      }
+      if (mean > draconian_center + 6_D) return S::JUMP;
+    }
     choice = mean;
     s.peak_lo = h.origin_cycles + first;
     s.peak_hi = h.origin_cycles + last;
   }
+  if (choice == 0_D && s.skipped_peak_races) return S::JUMP;
   if (choice == 0_D) return h.overflow ? S::CLIPPED : S::THIN;
   draconian_center = choice;
   return S::KEEP;
@@ -1936,6 +1943,7 @@ struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) photons_core_store_t {
   photons_core_snapshot_t latest{};
   photons_core_snapshot_t history[PHOTONS_CORE_HISTORY]{};
   uint64_t rejection_total = 0ULL;
+  uint32_t fragments = 0, held = 0, rescued = 0;
   uint32_t history_next = 0U;
   uint32_t history_count = 0U;
 };
@@ -2270,8 +2278,11 @@ static FLASHMEM void draconian_cut(photons_race_batch_t& batch,
   g_race_live.tx_sum = g_nor14.tx;
   g_nor14 = selected;
   draconian_clear_pairs();
-  if (!keep && h.count)
-    g_photons_envelope.next_center_cycles = (uint32_t)(s.before_mean_cycles + 0.5_D);
+  if (!keep && h.count) {
+    // Keep the histogram on the tracked peak even through a missed second.
+    const Double center = draconian_center != 0_D ? draconian_center : s.before_mean_cycles;
+    g_photons_envelope.next_center_cycles = (uint32_t)(center + 0.5_D);
+  }
   photons_core_snapshot_t cut{};
   photons_trim(batch, h, cut, lo, hi, false);
 }
@@ -2291,6 +2302,9 @@ static FLASHMEM void photons_core_finish(photons_race_batch_t& batch,
   auto& s = c.latest;
   s = photons_core_snapshot_t{};
   draconian_cut(batch, h, s);
+  ++c.fragments;
+  if (s.selection != draconian_state_t::KEEP) ++c.held;
+  else if (s.skipped_peak_races) ++c.rescued;
   c.latest_input_histogram = h;
   s.sequence = sequence;
   s.dwt_cycles_per_second = cps;
@@ -4405,8 +4419,9 @@ static FLASHMEM void photons_payload_add_core(Payload& parent, const char* name,
                                      const photons_core_snapshot_t& s) {
   Payload& p = g_photons_fragment_core;
   p.clear();
-  p.add("algorithm", "DRACONIAN_V1_THEN_MEDIAN_MAD");
+  p.add("algorithm", "DRACONIAN_V2_THEN_MEDIAN_MAD");
   p.add("draconian", draconian_name(s.selection));
+  p.add("skipped_peak_races", s.skipped_peak_races);
   p.add("before_count", s.before_count);
   if (s.before_count)
     p.add("before_mean_ns", toFixedDecimal(s.before_mean_cycles *
@@ -4589,7 +4604,10 @@ static FLASHMEM Payload cmd_draconian(const Payload& args) {
     }
     draconian_center = 0_D;
   }
-  out.add("algorithm", "DRACONIAN_V1");
+  out.add("algorithm", "DRACONIAN_V2");
+  out.add("fragments", g_photons_core.fragments);
+  out.add("held_fragments", g_photons_core.held);
+  out.add("rescued_fragments", g_photons_core.rescued);
   if (draconian_center != 0_D)
     out.add("tracking_cycles", toFixedDecimal(draconian_center, 6));
   return out;
@@ -4602,7 +4620,7 @@ static FLASHMEM Payload cmd_report_core(const Payload& /*args*/) {
   auto& store = g_photons_serialization_store;
   Payload p(Payload::StorageMode::FIXED, store.root, sizeof(store.root));
   p.add("schema", "PHOTONS_CORE_REPORT_V1");
-  p.add("selection", "DRACONIAN_V1");
+  p.add("selection", "DRACONIAN_V2");
   p.add("order", "before -> DRACONIAN -> input -> CORE -> retained");
   p.add("scope", "LATEST_COMPLETED_FRAGMENT");
   p.add("canonical_policy", "RETAINED_RACES_FEED_LAP_AND_ALL_SCIENCE_AGGREGATES");
