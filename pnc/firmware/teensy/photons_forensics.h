@@ -34,7 +34,40 @@ struct Edge {
   uint32_t contexts[CONTEXTS], events[VERDICTS], peak[VERDICTS];
   Stats pairs[VERDICTS];
 };
+// PF3. All arithmetic and attribution run in foreground. The first
+// view covers completed races, including those rejected before pairing.
+// The second compares the two edges of the SAME pairs at peak selection.
+struct Band {
+  uint64_t rise, fall;
+  uint32_t n;
+  void add(uint32_t count, uint64_t r, uint64_t twice_f) {
+    n += count;
+    rise += r;
+    fall += twice_f / 2;
+  }
+};
+struct Delay {
+  Band earlier, selected, later;
+  uint32_t pending_at_entry, min_gap, max_gap, unclassified;
+  uint32_t rise_pc, fall_pc;
+  void rise(uint32_t count, uint32_t pc, uint32_t gap, bool pending, bool classified) {
+    // Gap begins just AFTER a peer saw this detector pending. It includes
+    // exception handoff overhead. Never subtract it from the flight time.
+    pending_at_entry += pending;
+    unclassified += !classified;
+    if (count == 1 || gap < min_gap) min_gap = gap;
+    if (count == 1 || gap > max_gap) {
+      max_gap = gap;
+      rise_pc = pc;
+    }
+  }
+  void bin(uint32_t i, uint32_t lo, uint32_t hi, uint32_t n, uint64_t r, uint64_t f2) {
+    if (lo > hi || !n) return; // held fragment has no reference peak
+    (i < lo ? earlier : i > hi ? later : selected).add(n, r, f2);
+  }
+};
 struct Second {
+  Delay delay;
   Edge edge[2];
   bool enabled;
 };

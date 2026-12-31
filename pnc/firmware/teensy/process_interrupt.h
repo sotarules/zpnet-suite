@@ -1231,6 +1231,10 @@ extern volatile bool photodiode_forensics_enabled;
 pf::Range photodiode_foreground_record_range();
 struct interrupt_photodiode_edge_t {
   pf::Frame saved[2]{};
+  // Foreground-only copy from the existing rising packet. Meaningful
+  // only with Frame::PEER. Neither the ISR nor the raw ring changes.
+  uint32_t rise_peer_gap = 0;
+  bool rise_pending_at_peer_entry = false;
   bool fresh_spin = false;
   bool during_launch = false;
   bool spin_shadow = false;

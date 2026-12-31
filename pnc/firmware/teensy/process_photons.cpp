@@ -2321,6 +2321,7 @@ static FLASHMEM void draconian_cut(photons_race_batch_t& batch,
   for (uint32_t i = 0; i < PHOTONS_ENVELOPE_BINS; ++i) {
     const auto& b = g_draconian.pairs[i];
     g_nor14.merge(b);
+    if (pilot.live.enabled) pilot.live.delay.bin(i, lo, hi, b.n, b.r, b.f2);
     if (i >= lo && i <= hi) {
       selected.merge(b);
       if (pilot.live.enabled) pilot.select(i);
@@ -3129,6 +3130,13 @@ static void photons_race_observe_edge(
   if (pilot.live.enabled) {
     pilot.observe(0,edge.saved[0],rv);
     pilot.observe(1,edge.saved[1],fv);
+    // Count the saved witness even if another test rejects the race, or
+    // the ordinary rise classifier returned early on a fresh spin shadow.
+    if (rv == pf::DELAYED)
+      pilot.live.delay.rise(pilot.live.edge[0].events[pf::DELAYED],
+          edge.saved[0].pc, edge.rise_peer_gap, edge.rise_pending_at_peer_entry,
+          edge.interrupt_delay.valid && edge.interrupt_delay.delayed);
+    if (fv == pf::DELAYED) pilot.live.delay.fall_pc = edge.saved[1].pc;
   }
   if (shot.launch_bracket_cycles > g_race_live.bracket_max)
     g_race_live.bracket_max = shot.launch_bracket_cycles;
@@ -4552,7 +4560,36 @@ static FLASHMEM void photons_payload_add_core(Payload& parent, const char* name,
 
 // Exact per-second table, top six by population per polarity. Build stamp is
 // embedded in the flashed ELF as a searchable string, independent of Git state.
-static constexpr char PF_BUILD[] = "PF2 " __DATE__ " " __TIME__;
+static constexpr char PF_BUILD[] = "PF3 " __DATE__ " " __TIME__;
+static FLASHMEM void pf_add_delay(Payload& out, const pf::Second& s) {
+  auto& store = g_photons_serialization_store;
+  Payload p(Payload::StorageMode::FIXED,store.population,sizeof(store.population));
+  const auto& d = s.delay;
+  const auto& r = s.edge[0];
+  const auto& f = s.edge[1];
+  p.add(PSTR("rise_peer"), r.events[pf::DELAYED]);
+  p.add(PSTR("fall_peer"), f.events[pf::DELAYED]);
+  if (r.events[pf::DELAYED]) {
+    p.add(PSTR("rise_pending_at_entry"), d.pending_at_entry);
+    p.add(PSTR("rise_unclassified"), d.unclassified);
+    p.add(PSTR("rise_gap_min"), d.min_gap);
+    p.add(PSTR("rise_gap_max"), d.max_gap);
+    p.add(PSTR("rise_max_gap_resume_pc"), d.rise_pc);
+  }
+  if (f.events[pf::DELAYED]) p.add(PSTR("fall_last_peer_resume_pc"), d.fall_pc);
+  // Separate counts let the reader reconcile holds and censored pairs.
+  p.add(PSTR("lo_n"), d.earlier.n);
+  p.add(PSTR("lo_r"), d.earlier.rise);
+  p.add(PSTR("lo_f"), d.earlier.fall);
+  p.add(PSTR("pk_n"), d.selected.n);
+  p.add(PSTR("pk_r"), d.selected.rise);
+  p.add(PSTR("pk_f"), d.selected.fall);
+  p.add(PSTR("hi_n"), d.later.n);
+  p.add(PSTR("hi_r"), d.later.rise);
+  p.add(PSTR("hi_f"), d.later.fall);
+  out.add_object(PSTR("delay"), p);
+}
+
 static FLASHMEM Payload cmd_report_forensics(const Payload& args) {
   const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
   auto& store = g_photons_serialization_store;
@@ -4583,7 +4620,12 @@ static FLASHMEM Payload cmd_report_forensics(const Payload& args) {
   out.add("sample_enabled",page.enabled);
   out.add("enabled",pilot.live.enabled);
   out.add("next",pf_requested);
-  out.add("scope","Last cut, pairs BEFORE DRACONIAN. DWT cycles. PC is resume address.");
+  out.add("scope",PSTR("PC table uses pairs before peak selection. Peer counts cover completed races. DWT cycles. PC is resume address."));
+  if (page.enabled) {
+    const auto& f = photons_report_fragment_snapshot();
+    if (f.snapshot_ok && f.sequence == page.sequence && f.forensic.enabled)
+      pf_add_delay(out, f.forensic);
+  }
   out.add("flags","Last sample: seen=1 thread=2 spin=4 launch=8 recent_peer=16");
   for (unsigned side=0; side<2; ++side) {
     const auto& t = page.edge[side];
@@ -4650,6 +4692,7 @@ static FLASHMEM void pf_publish(Payload& instrument, const pf::Second& s) {
     }
     p.add_object(i ? "fall":"rise",a);
   }
+  if (s.enabled) pf_add_delay(p, s);
   instrument.add_object("forensics",p);
 }
 

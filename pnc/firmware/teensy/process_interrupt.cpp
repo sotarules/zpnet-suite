@@ -6975,6 +6975,10 @@ static void photodiode_deliver_raw(const photodiode_raw_packet_t& packet) {
   if (photodiode_forensics_enabled) {
     for (unsigned i=0; i<2; ++i)
       if (packet.saved[i].flags) edge.saved[i] = packet.saved[i];
+    if (edge.saved[0].flags & pf::Frame::PEER) {
+      edge.rise_peer_gap = packet.entry_dwt - packet.arrival.blocker_exit_dwt;
+      edge.rise_pending_at_peer_entry = packet.arrival.target_pending_at_blocker_entry;
+    }
     edge.fresh_spin = classified.spinidle_valid_threshold_cycles &&
         classified.spinidle_shadow_valid &&
         classified.spinidle_age_cycles <= classified.spinidle_valid_threshold_cycles;

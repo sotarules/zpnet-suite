@@ -3,6 +3,33 @@
 using namespace pf;
 static Collector c{};
 int main() {
+  // A witnessed rise delay belongs to the completed-race ledger even
+  // when the ordinary classifier or the pair gate supplies no pair.
+  Second cut{};
+  c.cut(cut,10,true);
+  Frame peer{};
+  peer.flags=Frame::SEEN|Frame::PEER;
+  for (uint32_t i=1; i<=3; ++i) {
+    c.observe(0,peer,verdict(peer,false));
+    c.live.delay.rise(c.live.edge[0].events[DELAYED], i, i==2 ? 51 : 0, i==1, i!=3);
+  }
+  c.live.delay.bin(0,128,0,1,3041,6168); // HOLD
+  c.cut(cut,11,true);
+  assert(cut.edge[0].events[DELAYED]==3 && !cut.edge[0].pairs[DELAYED].n);
+  assert(cut.delay.pending_at_entry==1 && cut.delay.unclassified==1);
+  assert(!cut.delay.min_gap && cut.delay.max_gap==51 && cut.delay.rise_pc==2);
+  assert(!cut.delay.earlier.n && !cut.delay.later.n && !cut.delay.selected.n);
+  auto& bands=c.live.delay;
+  bands.bin(40,83,86,1,3041,6168);
+  bands.bin(83,83,86,2,6168,12336);
+  bands.bin(86,83,86,1,3087,6170);
+  bands.bin(88,83,86,1,3089,6180);
+  c.cut(cut,12,false);
+  assert(!cut.delay.max_gap && !cut.edge[0].events[DELAYED]);
+  assert(cut.delay.earlier.n==1 && cut.delay.earlier.fall==3084);
+  assert(cut.delay.selected.n==3 && cut.delay.selected.rise==9255);
+  assert(cut.delay.selected.fall==9253 && cut.delay.later.fall==3090);
+  assert(!c.live.delay.selected.n);
   Frame r{}, f{};
   assert(context(r)==NONE && verdict(r,true)==UNKNOWN);
   r.flags=Frame::SEEN|Frame::THREAD|Frame::SPIN;
