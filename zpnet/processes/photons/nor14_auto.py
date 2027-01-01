@@ -14,6 +14,7 @@ import uuid
 
 from zpnet.processes.photons import nor12r, nor14_calibration as cal, nor14_history
 from zpnet.processes.photons.nor14_site import MAX_CONTEXT_MS, MAX_MPH, RADIUS_M, evidence
+from zpnet.processes.photons.servo import QFI341_TARGET
 
 
 SITE = "Peninsula"
@@ -52,11 +53,31 @@ def _lookup_owner(row, offset=0):
 def _training(row):
     """Only a live AUTO prediction can own dwell or enter the writer."""
     c = row.get("nor14_calibration") or {}
-    if row.get("campaign") is not None:
-        c = c.get("background") if c.get("mode") == "FROZEN" else None
-        if not c:
-            return {}
+    if c.get("mode") == "RISE_ONLY" or (
+            row.get("campaign") is not None and c.get("mode") == "FROZEN"):
+        c = c.get("background") or {}
+    elif row.get("campaign") is not None:
+        return {}
     return c if c.get("mode") == "AUTO" else {}
+
+
+def _matches_profile(row, model):
+    # The acquisition ID alone does not distinguish DRACONIAN revisions.
+    return (cal.compatible(cal.configuration(row), model)
+            and ("core_algorithm" not in model
+                 or model["core_algorithm"] == row["photons"]["core"].get("algorithm")))
+
+
+def _require_qfi341(model):
+    """Only a measured local Q curve can take over from paired rise."""
+    if (not model or model["schema"] != cal.POOLED_SCHEMA or model["sensor"] != "q"
+            or model.get("reference_policy") != cal.FIRST_PAIRED or not model.get("core_algorithm")
+            or model["q_settings"]["threshold_mv"] != 341
+            or model["settings"]["drive"] != "SERVO_Q"
+            or model["settings"].get("target_q") != QFI341_TARGET):
+        raise ValueError("Select a 341 mV FIRST_PAIRED QFI profile trained with SERVO-Q at 0.380")
+    if not model["reference"] or not (model["curves"][cal.POOLED] or model.get("provisional")):
+        raise ValueError("Wait for a paired reference and a learned QFI coefficient in RISE_ONLY")
 
 
 class Parking:
@@ -223,6 +244,21 @@ class Automatic:
             logging.exception("[photons/nor14] cannot look up %s", self.parking.name)
         self.gate = self.parking.check({}, self.site, "WAITING_FOR_PHOTONS")
 
+    def require_qfi341(self, row=None):
+        """Check the committed selection without resetting either learner."""
+        with self.lock:
+            if self.error:
+                raise ValueError(self.error)
+            model = self.ambient.snapshot[0] if self.ambient else self.loaded
+            _require_qfi341(model)
+            if row is not None:
+                self._boundary(row)
+                if row["nor14_calibration"]["q"] is None:
+                    raise ValueError("Wait for a measured Q before switching to 341 mV QFI")
+                cal.require_rise_capture(row, cal.configuration(row))
+                if not _matches_profile(row, model):
+                    raise ValueError(f"Current acquisition, algorithm or drive differs from {self.profile}")
+
     def pin(self):
         """Command boundary. Capture a *committed* version, never a pending fit."""
         with self.lock:
@@ -335,6 +371,9 @@ class Automatic:
                 f"acquisition or DAC differs from {run.profile}: "
                 f"expected={model['settings']!r}, observed={settings!r}"
             )
+        elif threshold == 341 and settings["drive"] == "SERVO_Q":
+            # Validate the actual publication revision, including restored pins.
+            _require_qfi341(model)
         if cal.epoch(row) != run.epoch:
             run.reset_live()
             run.epoch = cal.epoch(row)
@@ -354,17 +393,20 @@ class Automatic:
     def _progress(run, observation=None):
         # The writer can finish during a lookup. The row owns the revision
         # it actually used, while a status request sees the latest commit.
+        model, report = run.snapshot
+        source = report if observation is None else observation
+        progress = dict(mode=run.mode, profile=run.profile, session=run.token,
+                        revision=source["revision"], blocks=source["blocks"],
+                        segment=run.segment if observation is None else observation["segment"],
+                        error=run.error, sensor=model["sensor"])
         if observation is None:
-            revision, segment = run.snapshot[0]["revision"], run.segment
-        else:
-            revision, segment = observation["revision"], observation["segment"]
-        return dict(mode=run.mode, profile=run.profile, session=run.token,
-                    revision=revision, segment=segment, error=run.error,
-                    sensor=run.snapshot[0]["sensor"])
+            progress.update(q_blocks=report["q_blocks"], high1_blocks=report["high1_blocks"],
+                            reference=model["reference"])
+        return progress
 
     def _background(self, row, fixed, gate):
         # decorate replaces only the two top-level prediction fields. Start
-        # from the original seed preview, never the campaign's weighted LAP.
+        # from the original seed preview, even when publishing only the rise.
         work = dict(row, campaign=None, nor14_alpha=fixed)
         try:
             run = self._learner(work)
@@ -376,6 +418,10 @@ class Automatic:
             run.decorate(work)
             c = work["nor14_calibration"]
             result = self._progress(run, c)
+            result["fixed_ns"] = c["fixed_ns"]
+            for axis, part in (("q", c.get("q_prediction", c)), ("high1", c["high1"])):
+                result[axis + "_nodes"] = part["nodes"]
+                result[axis + "_provisional"] = part["provisional_nodes"]
             if gate["reason"] == "LEARNING" and not result["error"]:
                 if "q_prediction" in c:
                     result["q_prediction"] = {k: c["q_prediction"][k] for k in ("status", "lap_ns")}
@@ -383,7 +429,7 @@ class Automatic:
                               high1={k: c["high1"][k] for k in ("status", "lap_ns")})
             return result
         except Exception as exc:
-            # A broken selected profile cannot take the pinned LAP offline.
+            # A broken learner cannot take the pinned or rise-only LAP offline.
             return dict(mode="AUTO", profile=self.profile, session=None,
                         revision=None, segment=None, error=str(exc))
 
@@ -407,11 +453,27 @@ class Automatic:
                 hold = None
                 if run.error:
                     hold = "STORAGE_ERROR"
-                elif c["status"] in ("HEALTH", "PAIRS", "FAULT") or c["high1"]["status"] == "ADC":
+                elif c["status"] in ("HEALTH", "PAIRS", "FAULT"):
                     hold = c["status"]
-                self.gate = self.parking.check(row, self.site, "RISE_ONLY" if rise341 else hold)
+                elif c["high1"]["status"] == "ADC":
+                    hold = "ADC"
+                background = science
+                if rise341:
+                    # Publishing rise tolerates changing the drive. Training
+                    # belongs exclusively to the selected SERVO-Q profile.
+                    model = self.ambient.snapshot[0] if self.ambient else self.loaded
+                    background = False
+                    if row["laser_dac"]["mode"] != "SERVO_Q":
+                        hold = "RISE_ONLY"
+                    elif (not model or model.get("reference_policy") != cal.FIRST_PAIRED
+                          or not _matches_profile(row, model)):
+                        hold = "PROFILE_MISMATCH"
+                    else:
+                        background = True
+                self.gate = self.parking.check(row, self.site, hold)
                 if science and not rise341:
                     run.note_coverage(c)
+                if background:
                     c["background"] = self._background(row, fixed, self.gate)
                     if c["background"]["error"]:
                         self.gate["reason"] = "STORAGE_ERROR"
@@ -545,7 +607,7 @@ class Automatic:
             if ("lap" not in args or set(args) - {"profile", "site", "lap", "sensor"} or not isinstance(name, str)
                     or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name)
                     or name.lower() in (cal.BRACKET_PROFILE.lower(), cal.LEGACY_PROFILE.lower())):
-                raise ValueError("Expected profile=NAME lap=PROFILE|NS [site=LOCATION] [sensor=q|high1]")
+                raise ValueError("Expected profile=NAME lap=PROFILE|NS|FIRST_PAIRED [site=LOCATION] [sensor=q|high1]")
             sensor = str(args["sensor"]).lower() if "sensor" in args else None
             if sensor is not None and sensor not in ("q", "high1"):
                 raise ValueError("Expected sensor=q for NOR14-QFI or sensor=high1 for NOR14-HIGH1")
@@ -555,33 +617,55 @@ class Automatic:
                 raise ValueError("Expected a named training location")
             if location.lower() != str(args.get("site", location)).lower():
                 raise ValueError(f"{name} is bound to {location}")
-            lap = self._requested_lap(args["lap"])
+            paired = str(args["lap"]).upper() == cal.FIRST_PAIRED
+            if paired:
+                # The outgoing profile can be incompatible. Bind to the
+                # measured capture and drive, independent of its predictions.
+                if (row["laser_dac"]["mode"] != "SERVO_Q"
+                        or (row.get("nor14_calibration") or {}).get("mode") != "RISE_ONLY"):
+                    raise ValueError("FIRST_PAIRED requires 341 mV RISE_ONLY with SERVO-Q")
+                cal.require_rise_capture(row, cal.configuration(row))
             created = name not in self.sites
             if name == self.profile:
                 model = self.ambient.snapshot[0] if self.ambient else self.loaded
+            elif paired and not created:
+                # Never migrate a different legacy profile on a rejected request.
+                model = self.store.load(name, create=True)
             else:
                 model = self._load(name, new=created)
             baseline = cal.nor14_grid.baseline_ns(model) if model else None
+            local = model is not None and model.get("reference_policy") == cal.FIRST_PAIRED
+            if paired and not created and not local:
+                raise ValueError(f"{name} already exists. Use a new profile for FIRST_PAIRED.")
+            if local and not paired and baseline is None:
+                raise ValueError(f"{name} is awaiting its first paired minute. Use lap=FIRST_PAIRED.")
+            lap = baseline if paired else self._requested_lap(args["lap"])
             if baseline is not None and lap != baseline:
                 raise ValueError(f"{name} has baseline LAP {baseline!r} ns. Use lap={name} or a new profile.")
             # Each primary has its own crossover evidence. Switching profiles
             # selects the primary without reinterpreting a single learned cell.
             if model and sensor and model["sensor"] != sensor:
                 raise ValueError(f"{name} uses sensor={model['sensor']}. Select a matching or new profile.")
-            if model and not cal.compatible(cal.configuration(row), model):
+            if model and not _matches_profile(row, model):
                 raise ValueError(f"Acquisition, comparator or DAC differs from {name}. Select a matching or new profile.")
-            if name != self.profile or baseline is None:
+            initialize = baseline is None and not local
+            if name != self.profile or initialize:
                 site = self._site(location)
                 if evidence({}, site)["reason"] == "NO_SITE":
                     raise ValueError(f"Unknown or invalid training location {location}")
                 model = model or self._blank(name, row, sensor or "high1")
-                if baseline is None:
-                    model = dict(model, target_ns=lap, revision=model["revision"] + 1)
+                if initialize:
+                    model = dict(model, revision=model["revision"] + 1)
+                    if paired:
+                        model["reference_policy"] = cal.FIRST_PAIRED
+                        model["core_algorithm"] = row["photons"]["core"]["algorithm"]
+                    else:
+                        model["target_ns"] = lap
                 run = cal.Run("AUTO", name, model, row)
                 sites = {**self.sites, name: location}
                 with self.store.database() as conn:
-                    # Persist the target and selection together, even before the first sample.
-                    if baseline is None:
+                    # Save the target or reference policy with the selection, before any fit.
+                    if initialize:
                         self.store.record(run, model, run.snapshot[1], detail=0, changed=True, conn=conn)
                     settings = json.dumps(dict(profile=name, sites=sites))
                     old = json.dumps(dict(profile=self.profile, sites=self.sites))
@@ -589,7 +673,8 @@ class Automatic:
                                     (settings, old)).rowcount != 1:
                         raise ValueError("Calibration selection changed. Restart PHOTONS.")
                 self._install(run)
-                if self.parking.name.lower() != location.lower() or self.site != site:
+                if ((paired and initialize) or self.parking.name.lower() != location.lower()
+                        or self.site != site):
                     self.parking = Parking(location)
                     self.gate = self.parking.check({}, site, "WAITING_FOR_PHOTONS")
                 else:
@@ -610,7 +695,12 @@ class Automatic:
             # boundary. Do not copy the old reference, curves or Welford sums.
             old = self.store.load(self.profile, create=True)
             model = self._blank(self.profile, row, old["sensor"] if old else "high1")
-            if old and "target_ns" in old:
+            if old and old.get("reference_policy") == cal.FIRST_PAIRED:
+                if not _matches_profile(row, old):
+                    raise ValueError("Drive or acquisition changed. Use a new FIRST_PAIRED profile.")
+                model["reference_policy"] = cal.FIRST_PAIRED
+                model["core_algorithm"] = old["core_algorithm"]
+            elif old and "target_ns" in old:
                 model["target_ns"] = old["target_ns"]
             previous = old["revision"] if old else 0
             model["revision"] = previous + 1
@@ -706,8 +796,8 @@ class Automatic:
         with self.lock:
             if self.active:
                 result = self.active.info()
-                if self.active.mode == "FROZEN":
-                    bg = result["latest"]["background"]
+                bg = (result["latest"] or {}).get("background")
+                if bg:
                     result["background"] = self._progress(self.ambient) if bg["session"] else bg
             else:
                 result = dict(mode=self.fault["mode"] if self.fault else "AUTO",

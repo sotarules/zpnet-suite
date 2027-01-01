@@ -15,6 +15,7 @@ Q_WINDOW, Q_INTERVAL, Q_STEP = 30, 5, 80
 Q_BAND, Q_RESPONSE = .0025, .20
 DEFAULT_Q = .640
 RISE_Q = .430  # Default when arming without an explicit target.
+QFI341_TARGET = .380  # Paired QFI with the 341 mV comparator.
 RISE_Q_MIN, RISE_Q_MAX = .380, .460
 RISE_MIN_CODE = 36700  # 1.400 V, nearest AD5693R code
 RISE_GAIN = 87.35  # mV/V, provisional HIGH1 slope (about 85..92 on the two legs)
@@ -80,7 +81,7 @@ class High1Servo(DriveOwner):
     def threshold_path(self):
         return self.hold_path.with_name("photons-comparator-mv")
 
-    def restore_hold(self, *, rise_only=False):
+    def restore_hold(self, *, rise_only=False, qfi341=False):
         # A stop, manual override or fault from the previous release still wins.
         with self.lock:
             self.threshold_mv = None
@@ -101,7 +102,7 @@ class High1Servo(DriveOwner):
             self.dac.set_threshold(threshold)
             self.last = self._decision(None, "WAITING", None, "STARTUP")
             super().restore_hold()
-            if self.owns_rise_drive and not rise_only:
+            if self.owns_rise_drive and not (rise_only or (qfi341 and self.target_q == QFI341_TARGET)):
                 self.fault("CONTROL")
 
     def _restore_record(self, record):
@@ -129,7 +130,7 @@ class High1Servo(DriveOwner):
         if not 0 < q < 1:
             raise ValueError("target_q must be a fraction between zero and one")
         if self.threshold_mv == 341 and not RISE_Q_MIN <= q <= RISE_Q_MAX:
-            raise ValueError("341 mV RISE_ONLY requires target_q in 0.380..0.460")
+            raise ValueError("341 mV SERVO-Q requires target_q in 0.380..0.460")
         return q
 
     @property
@@ -153,7 +154,7 @@ class High1Servo(DriveOwner):
             if not self.ready():
                 raise RuntimeError("Drive control requires running PHOTONS on RAW")
             if mode == "Q" and self.threshold_mv not in (341, 375):
-                raise ValueError("SERVO-Q requires 375 mV or 341 mV RISE_ONLY")
+                raise ValueError("SERVO-Q requires 375 mV or 341 mV")
             default = RISE_Q if self.threshold_mv == 341 else DEFAULT_Q
             q = self._q_target(default if target_q is None else target_q) if mode == "Q" else None
             self._check_settings()

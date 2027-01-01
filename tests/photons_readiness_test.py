@@ -7,8 +7,9 @@ from unittest.mock import Mock, patch
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests.photons_nor14_calibration_test import set_high1, set_low1
 from tests.photons_nor15_live_test import fragment
-from zpnet.processes.photons import nor12r, nor15
+from zpnet.processes.photons import nor12r, nor14_alpha, nor14_calibration as cal, nor15
 from zpnet.processes.system import core as system
 from zpnet.shared.photons_readiness import LABELS
 from zpnet.metrics import readout_blocks as metrics
@@ -32,6 +33,27 @@ def score(row):
     row["nor12r"]["lap_buckets"] = {}
     row["science_ready"] = nor15.readiness(row)
     return row["science_ready"]
+
+
+def qfi341(mode, *, learned=True):
+    r = sample()
+    set_high1(r, 427)
+    set_low1(r, (341 - .380 * 427) / .620)
+    r["rtd"]["raw_temperature_c"] = 31.6
+    r["laser_dac"].update(mode="SERVO_Q", threshold_mv=341, servo_target_q=.380,
+                          commanded_code=40347, readback_input_code=40347, commanded_dac_v=1.539)
+    r["servo"] = dict(enabled=True, status="TRACKING", samples=30, target_q=.380, mean_q=.370)
+    r["nor12r"].update(model="RAW", adjustment_ns=0.)
+    r["nor14_alpha"] = nor14_alpha.preview(r["photons"], .33)
+    model = cal.initial("q", r, .33, pooled=True)
+    model["revision"] = 3
+    if learned:
+        model["provisional"] = {str(round(.380 * cal.Q.scale)): dict(current_wf=.30, sum_dd=35.)}
+    if mode == "FROZEN":
+        r["campaign"] = dict(nor14_pin=dict(lookup=cal.nor14_grid.POLICY))
+    cal.Run(mode, "Q341", model, r).decorate(r)
+    r["nor12r"] = nor12r.q_result(r)
+    return r
 
 
 class Ready(unittest.TestCase):
@@ -84,6 +106,58 @@ class Ready(unittest.TestCase):
         self.assertIn("● WARMUP", lines[-1])
         self.assertEqual(lines[-1].spans[-1][2], "warning")
         window["n"] -= 1
+        self.assertEqual(nor15.readiness(r)["status"], "HOLD")
+
+    def test_qfi341_applied_and_pinned(self):
+        for mode in ("AUTO", "FROZEN"):
+            with self.subTest(mode=mode):
+                r = qfi341(mode)
+                lap = r["nor12r"]
+                self.assertEqual((lap["model"], lap["application"], lap["source"]),
+                                 ("NOR14-QFI", "APPLIED", "PROVISIONAL"))
+                for temp, mean, blockers in ((31.5, .365, []), (34.5, .395, []),
+                                             (31.499, .380, ["THERMAL_ENVELOPE"]),
+                                             (31.6, .39501, ["LASER_DRIVE"])):
+                    r["rtd"]["raw_temperature_c"] = temp
+                    r["servo"]["mean_q"] = mean
+                    self.assertEqual(nor15.readiness(r)["blockers"], blockers)
+                r["servo"]["mean_q"] = .370
+                window = r["lap_scatter"]["windows"]["10_min"]
+                window.update(n=270, span_seconds=270)
+                self.assertEqual(nor15.readiness(r)["status"], "INITIALIZING")
+                window["n"] -= 1
+                self.assertEqual(nor15.readiness(r)["status"], "HOLD")
+                window.update(n=600, span_seconds=600)
+                r["servo"].update(status="LOCKED", mean_q=.380)
+                self.assertEqual(nor15.readiness(r)["status"], "NOMINAL")
+                self.assertEqual(lap["fall_weight"], .30)
+
+    def test_qfi341_holds(self):
+        r = qfi341("AUTO", learned=False)
+        self.assertEqual(r["nor12r"]["quality"], "PRIOR")
+        self.assertEqual(nor15.readiness(r)["blockers"], ["QFI_PRIOR_ONLY"])
+        r["nor14_alpha"] = nor14_alpha.preview(r["photons"], .33)
+        r["nor14_calibration"].pop("application")
+        r["nor14_calibration"]["status"] = "NO_COVERAGE"
+        r["nor12r"] = nor12r.q_result(r)
+        self.assertEqual(nor15.readiness(r)["blockers"], ["QFI_NOT_APPLIED"])
+        for changes in (dict(status="LIMIT LOW"), dict(status="FAULT"), dict(samples=29),
+                        dict(target_q=.400), dict(enabled=False)):
+            r = qfi341("AUTO")
+            r["servo"].update(changes)
+            self.assertEqual(nor15.readiness(r)["blockers"], ["LASER_DRIVE"])
+        for changes in (dict(readback_input_code=0), dict(last_error="DAC"),
+                        dict(commanded_code=36699, readback_input_code=36699)):
+            r = qfi341("FROZEN")
+            r["laser_dac"].update(changes)
+            self.assertEqual(nor15.readiness(r)["blockers"], ["LASER_DRIVE"])
+        r = qfi341("AUTO")
+        r["laser_dac"]["servo_target_q"] = .400
+        r["servo"].update(target_q=.400, mean_q=.400)
+        self.assertIn("LASER_DRIVE", nor15.readiness(r)["blockers"])
+        r = qfi341("FROZEN")
+        r["nor14_calibration"].update(status="FAULT", revision=None)
+        r["nor12r"] = nor12r.q_result(r)
         self.assertEqual(nor15.readiness(r)["status"], "HOLD")
 
     def test_rtd_grace(self):

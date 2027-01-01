@@ -1,8 +1,8 @@
 """NOR15 paired LAP. The fixed weight never operates the drive."""
 from zpnet.processes.photons import nor14_alpha, nor14_calibration as cal
-from zpnet.processes.photons.servo import MIN_CODE, Q_MIN_CODE, Q_WINDOW, rise_drive_ok
+from zpnet.processes.photons.servo import MIN_CODE, Q_MIN_CODE, Q_WINDOW, QFI341_TARGET, rise_drive_ok
 from zpnet.shared.photons_voltage import (
-    NOR15_MODEL, QFI4_ACQUISITION_ID, NOR11_MODEL, photons_race_health, SERVO_THRESHOLD_MV,
+    NOR15_MODEL, Q_MODEL, QFI4_ACQUISITION_ID, NOR11_MODEL, photons_race_health, SERVO_THRESHOLD_MV,
 )
 
 # Prior 1.85 V step 1 only. Threshold is an operator-confirmed physical setting.
@@ -175,9 +175,13 @@ def readiness(row, *, rtd_witness=None):
     label = status if active else "FIXED"
     ready = not servo.get("enabled")
     drive = drive_ok(dac)
-    rise341 = not pinned and c.get("mode") == "RISE_ONLY" and dac.get("threshold_mv") == 341
-    tolerance = RISE_Q_TOLERANCE if rise341 else SCIENCE_Q_TOLERANCE
-    if rise341:
+    # QFI and paired rise share the same physical envelope at this operating point.
+    qfi341 = (lap.get("model") == Q_MODEL and c.get("mode") in ("AUTO", "FROZEN")
+              and c.get("sensor") == "q" and c.get("threshold_mv") == dac.get("threshold_mv") == 341
+              and dac.get("mode") == "SERVO_Q" and dac.get("servo_target_q") == QFI341_TARGET)
+    paired341 = qfi341 or (not pinned and c.get("mode") == "RISE_ONLY" and dac.get("threshold_mv") == 341)
+    tolerance = RISE_Q_TOLERANCE if paired341 else SCIENCE_Q_TOLERANCE
+    if paired341:
         drive = rise_drive_ok(dac)
         if not active:
             label = "MANUAL"
@@ -222,7 +226,7 @@ def readiness(row, *, rtd_witness=None):
              if edge.get("status") == "OK" else None)
         edge_ok = d is not None and abs(d) >= 1.
         rtd = temperature(row.get("rtd"))
-        lo, hi = (RISE_RTD_RANGE_C if rise341 else
+        lo, hi = (RISE_RTD_RANGE_C if paired341 else
                   COYOTE["rtd_range_c"] if threshold in (341, 375)
                   else PIN["rtd_range_c"] if threshold == THRESHOLD else (None, None))
     measured = None not in (high, low)
@@ -282,7 +286,13 @@ def readiness(row, *, rtd_witness=None):
                if k != "THERMAL_STABILITY" and value["status"] != "NOMINAL"]
     if lap.get("lap_ns") is None and not blocked:
         blocked.append(lap.get("reason") or "NO_LAP")
-    filling = (rise341 and blocked == ["POPULATION"] and 0 < n == span < 600
+    # The source can be PROVISIONAL even when a learned weight was applied.
+    if qfi341 and lap.get("lap_ns") is not None:
+        if lap.get("application") != "APPLIED":
+            blocked.append("QFI_NOT_APPLIED")
+        elif lap.get("quality") == "PRIOR":
+            blocked.append("QFI_PRIOR_ONLY")
+    filling = (paired341 and blocked == ["POPULATION"] and 0 < n == span < 600
                and lap.get("lap_ns") is not None)
     lamp("SCIENCE_READY", not blocked, "READY", "WARMUP" if filling else "HOLD",
          "FILLING 10-MIN WINDOW" if filling else "", waiting=filling)

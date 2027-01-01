@@ -22,6 +22,39 @@ def cut(seq, **changes):
 
 
 class ServoMetrics(unittest.TestCase):
+    def test_weighted_edge_times_in_both_servo_layouts(self):
+        for servo_q in (True, False):
+            with self.subTest(servo_q=servo_q):
+                data = []
+                for seq, (fall, weight) in enumerate(((5102., .3274203), (5146., .25),
+                                                      (5102., 0.), (5102., None), (None, None)), 1):
+                    row = cut(seq)
+                    if servo_q:
+                        row["servo"].update(target_q=.380, q1=.381, mean_q=.380,
+                                            control_error_q=0., samples=30)
+                    # RL is 5142 ns, RAW is 5141 ns. Neither b nor the RAW difference belongs in wF*D.
+                    edge = row["nor14_alpha"]
+                    if fall is None:
+                        edge.update(status="NO_PAIRS", n=0)
+                    else:
+                        edge.update(fall_ns=fall, mid_ns=(5142. + fall) / 2)
+                    ns = None
+                    if weight is not None:
+                        edge.update(fall_weight=weight, lap_ns=5142. + weight * (fall - 5142.))
+                        ns = edge["lap_ns"] + .125
+                    row["nor12r"].update(model="NOR14-QFI", q=.381, fall_weight=weight, b_ns=.125,
+                                         lap_ns=ns, adjustment_ns=ns - 5141. if ns is not None else None)
+                    data.append(row)
+                header, *lines = metrics.alpha_panel.table(metrics._photons_rolling_rows(data), 14)
+                self.assertIn("D=FL-RL ns", header)
+                self.assertIn("wF wF*D ns", " ".join(header.split()))
+                self.assertLessEqual(len(header), 190)
+                self.assertTrue(all(len(line) == len(header) for line in lines))
+                columns = slice(-2, None) if servo_q else slice(-3, -1)
+                self.assertEqual([line.split()[columns] for line in lines], [
+                    ["0.327420", "-13.096812"], ["0.250000", "+1.000000"],
+                    ["0.000000", "+0.000000"], ["---", "---"], ["---", "---"]])
+
     def test_decisions_are_historical_and_independent_of_lap(self):
         for model in ("RAW", "NOR14-HIGH1", "NOR15"):
             data = [cut(1), cut(2, target_mv=418., error_mv=-1., action="DOWN", step_codes=-32),

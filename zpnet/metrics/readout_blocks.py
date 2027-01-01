@@ -47,6 +47,7 @@ Column layout (INT rows):
 """
 
 import json
+import logging
 import math
 import socket
 import threading
@@ -503,11 +504,14 @@ def _comma_int(value, width):
     return f"{value:>{width},d}"
 
 
-def _safe_lines(fn):
-    try:
-        return fn()
-    except Exception as e:
-        return [f"ERROR: {e}"]
+def feed_stale(readout):
+    """Read the existing tap clocks without polling the services."""
+    if readout in ("PHOTONS", "NOR14", "NORMALIZATION"):
+        return _PHOTONS_LIVE_TAP.stale()
+    if readout in ("CLOCKS", "SYSTEM"):
+        age = _LIVE_CACHE.age_s(CLOCKS_TOPIC)
+        return age is None or age > 4
+    return False
 
 
 def _path_get(obj, path: str, default=None):
@@ -1360,8 +1364,9 @@ def campaigns_readout() -> list[str]:
     """Keep each campaign's two OCXO bookend rows together."""
     try:
         rows = _get_campaign_rows()
-    except Exception as e:
-        return ["\0CAMPAIGNS:ERROR", f"CAMPAIGNS: UNAVAILABLE: {e}"]
+    except Exception:
+        logging.exception("[metrics] TEMPEST campaigns unavailable")
+        return ["\0CAMPAIGNS:ERROR", "CAMPAIGNS UNAVAILABLE   RETRYING"]
 
     if not rows:
         return ["\0CAMPAIGN:EMPTY", "", "NO TEMPEST CAMPAIGNS"]
@@ -2205,11 +2210,6 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
         else:
             fields.extend([("APPLIED", "applied_seconds", ",d"), ("PROV N", "provisional_seconds", ",d")])
         fields.extend([("UNAVAIL", "unavailable_seconds", ",d"), ("MISSING", "missing_seconds", ",d")])
-    elif show_sources:
-        fields.append(("FIXED N", "fixed_seconds", ",d"))
-        fields.append(("INTERP N", "interpolated_seconds", ",d"))
-        fields.append(("CLAMP N", "clamped_seconds", ",d"))
-        fields.append(("PROV N", "provisional_seconds", ",d"))
     lines = []
     scatter = payload.get("lap_scatter") or {}
     for label, field, spec in fields:
@@ -2219,12 +2219,14 @@ def _photons_lap_scatter_lines(payload: dict) -> list[str]:
         cells = []
         for key in keys:
             window = windows.get(key, {})
-            legacy = (field in ("interpolated_seconds", "clamped_seconds", "provisional_seconds")
-                      and "fixed_seconds" in window)
+            legacy = field == "provisional_seconds" and "fixed_seconds" in window
             value = window.get(field, 0 if legacy else None)
             cells.append(_fmt(value, spec, PHOTONS_MEAN_WIDTH).rjust(PHOTONS_MEAN_WIDTH))
         lines.append(f"{label:<8} " + " ".join(cells))
     if show_sources:
+        if payload["nor12r"]["model"] != "NOR15":
+            # Reserve the four NOR14 rows for the annunciators on the right.
+            lines.extend([" " * len(lines[0])] * 4)
         pin = ((payload.get("campaign") or {}).get("nor14_pin") or {}).get("revision")
         warnings = {}
         for key, heading in zip(PPB_BUCKET_KEYS, ("60-SEC", "10-MIN", "1-HOUR", "8-HOUR", "24-HOUR")):
@@ -2274,9 +2276,10 @@ class _PhotonsReadModel:
                     try:
                         self._campaign_rows = _get_lantern_campaign_summaries()
                         self._campaign_error = None
-                    except Exception as exc:
+                    except Exception:
+                        logging.exception("[metrics] LANTERN campaigns unavailable")
                         self._campaign_rows = None
-                        self._campaign_error = str(exc)
+                        self._campaign_error = "UNAVAILABLE   RETRYING"
                     awaiting_boundary = False
                     if self._campaign_rows is not None and campaign_key is not None:
                         # A publication can lead its database commit at START or STOP.
@@ -2284,7 +2287,8 @@ class _PhotonsReadModel:
                         active_id = next((row["id"] for row in self._campaign_rows if row["active"]), None)
                         awaiting_boundary = active_id != expected_active or any(
                             row["stop_pending"] and row["id"] in finals for row in self._campaign_rows)
-                    self._next_campaign_read = time.monotonic() + (1.0 if awaiting_boundary else 30.0)
+                    self._next_campaign_read = time.monotonic() + (
+                        5.0 if self._campaign_error else 1.0 if awaiting_boundary else 30.0)
                 return self._campaign_rows, self._campaign_error, None
 
         with self._lock:
@@ -2301,8 +2305,9 @@ class _PhotonsReadModel:
         while True:
             try:
                 recoverable = _recoverable_status(PHOTONS_RECOVERY_CONFIG_KEY)
-            except Exception as exc:
-                recoverable = f"UNAVAILABLE: {exc}"
+            except Exception:
+                logging.exception("[metrics] PHOTONS recovery status unavailable")
+                recoverable = "UNAVAILABLE"
             with self._lock:
                 self._recoverable = recoverable
             time.sleep(5.0)
@@ -2577,8 +2582,7 @@ def photons_campaigns_readout() -> list[str]:
         observations[active_id] = live
     rows, campaign_error, _ = _PHOTONS_READ_MODEL.get(campaigns=True, campaign_key=campaign_key)
     if campaign_error:
-        return ["\0LANTERN_CAMPAIGNS:ERROR",
-                f"LANTERN CAMPAIGNS: UNAVAILABLE: {str(campaign_error).upper()}"]
+        return ["\0LANTERN_CAMPAIGNS:ERROR", f"LANTERN CAMPAIGNS {campaign_error}"]
     if rows is None:
         return ["\0LANTERN_CAMPAIGNS:LOADING", "LANTERN CAMPAIGNS: LOADING"]
     newest_identity = str(rows[0].get("id")) if rows else "EMPTY"
@@ -2656,13 +2660,23 @@ def photons_campaigns_readout() -> list[str]:
 
 
 def _training_details():
-    # No profile argument: PHOTONS returns its in-memory active model, including
-    # a campaign's pinned revision, without reading the latest database profile.
+    # Prefer the in-memory report. A RISE_ONLY campaign can have an older
+    # pinned model while its background learner advances independently.
     reply = send_command(machine="PI", subsystem="PHOTONS", command="NOR14_CAL_INFO",
                          retries=1, timeout_s=5)
     if not reply["success"]:
         raise RuntimeError(reply.get("message"))
-    return reply["payload"]
+    info = reply["payload"]
+    bg = info.get("background")
+    if (info["mode"] == "RISE_ONLY" and bg and not bg["error"]
+            and bg["session"] != info["session"]):
+        reply = send_command(machine="PI", subsystem="PHOTONS", command="NOR14_CAL_INFO",
+                             args=dict(profile=bg["profile"], revision=str(bg["revision"])),
+                             retries=1, timeout_s=5)
+        if not reply["success"]:
+            raise RuntimeError(reply.get("message"))
+        return dict(bg, mode="RISE_ONLY", model=reply["payload"])
+    return info
 
 
 _TRAINING = nor14.ReportCache(_training_details)
@@ -2690,11 +2704,11 @@ def system_readout(width=120) -> list[str]:
 
 
 READOUTS = [
-    ("CLOCKS", lambda: _safe_lines(clocks_combined_readout), False),
-    ("CAMPAIGNS", lambda: _safe_lines(campaigns_readout), True),
-    ("PHOTONS", lambda: _safe_lines(photons_detail_readout), False),
+    ("CLOCKS", clocks_combined_readout, False),
+    ("CAMPAIGNS", campaigns_readout, True),
+    ("PHOTONS", photons_detail_readout, False),
     ("NOR14", nor14_readout, True),
     ("NORMALIZATION", normalization_readout, False),
-    ("PHOTON CAMPAIGNS", lambda: _safe_lines(photons_campaigns_readout), True),
+    ("PHOTON CAMPAIGNS", photons_campaigns_readout, True),
     ("SYSTEM", system_readout, True),
 ]

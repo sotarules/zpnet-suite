@@ -47,7 +47,9 @@ class ReportCache:
             info = self.report
             if info and _key(info) != _key(live):
                 info = None
-            if info and info["blocks"] == live["blocks"]:
+            # RISE_ONLY uses only the immutable grid. Its running minute
+            # counters come directly from the live background observation.
+            if info and (live["mode"] == "RISE_ONLY" or info["blocks"] == live["blocks"]):
                 return info, None
             if time.monotonic() < self.retry_at:
                 return info, "Training details unavailable. Retrying."
@@ -133,9 +135,9 @@ def _parked(g):
 
 
 def _background(c, width):
-    """Use the live learner status even while the displayed weights stay pinned."""
+    """Show the live learner separately from the published LAP."""
     auto = c.get("background")
-    if c["mode"] != "FROZEN" or not auto:
+    if c["mode"] not in ("FROZEN", "RISE_ONLY") or not auto:
         return []
     gate = c["gate"]
     reason = gate["reason"]
@@ -146,6 +148,8 @@ def _background(c, width):
     else:
         role = "many" if reason == "LEARNING" else "warning"
         status = reason + _parked(gate) + f"   {gate['site']}"
+    if c["mode"] == "RISE_ONLY" and len(label) + len(status) > width:
+        return [_title(label.rstrip()), PanelLine((role, status[:width]))]
     return [PanelLine(("title", label), (role, status[:max(0, width - len(label))]))]
 
 
@@ -335,8 +339,8 @@ class Grid:
                 result.append(PanelLine(*parts))
         return result
 
-    def nearby(self, width):
-        if not self.bracket:
+    def nearby(self, width, *, include_saved=False):
+        if not self.bracket and not (include_saved and self.levels):
             return [_title(self.name), "No current signal level."]
         full = width >= 94
         mean_width, visits, spread = (9, 6, 9) if full else (8, 4, 7)
@@ -362,9 +366,12 @@ class Grid:
         if self.pooled:
             heading = "Weight" if self.provisional else "Mean wF"
             lines = [_title(f"{name:>{level_width}} {group(heading=heading)}")]
-            center = round(self.value * self.scale)
+            center = round(self.value * self.scale) if self.bracket else min(self.levels)
             center = min(self.scale - 3, max(3, center)) if self.is_q else max(3, center)
-            for k in range(center - 3, center + 4):
+            levels = range(center - 3, center + 4)
+            if include_saved:
+                levels = sorted(self.levels.union(levels)) if self.bracket else sorted(self.levels)
+            for k in levels:
                 node = self.points["ALL"].get(k)
                 mark = k in self.bracket
                 estimate = self.provisional.get(k)
@@ -400,6 +407,26 @@ class Grid:
         return lines
 
 
+def _rise_learner(c):
+    """Use the learner's identity and the live coordinates, even under a pin."""
+    bg = c.get("background")
+    if not bg or bg.get("error") or not bg.get("session") or c["gate"]["reason"] == "RISE_ONLY":
+        return None
+    return dict(bg, mode="RISE_ONLY", gate=c["gate"], q=c["q"], high1_mv=c["high1"]["high1_mv"])
+
+
+def _weight_grid(c, model, high):
+    part = model["high1"] if high else model
+    step = part["step_mv"] if high else model["q_settings"]["step_q"]
+    if c["mode"] == "RISE_ONLY":
+        # AUTO uses its own seed and endpoint median. Published wF is zero.
+        c = dict(c, seed=model["seed"], lookup=POLICY)
+    grid = Grid("HIGH1" if high else "q", c, part, step)
+    if c["mode"] == "RISE_ONLY":
+        grid.data["endpoint_median"] = grid.surface.center()
+    return grid
+
+
 class WeightPage:
     """Keep levels in fixed screen rows as the pooled curve grows."""
 
@@ -424,13 +451,17 @@ class WeightPage:
         if not row or stale:
             return [title, "Waiting for live PHOTONS data."]
         c = row.get("nor14_calibration")
-        if c and c.get("mode") == "RISE_ONLY":
-            return _rise_panel(row, width)
+        rise = c and c.get("mode") == "RISE_ONLY"
+        if rise:
+            c = _rise_learner(c)
+            if not c:
+                return _rise_panel(row, width)
+            title = _title("RISE ONLY   BACKGROUND WEIGHTS")
         if c and c.get("mode") == "NOR15":
             return _nor15_panel(row, width)
         if not c or c.get("sensor") not in ("q", "high1") or not c.get("gate"):
             return [title, "No automatic calibration on this feed."]
-        if c["status"] == "FAULT" or c["revision"] is None:
+        if c.get("status") == "FAULT" or c["revision"] is None:
             return [title, PanelLine(("error", c.get("error") or c["status"]))]
 
         frozen = c["mode"] == "FROZEN"
@@ -453,9 +484,8 @@ class WeightPage:
             return [title, *background, notice]
         high = c["sensor"] == "high1"
         part = model["high1"] if high else model
-        axis = "HIGH1" if high else "q"
         unit = "mV" if high else "q"
-        grid = Grid(axis, c, part, part["step_mv"] if high else part["q_settings"]["step_q"])
+        grid = _weight_grid(c, model, high)
         if not grid.pooled:
             return [title, *background, "Directional calibration. Press N for training details."]
 
@@ -477,7 +507,8 @@ class WeightPage:
                 self.center = grid.scale // 2
 
         state = "FROZEN" if frozen else c["gate"]["reason"] + _parked(c["gate"])
-        banner = f"NORMALIZATION  {c['profile']}  Rev {model['revision']}   {state}"
+        heading = ("RISE ONLY   TRAINING " + ("HIGH1" if high else "QFI")) if rise else "NORMALIZATION"
+        banner = f"{heading}  {c['profile']}  Rev {model['revision']}   {state}"
         baseline = nor14_baseline(model)
         if len(banner) + 2 + len(baseline) <= width:
             lines = [_title(f"{banner}  {baseline}")]
@@ -491,7 +522,10 @@ class WeightPage:
         else:
             lap = row["nor12r"]
             now = f"HIGH1 {_num(grid.value, '.3f')} mV" if high else f"q now {_num(grid.value)}"
-            if lap.get("model") in Q_MODELS:
+            if rise:
+                now += ("   Published LAP unavailable" if lap["lap_ns"] is None
+                        else f"   Published wF {_num(lap['fall_weight'])}")
+            elif lap.get("model") in Q_MODELS:
                 state = lap.get("application", lap["source"])
                 now += f"   {state}   wF {_num(lap['fall_weight'])}"
                 if "b_ns" in lap:
@@ -626,8 +660,60 @@ def _visits(grids):
 
 
 def _rise_panel(row, width):
-    return [_title("NOR14   RISE ONLY"), "Temporary paired rise. Learning paused.",
-            "", *_timing(row["nor12r"], width)]
+    c = row["nor14_calibration"]
+    auto = c.get("background")
+    gate = c.get("gate") or {}
+    reason = gate.get("reason", "RISE_ONLY")
+    lines = [_title("NOR14   RISE ONLY")]
+    if auto and reason != "RISE_ONLY":
+        lines.extend(_background(c, width))
+        if not auto["error"]:
+            lines.append(f"Session minutes {_num(auto.get('blocks'), 'd')}    q {_num(c['q'])}    "
+                         f"HIGH1 {_num(c['high1']['high1_mv'], '.3f')} mV")
+            lines.append(f"Nodes (precision + provisional)    "
+                         f"QFI {auto['q_nodes']}+{auto['q_provisional']}    "
+                         f"HIGH1 {auto['high1_nodes']}+{auto['high1_provisional']}")
+            if reason == "LEARNING":
+                q = auto.get("q_prediction", auto)
+                lines.append(f"Training only   QFI {q['status']}    HIGH1 {auto['high1']['status']}")
+                if gate["pending"]:
+                    lines.append("One minute held for quality checks.")
+    else:
+        lines.append("Temporary paired rise. Learning paused." +
+                     (f"   {reason}" if reason != "RISE_ONLY" else ""))
+    return [*lines, "", *_timing(row["nor12r"], width)]
+
+
+def _rise_training(row, cache, width):
+    lines = _rise_panel(row, width)
+    learner = _rise_learner(row["nor14_calibration"])
+    if not learner:
+        return lines
+    lines.insert(0, "\0" + learner["session"])
+    info, notice = cache.get(learner)
+    if notice:
+        lines.append(PanelLine(("once", notice)))
+    if not info:
+        return lines
+
+    model = info["model"]
+    grids = [_weight_grid(learner, model, high) for high in (False, True)]
+    lines.extend(["", nor14_baseline(model),
+                  _title("SIGNAL COVERAGE    Background training only"),
+                  ". unseen   P provisional   o once   + 2-4 visits   # 5+ visits"])
+    tables = []
+    for label, grid in zip(("QFI", "HIGH1"), grids):
+        caption = label
+        if grid.value is not None and grid.levels:
+            weight, _, grade = grid.estimate(grid.value * grid.scale)
+            caption += f"   Training wF {weight:.6f}   {grade}"
+        lines.extend([_title(label), *grid.coverage(width)])
+        tables.append([_title(caption), *grid.nearby(width, include_saved=True)])
+    lines.extend(["", _title("NEARBY WEIGHTS    All saved levels and current neighbors"),
+                  "> current bracket   SD and SE use full visits only",
+                  *_columns(*tables, width), "", *_visits(grids),
+                  "", _title("PgUp/PgDn   W primary weights")])
+    return lines
 
 
 def _nor15_panel(row, width):
@@ -649,7 +735,7 @@ def render(row, stale, cache, width=120):
                            else "PHOTONS feed paused. Waiting for fresh readings."))]
     c = row.get("nor14_calibration")
     if c and c.get("mode") == "RISE_ONLY":
-        return _rise_panel(row, width)
+        return _rise_training(row, cache, width)
     if c and c.get("mode") == "NOR15":
         return _nor15_panel(row, width)
     if not c or c.get("sensor") not in ("q", "high1") or not c.get("gate"):

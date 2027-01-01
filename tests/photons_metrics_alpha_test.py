@@ -11,7 +11,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 with patch("threading.Thread.start"):
-    from zpnet.metrics import core, photons_alpha, readout_blocks as metrics
+    from zpnet.metrics import core, nor14, photons_alpha, readout_blocks as metrics
     from zpnet.stats import core as stats, publisher
     from zpnet.processes.photons import nor12r
 
@@ -49,6 +49,52 @@ def publication(seq):
 
 
 class AlphaMetrics(unittest.TestCase):
+    def test_rise_only_background_learning_on_training_and_weights_pages(self):
+        gate = dict(reason="DWELL", site="Peninsula", dwell_s=43, required_s=300, pending=False)
+        auto = dict(mode="AUTO", profile="DracV_341", revision=7, blocks=3, error=None, sensor="q",
+                    q_nodes=2, high1_nodes=4, q_provisional=1, high1_provisional=2)
+        c = dict(mode="RISE_ONLY", gate=gate, background=auto, q=.3801, high1=dict(high1_mv=427.06))
+        row = dict(nor14_calibration=c, nor12r=dict(model="NOR14-QFI", source="FIXED",
+                   reason="RISE_ONLY", lap_ns=5131.486760, fall_weight=0.))
+
+        def pages():
+            training = nor14.render(row, False, None, width=72)
+            weights = nor14.WeightPage().render(row, False, None, 24, width=72)
+            self.assertEqual(training, weights)
+            self.assertTrue(all(len(line) <= 72 for line in training))
+            text = "\n".join(training)
+            self.assertIn("LAP NOW  5,131.486760 ns", text)
+            self.assertIn("FIXED 0.00  RISE ONLY", text)
+            return text
+
+        text = pages()
+        self.assertIn("Background AUTO  DracV_341  Rev 7", text)
+        self.assertIn("DWELL   Parked 43/300 s   Peninsula", text)
+        self.assertIn("Session minutes 3", text)
+        self.assertIn("QFI 2+1    HIGH1 4+2", text)
+        self.assertIn("q 0.380100", text)
+        self.assertIn("HIGH1 427.060 mV", text)
+        gate.update(reason="LEARNING", pending=True)
+        auto.update(status="APPLIED", lap_ns=5129., high1=dict(status="WARMUP", lap_ns=None))
+        text = pages()
+        self.assertIn("LEARNING", text)
+        self.assertIn("QFI APPLIED    HIGH1 WARMUP", text)
+        self.assertIn("held for quality checks", text)
+        self.assertNotIn("Learning paused", text)
+        self.assertNotIn("5,129", text)
+        auto.update(sensor="high1", status="WARMUP", q_prediction=dict(status="CLAMPED", lap_ns=5129.))
+        self.assertIn("QFI CLAMPED    HIGH1 WARMUP", pages())
+
+        gate.update(reason="STORAGE_ERROR", pending=False)
+        auto.update(error="Write failed", revision=None)
+        self.assertIn("STORAGE_ERROR   Write failed", pages())
+        gate.update(reason="RISE_ONLY")
+        self.assertIn("Learning paused.", pages())
+        self.assertNotIn("Background AUTO", pages())
+        del c["background"]
+        gate.update(reason="PROFILE_MISMATCH")
+        self.assertIn("Learning paused.   PROFILE_MISMATCH", pages())
+
     def q_publication(self, seq, source="APPLIED", reason="APPLIED"):
         row = publication(seq)
         row["photons"]["stats"]["acquisition_id"] = 0x51464934
@@ -107,9 +153,14 @@ class AlphaMetrics(unittest.TestCase):
             self.assertIn("FIXED 0.33 NO_COVERAGE", lines[0])
             self.assertEqual(lines[0].tone, "amber")
             self.assertEqual(lines[3].split()[1:5], ["5,130.000000", "---", "---", "5,130.250000"])
-            self.assertEqual(lines[7].split()[:6], ["FIXED", "N", "---", "---", "---", "3"])
+            column = lines[3].index("LASER DRIVE")
+            for i, title in enumerate(("PAIR ACQUISITION", "THERMAL STABILITY",
+                                       "POPULATION", "SCIENCE READY"), 7):
+                self.assertEqual(lines[i][:column], " " * column)
+                self.assertEqual(lines[i].index(title), column)
+            self.assertEqual(lines[11], "")
+            self.assertTrue(lines[12].startswith("TEMP "))
             self.assertIn("+0.250000", lines[-1])
-            self.assertEqual(lines[9].split()[:6], ["CLAMP", "N", "---", "---", "---", "0"])
             self.assertEqual(lines[-1].split()[-3:], ["1/0/0/0", "3/0/0/0", "2/0/0/0"])
             self.assertEqual(lines[-4].split(),
                              ["25", "5,130.000000", "5,142.000000", "5,105.636364", "-36.363636",
@@ -230,8 +281,7 @@ class AlphaMetrics(unittest.TestCase):
         self.assertNotRegex(first + second, r"APPLIED|INTERPOLATED|FIXED|NO_COVERAGE")
         self.assertEqual(len(header), len(second))
         q["lap_scatter"]["windows"]["60_min"]["interpolated_seconds"] = 12
-        self.assertEqual(metrics._photons_lap_scatter_lines(q)[-3].split()[:6],
-                         ["INTERP", "N", "---", "---", "---", "12"])
+        self.assertFalse(metrics._photons_lap_scatter_lines(q)[-3].strip())
 
     def test_clamped_races_keep_independent_sources_and_counts(self):
         q = self.q_publication(1, "CLAMPED", "CLAMPED")
@@ -242,7 +292,7 @@ class AlphaMetrics(unittest.TestCase):
         self.assertEqual(metrics.advisory(q), ("amber", "CLAMPED"))
         q["lap_scatter"]["windows"]["60_min"].update(interpolated_seconds=7, clamped_seconds=12)
         lines = metrics._photons_lap_scatter_lines(q)
-        self.assertEqual([line.split()[5] for line in lines[-4:]], ["3", "7", "12", "0"])
+        self.assertEqual([line.strip() for line in lines[3:]], [""] * 4)
 
     def test_provisional_races_keep_independent_sources_and_counts(self):
         q = self.q_publication(1, "PROVISIONAL", "PROVISIONAL")
@@ -255,8 +305,7 @@ class AlphaMetrics(unittest.TestCase):
         self.assertEqual(metrics.advisory(q), ("amber", "PROVISIONAL"))
         q["lap_scatter"]["windows"]["60_min"].update(provisional_seconds=9)
         lines = metrics._photons_lap_scatter_lines(q)
-        self.assertEqual(lines[-1].split()[:6], ["PROV", "N", "---", "---", "---", "9"])
-        self.assertEqual([line.split()[5] for line in lines[-4:]], ["3", "0", "0", "9"])
+        self.assertEqual([line.strip() for line in lines[3:]], [""] * 4)
 
     def test_q_campaign_columns_follow_selected_bookends(self):
         live = self.q_publication(11)

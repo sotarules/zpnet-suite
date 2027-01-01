@@ -43,6 +43,15 @@ def _value(number, spec=".6f"):
     return "---" if number is None else format(number, spec)
 
 
+def _weight_terms(edge, weight):
+    """Return FL-RL and its weighted contribution in ns, before any additive offset."""
+    if edge.get("status") != "OK":
+        return None, None
+    delta = edge["fall_ns"] - edge["rise_ns"]
+    weighted = None if weight is None else weight * delta
+    return delta, 0. if weighted == 0 else weighted  # Never display -0 for rise only.
+
+
 def table(rows, width):
     """Pair counts belong to one second, independently of RAW race selection."""
     if rows and (rows[-1].get("servo") or {}).get("enabled"):
@@ -108,49 +117,48 @@ def _servo_action(s):
 def _servo_table(rows, width):
     """Display the decision made on each cut, including its original setpoint."""
     qfi = rows[-1].get("canonical_q", {}).get("model") == Q_MODEL
-    gap = " " if qfi else "  "
-    layout = (("LAP (ns)", width), ("TARGET mV", 9), ("HIGH1 mV", 8),
-              ("LOW  | HIGH       SERVO", 23), ("ERR mV", 9), ("AVG5 mV", 8), ("CODES", 5),
-              ("DAC V", 8), ("NEXT V", 8), ("LOW1 mV", 8), ("MARGIN mV", 9),
-              ("FL-RL ns", 10), ("PAIRS/IN", 9), ("RAW LAP", width), ("wF", 8))
     servo_q = rows[-1]["servo"].get("target_q") is not None
+    # Preserve the LAP alignment with 1-SEC. Size RAW for the observed tail.
+    raw_width = max(12, *(len(_value(r["raw_mean"], ",.6f")) for r in rows))
     if servo_q:
-        gap = " "
         layout = (("LAP (ns)", width), ("TARGET Q", 8), ("Q1", 7), ("Q30", 7),
                   ("ERR Q30", 8), ("LOW  | HIGH       SERVO", 23), ("N", 2),
-                  ("CODES", 5), ("DAC V", 8), ("NEXT V", 8), ("HIGH1 mV", 8),
-                  ("LOW1 mV", 8), ("MARGIN mV", 9), ("FL-RL ns", 10),
-                  ("PAIRS/IN", 9), ("RAW LAP", width), ("wF", 8))
-    elif qfi:
+                  ("CODES", 5), ("DAC V", 8), ("NEXT V", 8), ("HIGH1 mV", 8))
+    else:
+        layout = (("LAP (ns)", width), ("TARGET mV", 9), ("HIGH1 mV", 9),
+                  ("LOW  | HIGH       SERVO", 23), ("ERR mV", 8), ("AVG5 mV", 7),
+                  ("CODES", 5), ("DAC V", 8), ("NEXT V", 8))
+    layout += (("LOW1 mV", 8), ("MARGIN mV", 9), ("D=FL-RL ns", 10), ("PAIRS/IN", 9),
+               ("RAW LAP", raw_width), ("wF", 8), ("wF*D ns", 10))
+    if qfi and not servo_q:
         layout += (("Q", 8),)
 
     def line(second, *values):
-        return f"{second:<8} " + gap.join(v.rjust(w) for v, (_, w) in zip(values, layout))
+        return f"{second:<8} " + " ".join(v.rjust(w) for v, (_, w) in zip(values, layout))
 
     yield line("SEC", *(label for label, _ in layout))
     for row in rows:
         s, edge = row["servo"], row.get("alpha", {})
         high, low, threshold = s["high1_mv"], s["low1_mv"], s["threshold_mv"]
         margin = min(high - threshold, threshold - low) if None not in (high, low) else None
-        delta = edge["fall_ns"] - edge["rise_ns"] if edge.get("status") == "OK" else None
         pairs = f"{edge['n']}/{edge['input']}" if "n" in edge else "---"
         lap = row.get("canonical_q", {})
+        weight = lap.get("fall_weight")
+        delta, weighted = _weight_terms(edge, weight)
+        tail = (_value(low, ".3f"), _value(margin, "+.3f"), _value(delta, "+.6f"), pairs,
+                _value(row["raw_mean"], ",.6f"), _value(weight), _value(weighted, "+.6f"))
         if servo_q:
             yield line(row["second"], _value(row["normalized_mean"], ",.6f"),
                        _value(s["target_q"], ".5f"), _value(s["q1"], ".5f"),
                        _value(s["mean_q"], ".5f"), _value(s["control_error_q"], "+.5f"),
                        _servo_action(s), str(s["samples"]), _value(s["step_codes"], "+d"),
-                       _value(s["dac_v"]), _value(s["next_dac_v"]), _value(high, ".3f"),
-                       _value(low, ".3f"), _value(margin, "+.3f"), _value(delta, "+.6f"),
-                       pairs, _value(row["raw_mean"], ",.6f"), _value(lap.get("fall_weight")))
+                       _value(s["dac_v"]), _value(s["next_dac_v"]), _value(high, ".3f"), *tail)
             continue
         position = (_value(lap.get("q")),) if qfi else ()
         yield line(row["second"], _value(row["normalized_mean"], ",.6f"),
                    _value(s["target_mv"], ".3f"), _value(high, ".3f"), _servo_action(s),
                    _value(s["error_mv"], "+.3f"), _value(s["mean_mv"], ".3f"), _value(s["step_codes"], "+d"),
-                   _value(s["dac_v"]), _value(s["next_dac_v"]), _value(low, ".3f"),
-                   _value(margin, "+.3f"), _value(delta, "+.6f"), pairs, _value(row["raw_mean"], ",.6f"),
-                   _value(lap.get("fall_weight")), *position)
+                   _value(s["dac_v"]), _value(s["next_dac_v"]), *tail, *position)
 
 
 def _nor15_table(rows, width):
@@ -213,10 +221,9 @@ def _q_table(rows, width):
         lap = row["canonical_q"]
         point = row["alpha"]
         rise, fall = point.get("rise_ns"), point.get("fall_ns")
-        delta = fall - rise if point["status"] == "OK" else None
         weight = lap["fall_weight"]
+        delta, weighted = _weight_terms(point, weight)
         offset = lap.get("b_ns", 0.) if lap["lap_ns"] is not None else None
-        weighted = delta * weight if delta is not None and weight is not None else None
         # The published adjustment_ns is relative to RAW, which can differ from RL.
         adjustment = weighted + offset if weighted is not None else None
         pairs = f"{point['n']}/{point['input']}" if "n" in point else "---"

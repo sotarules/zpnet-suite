@@ -29,7 +29,7 @@ from zpnet.processes.processes import (
     server_setup,
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
-from zpnet.processes.photons.servo import High1Servo, _save as _save_photons_setting
+from zpnet.processes.photons.servo import High1Servo, QFI341_TARGET, _save as _save_photons_setting
 from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r, nor14_alpha, nor15
 from zpnet.processes.photons.nor14_auto import Automatic, DEFAULT_SEED
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
@@ -1862,7 +1862,7 @@ class AnalysisState:
                     # save_lookup verifies the exact frozen calibration object.
                     # Keep that private view while publishing the rise-only copy.
                     lookup_row = row.copy()
-                nor12r.select_rise_only(row)
+                nor12r.select_rise_only(row, rise341=rise341)
         if campaign is None or campaign.get("lap_model") in nor12r.PAIRED_MODELS:
             # A live QFI4 row owns one population. Discard the provisional
             # admission, including RAW scatter, before counting these pairs.
@@ -11243,6 +11243,18 @@ def cmd_start(args: Optional[dict]) -> dict:
         threshold = latest_photons["laser_dac"]["threshold_mv"]
         if pin.setdefault("threshold_mv", threshold) != threshold:
             return dict(success=False, message="Select a calibration matching the current comparator before START")
+        if not rise and threshold == 341:
+            # A stopped servo can already have a matching MANUAL receipt
+            # while the selected QFI curve has no usable LAP.
+            if latest_lap.get("lap_ns") is None:
+                return dict(success=False, message="Wait for a measured 341 mV LAP before START")
+            # A hot cut may pin a newer committed fit than the closing LAP.
+            if latest_photons["laser_dac"]["mode"] == "SERVO_Q" and (
+                    pin.get("error") or not pin["revision"] or pin["sensor"] != "q"
+                    or latest_lap.get("model") != nor12r.Q_MODEL or latest_lap.get("profile") != pin["profile"]
+                    or latest_lap.get("application") != "APPLIED" or latest_lap.get("quality") == "PRIOR"
+                    or _lap_bookend(latest_photons, LANTERN_LAP_BOOKEND_WINDOW) is None):
+                return dict(success=False, message="Wait for a learned 341 mV QFI LAP and bookend before START")
         started_at = _utc_now_z()
         start_location = copy.deepcopy(latest_photons.get("location") or {})
         temperature_monitor = new_campaign_temperature(None, _pd_settings())
@@ -13387,8 +13399,15 @@ def cmd_servo_start(args: Optional[dict]) -> Dict[str, Any]:
             if mode == "Q" and (_active_campaign is not None or _closing_campaigns):
                 return dict(success=False, message="Stop LANTERN and wait for STOP to close")
             if mode == "Q" and _servo.threshold_mv == 341:
-                if not _nor14_rise or _nor15_enabled:
-                    raise ValueError("Select NOR14_RISE enable=1 before 341 mV SERVO-Q")
+                if _nor15_enabled:
+                    raise ValueError("Stop NOR15 before 341 mV SERVO-Q")
+                if not _nor14_rise:
+                    _calibration.require_qfi341()
+                    if float(args.get("target_q", QFI341_TARGET)) != QFI341_TARGET:
+                        raise ValueError("341 mV QFI requires target_q=0.380")
+                    if not _NOR14_RISE_PATH.exists():
+                        _save_photons_setting(_NOR14_RISE_PATH, "0")
+                    args = dict(args, target_q=QFI341_TARGET)
             payload = _servo.start(mode, args.get("target_q")) if args else _servo.start()
         return {"success": True, "message": "SERVO enabled", "payload": payload}
     except Exception as exc:
@@ -13431,6 +13450,9 @@ def cmd_servo_target(args: Optional[dict]) -> Dict[str, Any]:
             if _active_campaign is not None or _closing_campaigns:
                 return dict(success=False, message="Stop LANTERN and wait for STOP to close")
             try:
+                if (_servo.threshold_mv == 341 and not _nor14_rise
+                        and float(args["target_q"]) != QFI341_TARGET):
+                    raise ValueError("Select NOR14_RISE enable=1 before changing the 341 mV QFI target")
                 return dict(success=True, message="Q target saved",
                             payload=_servo.retarget_q(args["target_q"]))
             except (TypeError, ValueError, OverflowError, OSError) as exc:
@@ -13538,6 +13560,8 @@ def _change_calibration(command, change):
                             message=f"{command} requires no active or closing LANTERN campaign")
             if _nor15_enabled:
                 return dict(success=False, message="Use NOR15_STOP before selecting a NOR14 profile")
+            if _servo.owns_rise_drive and not _nor14_rise:
+                return dict(success=False, message="Select NOR14_RISE enable=1 before changing the 341 mV QFI profile")
             if not _current_drive_receipt(row):
                 return dict(success=False, message="Wait for a fragment with the current drive and comparator")
             payload = change(row)
@@ -13595,10 +13619,11 @@ def _restore_nor14_rise():
     try:
         value = _NOR14_RISE_PATH.read_text().strip()
     except FileNotFoundError:
-        value = "0"  # Preserve AUTO until explicitly enabled on this installation.
-    if value not in ("0", "1"):
+        value = None  # Default AUTO is not an explicit 341 mV QFI selection.
+    if value not in (None, "0", "1"):
         raise ValueError(f"Expected 0 or 1 in {_NOR14_RISE_PATH}")
     _nor14_rise = value == "1"
+    return value
 
 
 def cmd_nor14_rise(args):
@@ -13617,7 +13642,14 @@ def cmd_nor14_rise(args):
                 return dict(success=False, message="Stop NOR15 before selecting NOR14_RISE")
             value = str(args["enable"])
             if value == "0" and _servo.owns_rise_drive:
-                return dict(success=False, message="Stop 341 mV SERVO-Q before leaving RISE_ONLY")
+                try:
+                    row = _latest_canonical_photons_snapshot()
+                    if _nor15_enabled or not _current_drive_receipt(row):
+                        raise ValueError("Wait for a current 341 mV SERVO-Q observation")
+                    row["nor12r"] = nor12r.raw_result(row)
+                    _calibration.require_qfi341(row)
+                except (RuntimeError, ValueError) as exc:
+                    return dict(success=False, message=str(exc))
             try:
                 _save_photons_setting(_NOR14_RISE_PATH, value)
             except OSError as exc:
@@ -14223,8 +14255,9 @@ def _run() -> None:
     )
 
     # Commands may arrive before DAC adoption. Read any durable stop first.
-    _restore_nor14_rise()
-    _servo.restore_hold(rise_only=_nor14_rise and not _nor15_enabled)
+    saved_rise = _restore_nor14_rise()
+    _servo.restore_hold(rise_only=_nor14_rise and not _nor15_enabled,
+                        qfi341=saved_rise == "0" and not _nor15_enabled)
     server_setup(
         subsystem=SUBSYSTEM,
         commands=COMMANDS,

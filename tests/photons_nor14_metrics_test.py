@@ -120,6 +120,68 @@ class TrainingPanel(unittest.TestCase):
                 self.assertNotIn(label, text)
             self.assertEqual(text.count("Mean wF"), 2)
 
+    def test_rise_only_shows_both_background_grids_and_pages_the_primary(self):
+        q = dict(status="APPLIED", lap_ns=5127.6)
+        high = dict(status="PROVISIONAL", lap_ns=5126.12)
+        auto = dict(mode="AUTO", profile="DracV_341", session="learning", revision=24,
+                    blocks=10, segment=1, error=None, fixed_ns=5126.8, high1=high,
+                    q_nodes=1, q_provisional=1, high1_nodes=1, high1_provisional=1)
+        self.row["campaign"] = dict(campaign="Field", nor14_pin=dict(profile=auto["profile"], revision=17))
+        self.c.update(mode="RISE_ONLY", session="pinned", profile=auto["profile"], revision=17,
+                      status="RISE_ONLY", seed=0., fall_weight=0., fixed_ns=5140., lap_ns=5140.,
+                      threshold_mv=341, q=.380, background=auto)
+        self.c["high1"].update(high1_mv=427., status="RISE_ONLY")
+        self.row["nor12r"].update(reason="RISE_ONLY", lap_ns=5140., fall_weight=0., b_ns=0.)
+        model = self.info["model"]
+        voltage = node(high1_mv=426)
+        voltage["weight"]["mean"] = .36
+        model["q_settings"]["threshold_mv"] = 341
+        model.update(schema=cal.POOLED_SCHEMA, revision=24, seed=.33, curves={"ALL": [node(q=.380)]},
+                     provisional=[dict(q=.385, current_wf=.343, sum_dd=20., seconds=10)])
+        model["high1"].update(curves={"ALL": [voltage]},
+            provisional=[dict(high1_mv=427, current_wf=.347, sum_dd=20., seconds=10)])
+        self.cache = nor14.ReportCache(Mock())
+        levels = {"q": ("0.380 0.310000 2", "0.385 0.343000 0"),
+                  "high1": ("426 0.360000 2", "427 0.347000 0")}
+        for sensor, primary in levels.items():
+            with self.subTest(sensor=sensor):
+                auto.update(q if sensor == "q" else dict(high, q_prediction=q))
+                self.c["sensor"] = auto["sensor"] = model["sensor"] = sensor
+                self.cache.report = dict(auto, mode="RISE_ONLY", model=model)
+                self.row["nor12r"]["model"] = nor12r.Q_MODEL if sensor == "q" else nor12r.HIGH1_MODEL
+                if sensor == "high1":
+                    self.c.update(high1_mv=427., q_prediction=dict(q=.380, status="RISE_ONLY"))
+                published = self.row["nor12r"].copy()
+                text = self.screen()
+                self.assertIn("SIGNAL COVERAGE", text)
+                self.assertIn("NEARBY WEIGHTS", text)
+                self.assertIn("5,140.000000 ns", text)
+                nearby = " ".join(text.split("NEARBY WEIGHTS")[1].split())
+                for pair in levels.values():
+                    for cell in pair:
+                        self.assertIn(cell, nearby)
+                page = nor14.WeightPage()
+                def view(move=0):
+                    lines = page.render(self.row, False, self.cache, 18, move, 160)
+                    return " ".join(" ".join(lines).split())
+                first = view()
+                self.assertIn("RISE ONLY", first)
+                self.assertIn("Coefficient", first)
+                for cell in primary:
+                    self.assertIn(cell, first)
+                self.assertNotIn(primary[0], view(1))
+                self.assertEqual(view(None), first)
+                self.assertEqual(self.row["nor12r"], published)
+        # The saved levels must remain visible when the live bracket moves away.
+        self.c.update(q=.410, high1_mv=434.)
+        self.c["high1"]["high1_mv"] = 434.
+        self.c["q_prediction"]["q"] = .410
+        shifted = self.screen(79)
+        self.assertLessEqual(max(map(len, shifted.splitlines())), 79)
+        for cell in ("0.380 0.310000 2", "427 0.347000 0"):
+            self.assertIn(cell, " ".join(shifted.split("NEARBY WEIGHTS")[1].split()))
+        self.cache.read.assert_not_called()
+
     def test_provisional_estimates_stay_separate_from_visits(self):
         model = self.info["model"]
         model.update(curves={"ALL": [node(q=.360), node(q=.370)]},
@@ -492,6 +554,33 @@ class TrainingPanel(unittest.TestCase):
             self.assertIs(metrics._training_details(), self.info)
             read.assert_called_once_with(machine="PI", subsystem="PHOTONS", command="NOR14_CAL_INFO",
                                          retries=1, timeout_s=5)
+
+    def test_rise_only_cache_reads_the_exact_background_revision(self):
+        background = dict(profile="DracV_341", mode="AUTO", session="learner",
+                          revision=16, blocks=3, error=None)
+        requested = dict(background, mode="RISE_ONLY")
+        model = dict(revision=16, seed=.33)
+        ambient = dict(requested, model=model, background=background, seed=0.)
+        frozen = dict(ambient, session="pin", revision=4, model=dict(revision=4))
+        for current in (ambient, frozen):
+            with self.subTest(session=current["session"]):
+                cache = nor14.ReportCache(metrics._training_details)
+                replies = [dict(success=True, payload=current), dict(success=True, payload=model)]
+                with patch.object(metrics, "send_command", side_effect=replies) as read:
+                    cache._load(nor14._key(requested))
+                    self.assertIs(cache.get(requested)[0]["model"], model)
+                    self.assertIs(cache.get(dict(requested, blocks=4))[0]["model"], model)
+                    self.assertEqual(read.call_count, 1 if current is ambient else 2)
+                    if current is frozen:
+                        self.assertEqual(read.call_args.kwargs["args"],
+                                         dict(profile="DracV_341", revision="16"))
+
+        # A missing revision cannot be replaced by the campaign pin.
+        cache = nor14.ReportCache(metrics._training_details)
+        with patch.object(metrics, "send_command", side_effect=[
+                dict(success=True, payload=frozen), dict(success=False, message="missing")]):
+            cache._load(nor14._key(requested))
+            self.assertIsNone(cache.report)
 
     def test_keyboard_lock_paging_resize_and_clipping(self):
         names = [entry[0] for entry in metrics.READOUTS]

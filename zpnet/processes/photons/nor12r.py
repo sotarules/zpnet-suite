@@ -32,17 +32,17 @@ _PREDICTIONS = ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL")
 RISE_ONLY = "RISE_ONLY_V1"
 
 
-def select_rise_only(row):
-    """Use the paired rise on admitted ambient seconds. Keep AUTO's objects private."""
+def select_rise_only(row, *, rise341=False):
+    """Publish the paired rise. Only the 341 mV path owns a separate learning gate."""
     auto = row["nor14_calibration"]
     edge = row["nor14_alpha"]
     rise = edge["rise_ns"]
     row["nor14_alpha"] = dict(edge, fall_weight=0., lap_ns=rise)
-    # Tag holds too. Neither the live learner nor archived discovery owns these rows.
     trial = row["nor14_calibration"] = dict(
         auto, mode="RISE_ONLY", policy=RISE_ONLY, auto_status=auto["status"],
-        gate=dict(auto["gate"], reason="RISE_ONLY", pending=False),
         seed=0., fixed_ns=rise, weight_sd=None, weight_se=None)
+    if not rise341:
+        trial["gate"] = dict(auto["gate"], reason="RISE_ONLY", pending=False)
     for key in ("application", "quality", "lookup", "b_ns"):
         trial.pop(key, None)
     if auto["status"] in _PREDICTIONS + ("RISE_ONLY",) or auto["status"] in _FIXED_REASONS:

@@ -99,6 +99,7 @@ def _archive_samples(db, first, profile, key):
                 AS x(nor14_calibration jsonb,nor14_alpha jsonb,nor12r jsonb)
             CROSS JOIN LATERAL (SELECT x.nor14_calibration, x.nor14_alpha) AS z(c,a)
             CROSS JOIN LATERAL (SELECT CASE
+                WHEN c->>'mode'='RISE_ONLY' THEN c->'background'
                 WHEN d.campaign IS NULL THEN c
                 WHEN c->>'mode'='FROZEN' THEN c->'background'
             END) AS learner(t)

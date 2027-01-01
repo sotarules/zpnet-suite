@@ -33,6 +33,7 @@ BRACKET_PROFILE = "ClosedQH1"
 DEFAULT_PROFILE = "Peninsula1"
 LEGACY_PROFILE = "ClosedQH1FI"
 POLICY = "WELFORD_MEAN"
+FIRST_PAIRED = "FIRST_PAIRED"
 SECONDS = 60
 DISCOVERY_SECONDS = 10
 GRID = 10                    # V1/V2 archival temperature grid
@@ -171,6 +172,13 @@ def compatible(settings, model):
     # Compare the effective thresholds without rewriting archived settings.
     return (dict(settings, threshold_mv=threshold_mv(settings)) ==
             dict(saved, threshold_mv=model["q_settings"]["threshold_mv"]))
+
+
+def require_rise_capture(row, settings):
+    from zpnet.processes.photons.servo import rise_drive_ok
+    if (not rise_drive_ok(row["laser_dac"])
+            or (settings["pulse_ns"], settings["cadence"], settings["delay_ns"]) != (4000, 1000, 4700)):
+        raise ValueError("Expected 341 mV, 4000 ns, 1000 Hz, 4700 ns delay and verified 1.400..1.850 V")
 
 
 def profile_name(profile):
@@ -433,8 +441,11 @@ def learn(model, traversal, block, campaign, sequence, voltage=None):
             q, r, f = block
         if abs(r - f) < MIN_SEPARATION_NS:
             return False, 1
-        # Only legacy profiles derive a target from the first local minute.
+        # FIRST_PAIRED and legacy untargeted profiles anchor both curves to
+        # the same held minute. The published rise has no role in this seed.
         target = model["target_ns"] if "target_ns" in model else r + model["seed"] * (f - r)
+        if model.get("reference_policy") == FIRST_PAIRED:
+            model["target_ns"] = target
         reference = model["reference"] = dict(q=q, sequence=sequence,
             rise_ns=r, fall_ns=f, lap_ns=target)
         if voltage:
@@ -759,7 +770,8 @@ class Lookup:
 
 def _counts(model):
     nodes = [n for curve in model["curves"].values() for n in curve.values()]
-    return dict(nodes=len(nodes), visits=sum(n["weight"]["n"] for n in nodes))
+    return dict(nodes=len(nodes), provisional_nodes=len(model.get("provisional", {})),
+                visits=sum(n["weight"]["n"] for n in nodes))
 
 
 def _high1(ph):
@@ -932,19 +944,26 @@ class Run:
         settings = configuration(row)
         if rise341:
             # No trained curve is used. Keep all non-drive acquisition constraints.
-            from zpnet.processes.photons.servo import rise_drive_ok
+            require_rise_capture(row, settings)
             def capture(s):
                 return {k: v for k, v in s.items() if k not in ("drive", "dac", "target_q")}
-            if (not rise_drive_ok(row["laser_dac"]) or c["threshold_mv"] != 341
-                    or capture(settings) != capture(model["settings"])
-                    or (settings["pulse_ns"], settings["cadence"], settings["delay_ns"]) != (4000, 1000, 4700)):
-                raise ValueError("Expected 341 mV RISE_ONLY, matching capture and verified 1.400..1.850 V")
+            if c["threshold_mv"] != 341 or capture(settings) != capture(model["settings"]):
+                raise ValueError("Expected matching 341 mV RISE_ONLY capture")
+        elif settings.get("threshold_mv") == 341 and settings["drive"] == "SERVO_Q":
+            # This runs for both the published lookup and the independent
+            # learner behind a frozen campaign or a rise-only observation.
+            require_rise_capture(row, settings)
+            if model.get("core_algorithm") != row["photons"]["core"].get("algorithm"):
+                raise ValueError("DRACONIAN algorithm differs from the 341 mV calibration")
         if epoch(row) != self.epoch or (not rise341 and not compatible(settings, model)):
             raise ValueError("acquisition, reset or drive changed")
-        pair = row["sequence"], row["photons"]["stats"]["update_count"]
-        if self.last and pair != (self.last[0] + 1, self.last[1] + 1):
-            self.reset_live()
-        self.last = pair
+        # The rise-only pass reads the signal. Only the prediction pass
+        # advances AUTO's sequence, once per fragment, even outside campaigns.
+        if not rise341:
+            pair = row["sequence"], row["photons"]["stats"]["update_count"]
+            if self.last and pair != (self.last[0] + 1, self.last[1] + 1):
+                self.reset_live()
+            self.last = pair
         ph = row["photons"]
         race = ph["race"]
         health = photons_race_health(dict(n=race["flight_ns"]["n"],
@@ -1027,7 +1046,8 @@ class Run:
             return
         self.committed_seq = here
         self.block.append((c["q"], p["rise_ns"], p["fall_ns"], raw,
-                           c["fixed_ns"], prediction.get("q_prediction", prediction)["lap_ns"],
+                           prediction.get("fixed_ns", c["fixed_ns"]),
+                           prediction.get("q_prediction", prediction)["lap_ns"],
                            mv, prediction["high1"]["lap_ns"]))
         if len(self.block) == SECONDS:
             batch, self.block = self.block, []

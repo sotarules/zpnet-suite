@@ -16,6 +16,7 @@ Controls:
   W        — Jump to normalization weights and lock the display
   PGUP/PGDN — Page through system status, weights, campaigns or training details
   HOME     — Top of SYSTEM or center the weights on the learned q range
+  Ctrl-L   — Repaint the entire terminal without changing page or lock
   Q        — Quit
 
 Display layout:
@@ -36,12 +37,15 @@ import curses
 import logging
 import math
 import time
+from contextlib import contextmanager, redirect_stderr
 from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
 from typing import Callable
 
+from zpnet.shared.constants import CACHE_PATH
 from zpnet.shared.logger import setup_logging
 from zpnet.metrics.nor14 import PanelLine, WeightPage
-from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, status_header
+from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, feed_stale, status_header
 
 # ---------------------------------------------------------------------
 # Configuration
@@ -49,6 +53,45 @@ from zpnet.metrics.readout_blocks import READOUTS, NormalizationLine, status_hea
 
 REFRESH_INTERVAL_S = 1.0         # screen repaint cadence
 CYCLE_INTERVAL_S = 8.0           # auto-advance cadence (when unlocked)
+_CONTROLS = str.maketrans({i: " " for i in (*range(32), 127)})
+
+
+class _ScreenStderr:
+    """Keep Python warnings and uncaught worker exceptions off the terminal."""
+
+    def write(self, text):
+        if text.rstrip():
+            logging.error("%s", text.rstrip())
+        return len(text)
+
+    def flush(self):
+        pass  # The log handler flushes each record.
+
+
+@contextmanager
+def _screen_diagnostics():
+    """Curses must be the only writer to the terminal until wrapper returns."""
+    try:
+        CACHE_PATH.mkdir(parents=True, exist_ok=True)
+        sink = RotatingFileHandler(CACHE_PATH / "metrics.log", maxBytes=1 << 20,
+                                   backupCount=1, encoding="utf-8")
+        sink.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(threadName)s %(message)s"))
+    except OSError:
+        sink = logging.NullHandler()
+
+    # setup_logging has already bound its console handler to the original
+    # stderr. Redirecting sys.stderr alone still lets a failed RPC draw over us.
+    root = logging.getLogger()
+    handlers, report_errors = root.handlers, logging.raiseExceptions
+    logging.raiseExceptions = False  # A full disk cannot log back into stderr.
+    root.handlers = [sink]
+    try:
+        with redirect_stderr(_ScreenStderr()):
+            yield
+    finally:
+        root.handlers = handlers
+        logging.raiseExceptions = report_errors
+        sink.close()
 
 
 @dataclass(frozen=True)
@@ -169,6 +212,7 @@ def _main(stdscr: curses.window) -> None:
     readout_top_identity = {readout.name: None for readout in readouts}
     last_cycle_time = time.monotonic()
     next_repaint_time = time.monotonic()
+    waiting = False
 
     # ---------------------------------------------------------
     # Main loop
@@ -241,7 +285,9 @@ def _main(stdscr: curses.window) -> None:
         readout = readouts[readout_index]
         readout_name = readout.name
 
+        was_waiting = waiting
         try:
+            waiting = feed_stale(readout_name)
             if readout_name == "NORMALIZATION":
                 rows, cols = stdscr.getmaxyx()
                 lines = readout.render(weights, rows - 2, navigation.get(key, 0), cols - 1)
@@ -249,12 +295,17 @@ def _main(stdscr: curses.window) -> None:
                 lines = readout.render(max(1, stdscr.getmaxyx()[1] - 1))
             else:
                 lines = readout.render()
-        except Exception as e:
-            lines = [f"ERROR: {e}"]
+        except Exception:
+            logging.exception("[metrics] could not render %s", readout_name)
+            waiting = True
+            lines = [PanelLine(("warning", f"{readout_name} UNAVAILABLE   RETRYING"))]
 
         # -----------------------------------------------------
         # Render
         # -----------------------------------------------------
+        if key in (12, curses.KEY_RESIZE) or (was_waiting and not waiting):
+            # erase() alone leaves curses' physical screen cache intact.
+            stdscr.clearok(True)
         stdscr.erase()
         max_y, max_x = stdscr.getmaxyx()
         body_height = max(0, max_y - 2)
@@ -267,7 +318,7 @@ def _main(stdscr: curses.window) -> None:
 
         scroll_offset = 0
         max_scroll = max(0, len(lines) - body_height)
-        if readout.scrollable:
+        if readout.scrollable and not waiting:
             # The first body line is a stable identity token supplied by the
             # readout.  A new newest campaign resets CAMPAIGNS to the top, while
             # ordinary live value changes do not disturb the operator's position.
@@ -291,8 +342,8 @@ def _main(stdscr: curses.window) -> None:
         except Exception:
             header = "STATUS: ERROR"
         try:
-            for row, text in enumerate((title_prefix + header.lstrip()).splitlines()):
-                stdscr.addstr(row, 0, text[:max_x - 1], COLOR_HEADER)
+            for row, text in enumerate((title_prefix + header.lstrip()).splitlines()[:2]):
+                stdscr.addstr(row, 0, text[:max_x - 1].translate(_CONTROLS), COLOR_HEADER)
         except curses.error:
             pass
 
@@ -304,7 +355,8 @@ def _main(stdscr: curses.window) -> None:
             row = 2 + i
             if row >= max_y:
                 break
-            text = line[:max_x - 1]
+            # Keep error text and server-provided labels in their own row.
+            text = line[:max_x - 1].translate(_CONTROLS)
             try:
                 stdscr.addstr(row, 0, text, COLOR_NORMAL)
                 if isinstance(line, PanelLine):
@@ -340,7 +392,8 @@ def run() -> None:
     setup_logging()
 
     try:
-        curses.wrapper(_main)
+        with _screen_diagnostics():
+            curses.wrapper(_main)
     except KeyboardInterrupt:
         pass
     except Exception:
