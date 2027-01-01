@@ -35,6 +35,83 @@ def score(row):
 
 
 class Ready(unittest.TestCase):
+    def test_all_modes_and_short_layout(self):
+        for model in ("NOR14-QFI", "NOR14-HIGH1", "RAW", "NOR13-B"):
+            with self.subTest(model=model):
+                r = sample()
+                r["laser_dac"]["threshold_mv"] = 341
+                r["rtd"]["raw_temperature_c"] = 33.2
+                r["nor14_alpha"] = dict(status="OK", n=800, input=800,
+                                        rise_ns=5133., fall_ns=5127.)
+                r["nor12r"] = dict(model=model, lap_ns=5133.)
+                if model == "NOR14-QFI":
+                    r["nor14_calibration"] = dict(mode="RISE_ONLY")
+                a = r["science_ready"] = nor15.readiness(r)
+                self.assertEqual(a["blockers"], [])
+                self.assertEqual(a["checks"]["LASER_DRIVE"]["label"], "MANUAL")
+                lines = [""] * 7
+                metrics._science_lamps(lines, r, False)
+                for i, title in enumerate(LABELS.values(), 3):
+                    self.assertIn(title, lines[i])
+                self.assertIn("READY", lines[-1])
+                r["nor14_alpha"]["fall_ns"] = 5133.5
+                r["rtd"]["age_ms"] = 4000
+                r["laser_dac"]["readback_input_code"] = 0
+                self.assertEqual(nor15.readiness(r)["blockers"],
+                                 ["LASER_DRIVE", "EDGE_SEPARATION", "THERMAL_ENVELOPE"])
+                self.assertEqual(r["nor12r"]["lap_ns"], 5133.)
+
+    def test_rtd_grace(self):
+        for model in ("NOR15", "NOR14-QFI"):
+            with self.subTest(model=model):
+                r = sample()
+                score(r)
+                r["nor12r"]["model"] = model
+                if model != "NOR15":
+                    r["laser_dac"]["threshold_mv"] = 341
+                    r["nor14_calibration"] = dict(mode="RISE_ONLY")
+                r["photons"]["recovery"] = dict(generation=1)
+                good = 30. if model == "NOR15" else 33.
+                cache = nor15.RtdGrace()
+
+                def check(ms, expected, ready=True):
+                    witness = cache.observe(r, ms, ms)
+                    a = r["science_ready"] = nor15.readiness(r, rtd_witness=witness)
+                    self.assertEqual(a["checks"]["THERMAL_ENVELOPE"]["label"], expected)
+                    self.assertEqual(a["status"], "NOMINAL" if ready else "HOLD")
+
+                failure = dict(status="SPI_ERROR", errors=1)
+                r["rtd"] = failure
+                check(0, "NO RTD", False)
+                r["rtd"] = dict(status="OK", sample_sequence=1, sampled_at_ms32=100,
+                                raw_temperature_c=good, age_ms=500)
+                check(1500, "NOMINAL")
+                check(2500, "NOMINAL")  # same sample cannot extend expiry
+                r["rtd"] = failure
+                check(3000, "RETAINED")
+                check(11000, "RETAINED")
+                lines = [""] * 7
+                metrics._science_lamps(lines, r, False)
+                thermal = next(line for line in lines if "THERMAL ENVELOPE" in line)
+                self.assertIn("AGE 10.0 s", thermal)
+                self.assertEqual(thermal.spans[-1][2], "warning")
+                self.assertEqual(r["rtd"], dict(status="SPI_ERROR", errors=1))
+                check(11001, "NO RTD", False)
+                r["rtd"] = dict(status="OK", sample_sequence=2, sampled_at_ms32=11100,
+                                raw_temperature_c=good, age_ms=100)
+                check(12000, "NOMINAL")
+                r["rtd"].update(sample_sequence=3, raw_temperature_c=36.)
+                check(13000, "RTD HOLD", False)
+                r["rtd"] = failure
+                check(14000, "RTD HOLD", False)
+                r["photons"]["recovery"]["generation"] = 2
+                check(15000, "NO RTD", False)
+                r["rtd"] = dict(status="OK", sample_sequence=1, sampled_at_ms32=100,
+                                raw_temperature_c=good, age_ms=4000)
+                check(16000, "RETAINED")
+                r["rtd"]["age_ms"] = 10001
+                check(17000, "NO RTD", False)
+
     def test_all_seven_and_rollup(self):
         r = sample()
         a = score(r)

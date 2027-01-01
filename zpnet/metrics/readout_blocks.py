@@ -1055,9 +1055,7 @@ def photons_temperature_block(snapshot: dict, *, clocks=False) -> list[str]:
     pd_out = _path_get(snapshot, "photons.pd_out", {})
     if not clocks:
         lines.extend(["", f"{'mV':<8} {columns}"])
-        model = (snapshot.get("nor12r") or {}).get("model")
-        if model in (HIGH1_MODEL, "NOR15") or model not in Q_MODELS:
-            lines.append(period_row("HIGH1", pd_out.get("high1_mv"), "high1", "mean_mv", 3))
+        lines.append(period_row("HIGH1", pd_out.get("high1_mv"), "high1", "mean_mv", 3))
         lines.extend([period_row("LOW1", pd_out.get("low1_mv"), "low1", "mean_mv", 3),
                       "", f"{'BARO hPa':<8} {columns}"])
         for key, label in probes:
@@ -2395,8 +2393,9 @@ def _science_hold_reason(live):
     if key == "POPULATION":
         return "FILLING 10-MIN WINDOW" if label == "FILLING" else "GAPS IN 10-MIN WINDOW"
     if key == "THERMAL_ENVELOPE":
-        temp = (live.get("nor14_calibration") or {}).get("rtd_c")
-        return "LASER TEMPERATURE MISSING" if temp is None else "LASER TEMPERATURE OUT OF RANGE"
+        if label == "NO RANGE":
+            return "NO THERMAL RANGE FOR THRESHOLD"
+        return "LASER TEMPERATURE MISSING" if label == "NO RTD" else "LASER TEMPERATURE OUT OF RANGE"
     return {
         "NO SIGNAL": "OPTICAL SIGNAL MISSING",
         "THRESHOLD": "CHECK COMPARATOR THRESHOLD",
@@ -2410,18 +2409,25 @@ def _science_hold_reason(live):
 
 
 def _science_lamps(lines, live, stale):
-    """Use the eight existing LAP rows, preserving their text and the live tail."""
+    """Place readiness beside LAP, padding short layouts before the live tail."""
     checks = live.get("science_ready", {}).get("checks", {})
     start = 3
+    # RAW and grid layouts have fewer scatter rows than the QFI layout.
+    lines.extend([""] * (start + len(SCIENCE_LABELS) - len(lines)))
     column = max(map(len, lines[start:start+len(SCIENCE_LABELS)])) + 5
     for i, (key, title) in enumerate(SCIENCE_LABELS.items(), start):
         check = {} if stale else checks.get(key, {})
+        if (not stale and key == "SCIENCE_READY" and not check
+                and live.get("science_ready", {}).get("status") == "HOLD"):
+            check = dict(status="HOLD", label="HOLD")
         status = check.get("status")
         label = check.get("label", "STALE" if stale else "WAITING")
         detail = check.get("detail", "")
         if key == "SCIENCE_READY" and status == "HOLD":
             detail = _science_hold_reason(live)
         tone = "many" if status == "NOMINAL" else "error" if status == "HOLD" else "warning"
+        if key == "THERMAL_ENVELOPE" and label == "RETAINED":
+            tone = "warning"
         if key == "THERMAL_STABILITY" and check:
             tone = "many"  # Live witness only, including DRIFT and WARMUP.
         lines[i] = nor14.PanelLine((None, lines[i].ljust(column)),
@@ -2496,8 +2502,7 @@ def photons_detail_readout() -> list[str]:
     if not (raw or q):
         lines.append("")
     lines.extend(_photons_lap_scatter_lines(live))
-    if normalization == "NOR15":
-        _science_lamps(lines, live, stale)
+    _science_lamps(lines, live, stale)
     lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
     if raw or q or (drive and drive["enabled"]):
         lines.extend(alpha_panel.table(rolling_rows, PHOTONS_MEAN_WIDTH))

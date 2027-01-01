@@ -10026,6 +10026,7 @@ def _state_loop() -> None:
 
     _cadence_state_thread_id = threading.get_ident()
     gc.callbacks.append(_cadence_gc_callback)
+    rtd_grace = nor15.RtdGrace()
     _state_worker_started.set()
     logging.info("🚀 [photons] canonical PHOTONS_V1 state worker started")
 
@@ -10249,12 +10250,13 @@ def _state_loop() -> None:
                     continue
 
                 # An advisory failure cannot discard an already admitted timing observation.
-                if (photons.get("nor12r") or {}).get("model") == nor15.NOR15_MODEL:
-                    try:
-                        photons["science_ready"] = nor15.readiness(photons)
-                    except Exception:
-                        logging.exception("[photons] readiness unavailable")
-                        photons["science_ready"] = dict(status="HOLD", blockers=["UNAVAILABLE"], checks={})
+                try:
+                    context_ms = system_context["_pi_context_timing"]["monotonic"] * 1000
+                    witness = rtd_grace.observe(photons, context_ms, time.monotonic() * 1000)
+                    photons["science_ready"] = nor15.readiness(photons, rtd_witness=witness)
+                except Exception:
+                    logging.exception("[photons] readiness unavailable")
+                    photons["science_ready"] = dict(status="HOLD", blockers=["UNAVAILABLE"], checks={})
 
                 with _state_lock:
                     _cadence_mark(timing, "latest_state_lock")

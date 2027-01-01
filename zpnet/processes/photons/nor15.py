@@ -117,8 +117,47 @@ STABILITY_LIMIT_C = 0.20
 SCIENCE_Q_TOLERANCE = .0050  # Operational trial, independent of the actuator deadband.
 
 
-def readiness(row):
-    c, lap, edge = row["nor14_calibration"], row["nor12r"], row["nor14_alpha"]
+class RtdGrace:
+    """Live PHOTONS worker only. Age the conversion, never the failure."""
+    LIMIT_MS = 10_000
+
+    def __init__(self):
+        self.generation = self.key = self.value = self.sample_ms = None
+
+    def observe(self, row, context_ms, now_ms):
+        generation = row["photons"]["recovery"]["generation"]
+        if generation != self.generation:
+            self.generation = generation
+            self.key = self.value = self.sample_ms = None
+
+        sensor = row.get("rtd") or {}
+        # An older OK conversion can still be retained, never refreshed.
+        value = sensor.get("raw_temperature_c")
+        if (sensor.get("status") == "OK" and value is not None
+                and sensor.get("age_ms") is not None and sensor["age_ms"] >= 0):
+            key = (sensor["sample_sequence"], sensor["sampled_at_ms32"])
+            stamp = context_ms - sensor["age_ms"]
+            if key == self.key:
+                # Repeated SYSTEM reports cannot extend the same conversion.
+                self.sample_ms = min(self.sample_ms, stamp)
+            else:
+                # A new out-of-range conversion must supersede the old one too.
+                self.key, self.sample_ms, self.value = key, stamp, value
+
+        if self.sample_ms is None:
+            return None, None
+        age = now_ms - self.sample_ms
+        if not 0 <= age <= self.LIMIT_MS:
+            return None, None
+        retained = temperature(sensor) is None or age > 3000
+        return self.value, age if retained else None
+
+
+def readiness(row, *, rtd_witness=None):
+    lap = row["nor12r"]
+    edge = row.get("nor14_alpha") or {}
+    c = row.get("nor14_calibration") or {}
+    pinned = lap.get("model") == NOR15_MODEL
     checks = {}
 
     def lamp(key, ok, good, bad, detail="", waiting=False):
@@ -133,7 +172,15 @@ def readiness(row):
                and servo.get("target_q") == dac.get("servo_target_q"))
     label = status if active else "FIXED"
     ready = not servo.get("enabled")
-    if not drive_ok(dac) or (active and not matched) or (not active and not ready):
+    drive = drive_ok(dac)
+    if not pinned and dac.get("mode") == "MANUAL":
+        # Outside NOR15 there is no fixed-code pin. Check actual readback.
+        code = dac.get("commanded_code")
+        drive = (dac.get("state") == "CONFIGURED" and code is not None
+                 and code == dac.get("readback_input_code")
+                 and 0 < code <= dac.get("max_code", CODE) and not dac.get("last_error"))
+        label = "MANUAL"
+    if not drive or (active and not matched) or (not active and not ready):
         ready, label = False, "CHECK DAC"
     elif dac.get("mode") == "SERVO_Q":
         # WAIT, UP and DOWN can all be healthy tracking. Rails, warmup and
@@ -151,33 +198,62 @@ def readiness(row):
         ready = status == "LOCKED"
     lamp("LASER_DRIVE", ready, label, label,
          f"{dac['commanded_dac_v']:.3f} V" if dac.get("commanded_dac_v") is not None else "")
-    high, low, d = c["high1_mv"], c["low1_mv"], c["delta_ns"]
-    measured = None not in (high, low)
     threshold = dac.get("threshold_mv")
-    lamp("OPTICAL_SIGNAL", measured and threshold == c["threshold_mv"] and low < threshold < high, "NOMINAL",
+    if pinned:
+        high, low, d = c["high1_mv"], c["low1_mv"], c["delta_ns"]
+        expected = c["threshold_mv"]
+        edge_ok = separated(c, d)
+        rtd = c["rtd_c"]
+        lo, hi = c["rtd_range_c"]
+    else:
+        # Read the physical witnesses even when the LAP uses no correction.
+        ph = row["photons"]
+        high, low = cal._high1(ph), cal._low1(ph["pd_out"])
+        expected = c.get("threshold_mv", threshold)
+        d = (edge["fall_ns"] - edge["rise_ns"]
+             if edge.get("status") == "OK" else None)
+        edge_ok = d is not None and abs(d) >= 1.
+        rtd = temperature(row.get("rtd"))
+        # Peninsula 341 mV sweep uses the same thermal limits as Coyote.
+        lo, hi = (COYOTE["rtd_range_c"] if threshold in (341, 375)
+                  else PIN["rtd_range_c"] if threshold == THRESHOLD else (None, None))
+    measured = None not in (high, low)
+    lamp("OPTICAL_SIGNAL", measured and threshold is not None and threshold == expected
+         and low < threshold < high, "NOMINAL",
          "THRESHOLD" if measured else "NO SIGNAL",
          f"{low:.1f} / {threshold:g} / {high:.1f} mV" if measured and threshold is not None else "")
-    lamp("EDGE_SEPARATION", separated(c, d), "NOMINAL",
+    lamp("EDGE_SEPARATION", edge_ok, "NOMINAL",
          "NO EDGES" if d is None else "CROSSOVER" if abs(d) < 1 else "OTHER SIDE",
          f"{d:+.3f} ns" if d is not None else "")
-    rtd = c["rtd_c"]
-    lo, hi = c["rtd_range_c"]
-    inside = rtd is not None and lo <= rtd <= hi
+    # Only this advisory uses a retained value. Leave row, calibration,
+    # statistics and the LAP decision untouched.
+    retained_ms = None
+    if rtd_witness is not None:
+        rtd, retained_ms = rtd_witness
+    inside = lo is not None and rtd is not None and lo <= rtd <= hi
     if rtd is None:
         reading, side = "---", ""
     else:
         reading = f"{rtd:.4f}"
-        side = "IN" if inside else "<" if rtd < lo else ">"
-    lamp("THERMAL_ENVELOPE", inside, "NOMINAL", "RTD HOLD",
-         f"RTD {reading:>7} {side:>2} [{lo:g},{hi:g}] C")
-    pairs = edge["status"] == "OK" and edge["n"] == edge["input"]
+        side = "IN" if inside else "" if lo is None else "<" if rtd < lo else ">"
+    if lo is None:
+        lamp("THERMAL_ENVELOPE", False, "NOMINAL", "NO RANGE", f"RTD {reading} C")
+    else:
+        label = "RETAINED" if retained_ms is not None else "NOMINAL"
+        bad_rtd = "NO RTD" if rtd is None and (not pinned or rtd_witness is not None) else "RTD HOLD"
+        detail = f"RTD {reading:>7} {side:>2} [{lo:g},{hi:g}] C"
+        if retained_ms is not None:
+            detail += f"  AGE {retained_ms / 1000:.1f} s"
+        lamp("THERMAL_ENVELOPE", inside, label, bad_rtd, detail)
+    pairs = (edge.get("status") == "OK" and (edge.get("n") or 0) > 0
+             and edge["n"] == edge["input"])
     health = race_health(row["photons"])
-    fault = lap["reason"] in ("PIN_MISMATCH", "CONFIGURATION", "NO_ACCEPTED_RACES")
+    fault = lap.get("reason") in ("PIN_MISMATCH", "CONFIGURATION", "NO_ACCEPTED_RACES")
     lamp("PAIR_ACQUISITION", pairs and not fault and health == "NOMINAL", "COMPLETE",
          lap["reason"] if fault else "PAIR LOSS" if not pairs else health,
          f"{edge.get('n') or 0}/{edge.get('input') or 0}")
 
-    windows = row["temperature_stats"]["windows"]
+    windows = (row.get("temperature_stats") or {}).get("windows", {})
     diffs = {}
     for key in ("pd", "rtd"):
         a, b = (windows.get(span, {}).get(key, {}) for span in ("60", "600"))
@@ -187,17 +263,17 @@ def readiness(row):
     stable = not warm and all(abs(x) <= STABILITY_LIMIT_C + 1e-9 for x in diffs.values())
     lamp("THERMAL_STABILITY", stable, "STABLE", "WARMUP" if warm else "DRIFT",
          "  ".join(f"{k.upper()} {v:+.3f} C" for k,v in diffs.items()), warm)
-    window = row["lap_scatter"]["windows"]["10_min"]
-    n = window["n"]
-    mature = n == window["span_seconds"] == 600
-    lamp("POPULATION", mature, "MATURE", "FILLING" if window["span_seconds"] < 600 else "GAPS",
-         f"{n}/600 s", window["span_seconds"] < 600)
+    window = (row.get("lap_scatter") or {}).get("windows", {}).get("10_min", {})
+    n, span = window.get("n", 0), window.get("span_seconds", 0)
+    mature = n == span == 600
+    lamp("POPULATION", mature, "MATURE", "FILLING" if span < 600 else "GAPS",
+         f"{n}/600 s", span < 600)
 
     # Keep the stability diagnostic available to SYSTEM without gating science.
     blocked = [k for k, value in checks.items()
                if k != "THERMAL_STABILITY" and value["status"] != "NOMINAL"]
-    if lap["lap_ns"] is None and not blocked:
-        blocked.append(lap["reason"])
+    if lap.get("lap_ns") is None and not blocked:
+        blocked.append(lap.get("reason") or "NO_LAP")
     lamp("SCIENCE_READY", not blocked, "READY", "HOLD")
     return dict(status=checks["SCIENCE_READY"]["status"], checks=checks,
                 blockers=blocked, science_q_tolerance=SCIENCE_Q_TOLERANCE,
