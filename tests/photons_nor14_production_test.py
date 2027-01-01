@@ -2,9 +2,10 @@
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -68,13 +69,172 @@ class Production(unittest.TestCase):
             start_after_sequence=len(self.counts), nor14_pin=self.rig.svc.pin(),
             lap_bookend_window="60_min", lap_model=model)
 
-    def test_temporary_rise_only(self):
+    def test_rise341_variable_drive(self):
+        self.enterContext(patch.multiple(core, _nor14_rise=True, _nor15_enabled=False))
+        model = self.rig.svc.loaded
+        model["settings"].update(threshold_mv=341, drive="MANUAL", dac=48496)
+        model["q_settings"]["threshold_mv"] = 341
+        dac = dict(state="CONFIGURED", mode="MANUAL", threshold_mv=341,
+                   commanded_code=45220, readback_input_code=45220, write_count=1)
+        def capture(seq, temp):
+            x = automatic.row(seq, temp)
+            x["laser_dac"] = dac.copy()
+            return x
+        self.enterContext(patch(__name__ + ".row", capture))
+        def check():
+            x = self.publish(1)
+            lap = x["nor12r"]
+            self.assertEqual(lap["reason"], "RISE_ONLY", x["nor14_calibration"])
+            self.assertEqual(lap["lap_ns"], x["nor14_alpha"]["rise_ns"])
+            self.assertEqual((lap["fall_weight"], lap["b_ns"]), (0, 0))
+            return x
+        check()
+        core._nor14_rise = False
+        self.assertEqual(self.publish(1)["nor12r"]["reason"], "FAULT")
+        core._nor14_rise = True
+        dac.update(mode="SERVO_Q", servo_target_q=.400)
+        check()
+        dac.update(servo_target_q=.430)
+        x = check()
+        x["servo"] = dict(enabled=True, status="LOCKED", mean_q=.430, samples=30, target_q=.430)
+        def drive():
+            return core.nor15.readiness(x)["checks"]["LASER_DRIVE"]["status"]
+        self.assertEqual(drive(), "NOMINAL")
+        x["servo"]["mean_q"] = .45
+        self.assertEqual(drive(), "HOLD")
+        self.start()
+        core._active_campaign["nor14_pin"].update(lap_policy=nor12r.RISE_ONLY,
+            rise_drive="SERVO_Q", rise_target_q=.430)
+        for code in (41943, 45220, 48496):
+            dac.update(commanded_code=code, readback_input_code=code)
+            check()
+        dac.update(servo_target_q=.400)
+        self.assertIsNone(self.publish(1)["nor12r"]["lap_ns"])
+        dac.update(servo_target_q=.430)
+        for code in (41942, 48497):
+            dac.update(commanded_code=code, readback_input_code=code)
+            self.assertIsNone(self.publish(1)["nor12r"]["lap_ns"])
+        dac.update(commanded_code=45220, readback_input_code=45221)
+        self.assertIsNone(self.publish(1)["nor12r"]["lap_ns"])
+        dac.update(readback_input_code=45220, mode="MANUAL", servo_target_q=None)
+        self.assertIsNone(self.publish(1)["nor12r"]["lap_ns"])
+
+    def test_rise341_servo(self):
+        from tests.photons_voltage_witness import check_servo
+        from tests.photons_nor14_calibration_test import set_high1
+        from zpnet.processes.photons.laser_dac import LaserDac
+        root = Path(self.enterContext(TemporaryDirectory()))
+        dac = LaserDac()
+        reg = [45220]
+        dac._read = lambda: reg[0]
+        dac._write = lambda cmd, value: reg.__setitem__(0, value)
+        dac.set_code(45220)
+        def loop():
+            return core.High1Servo(dac, lambda: True, lambda: now, lambda: now,
+                                   hold_path=root/"hold")
+        now = 0
+        servo = loop()
+        servo.set_threshold(341)
+        self.enterContext(patch.multiple(core, _nor14_rise=False, _nor15_enabled=False, _servo=servo))
+        def start():
+            return core.cmd_servo_start(dict(mode="Q"))
+        self.assertFalse(start()["success"])
+        core._nor14_rise = True
+        self.assertTrue(start()["success"])
+        self.assertEqual(servo.info()["target_q"], .430)
+        self.assertEqual(servo.info()["min_code"], 41943)
+        with self.assertRaises(ValueError):
+            servo.set_threshold(375)
+        with self.assertRaises(ValueError):
+            servo.retarget_q(.625)
+        def tick(high, n=1, low=273):
+            nonlocal now
+            for _ in range(n):
+                now += 1
+                x = row(now)
+                set_high1(x, high)
+                set_low1(x, low)
+                x["laser_dac"] = dac.snapshot()
+                x["pd_out_statistics"] = core._pd_out_statistics(x["photons"])
+                decision = servo.step(x, now)
+                check_servo(decision, x["photons"]["pd_out"])
+                if decision["step_codes"]:
+                    with self.assertRaises(ValueError):
+                        check_servo(dict(decision, next_code=41942), x["photons"]["pd_out"])
+            return decision
+        self.assertEqual(tick(440, 30)["status"], "WARMUP")
+        self.assertEqual(tick(440)["step_codes"], -80)
+        self.assertEqual(tick(440)["action"], "WAIT")
+        for code, high, action in ((45220,420,"UP"), (41943,440,"LIMIT LOW"),
+                                   (48496,420,"LIMIT HIGH"), (45220,431,"BAND")):
+            servo.stop()
+            dac.set_code(code)
+            servo.start("Q")
+            self.assertEqual(tick(high, 31)["action"], action, servo.info())
+        # Simulate the Peninsula HIGH1 slope, starting at the previous manual ceiling.
+        servo.stop()
+        dac.set_code(48496)
+        servo.start("Q", .430)
+        for _ in range(300):
+            result = tick(440 + 87.35 * (reg[0] * 2.5 / 65536 - 1.85))
+        self.assertEqual(result["status"], "LOCKED")
+        self.assertLessEqual(abs(result["mean_q"] - .430), .0025)
+        self.assertTrue(41943 < reg[0] < 48496)
+        # Peninsula observed LOW1 ~279 and HIGH1 ~423 at the low rail.
+        servo.stop()
+        dac.set_code(41943)
+        servo.start("Q", .430)
+        self.assertEqual(tick(423, 31, 279)["status"], "LOCKED")
+        for q in (.380, .460):
+            self.assertEqual(servo.retarget_q(q)["target_q"], q)
+        for q in (.37999, .46001):
+            with self.assertRaises(ValueError):
+                servo.retarget_q(q)
+            self.assertEqual(dac.snapshot()["servo_target_q"], .460)
+        servo.retarget_q(.430)
+        tick(423, 31, 279)
+        change = core.cmd_servo_target(dict(target_q="0.400"))
+        self.assertTrue(change["success"], change)
+        self.assertEqual(change["payload"]["samples"], 0)
+        self.assertEqual(dac.snapshot()["servo_target_q"], .400)
+        self.assertEqual(reg[0], 41943)
+        self.assertEqual(tick(423, 30, 279)["status"], "WARMUP")
+        self.assertEqual(tick(423, 1, 279)["action"], "UP")
+        for _ in range(300):
+            result = tick(423 + 87.35 * (reg[0] * 2.5 / 65536 - 1.6), low=279)
+        self.assertEqual(result["status"], "LOCKED")
+        self.assertLessEqual(abs(result["mean_q"] - .400), .0025)
+        self.assertTrue(41943 < reg[0] < 48496)
+        servo.stop()
+        self.assertEqual(servo.start("Q", ".400")["target_q"], .400)
+        restarted = loop()
+        restarted.restore_hold()
+        self.assertFalse(restarted.enabled)
+        self.assertEqual(restarted.info()["status"], "PAUSED")
+        servo.stop()
+        dac.set_code(48496)
+        servo.set_threshold(375)
+        self.assertEqual(servo.start("Q", .625)["min_code"], 46531)
+
+    def test_persistent_rise_only(self):
+        root = self.enterContext(TemporaryDirectory())
+        path = Path(root) / "state" / "photons-nor14-rise"
+        self.enterContext(patch.object(core, "_NOR14_RISE_PATH", path))
         from tests.photons_nor14_alpha import sample, rise_check
         switch = core.COMMANDS["NOR14_RISE"]
         with patch.multiple(core, _nor14_rise=False, _nor15_enabled=False,
                             _campaign_control_gate=lambda name: None):
+            core._restore_nor14_rise()
+            self.assertFalse(switch({})["payload"]["requested"])
+            self.assertFalse(path.exists())
             normal = self.publish(1)["nor12r"]
             self.assertTrue(switch(dict(enable="1"))["success"])
+            core._nor14_rise = False
+            core._restore_nor14_rise()
+            self.assertTrue(switch({})["payload"]["requested"])
+            with patch.object(core, "_save_photons_setting", side_effect=OSError("disk full")):
+                self.assertFalse(switch(dict(enable="0"))["success"])
+                self.assertTrue(switch({})["payload"]["requested"])
             a, hold, b = self.publish(1), self.publish(1, off=True), self.publish(1)
             self.assertIsNone(hold["nor12r"]["lap_ns"])
             for x in (a, b):
@@ -86,6 +246,9 @@ class Production(unittest.TestCase):
             self.assertEqual(rise_check(dict(seq=x["sequence"], lap=x["nor12r"],
                                              pair=x["photons"].get("nor14")) for x in (b, hold, a)), 0)
             self.assertTrue(switch(dict(enable="0"))["success"])
+            core._nor14_rise = True
+            core._restore_nor14_rise()
+            self.assertFalse(switch({})["payload"]["requested"])
             back = self.publish(1)
             self.assertEqual(back["nor12r"]["lap_ns"], normal["lap_ns"])
             self.assertEqual(back["lap_scatter"]["windows"]["60_sec"]["n"], 1)
@@ -255,6 +418,71 @@ class Production(unittest.TestCase):
         self.assertEqual((lap["source"], lap["reason"], lap["fall_weight"]), ("FIXED", "THRESHOLD", .33))
         self.assertNotEqual(high["lap_ns"], lap["lap_ns"])
         self.assertEqual(lap["lap_ns"], x["nor14_calibration"]["fixed_ns"])
+
+    def test_rise_campaign_pin_restart_and_endpoint(self):
+        db = MagicMock()
+        cur = db.return_value.__enter__.return_value.cursor.return_value
+        cur.fetchone.side_effect = [None, None, {"id": 7}]
+        self.enterContext(patch.multiple(core, _nor14_rise=False, _nor15_enabled=False,
+            open_db=db, _campaign_control_gate=lambda action: None,
+            _campaign_start_count=0, _last_campaign_transition=None,
+            _request_teensy_campaign_command=lambda *a, **kw: {},
+            _latest_canonical_photons_snapshot=lambda: core._latest_photons))
+        def receipt():
+            x = self.publish(1)
+            x["laser_dac"]["threshold_mv"] = 270
+            return x
+        self.enterContext(patch.object(core._laser_dac, "snapshot",
+                                       side_effect=lambda: core._latest_photons["laser_dac"]))
+        receipt()
+        core._nor14_rise = True
+        self.assertFalse(core.cmd_start(dict(campaign="Field"))["success"])
+        db.assert_not_called()
+        self.publish(60)
+        prior = receipt()
+        reply = core.cmd_start(dict(campaign="Field"))
+        self.assertTrue(reply["success"], reply)
+        master = json.loads(cur.execute.call_args.args[1][-1])
+        self.assertEqual(master["nor14_pin"]["lap_policy"], nor12r.RISE_ONLY)
+        self.assertFalse(core.cmd_nor14_rise(dict(enable=0))["success"])
+        # This fixture supplies no SYSTEM temperature monitor.
+        core._active_campaign.pop("temperature_monitor")
+        core._active_campaign["start_after_sequence"] = prior["sequence"]
+        x = self.publish(2)
+        self.assertEqual(x["campaign"]["start_lap_ns"], prior["nor12r"]["lap_buckets"]["10_min"]["mean_lap_ns"])
+        self.assertIsNotNone(x["campaign"]["start_lap_ns"])
+        self.assertEqual(x["nor12r"]["lap_ns"], x["nor14_alpha"]["rise_ns"])
+        self.assertIn("nor14_lookup", self.checkpoint["lap_scatter"])
+        canonical, checkpoint = json.loads(json.dumps([x, self.checkpoint]))
+        self.rig.svc.close()
+        self.rig.boot()
+        core._calibration = self.rig.svc
+        core._nor14_rise = False  # Ambient preference cannot change an active pin.
+        self.state = core._analysis = core.AnalysisState()
+        core._rehydrate_pi_campaign(dict(campaign="Field", campaign_id=7, started_at="UTC",
+            master_payload=master), source=dict(canonical=canonical,
+            campaign_restore=dict(start_after_sequence=prior["sequence"], public_count=2)),
+            live_report=None, allow_first_public_count_splice=False)
+        core._restore_photons_pi_state(SimpleNamespace(canonical=canonical, ppb_restore_checkpoint=checkpoint))
+        self.assertIsNone(self.publish(1, off=True)["nor12r"]["lap_ns"])
+        end = self.publish(1, 30.165, final=True)
+        c, lap = end["campaign"], end["nor12r"]
+        self.assertEqual(lap["policy"], nor12r.RISE_ONLY)
+        self.assertEqual((lap["fall_weight"], lap["b_ns"]), (0., 0.))
+        self.assertEqual(lap["lap_ns"], end["nor14_alpha"]["rise_ns"])
+        self.assertEqual(c["nor14_population"]["fixed_seconds"], 3)
+        self.assertEqual(c["nor14_population"]["unavailable_seconds"], 1)
+        expected = (2 * x["nor14_alpha"]["rise_ns"] + end["nor14_alpha"]["rise_ns"]) / 3
+        self.assertAlmostEqual(c["mean_lap_ns"], expected, places=5)
+        self.assertEqual(c["end_lap_ns"], lap["lap_buckets"]["10_min"]["mean_lap_ns"])
+        self.assertGreater(c["end_lap_ns"], c["start_lap_ns"])
+        self.assertEqual(c["nor14_pin"], master["nor14_pin"])
+
+    def test_legacy_pin_ignores_ambient_rise(self):
+        self.publish(1)
+        self.start()
+        with patch.object(core, "_nor14_rise", True):
+            self.assertNotEqual(self.publish(1)["nor12r"]["policy"], nor12r.RISE_ONLY)
 
     def test_campaign_start_restart_and_endpoint(self):
         self.publish(60)

@@ -295,7 +295,7 @@ class Automatic:
             self.ambient = cal.Run("AUTO", self.profile, model, row)
         return self.ambient
 
-    def _select(self, row):
+    def _select(self, row, *, rise341=False):
         previous = self.active
         campaign = row.get("campaign")
         if campaign is not None:
@@ -323,7 +323,11 @@ class Automatic:
         threshold = cal.threshold_mv(settings)
         if campaign is not None and "threshold_mv" in pin and pin["threshold_mv"] != threshold:
             raise ValueError("Comparator threshold differs from NOR14 campaign pin")
-        if not cal.compatible(settings, model):
+        if rise341:
+            if campaign is not None and (pin["rise_drive"], pin["rise_target_q"]) != (
+                    settings["drive"], settings.get("target_q")):
+                raise ValueError("Drive differs from pinned RISE_ONLY campaign")
+        elif not cal.compatible(settings, model):
             saved = model["q_settings"]["threshold_mv"]
             if saved != threshold:
                 raise ValueError(f"{run.profile} uses {saved:g} mV. Select a profile for {threshold:g} mV.")
@@ -383,7 +387,7 @@ class Automatic:
             return dict(mode="AUTO", profile=self.profile, session=None,
                         revision=None, segment=None, error=str(exc))
 
-    def apply(self, row):
+    def apply(self, row, *, rise341=False):
         """Called only in the admitted live path, after campaign decoration."""
         fixed = row["nor14_alpha"]
         science = row.get("campaign") is not None
@@ -393,20 +397,20 @@ class Automatic:
             try:
                 if drive_startup:
                     raise RuntimeError("Awaiting automatic DAC ownership at fragment ingress")
-                run = self._select(row)
+                run = self._select(row, rise341=rise341)
                 if image and science and image["owner"] == _lookup_owner(row, -1):
                     run.primary.restore(image["q"])
                     run.voltage.restore(image["high1"])
                     run.segment = image["segment"]
-                run.decorate(row)
+                run.decorate(row, rise341=rise341)
                 c = row["nor14_calibration"]
                 hold = None
                 if run.error:
                     hold = "STORAGE_ERROR"
                 elif c["status"] in ("HEALTH", "PAIRS", "FAULT") or c["high1"]["status"] == "ADC":
                     hold = c["status"]
-                self.gate = self.parking.check(row, self.site, hold)
-                if science:
+                self.gate = self.parking.check(row, self.site, "RISE_ONLY" if rise341 else hold)
+                if science and not rise341:
                     run.note_coverage(c)
                     c["background"] = self._background(row, fixed, self.gate)
                     if c["background"]["error"]:

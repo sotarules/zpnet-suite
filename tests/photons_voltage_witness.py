@@ -418,9 +418,12 @@ def check_servo(d, pd):
             expect_close(d['error_q'], target - q, 'SERVO-Q error', 1e-9)
         elif d['q1'] is not None or step:
             raise ValueError('SERVO-Q missing crossing')
-        if step and (threshold != 375 or not 46531 <= d['next_code'] <= 48496
-                     or step * (d['mean_q'] - target) <= 0):
-            raise ValueError('SERVO-Q movement mismatch')
+        if step:
+            code = d['next_code']
+            allowed = ((threshold == 375 and 46531 <= code <= 48496)
+                       or (threshold == 341 and .380 <= target <= .460 and 41943 <= code <= 48496))
+            if not allowed or step * (d['mean_q'] - target) <= 0:
+                raise ValueError('SERVO-Q movement mismatch')
     elif high is not None:
         expect_close(d['error_mv'], target - high, 'SERVO target minus HIGH1', CLOSURE_MV)
     elif d['error_mv'] is not None or step:

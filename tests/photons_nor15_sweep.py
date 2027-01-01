@@ -1,7 +1,8 @@
 """Peninsula NOR15 sweep. Use --fast --threshold-mv 341 for a local comparison.
 
 Away from 375 mV stop NOR15, declare the measured setting and keep SERVO off.
-The 375 mV coefficients are applied to paired observations in this test only.
+Use --rise-only --threshold-mv 341 for a paired rise round trip without correction.
+For other local comparisons the 375 mV coefficients are applied to paired observations in this test only.
 """
 import argparse
 from collections import Counter
@@ -24,6 +25,8 @@ DESCENT = (1.850, 1.825, 1.800, 1.775, 1.750, 1.725, 1.700)
 VOLTS = DESCENT + tuple(reversed(DESCENT[:-1]))
 CODES = [requested_code({"volts": v}) for v in VOLTS]
 FAST_VOLTS = tuple(mv / 1000 for mv in range(1100, 1851, 50))
+RISE_DOWN = tuple(mv / 1000 for mv in range(1850, 1599, -25))
+RISE_VOLTS = RISE_DOWN + RISE_DOWN[-2::-1]
 HOME = CODES[0]
 CFG = nor15.COYOTE
 RTD_MIN, RTD_MAX = CFG["rtd_range_c"]
@@ -50,7 +53,7 @@ def check(state, code, count, threshold=375):
     return state
 
 
-def observe(row, site, code, count, fast=False, threshold=375):
+def observe(row, site, code, count, fast=False, threshold=375, rise_only=False):
     check(row["laser_dac"], code, count, threshold)
     parked = nor14_site.evidence(row, site)
     if parked["reason"] != "PARKED":
@@ -65,7 +68,10 @@ def observe(row, site, code, count, fast=False, threshold=375):
                 or ph["voltage_normalization"]["model_id"] != nor15.NOR11_MODEL):
             raise RuntimeError("Expected QFI4 on RAW")
         # The ambient NOR14 profile can be incompatible. Recompute from firmware sums.
-        row = dict(row, nor14_alpha=nor14_alpha.preview(ph, CFG["fall_weight"]))
+        if rise_only and (threshold != 341 or c.get("mode") != "RISE_ONLY"
+                          or row["nor12r"].get("policy") != "RISE_ONLY_V1"):
+            raise RuntimeError("Expected persistent RISE_ONLY at 341 mV")
+        row = dict(row, nor14_alpha=nor14_alpha.preview(ph, 0. if rise_only else CFG["fall_weight"]))
     else:
         expected = "APPLIED" if code == HOME else "DRIVE"
         if (c.get("profile"), c.get("revision"), c.get("status")) != ("NOR15", 3, expected):
@@ -86,7 +92,7 @@ def observe(row, site, code, count, fast=False, threshold=375):
         reason = "PAIR LOSS"
     elif s["q"] is None:
         reason = "SIGNAL"
-    elif not nor15.separated(CFG, s["d_ns"]):
+    elif not rise_only and not nor15.separated(CFG, s["d_ns"]):
         reason = "CROSSOVER" if abs(s["d_ns"]) < CFG["min_delta_ns"] else "OTHER SIDE"
     # The edge order at the top of a local scan is itself a measurement.
     sign_only = local and reason in ("CROSSOVER", "OTHER SIDE")
@@ -96,12 +102,25 @@ def observe(row, site, code, count, fast=False, threshold=375):
         s.update({key: ph["nor14"][key] for key in nor14_alpha.QFI_LOSSES})
     if fast:
         s["scan_reason"] = reason
-    lap = None if reason else s["rise_ns"] + CFG["fall_weight"]*s["d_ns"] + CFG["b_ns"]
+    if rise_only:
+        # The home profile may withhold LAP at other DAC codes. Never fill live data.
+        lap = s["rise_ns"]
+        live = row["nor12r"]
+        if code == HOME or live.get("lap_ns") is not None:
+            if (live.get("reason") != "RISE_ONLY" or live.get("fall_weight") != 0
+                    or live.get("lap_ns") is None or abs(live["lap_ns"] - lap) > 1e-5):
+                raise RuntimeError("Published RISE_ONLY LAP does not match paired rise")
+        s.update(live_reason=live.get("reason"), fall_weight=0., b_ns=0.)
+    else:
+        lap = None if reason else s["rise_ns"] + CFG["fall_weight"]*s["d_ns"] + CFG["b_ns"]
     if not local and code == HOME and abs(lap - c["lap_ns"]) > 1e-5:
         raise RuntimeError("Local LAP differs from production")
     flight = ph["race"]["flight_ns"]
-    return dict(s, experimental_ns=lap, live_ns=None if local else c["lap_ns"],
-                status=f"LOCAL_{threshold}" if local else c["status"],
+    live_ns = None if local else c["lap_ns"]
+    status = f"LOCAL_{threshold}" if local else c["status"]
+    if rise_only:
+        live_ns, status = live.get("lap_ns"), "RISE_ONLY_LOCAL"
+    return dict(s, experimental_ns=lap, live_ns=live_ns, status=status,
                 raw_ns=flight["mean"] if flight["n"] else None,
                 volts=row["laser_dac"]["commanded_dac_v"], distance_m=parked["distance_m"])
 
@@ -148,8 +167,12 @@ def fast_summary(rows):
     print("  " + " ".join(f"{key}={total(key)}" for key in nor14_alpha.QFI_LOSSES), flush=True)
 
 
-def run(call, tap, site, out, settle, seconds, preflight=False, *, fast=False, threshold=375):
+def run(call, tap, site, out, settle, seconds, preflight=False, *, fast=False, threshold=375, rise_only=False):
     codes = [requested_code({"volts": v}) for v in FAST_VOLTS] if fast else CODES
+    if rise_only:
+        if fast or threshold != 341:
+            raise ValueError("RISE_ONLY requires 341 mV and the round trip")
+        codes = [requested_code({"volts": v}) for v in RISE_VOLTS]
     report = sweep.idle_report(call)
     if call("SERVO_INFO")["enabled"]:
         raise RuntimeError("SERVO must be off")
@@ -157,13 +180,15 @@ def run(call, tap, site, out, settle, seconds, preflight=False, *, fast=False, t
     count = state["write_count"]
     check(state, HOME, count, threshold)
     first = report["latest_photons"] if preflight else tap.matched(state)
-    start = observe(first, site, HOME, count, fast, threshold)
+    start = observe(first, site, HOME, count, fast, threshold, rise_only)
     print(f"START RTD {start['laser_c']:.4f} C  PD {start['pd_c']:.4f} C")
     if start.get("scan_reason"):
         print("HOME", start["scan_reason"], "F-R ns", sweep.show(start["d_ns"]), "LAP withheld")
     if preflight:
         test = ("NOR15 closure" if threshold == CFG["threshold_mv"]
                 else f"{threshold} mV local acquisition")
+        if rise_only:
+            test = "341 mV RISE_ONLY LAP = paired rise"
         print(f"PASS Peninsula, MANUAL 48496, laser, pairing and {test}. No writes.")
         return
     prev = sweep.identity(first)
@@ -173,6 +198,8 @@ def run(call, tap, site, out, settle, seconds, preflight=False, *, fast=False, t
     try:
         for step, target in enumerate(codes, 1):
             sweep.idle_report(call)
+            if rise_only and call("SERVO_INFO")["enabled"]:
+                raise RuntimeError("SERVO enabled during sweep")
             check(call("DAC_INFO"), code, count, threshold)
             if target != code:
                 code, count = target, count+1
@@ -188,7 +215,7 @@ def run(call, tap, site, out, settle, seconds, preflight=False, *, fast=False, t
                     prev = now
                     continue  # potentially mixed exposure
                 prev = sweep.consecutive(prev, row)
-                s = observe(row, site, code, count, fast, threshold)
+                s = observe(row, site, code, count, fast, threshold, rise_only)
                 s.update(step=step, phase="settle" if i <= settle else "measure")
                 if writer is None:
                     writer = csv.DictWriter(out, fieldnames=list(s))
@@ -207,7 +234,8 @@ def run(call, tap, site, out, settle, seconds, preflight=False, *, fast=False, t
             print(f"  RTD RANGE {min(temps):.4f}..{max(temps):.4f} C  FROM STEP 1 {delta:+.4f} C",
                   flush=True)
             means.append(m)
-            print("  LASER %.3f PD %.3f HIGH %.2f LOW %.2f R %.6f F %.6f N15 %.6f ns" %
+            label = "RISE_ONLY" if rise_only else "N15"
+            print(f"  LASER %.3f PD %.3f HIGH %.2f LOW %.2f R %.6f F %.6f {label} %.6f ns" %
                   tuple(m[k] for k in keys[1:]),
                   f"Q {fmean(r['q'] for r in rows):.5f}",
                   "SD %.1f ps LOST %d" % (1000*stdev(r["experimental_ns"] for r in rows),
@@ -216,6 +244,8 @@ def run(call, tap, site, out, settle, seconds, preflight=False, *, fast=False, t
         current = call("DAC_INFO")
         if current["commanded_code"] != HOME:
             sweep.idle_report(call)
+            if rise_only and call("SERVO_INFO")["enabled"]:
+                raise RuntimeError("SERVO owns DAC, cannot restore manual drive")
             check(current, code, count, threshold)
             call("SET_DAC", {"code": str(HOME)})
             count += 1
@@ -230,24 +260,30 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--run", action="store_true")
     mode.add_argument("--check", action="store_true")
-    parser.add_argument("--fast", action="store_true", help="one pass from 1.100 to 1.850 V in 50 mV steps")
+    plan = parser.add_mutually_exclusive_group()
+    plan.add_argument("--rise-only", action="store_true", help="341 mV, 1.850 to 1.600 V and back")
+    plan.add_argument("--fast", action="store_true", help="one pass from 1.100 to 1.850 V in 50 mV steps")
     parser.add_argument("--threshold-mv", type=measured_mv, default=375,
                         help="measured comparator in mV, must match SET_COMPARATOR. "
                              "375 (default) checks live NOR15. Other settings use local comparison only")
     parser.add_argument("--settle", type=int, help="settling seconds (60, fast 3)")
     parser.add_argument("--seconds", type=int, help="measurement seconds (120, fast 12)")
     args = parser.parse_args()
+    if args.rise_only and args.threshold_mv != 341:
+        parser.error("--rise-only requires --threshold-mv 341")
     if args.settle is None:
-        args.settle = 3 if args.fast else 60
+        args.settle = 3 if args.fast else 5 if args.rise_only else 60
     if args.seconds is None:
-        args.seconds = 12 if args.fast else 120
+        args.seconds = 12 if args.fast else 30 if args.rise_only else 120
     if args.settle < 1 or args.seconds < 2:
         parser.error("settle >= 1 and seconds >= 2 required")
-    volts = FAST_VOLTS if args.fast else VOLTS
+    volts = RISE_VOLTS if args.rise_only else FAST_VOLTS if args.fast else VOLTS
     target_c = rtd_reference(args.threshold_mv)
     print(f"Peninsula {args.threshold_mv} mV, RTD reference {target_c} C, limits {RTD_MIN}..{RTD_MAX} C", volts,
           "%.1f min" % (len(volts)*(1+args.settle+args.seconds)/60))
-    if args.threshold_mv != CFG["threshold_mv"]:
+    if args.rise_only:
+        print(f"RISE_ONLY local LAP = paired rise. SERVO off. {args.settle}s settle + {args.seconds}s measure.")
+    elif args.threshold_mv != CFG["threshold_mv"]:
         print("LOCAL ONLY. NOR15 and SERVO off. Using 375 mV coefficients for comparison.")
     if args.fast:
         print(f"FAST UP: {args.settle}s settle + {args.seconds}s measure. N15 and SD use accepted seconds only.")
@@ -258,22 +294,23 @@ def main():
         [(site,)] = db.execute("SELECT payload FROM locations WHERE lower(location)='peninsula'").fetchall()
     if isinstance(site, str):
         site = json.loads(site)
-    path = Path.home()/f"nor15_sweep_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.csv"
+    prefix = "rise341" if args.rise_only else "nor15"
+    path = Path.home()/f"{prefix}_sweep_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.csv"
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, sweep.terminate)
     with open("/tmp/zpnet-photons-laser-sweep.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            options = dict(fast=args.fast, threshold=args.threshold_mv, rise_only=args.rise_only)
             if args.check:
-                run(sweep.command, None, site, None, 0, 0, True, fast=args.fast, threshold=args.threshold_mv)
+                run(sweep.command, None, site, None, 0, 0, True, **options)
                 return
             sock.settimeout(8)
             sock.connect(TAP)
             sock.sendall(b'{"type":"set_topics","topics":["PHOTONS"]}\n')
             with sock.makefile("rb") as stream, path.open("x", newline="", buffering=1) as out:
                 print("CSV", path, flush=True)
-                run(sweep.command, sweep.Tap(stream), site, out, args.settle, args.seconds,
-                    fast=args.fast, threshold=args.threshold_mv)
+                run(sweep.command, sweep.Tap(stream), site, out, args.settle, args.seconds, **options)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ from zpnet.processes.processes import (
     server_setup,
 )
 from zpnet.processes.photons.laser_dac import LaserDac, requested_code
-from zpnet.processes.photons.servo import High1Servo
+from zpnet.processes.photons.servo import High1Servo, _save as _save_photons_setting
 from zpnet.processes.photons import checkpoint as checkpoint_io, nor12r, nor14_alpha, nor15
 from zpnet.processes.photons.nor14_auto import Automatic, DEFAULT_SEED
 from zpnet.processes.photons.lap_scatter import LapScatter, lap_scatter_identity
@@ -1839,8 +1839,20 @@ class AnalysisState:
         if use15:
             nor15.apply(row)
         else:
-            calibration.apply(row)
-            if campaign is None and _nor14_rise:
+            rise341 = (_uses_rise_only(campaign) and row["laser_dac"].get("threshold_mv") == 341
+                       and (campaign is None or "rise_drive" in campaign["nor14_pin"]))
+            if rise341:
+                calibration.apply(row, rise341=True)
+            else:
+                calibration.apply(row)
+            # The fragment's owner, including a closing campaign, selects LAP.
+            # Old pins without a lap_policy retain their original calibration.
+            lookup_row = row
+            if _uses_rise_only(campaign):
+                if campaign is not None:
+                    # save_lookup verifies the exact frozen calibration object.
+                    # Keep that private view while publishing the rise-only copy.
+                    lookup_row = row.copy()
                 nor12r.select_rise_only(row)
         if campaign is None or campaign.get("lap_model") in nor12r.PAIRED_MODELS:
             # A live QFI4 row owns one population. Discard the provisional
@@ -1850,7 +1862,7 @@ class AnalysisState:
             self._accumulate(row, timing, "nor14q_")
         thermal, scatter = self.finish_nor12r(row, saved, timing)
         if not use15:
-            calibration.save_lookup(row, scatter)
+            calibration.save_lookup(lookup_row, scatter)
         return thermal, scatter
 
     def finish_nor12r(self, row, saved, timing):
@@ -2011,7 +2023,8 @@ _checkpoint_store = CheckpointStore(open_db)
 _state_lock = threading.Lock()
 _calibration = Automatic(open_db)
 _nor15_enabled = False
-_nor14_rise = False  # Session only. Never restore the switch from a persisted row.
+_nor14_rise = False  # Ambient preference, independent of recovered LAP rows.
+_NOR14_RISE_PATH = ZPNET_ROOT.parent / ".local/state/zpnet/photons-nor14-rise"
 
 _campaign_lock = threading.Lock()
 _recovery_lock = threading.RLock()
@@ -9403,7 +9416,8 @@ def _campaign_decoration_from_firmware(
                 predecessor = _latest_photons or {}
             is_q = window.get("lap_model") in nor12r.PAIRED_MODELS
             prior = predecessor.get("nor12r", {})
-            same_axis = prior.get("model") == window.get("lap_model")
+            same_axis = (prior.get("model") == window.get("lap_model")
+                         and (prior.get("policy") == nor12r.RISE_ONLY) == _uses_rise_only(window))
             if predecessor.get("sequence") == start_after:
                 window["start_lap_ns"] = _lap_bookend(predecessor, bookend_window)
                 window["raw_start_lap_ns"] = _lap_bookend(predecessor, bookend_window, raw=True)
@@ -11136,6 +11150,13 @@ def cmd_disable(_: Optional[dict]) -> Dict[str, Any]:
         }
 
 
+def _uses_rise_only(campaign):
+    if campaign is None:
+        return _nor14_rise
+    return (campaign.get("lap_model") in (nor12r.Q_MODEL, nor12r.HIGH1_MODEL)
+            and (campaign.get("nor14_pin") or {}).get("lap_policy") == nor12r.RISE_ONLY)
+
+
 def cmd_start(args: Optional[dict]) -> dict:
     """START a cold LANTERN campaign or hot-cut the active campaign."""
     global _active_campaign
@@ -11175,8 +11196,13 @@ def cmd_start(args: Optional[dict]) -> dict:
         return {"success": False, "message": "Wait for a current RAW LAP before START"}
 
     with _campaign_lock:
-        if _nor14_rise or latest_lap.get("policy") == nor12r.RISE_ONLY:
-            return dict(success=False, message="Disable NOR14_RISE and wait for the next normal fragment")
+        rise = _uses_rise_only(_active_campaign)
+        if rise != (latest_lap.get("policy") == nor12r.RISE_ONLY):
+            return dict(success=False, message="Wait for the selected NOR14_RISE mode to publish")
+        if rise and (latest_lap.get("schema") != nor12r.Q_SCHEMA
+                     or latest_lap.get("lap_ns") is None
+                     or _lap_bookend(latest_photons, LANTERN_LAP_BOOKEND_WINDOW) is None):
+            return dict(success=False, message="Wait for a measured RISE_ONLY LAP and bookend")
         if use15 != _nor15_enabled:
             return dict(success=False, message="Wait for the selected LAP model to publish")
         if not _current_drive_receipt(latest_photons):
@@ -11196,6 +11222,15 @@ def cmd_start(args: Optional[dict]) -> dict:
             }
 
         pin = nor15.pin(latest_photons["laser_dac"]) if use15 else _calibration.pin()
+        if rise:
+            axis = nor12r.HIGH1_MODEL if pin.get("sensor") == "high1" else nor12r.Q_MODEL
+            if use15 or latest_lap.get("model") != axis or pin.get("error"):
+                return dict(success=False, message="Wait for a matching RISE_ONLY calibration")
+            # Keep the calibration policy and revision available for recovery.
+            pin = dict(pin, lap_policy=nor12r.RISE_ONLY)
+            drive = latest_photons["laser_dac"]
+            if drive.get("threshold_mv") == 341:
+                pin.update(rise_drive=drive["mode"], rise_target_q=drive.get("servo_target_q"))
         threshold = latest_photons["laser_dac"]["threshold_mv"]
         if pin.setdefault("threshold_mv", threshold) != threshold:
             return dict(success=False, message="Select a calibration matching the current comparator before START")
@@ -13342,6 +13377,9 @@ def cmd_servo_start(args: Optional[dict]) -> Dict[str, Any]:
         with _campaign_lock:
             if mode == "Q" and (_active_campaign is not None or _closing_campaigns):
                 return dict(success=False, message="Stop LANTERN and wait for STOP to close")
+            if mode == "Q" and _servo.threshold_mv == 341:
+                if not _nor14_rise or _nor15_enabled:
+                    raise ValueError("Select NOR14_RISE enable=1 before 341 mV SERVO-Q")
             payload = _servo.start(mode, args.get("target_q"))
         return {"success": True, "message": "SERVO enabled", "payload": payload}
     except Exception as exc:
@@ -13543,6 +13581,17 @@ def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": settings}
 
 
+def _restore_nor14_rise():
+    global _nor14_rise
+    try:
+        value = _NOR14_RISE_PATH.read_text().strip()
+    except FileNotFoundError:
+        value = "0"  # Preserve AUTO until explicitly enabled on this installation.
+    if value not in ("0", "1"):
+        raise ValueError(f"Expected 0 or 1 in {_NOR14_RISE_PATH}")
+    _nor14_rise = value == "1"
+
+
 def cmd_nor14_rise(args):
     """Switch only ambient paired LAP. The last published row records actual use."""
     global _nor14_rise
@@ -13557,11 +13606,18 @@ def cmd_nor14_rise(args):
                 return dict(success=False, message="Stop LANTERN and wait for STOP to close")
             if _nor15_enabled and str(args["enable"]) == "1":
                 return dict(success=False, message="Stop NOR15 before selecting NOR14_RISE")
-            _nor14_rise = str(args["enable"]) == "1"
+            value = str(args["enable"])
+            if value == "0" and _servo.owns_rise_drive:
+                return dict(success=False, message="Stop 341 mV SERVO-Q before leaving RISE_ONLY")
+            try:
+                _save_photons_setting(_NOR14_RISE_PATH, value)
+            except OSError as exc:
+                return dict(success=False, message=f"Cannot save NOR14_RISE: {exc}")
+            _nor14_rise = value == "1"
     with _state_lock:
         row = _latest_photons or {}
         lap = row.get("nor12r") or {}
-        return dict(success=True, message="Session only. Changes apply on the next fragment.",
+        return dict(success=True, message="Persistent setting. Changes apply on the next fragment.",
                     payload=dict(requested=_nor14_rise, published=lap.get("policy") == nor12r.RISE_ONLY,
                                  sequence=row.get("sequence"), reason=lap.get("reason"),
                                  fall_weight=lap.get("fall_weight"), lap_ns=lap.get("lap_ns"),
@@ -14159,6 +14215,7 @@ def _run() -> None:
 
     # Commands may arrive before DAC adoption. Read any durable stop first.
     _servo.restore_hold()
+    _restore_nor14_rise()
     server_setup(
         subsystem=SUBSYSTEM,
         commands=COMMANDS,

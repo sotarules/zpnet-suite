@@ -14,9 +14,26 @@ Q_GAIN = 98.1  # Peninsula sweep, HIGH1 mV per DAC volt
 Q_WINDOW, Q_INTERVAL, Q_STEP = 30, 5, 80
 Q_BAND, Q_RESPONSE = .0025, .20
 DEFAULT_Q = .640
+RISE_Q = .430  # Default when arming without an explicit target.
+RISE_Q_MIN, RISE_Q_MAX = .380, .460
+RISE_MIN_CODE = 41943  # 1.600 V, nearest code from the Peninsula round trip
+RISE_GAIN = 87.35  # mV/V, provisional HIGH1 slope (about 85..92 on the two legs)
+
+
 DEFAULT_TARGET_MV = 410.0
 BAND_MV = 0.5
 GAIN = NOR12_GAIN_MV_PER_V  # Provisional bench slope, mV of HIGH1 per volt of DAC.
+
+
+def rise_drive_ok(dac):
+    code = dac.get("commanded_code")
+    target = dac.get("servo_target_q")
+    return (dac.get("state") == "CONFIGURED" and dac.get("threshold_mv") == 341
+            and code is not None and code == dac.get("readback_input_code")
+            and RISE_MIN_CODE <= code <= MAX_CODE and not dac.get("last_error")
+            and (dac.get("mode") == "MANUAL" or
+                 (dac.get("mode") == "SERVO_Q" and target is not None
+                  and RISE_Q_MIN <= target <= RISE_Q_MAX)))
 
 
 def _millivolts(value):
@@ -85,12 +102,22 @@ class High1Servo(DriveOwner):
             self.last = self._decision(None, "WAITING", None, "STARTUP")
             super().restore_hold()
 
-    @staticmethod
-    def _q_target(value):
+    def _q_target(self, value):
         q = float(value)
         if not 0 < q < 1:
             raise ValueError("target_q must be a fraction between zero and one")
+        if self.threshold_mv == 341 and not RISE_Q_MIN <= q <= RISE_Q_MAX:
+            raise ValueError("341 mV RISE_ONLY requires target_q in 0.380..0.460")
         return q
+
+    @property
+    def owns_rise_drive(self):
+        with self.lock:
+            return self.threshold_mv == 341 and self.target_q is not None and not self._inhibited
+
+    @property
+    def q_gain(self):
+        return RISE_GAIN if self.threshold_mv == 341 else Q_GAIN
 
     def start(self, mode="HIGH1", target_q=None):
         with self.lock:
@@ -103,13 +130,16 @@ class High1Servo(DriveOwner):
                 return self.info()
             if not self.ready():
                 raise RuntimeError("Drive control requires running PHOTONS on RAW")
-            if mode == "Q" and self.threshold_mv != 375:
-                raise ValueError("SERVO-Q V1 requires 375 mV")
-            q = self._q_target(DEFAULT_Q if target_q is None else target_q) if mode == "Q" else None
+            if mode == "Q" and self.threshold_mv not in (341, 375):
+                raise ValueError("SERVO-Q requires 375 mV or 341 mV RISE_ONLY")
+            default = RISE_Q if self.threshold_mv == 341 else DEFAULT_Q
+            q = self._q_target(default if target_q is None else target_q) if mode == "Q" else None
             self._check_settings()
             self.target_q = q
             self.mode = "SERVO_Q" if q is not None else "SERVO"
-            self.minimum = Q_MIN_CODE if q is not None else MIN_CODE
+            self.minimum = MIN_CODE
+            if q is not None:
+                self.minimum = RISE_MIN_CODE if self.threshold_mv == 341 else Q_MIN_CODE
             # Experimental Q requires explicit rearming after process restart.
             self.explicit_restart = q is not None
             self.pairs = deque(maxlen=Q_WINDOW if q is not None else NOR12_SECONDS)
@@ -137,7 +167,7 @@ class High1Servo(DriveOwner):
         """Record a manual comparator adjustment. Preserve drive ownership."""
         mv = _millivolts(value)
         with self.lock:
-            if self.target_q is not None and not self._inhibited and mv != 375:
+            if self.target_q is not None and not self._inhibited and mv != self.threshold_mv:
                 raise ValueError("Stop SERVO-Q before changing comparator")
             if not 0 < mv < self.target_mv:
                 raise ValueError(f"threshold_mv must be positive and below target {self.target_mv:g} mV")
@@ -179,8 +209,8 @@ class High1Servo(DriveOwner):
                        max_step_codes=STEP_CODES, deadband_mv=BAND_MV,
                        window_s=self.pairs.maxlen, gain_mv_per_v=GAIN, response_fraction=RESPONSE)
             if self.target_q is not None:
-                out.update(min_code=Q_MIN_CODE, max_step_codes=Q_STEP, deadband_mv=None,
-                           deadband_q=Q_BAND, interval_s=Q_INTERVAL, gain_mv_per_v=Q_GAIN,
+                out.update(min_code=self.minimum, max_step_codes=Q_STEP, deadband_mv=None,
+                           deadband_q=Q_BAND, interval_s=Q_INTERVAL, gain_mv_per_v=self.q_gain,
                            response_fraction=Q_RESPONSE)
             if self.enabled:
                 out["age_s"] = self.clock() - self.last_received
@@ -237,6 +267,13 @@ class High1Servo(DriveOwner):
     def _control(self, row, state, received, transition, hold):
         # This is the capture preview made from the original edge counts,
         # prior to normalization. Neither wF nor any LAP enters the loop.
+        if self.target_q is not None and self.threshold_mv == 341:
+            if not rise_drive_ok(state):
+                return hold("DAC")
+            ph = row["photons"]
+            if (ph["race"].get("applied_laps_per_second"), ph["race"].get("pulse_ns"),
+                    (ph.get("pd_out") or {}).get("high_delay_target_ns")) != (1000, 4000, 4700):
+                return hold("ACQUISITION")
         edge = row.get("nor14_alpha") or {}
         if edge.get("status") != "OK" or not edge["n"] or edge["n"] != edge["input"]:
             return hold("PAIRS")
@@ -286,7 +323,7 @@ class High1Servo(DriveOwner):
         if abs(error) <= Q_BAND:
             return self._decision(seq, "LOCKED", state, action="BAND")
         code = state["commanded_code"]
-        if (error > 0 and code == MAX_CODE) or (error < 0 and code == Q_MIN_CODE):
+        if (error > 0 and code == MAX_CODE) or (error < 0 and code == self.minimum):
             limit = "LIMIT HIGH" if error > 0 else "LIMIT LOW"
             return self._decision(seq, limit, state, action=limit)
         if not due:
@@ -295,7 +332,7 @@ class High1Servo(DriveOwner):
         # excess q calls for MORE drive. Never feed LAP back into drive.
         mean_span = math.fsum(x[1] for x in self.pairs) / Q_WINDOW
         correction_mv = mean_span * error / self.target_q
-        step = round(correction_mv * Q_RESPONSE * CODE_SCALE / (Q_GAIN * REFERENCE_V))
+        step = round(correction_mv * Q_RESPONSE * CODE_SCALE / (self.q_gain * REFERENCE_V))
         return self._move(seq, state, received, hold, step, Q_STEP, None)
 
     def _move(self, seq, state, received, hold, step, limit_codes, mean):

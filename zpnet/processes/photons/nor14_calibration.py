@@ -896,7 +896,7 @@ class Run:
         item["application"] = "APPLIED"
         return source, w
 
-    def decorate(self, row):
+    def decorate(self, row, *, rise341=False):
         model, report = self.snapshot
         p = row["nor14_alpha"]
         c = {k: report[k] for k in ("mode", "profile", "session", "revision",
@@ -929,7 +929,17 @@ class Run:
         row["nor14_calibration"] = c
         # A failed persistence worker pauses updates. The last committed
         # snapshot remains available for prediction.
-        if epoch(row) != self.epoch or not compatible(configuration(row), model):
+        settings = configuration(row)
+        if rise341:
+            # No trained curve is used. Keep all non-drive acquisition constraints.
+            from zpnet.processes.photons.servo import rise_drive_ok
+            def capture(s):
+                return {k: v for k, v in s.items() if k not in ("drive", "dac", "target_q")}
+            if (not rise_drive_ok(row["laser_dac"]) or c["threshold_mv"] != 341
+                    or capture(settings) != capture(model["settings"])
+                    or (settings["pulse_ns"], settings["cadence"], settings["delay_ns"]) != (4000, 1000, 4700)):
+                raise ValueError("Expected 341 mV RISE_ONLY, matching capture and verified 1.600..1.850 V")
+        if epoch(row) != self.epoch or (not rise341 and not compatible(settings, model)):
             raise ValueError("acquisition, reset or drive changed")
         pair = row["sequence"], row["photons"]["stats"]["update_count"]
         if self.last and pair != (self.last[0] + 1, self.last[1] + 1):
@@ -952,6 +962,16 @@ class Run:
         if use_high:
             delta = c["delta_ns"] = p["fall_ns"] - p["rise_ns"]
             c["crossover"] = abs(delta) < MIN_SEPARATION_NS
+        if rise341:
+            # Publish the paired rise directly. Keep optical readings diagnostic.
+            if None not in (mv, low):
+                c["q"] = threshold_fraction(mv, low, 341)
+            h.update(status="ADC" if mv is None else "RISE_ONLY", high1_mv=mv)
+            if use_high:
+                c["high1_mv"] = mv
+                q_item.update(status="RISE_ONLY", q=c["q"])
+            c.update(status="RISE_ONLY", fall_weight=0., lap_ns=p["rise_ns"], b_ns=0.)
+            return
         if mv is None:
             self.voltage = Lookup(HIGH1)
             h["status"] = "ADC"

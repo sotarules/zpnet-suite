@@ -1,6 +1,6 @@
 """NOR15 paired LAP. The fixed weight never operates the drive."""
 from zpnet.processes.photons import nor14_alpha, nor14_calibration as cal
-from zpnet.processes.photons.servo import MIN_CODE, Q_MIN_CODE, Q_WINDOW
+from zpnet.processes.photons.servo import MIN_CODE, Q_MIN_CODE, Q_WINDOW, rise_drive_ok
 from zpnet.shared.photons_voltage import (
     NOR15_MODEL, QFI4_ACQUISITION_ID, NOR11_MODEL, photons_race_health, SERVO_THRESHOLD_MV,
 )
@@ -173,7 +173,11 @@ def readiness(row, *, rtd_witness=None):
     label = status if active else "FIXED"
     ready = not servo.get("enabled")
     drive = drive_ok(dac)
-    if not pinned and dac.get("mode") == "MANUAL":
+    if not pinned and c.get("mode") == "RISE_ONLY" and dac.get("threshold_mv") == 341:
+        drive = rise_drive_ok(dac)
+        if not active:
+            label = "MANUAL"
+    elif not pinned and dac.get("mode") == "MANUAL":
         # Outside NOR15 there is no fixed-code pin. Check actual readback.
         code = dac.get("commanded_code")
         drive = (dac.get("state") == "CONFIGURED" and code is not None

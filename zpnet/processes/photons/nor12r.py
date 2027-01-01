@@ -45,7 +45,7 @@ def select_rise_only(row):
         seed=0., fixed_ns=rise, weight_sd=None, weight_se=None)
     for key in ("application", "quality", "lookup", "b_ns"):
         trial.pop(key, None)
-    if auto["status"] in _PREDICTIONS or auto["status"] in _FIXED_REASONS:
+    if auto["status"] in _PREDICTIONS + ("RISE_ONLY",) or auto["status"] in _FIXED_REASONS:
         trial.update(status="RISE_ONLY", fall_weight=0., b_ns=0., lap_ns=rise)
 
 
