@@ -60,7 +60,7 @@ from zpnet.processes.processes import PUBSUB_TAP_SOCKET, create_pubsub_cache, se
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
     altitude_text as _altitude_text, fixed_fraction_cell as _fixed_fraction_cell,
-    ocxo_tau, photons_model_label, window_label as _window_label,
+    ocxo_tau, photons_model_label, RtdDisplay, window_label as _window_label,
 )
 from zpnet.shared.db import open_db
 from zpnet.shared.nor14_grid import POLICY as GRID_POLICY
@@ -215,9 +215,12 @@ class _RollingPubSubTap:
         with self._lock:
             return [dict(payload) for payload in self._payloads]
 
-    def stale(self) -> bool:
+    def age_s(self) -> float:
         with self._lock:
-            return time.monotonic() - self._last_received > 4.0
+            return time.monotonic() - self._last_received
+
+    def stale(self) -> bool:
+        return self.age_s() > 4.0
 
     def error(self) -> str | None:
         self.start()
@@ -282,6 +285,8 @@ _PHOTONS_LIVE_TAP = _RollingPubSubTap(
     PHOTONS_TOPIC,
     max_payloads=PHOTONS_ROLLING_ROWS + NOR12_SECONDS,
 ).start()
+_PHOTONS_RTD = RtdDisplay()
+_CLOCKS_RTD = RtdDisplay()
 
 # ---------------------------------------------------------------------
 # Data fetchers
@@ -1511,6 +1516,7 @@ def clocks_combined_readout() -> list[str]:
     except Exception:
         snapshot = {}
     # Pair current CLOCKS probe readings with the PHOTONS rolling means.
+    snapshot = _CLOCKS_RTD.project(snapshot, age)
     photons = _PHOTONS_LIVE_TAP.latest()
     lines.append("")
     lines.extend(photons_temperature_block({
@@ -2414,6 +2420,26 @@ def _science_hold_reason(live):
     }.get(label, label)
 
 
+def _display_stability(live, check):
+    """A short RTD gap needn't restart ten minutes of display warmup."""
+    ready = live["science_ready"]
+    pd = ready.get("mean_60_minus_600_c", {}).get("pd")
+    envelope = ready["checks"].get("THERMAL_ENVELOPE", {})
+    # The PD delta requires two complete, uninterrupted windows. Use only
+    # measured RTD samples, never the held TEMP cell, for the two means.
+    if pd is None or envelope.get("status") != "NOMINAL":
+        return check
+    windows = (live.get("temperature_stats") or {}).get("windows", {})
+    short, long = (windows.get(span, {}).get("rtd", {}) for span in ("60", "600"))
+    if (short.get("n", 0) < 60 - RtdDisplay.GRACE_S
+            or long.get("n", 0) < 600 - RtdDisplay.GRACE_S):
+        return check
+    rtd = short["mean_c"] - long["mean_c"]
+    stable = max(abs(pd), abs(rtd)) <= ready["stability_limit_c"] + 1e-9
+    return dict(check, label="STABLE" if stable else "DRIFT",
+                detail=f"PD {pd:+.3f} C  RTD {rtd:+.3f} C")
+
+
 def _science_lamps(lines, live, stale):
     """Place readiness beside LAP, padding short layouts before the live tail."""
     checks = live.get("science_ready", {}).get("checks", {})
@@ -2423,6 +2449,8 @@ def _science_lamps(lines, live, stale):
     column = max(map(len, lines[start:start+len(SCIENCE_LABELS)])) + 5
     for i, (key, title) in enumerate(SCIENCE_LABELS.items(), start):
         check = {} if stale else checks.get(key, {})
+        if key == "THERMAL_STABILITY" and check.get("label") == "WARMUP":
+            check = _display_stability(live, check)
         if (not stale and key == "SCIENCE_READY" and not check
                 and live.get("science_ready", {}).get("status") == "HOLD"):
             check = dict(status="HOLD", label="HOLD")
@@ -2432,8 +2460,9 @@ def _science_lamps(lines, live, stale):
         if key == "SCIENCE_READY" and status == "HOLD":
             detail = _science_hold_reason(live)
         tone = "many" if status == "NOMINAL" else "error" if status == "HOLD" else "warning"
-        if key == "THERMAL_ENVELOPE" and label == "RETAINED":
-            tone = "warning"
+        if key == "THERMAL_ENVELOPE" and status == "NOMINAL" and label == "RETAINED":
+            label = "NOMINAL"
+            detail = detail.partition("  AGE ")[0]
         if key == "THERMAL_STABILITY" and check:
             tone = "many"  # Live witness only, including DRIFT and WARMUP.
         lines[i] = nor14.PanelLine((None, lines[i].ljust(column)),
@@ -2517,7 +2546,8 @@ def photons_detail_readout() -> list[str]:
         lines.append("")
     lines.extend(_photons_lap_scatter_lines(live))
     _science_lamps(lines, live, stale)
-    lines.extend(["", *photons_temperature_block(live), "", gnss_line, ""])
+    temps = _PHOTONS_RTD.project(live, None if stale else _PHOTONS_LIVE_TAP.age_s())
+    lines.extend(["", *photons_temperature_block(temps), "", gnss_line, ""])
     if raw or q or (drive and drive["enabled"]):
         lines.extend(alpha_panel.table(rolling_rows, PHOTONS_MEAN_WIDTH))
     else:
@@ -2708,6 +2738,15 @@ def system_readout(width=120) -> list[str]:
         # restart. Never carry over old readiness lamps or host statistics.
         notice = "CLOCKS STALE" if snapshot else "WAITING FOR CLOCKS"
         snapshot = _HEADER_PI.get()
+    else:
+        shown = _CLOCKS_RTD.project(snapshot, age)
+        if shown is not snapshot:
+            features = shown.get("features") or {}
+            pi = features.get("PI") or {}
+            system = pi.get("SYSTEM") or {}
+            if system.get("RTD") == "HOLD":
+                shown["features"] = dict(features, PI=dict(pi, SYSTEM=dict(system, RTD="NOMINAL")))
+        snapshot = shown
     return system_panel.render(snapshot, _HEADER_TEENSY.get(), width, notice)
 
 

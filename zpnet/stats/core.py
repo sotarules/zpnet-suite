@@ -20,7 +20,7 @@ from zpnet.shared.photons_voltage import Q_MODELS
 from zpnet.processes.processes import create_pubsub_cache
 from zpnet.shared.campaign_endpoints import last_lantern, last_tempest
 from zpnet.shared.display_format import (
-    altitude_text, optical_summary, photons_model_label, window_label,
+    altitude_text, optical_summary, photons_model_label, RtdDisplay, window_label,
 )
 from zpnet.stats import publisher
 from zpnet.stats.display import display_model, photons_section
@@ -28,6 +28,7 @@ from zpnet.stats.display import display_model, photons_section
 
 FONT = Path("/usr/share/fonts/truetype/3270/3270-Regular.ttf")
 FEED_MAX_AGE_S = 4.0
+_RTD_DISPLAY = {topic: RtdDisplay() for topic in ("CLOCKS", "PHOTONS")}
 
 
 def field(payload, *keys):
@@ -53,7 +54,8 @@ def temperature(reading):
 
 def fresh(cache, topic):
     age = cache.age_s(topic)
-    return cache.get(topic) if age is not None and age <= FEED_MAX_AGE_S else None
+    row = cache.get(topic) if age is not None and age <= FEED_MAX_AGE_S else None
+    return _RTD_DISPLAY[topic].project(row, age)
 
 
 def difference(start, end):

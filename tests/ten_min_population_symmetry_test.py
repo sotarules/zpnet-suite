@@ -46,7 +46,7 @@ def isolate(tree, names, namespace):
 
 def test_photons_bookends():
     tree = ast.parse(source("zpnet/processes/photons/core.py"))
-    ns = isolate(tree, ["_lap_value_from_endpoints", "_lap_bookend", "_ppb_minute_key",
+    ns = isolate(tree, ["_lap_value_from_endpoints", "_lap_bookend", "_ppb_minute_key", "_uses_rise_only",
                         "_missed_hour_anchor", "_missed_start_lap",
                         "_campaign_public_decoration", "_campaign_decoration_from_firmware",
                         "_master_campaign_mean_lap"], {
@@ -153,6 +153,7 @@ def test_stats():
     ns = isolate(tree, ["field", "number", "temperature", "fresh", "difference", "ocxo_window_snapshot",
                         "campaign_alt_delta", "tempest_snapshot", "lap_buckets", "lantern_snapshot", "snapshot"], {
         "math": math, "FEED_MAX_AGE_S": 4.0, "altitude_text": display.altitude_text,
+        "_RTD_DISPLAY": {k: display.RtdDisplay() for k in ("CLOCKS", "PHOTONS")},
         "advisory": advisory, "nor12_control": nor12_control,
         "_recovery": (1., "NOMINAL"), "time": SimpleNamespace(monotonic=lambda: 2.),
         "optical_summary": display.optical_summary,
@@ -475,9 +476,12 @@ def test_photons_detail_lap_source():
         "_photons_summary": lambda _: {"seconds": 20, "buckets": buckets},
         "_PHOTONS_READ_MODEL": SimpleNamespace(get=lambda: (None, None, "NOMINAL")),
         "last_lantern": SimpleNamespace(get=lambda: None),
-        "_PHOTONS_LIVE_TAP": SimpleNamespace(stale=lambda: False),
+        "_PHOTONS_LIVE_TAP": SimpleNamespace(stale=lambda: False, age_s=lambda: 0.),
+        "_PHOTONS_RTD": display.RtdDisplay(),
         "photons_model_label": display.photons_model_label,
         "_seconds_to_hms": str, "_altitude_text": display.altitude_text, "_window_label": display.window_label,
+        # Isolate the LAP columns. photons_readiness_test renders the lamps.
+        "_science_lamps": lambda lines, live, stale: None,
         "photons_temperature_block": lambda _: [],
     })
     visible = isolate(ast.parse(source("zpnet/metrics/core.py")), ["_photons_visible_lines"], {})["_photons_visible_lines"]

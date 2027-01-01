@@ -9,6 +9,7 @@ if __name__ == "__main__":
 
 from tests.photons_nor14_calibration_test import set_high1, set_low1
 from tests.photons_nor15_live_test import fragment
+from tests.photons_metrics_alpha_test import publication
 from zpnet.processes.photons import nor12r, nor14_alpha, nor14_calibration as cal, nor15
 from zpnet.processes.system import core as system
 from zpnet.shared.photons_readiness import LABELS
@@ -226,8 +227,10 @@ class Ready(unittest.TestCase):
                 lines = [""] * 7
                 metrics._science_lamps(lines, r, False)
                 thermal = next(line for line in lines if "THERMAL ENVELOPE" in line)
-                self.assertIn("AGE 10.0 s", thermal)
-                self.assertEqual(thermal.spans[-1][2], "warning")
+                self.assertIn("● NOMINAL", thermal)
+                self.assertNotIn("AGE", thermal)
+                self.assertEqual(thermal.spans[-1][2], "many")
+                self.assertIn("AGE 10.0 s", r["science_ready"]["checks"]["THERMAL_ENVELOPE"]["detail"])
                 self.assertEqual(r["rtd"], dict(status="SPI_ERROR", errors=1))
                 check(11001, "NO RTD", False)
                 r["rtd"] = dict(status="OK", sample_sequence=2, sampled_at_ms32=11100,
@@ -244,6 +247,108 @@ class Ready(unittest.TestCase):
                 check(16000, "RETAINED")
                 r["rtd"]["age_ms"] = 10001
                 check(17000, "NO RTD", False)
+
+    def test_rtd_display_gap(self):
+        row = publication(1)
+        row["rtd"] = dict(status="OK", sample_sequence=5, sampled_at_ms32=2500,
+                          age_ms=500, temperature_c=32.125, raw_temperature_c=32.25)
+        row["photons"]["recovery"] = dict(generation=1)
+        cache = Mock()
+        cache.age_s.return_value = .5
+        cache.get.return_value = row
+        tap = Mock()
+        tap.stale.return_value = False
+        tap.age_s.return_value = .5
+
+        def check(temp, stats_temp):
+            lines = metrics.photons_detail_readout()
+            self.assertEqual(next(s for s in lines if s.startswith("MAX31865")).split()[1], temp)
+            self.assertEqual(stats.snapshot(cache)["max31865"], stats_temp)
+
+        with patch("zpnet.shared.display_format.time") as clock, \
+             patch.object(metrics, "_get_photons_rolling_payloads", return_value=[row]), \
+             patch.object(metrics, "_get_system_snapshot", return_value={}), \
+             patch.object(metrics._PHOTONS_READ_MODEL, "get", return_value=(None, None, "NOMINAL")), \
+             patch.object(metrics, "_PHOTONS_LIVE_TAP", tap), \
+             patch.object(metrics, "_PHOTONS_RTD", metrics.RtdDisplay()), \
+             patch.object(stats, "_RTD_DISPLAY", {k: stats.RtdDisplay() for k in ("PHOTONS", "CLOCKS")}), \
+             patch.object(stats.last_lantern, "get", return_value=None), \
+             patch.object(stats.last_tempest, "get", return_value=None):
+            clock.monotonic.return_value = 101.
+            check("32.1250", "32.12")
+            clock.monotonic.return_value = 103.
+            check("32.1250", "32.12")  # repaint the same conversion
+            clock.monotonic.return_value = 110.
+            for state in ("SPI_ERROR", "STALE", "RTD_FAULT", "UNAVAILABLE"):
+                row["rtd"] = dict(status=state)
+                check("32.1250", "32.12")
+                self.assertEqual(row["rtd"], dict(status=state))
+            clock.monotonic.return_value = 110.001
+            check("---", None)
+            row["rtd"] = dict(status="OK", sample_sequence=6, sampled_at_ms32=12500,
+                              age_ms=100, temperature_c=36., raw_temperature_c=36.)
+            check("36.0000", "36.00")
+            row["rtd"] = dict(status="SPI_ERROR")
+            row["photons"]["recovery"]["generation"] = 2
+            check("---", None)
+
+    def test_rtd_display_preserves_real_holds(self):
+        display = metrics.RtdDisplay()
+        good = dict(rtd=dict(status="OK", temperature_c=32., sample_sequence=1,
+                             sampled_at_ms32=1000, age_ms=0))
+        gap = dict(rtd=dict(status="RTD_FAULT"))
+        self.assertIs(display.project(gap, 0), gap)
+        for stop in (None, dict(rtd=dict(status="RETIRED")), dict(rtd=dict(status="INITIALIZING")),
+                     dict(gap, science_ready=dict(checks=dict(THERMAL_ENVELOPE=dict(label="NO RTD"))))):
+            display.project(good, 0)
+            self.assertIs(display.project(stop, 0), stop)
+            self.assertIs(display.project(gap, 0), gap)
+
+    def test_clocks_and_system_share_only_the_rtd_display_value(self):
+        row = dict(rtd=dict(status="OK", temperature_c=32., raw_temperature_c=32.1,
+                            sample_sequence=1, sampled_at_ms32=1000, age_ms=100))
+        with patch.object(metrics, "_CLOCKS_RTD", metrics.RtdDisplay()), \
+             patch.object(metrics, "_get_system_snapshot", return_value=row), \
+             patch.object(metrics, "_get_pi_clocks_report", return_value=dict(campaign_state="STOPPED")), \
+             patch.object(metrics, "_recoverable_status", return_value="NOMINAL"), \
+             patch.object(metrics.last_tempest, "get", return_value=None), \
+             patch.object(metrics._PHOTONS_LIVE_TAP, "latest", return_value={}), \
+             patch.object(metrics._LIVE_CACHE, "age_s", return_value=.25), \
+             patch.object(metrics._HEADER_TEENSY, "get", return_value={}):
+            metrics.clocks_combined_readout()
+            row.update(rtd=dict(status="UNAVAILABLE"),
+                       features=dict(PI=dict(SYSTEM=dict(RTD="HOLD", BME280_PD="HOLD"))))
+            panel = "\n".join(metrics.system_readout())
+            self.assertRegex(panel, r"MAX31865\s+32.1000\s+32.0000")
+            self.assertRegex(panel, r"RTD\s+NOMINAL")
+            self.assertRegex(panel, r"BME PD\s+HOLD")
+            self.assertEqual(row["features"]["PI"]["SYSTEM"]["RTD"], "HOLD")
+            self.assertRegex("\n".join(metrics.clocks_combined_readout()), r"MAX31865\s+32.0000")
+
+    def test_stability_uses_only_observed_temperatures(self):
+        r = sample()
+        score(r)
+        windows = r["temperature_stats"]["windows"]
+        for span in ("60", "600"):
+            windows[span]["rtd"].update(n=int(span)-1, complete=False)
+
+        def render(stale=False):
+            r["science_ready"] = nor15.readiness(r)
+            lines = []
+            metrics._science_lamps(lines, r, stale)
+            self.assertEqual(r["science_ready"]["checks"]["THERMAL_STABILITY"]["label"], "WARMUP")
+            return next(line for line in lines if "THERMAL STABILITY" in line)
+
+        self.assertIn("STABLE", render())
+        self.assertIn("STALE", render(stale=True))
+        windows["60"]["rtd"]["mean_c"] = 30.25
+        self.assertIn("DRIFT", render())
+        self.assertIn("RTD +0.250 C", render())
+        windows["600"]["rtd"]["n"] = 589
+        self.assertIn("WARMUP", render())
+        windows["600"]["rtd"]["n"] = 599
+        windows["600"]["pd"]["complete"] = False
+        self.assertIn("WARMUP", render())
 
     def test_all_seven_and_rollup(self):
         r = sample()
