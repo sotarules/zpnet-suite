@@ -37,7 +37,8 @@ void photons_pd_out_record_low(uint32_t vote);
 // One foreground owner from the actual MOD launch to return delivery or close.
 // A missed arm does not own TimePop. Closing an already retired shot is a no-op.
 void photons_pd_out_arm_high(uint32_t launch_dwt, uint32_t delay_gnss_ns);
-void photons_pd_out_finish_high(bool returned);
+// A probe retires the same ADC action without reporting a miss or a voltage.
+void photons_pd_out_finish_high(bool returned, bool probe = false);
 void photons_pd_out_stop();
 // The publisher takes completed observations only. Rebase discards any
 // outstanding pre-epoch shot as well as prior fragment observations.

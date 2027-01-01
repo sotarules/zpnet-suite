@@ -84,7 +84,7 @@ class LaserDac:
     def _read():
         return read_input(DAC_BUS, DAC_ADDRESS)
 
-    def startup(self, *, commission=True, retain=False):
+    def startup(self, *, commission=True, retain=False, minimum=0):
         """Serialize adoption and commissioning against an early SET_DAC."""
         with self._io_lock:
             if self._state["state"] != "UNCONFIGURED":
@@ -93,7 +93,7 @@ class LaserDac:
                 state = self.adopt_live_input()
                 if not commission or (retain and state is not None):
                     return self.snapshot()
-                target = requested_code({"volts": STARTUP_DAC_V})
+                target = max(minimum, requested_code({"volts": STARTUP_DAC_V}))
                 if state is None or state["commanded_code"] != target:
                     state = self.set_code(target)
             except Exception as exc:

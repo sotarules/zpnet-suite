@@ -1389,6 +1389,9 @@ void interrupt_photodiode_service_pending(void);
 // CLOCKS and Priority 32 remain enabled. Nested/unpaired boundaries trap.
 void interrupt_photodiode_boundary_begin(void);
 void interrupt_photodiode_boundary_capture_begin(bool observe_tail = false);
+// Only between boundary_begin/end on an isolated probe. No capture permit.
+uint32_t interrupt_photodiode_scope_enter(void);
+void interrupt_photodiode_scope_leave(uint32_t saved);
 void interrupt_photodiode_boundary_end(void);
 
 // One candidate per launch, admitted in foreground AFTER raw capture. Foreground

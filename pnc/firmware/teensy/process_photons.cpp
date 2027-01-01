@@ -1,6 +1,7 @@
 #include "integer_only.h"
 #include "double.h"
 #include "process_photons.h"
+#include "photons_scope.h"
 
 #include "config.h"
 #include "payload.h"
@@ -1843,13 +1844,11 @@ static void photons_envelope_estimate(const photons_envelope_histogram_t& h,
   out.selected_sd_cycles = sqrt(m2 / (Double)weight);
 }
 
-// DRACONIAN runs once at the cut. Acquisition and tracking live in RAM2.
-static_assert(sizeof(draconian_tracker_t) <= 640, "Review DRACONIAN RAM2 budget");
+// DRACONIAN V runs once at the cut. No persistent peak tracker.
 struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) draconian_store_t {
   photons_envelope_histogram_t input;
   photons_nor14_t pairs[PHOTONS_ENVELOPE_BINS];
   uint32_t launch_pairs[PHOTONS_ENVELOPE_BINS];
-  draconian_tracker_t tracker;
 };
 static draconian_store_t g_draconian DMAMEM;
 
@@ -1876,33 +1875,7 @@ static FLASHMEM const char* draconian_name(draconian_state_t state) {
   __builtin_trap();
 }
 
-static FLASHMEM draconian_state_t draconian_pick(
-    const photons_envelope_histogram_t& h, photons_core_snapshot_t& s) {
-  auto& t = g_draconian.tracker;
-  // Recovery restores campaign sums but carries no peak identity. Never splice
-  // a new baseline into a campaign with prior science. STOP still works.
-  if (!t.acquired_q && g_photons_campaign_state != photons_campaign_state_t::STOPPED &&
-      g_photons_campaign_state != photons_campaign_state_t::START_PENDING &&
-      g_photons_custody_lap_count > g_photons_campaign_origin_lap_count)
-    return draconian_state_t::RECOVERED;
-
-  const bool finishing = t.evidence.elapsed + 1 == t.WINDOW;
-  const auto result = t.pick(h, s.peak_lo, s.peak_hi, s.skipped_peak_races);
-  s.warmup_s = (t.acquired_q || finishing) ? t.WINDOW : t.evidence.elapsed;
-  s.earlier_peak = t.earlier_q != 0;
-  return result;
-}
-
-// Select a generous central population from this fragment alone. The radius
-// follows the observed width; the eight-cycle floor tolerates cycle quantization.
-// No previous fragment supplies a target value or contributes to the result.
 static constexpr uint32_t PHOTONS_CORE_HISTORY = 8U;
-static constexpr uint32_t PHOTONS_CORE_MIN_COUNT = 1000U;
-static constexpr uint32_t PHOTONS_CORE_MIN_RADIUS_CYCLES = 8U;
-static constexpr uint32_t PHOTONS_CORE_MAD_MULTIPLIER = 6U;
-static constexpr uint32_t PHOTONS_CORE_MIN_RETAINED_PERCENT = 95U;
-static_assert(PHOTONS_CORE_MIN_RETAINED_PERCENT <= 100U,
-              "Core retained percentage must not exceed the whole population");
 
 struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) photons_core_store_t {
   photons_envelope_histogram_t latest_input_histogram{};
@@ -1920,7 +1893,6 @@ static_assert(sizeof(photons_core_store_t) <= 2304U,
 static void photons_core_reset(void) {
   // RAM2 is NOLOAD; reset with the physical race ancestry, not STATS_RESET.
   g_photons_core = photons_core_store_t{};
-  g_draconian.tracker.reset();
   g_draconian.input = {};
   draconian_clear_pairs();
 }
@@ -1942,64 +1914,10 @@ static uint64_t photons_core_multiply_checked(uint64_t left, uint64_t right) {
   return left * right;
 }
 
-static FLASHMEM photons_core_state_t photons_trim(photons_race_batch_t&,
-    photons_envelope_histogram_t&, photons_core_snapshot_t&, uint32_t, uint32_t, bool);
-
-// The full-population rank includes censored tails. Once the final gate fits
-// completely inside the window, every unseen tail lies farther away than MAD;
-// ignoring its unknown coordinates during the shell scan cannot change MAD.
-static FLASHMEM photons_core_state_t photons_core_select(
-    photons_race_batch_t& batch,
-    photons_envelope_histogram_t& h,
-    photons_core_snapshot_t& out) {
-  if (h.count == 0ULL) return photons_core_state_t::NO_SAMPLES;
-  if (h.count < PHOTONS_CORE_MIN_COUNT)
-    return photons_core_state_t::LOW_SUPPORT;
-
-  const uint64_t rank = (h.count + 1ULL) / 2ULL;
-  if (h.underflow >= rank || h.count - h.overflow < rank)
-    return photons_core_state_t::CENSORED;
-  uint64_t cumulative = h.underflow;
-  uint32_t median_bin = 0U;
-  for (; median_bin < PHOTONS_ENVELOPE_BINS; ++median_bin) {
-    cumulative += h.bins[median_bin];
-    if (cumulative >= rank) break;
-  }
-  if (median_bin == PHOTONS_ENVELOPE_BINS) __builtin_trap();
-  out.median_cycles = h.origin_cycles + median_bin;
-
-  uint32_t mad = 0U;
-  cumulative = h.bins[median_bin];
-  while (cumulative < rank && mad + 1U < PHOTONS_ENVELOPE_BINS) {
-    ++mad;
-    if (median_bin >= mad) cumulative += h.bins[median_bin - mad];
-    if (mad < PHOTONS_ENVELOPE_BINS - median_bin)
-      cumulative += h.bins[median_bin + mad];
-  }
-  if (cumulative < rank) return photons_core_state_t::CENSORED;
-  out.mad_cycles = mad;
-  const uint32_t scaled_mad = PHOTONS_CORE_MAD_MULTIPLIER * mad;
-  const uint32_t radius = scaled_mad > PHOTONS_CORE_MIN_RADIUS_CYCLES
-      ? scaled_mad : PHOTONS_CORE_MIN_RADIUS_CYCLES;
-  out.radius_cycles = radius;
-  // Both endpoint coordinates and every admitted observation are known. A real
-  // shift beyond this window passes through and recenters via envelope_finish.
-  if (median_bin < radius ||
-      radius >= PHOTONS_ENVELOPE_BINS - median_bin)
-    return photons_core_state_t::CENSORED;
-  const uint32_t first_bin = median_bin - radius;
-  const uint32_t last_bin = median_bin + radius;
-  out.gate_low_cycles = h.origin_cycles + first_bin;
-  out.gate_high_cycles = h.origin_cycles + last_bin;
-
-  return photons_trim(batch, h, out, first_bin, last_bin, true);
-}
-
-// Both stages use the same exact ownership transfer. An empty interval
-// withholds the whole fragment, including its two censored tails.
-static FLASHMEM photons_core_state_t photons_trim(photons_race_batch_t& batch,
-    photons_envelope_histogram_t& h, photons_core_snapshot_t& out,
-    uint32_t first_bin, uint32_t last_bin, bool sparse_only) {
+// Transfer the exact selected bin moments into the canonical race batch.
+// An empty interval withholds the fragment rather than publishing a mixture.
+static FLASHMEM void photons_trim(photons_race_batch_t& batch,
+    photons_envelope_histogram_t& h, uint32_t first_bin, uint32_t last_bin) {
   uint64_t kept_count = 0ULL;
   uint64_t kept_sum = 0ULL;
   uint64_t kept_sumsq = 0ULL;
@@ -2017,14 +1935,9 @@ static FLASHMEM photons_core_state_t photons_trim(photons_race_batch_t& batch,
     photons_batch_add_checked(kept_sumsq,
         photons_core_multiply_checked(count, (uint64_t)value * value));
   }
-  if ((sparse_only && !kept_count) || kept_count > batch.accepted_count ||
+  if (kept_count > batch.accepted_count ||
       kept_sum > batch.accepted_sum_cycles ||
       kept_sumsq > batch.accepted_sumsq_cycles) __builtin_trap();
-  // Only the downstream MAD pass requires near-total retention.
-  if (sparse_only && 100ULL * kept_count <
-      PHOTONS_CORE_MIN_RETAINED_PERCENT * h.count)
-    return photons_core_state_t::BROAD_POPULATION;
-
   const uint64_t removed_count = batch.accepted_count - kept_count;
   const uint64_t removed_sum = batch.accepted_sum_cycles - kept_sum;
   const uint64_t removed_sumsq = batch.accepted_sumsq_cycles - kept_sumsq;
@@ -2063,9 +1976,6 @@ static FLASHMEM photons_core_state_t photons_trim(photons_race_batch_t& batch,
     photons_batch_add_checked(batch.rejected_sumsq_cycles, removed_sumsq);
     photons_batch_add_checked(batch.rejected_excursion, removed_count);
     photons_batch_add_checked(g_photons_core.rejection_total, removed_count);
-    out.rejected_min_cycles = removed_min;
-    out.rejected_max_cycles = removed_max;
-    out.rejected_mean_cycles = (Double)removed_sum / (Double)removed_count;
   } else if (removed_sum != 0ULL || removed_sumsq != 0ULL) {
     __builtin_trap();
   }
@@ -2075,14 +1985,8 @@ static FLASHMEM photons_core_state_t photons_trim(photons_race_batch_t& batch,
   batch.accepted_sumsq_cycles = kept_sumsq;
   batch.accepted_min_cycles = kept_min;
   batch.accepted_max_cycles = kept_max;
-  out.retained_count = kept_count;
-  out.rejected_early_count = early;
-  out.rejected_late_count = late;
-  out.retained_mean_cycles = kept_count ? (Double)kept_sum / (Double)kept_count : 0_D;
-  out.retained_sd_cycles = kept_count > 1ULL ? sqrt(photons_batch_m2(
-      kept_count, kept_sum, kept_sumsq) / (Double)(kept_count - 1ULL)) : 0_D;
   // The envelope and canonical batch now describe exactly the same population.
-  // Each stage saved its own untouched input before trimming.
+  // The untouched BEFORE histogram was saved in draconian_cut().
   for (uint32_t i = 0U; i < PHOTONS_ENVELOPE_BINS; ++i)
     if (i < first_bin || i > last_bin) h.bins[i] = 0U;
   h.count = kept_count;
@@ -2090,7 +1994,6 @@ static FLASHMEM photons_core_state_t photons_trim(photons_race_batch_t& batch,
   h.overflow = 0ULL;
   h.underflow_max_cycles = 0U;
   h.overflow_min_cycles = 0U;
-  return photons_core_state_t::FILTERED;
 }
 
 // Foreground only. Keep the live observations out of both the ISR packet
@@ -2198,9 +2101,18 @@ static FLASHMEM void race_ranks(const photons_race_batch_t& batch,
   }
 }
 
+// RAM2 is NOLOAD. Only normal foreground pair delivery feeds the controls.
+alignas(32) static pd_scope::Run scope_run DMAMEM;
+static bool scope_active = false;
+
 static void race_pair(const photons_race_launch_t& shot, uint32_t r,
                       const interrupt_photodiode_edge_t& edge, uint32_t basepri) {
   auto& a = g_race_live;
+  if (scope_active && shot.sequence != scope_run.skip_sequence) {
+    ++scope_run.pairs;
+    scope_run.irq_rise.add(r);
+    scope_run.irq_fall.add(r - shot.tx_cycles + edge.tail.rx_cycles);
+  }
   if (!edge.interrupt_delay.valid) ++a.unknown;
   if (basepri) ++a.basepri_n;
   if (!a.pairs || shot.tx_cycles < a.tx_min) a.tx_min = shot.tx_cycles;
@@ -2270,35 +2182,12 @@ static FLASHMEM void race_freeze(const photons_fragment_snapshot_t& f, uint32_t 
   a = {};
 }
 
-// Fixed for the entire boot so a window cannot mix selection policies.
-static constexpr bool PHOTONS_POOL_RACES = true;
-
 static FLASHMEM void draconian_cut(photons_race_batch_t& batch,
     photons_envelope_histogram_t& h, photons_core_snapshot_t& s) {
   g_draconian.input = h;
   s.before_count = (uint32_t)h.count;
   if (h.count) s.before_mean_cycles = Double(batch.accepted_sum_cycles) / Double(h.count);
-  if constexpr (PHOTONS_POOL_RACES) {
-    s.selection = draconian_state_t::BYPASS;
-    // Out-of-range pairs already live in g_nor14. Fold in every occupied
-    // bin exactly once, leaving the raw batch and histogram untouched.
-    for (const auto& b : g_draconian.pairs) g_nor14.merge(b);
-    draconian_clear_pairs();
-    g_race_live.r_sum = g_nor14.r;
-    g_race_live.f_sum = g_nor14.f2 / 2U;
-    g_race_live.tx_sum = g_nor14.tx;
-    // Legacy peak counters describe all admitted pairs in bypass mode.
-    g_pathology.peak_pairs = g_nor14.n;
-    g_pathology.launch_peak = g_pathology.launch_pairs;
-    if (pilot.live.enabled) {
-      pilot.live.delay.selected.add(g_nor14.n, g_nor14.r, g_nor14.f2);
-      for (auto& e : pilot.live.edge)
-        for (unsigned v = 0; v < pf::VERDICTS; ++v)
-          e.peak[v] = e.pairs[v].n;
-    }
-    return;
-  }
-  s.selection = draconian_pick(h, s);
+  s.selection = draconian_peak(h, s.peak_lo, s.peak_hi);
   const bool keep = s.selection == draconian_state_t::KEEP;
   const uint32_t lo = keep ? s.peak_lo - h.origin_cycles : PHOTONS_ENVELOPE_BINS;
   const uint32_t hi = keep ? s.peak_hi - h.origin_cycles : 0;
@@ -2322,22 +2211,11 @@ static FLASHMEM void draconian_cut(photons_race_batch_t& batch,
   g_pathology.peak_pairs = selected.n;
   g_nor14 = selected;
   draconian_clear_pairs();
-  // Hold the histogram still while gathering votes. An empty or missing
-  // tracked second must never recenter it on the competing population.
-  if (!keep) {
-    const auto& t = g_draconian.tracker;
-    auto& center = g_photons_envelope.next_center_cycles;
-    if (t.acquired_q) center = (t.center_q() + t.UNIT / 2) / t.UNIT;
-    else if (s.selection == draconian_state_t::RESET) center = 0;
-    else if (s.selection == draconian_state_t::CLIPPED)
-      center = (h.count ? h.origin_cycles : center - PHOTONS_ENVELOPE_BINS / 2) +
-               PHOTONS_ENVELOPE_BINS / 4;
-    else if (s.selection == draconian_state_t::THIN && h.count)
-      center = (uint32_t)(s.before_mean_cycles + 0.5_D);
-    else if (h.count) center = h.origin_cycles + PHOTONS_ENVELOPE_BINS / 2;
-  }
-  photons_core_snapshot_t cut{};
-  photons_trim(batch, h, cut, lo, hi, false);
+  // If the histogram cannot resolve a complete winner, reposition its window
+  // using the BEFORE mean. This controls coverage, not population membership.
+  if (!keep && h.count)
+    g_photons_envelope.next_center_cycles = (uint32_t)(s.before_mean_cycles + 0.5_D);
+  photons_trim(batch, h, lo, hi);
 }
 
 static FLASHMEM void photons_core_finish(photons_race_batch_t& batch,
@@ -2356,12 +2234,7 @@ static FLASHMEM void photons_core_finish(photons_race_batch_t& batch,
   s = photons_core_snapshot_t{};
   draconian_cut(batch, h, s);
   ++c.fragments;
-  if (s.selection == draconian_state_t::ACQUIRED ||
-      s.selection == draconian_state_t::RESET ||
-      (!g_draconian.tracker.acquired_q && s.warmup_s)) ++c.training;
-  if (s.selection != draconian_state_t::KEEP &&
-      s.selection != draconian_state_t::BYPASS) ++c.held;
-  else if (s.skipped_peak_races) ++c.rescued;
+  if (s.selection != draconian_state_t::KEEP) ++c.held;
   c.latest_input_histogram = h;
   s.sequence = sequence;
   s.dwt_cycles_per_second = cps;
@@ -2377,9 +2250,8 @@ static FLASHMEM void photons_core_finish(photons_race_batch_t& batch,
     s.retained_mean_cycles = s.input_mean_cycles;
     s.retained_sd_cycles = s.input_sd_cycles;
   }
-  s.state = PHOTONS_POOL_RACES
-      ? (h.count ? photons_core_state_t::BYPASS : photons_core_state_t::NO_SAMPLES)
-      : photons_core_select(batch, h, s);
+  // DRACONIAN V is the only population cut: no subsequent median/MAD gate.
+  s.state = h.count ? photons_core_state_t::BYPASS : photons_core_state_t::NO_SAMPLES;
   s.rejected_count_total = c.rejection_total;
   if (s.input_count != s.retained_count + s.rejected_early_count +
                        s.rejected_late_count) __builtin_trap();
@@ -2871,7 +2743,7 @@ static void photons_histogram_commit_origin(void) {
                           g_photons_histogram.seeds[i]);
 }
 
-static void photons_histogram_payload_population(
+static FLASHMEM void photons_histogram_payload_population(
     Payload& parent, const char* name,
     const photons_histogram_population_t& population) {
   photons_foreground_owner_assert(photons_foreground_owner_t::COMMAND);
@@ -3047,8 +2919,9 @@ static void photons_race_seed_observe(uint32_t raw_cycles) {
 // a fragment with no accepted flights, so two references cannot mix.
 static bool photons_race_challenge(uint32_t cycles, uint64_t accepted) {
   auto& r = g_photons_race;
-  // A run of coarse rejects cannot replace an acquired population.
-  if (g_draconian.tracker.acquired_q || accepted != 0ULL ||
+  // Preserve the all-admitted baseline reference policy: never switch while
+  // any flights have been accepted in this fragment.
+  if (accepted != 0ULL ||
       !photons_reference_candidate(cycles)) return false;
   if (r.challenger_count == 0U ||
       r.attempt_count - r.challenger_attempt != 1ULL ||
@@ -3204,7 +3077,6 @@ static void photons_race_observe_edge(
       g_photons_race.rejected_excursion_count++;
       g_photons_race_batch.rejected_excursion++;
       if (photons_race_challenge(raw_cycles, g_photons_envelope.live.count)) {
-        g_draconian.tracker.reset();
         g_photons_envelope.next_center_cycles = g_photons_race.reference_cycles;
       }
     }
@@ -3282,6 +3154,97 @@ static bool photons_cadence_ready(void*) {
           g_photons_cadence_cycles;
 }
 
+// Each group reads the DWT and both pad levels 16 times before testing
+// for the end of the capture. No GPIO2 ISR on this launch, no global mask.
+// Use the actual spacing, including any interruption, when decoding.
+static __attribute__((noinline)) void scope_trace(pd_scope::Trace& t,
+                                                uint32_t origin, uint32_t phase) {
+  while (ARM_DWT_CYCCNT - origin < pd_scope::START + phase) {}
+  static_assert(pd_scope::CAPACITY % 16 == 0);
+  unsigned n = 0;
+  uint32_t now;
+  do {
+    #pragma GCC unroll 16
+    for (unsigned i = 0; i < 16; ++i) {
+      now = ARM_DWT_CYCCNT;
+      t.sample[n].dwt = now;
+      t.sample[n].pads = GPIO7_PSR;
+      ++n;
+    }
+  } while (now - origin < pd_scope::END && n < pd_scope::CAPACITY);
+  t.end_dwt = ARM_DWT_CYCCNT;
+  t.n = n;
+}
+
+// One diagnostic in place of an already admitted cadence opportunity.
+// Keep both traces on the foreground stack only for this call.
+static __attribute__((noinline)) void scope_probe(uint32_t prior_basepri,
+                                                  uint32_t saved) {
+  using namespace pd_scope;
+  static_assert(LASER_MOD_PIN == 35 && PHOTODIODE_EDGE_PIN == 34 &&
+                CORE_PIN35_BITMASK == MOD && CORE_PIN34_BITMASK == TTL,
+                "Teensy 4.1 fast bank pin mapping");
+  Trace rise, fall;
+  Flags flags;
+  const uint32_t phase = scope_run.rng;
+  if (digitalReadFast(LASER_MOD_PIN) != LOW) __builtin_trap();
+  const uint32_t idle = GPIO7_PSR;
+  const uint32_t before = ARM_DWT_CYCCNT;
+  digitalWriteFast(LASER_MOD_PIN, HIGH);
+  const uint32_t launch = ARM_DWT_CYCCNT;
+  __asm__ volatile ("dsb\n nop\n nop\n nop\n nop" ::: "memory");
+  const uint32_t high = GPIO7_PSR;
+  const uint32_t up = launch - before;
+  photons_pd_out_arm_high(launch, g_high_delay_ns);
+  uint32_t down_start;
+  do { down_start = ARM_DWT_CYCCNT; }
+  while (down_start - launch < g_photons_race_pulse_cycles);
+  digitalWriteFast(LASER_MOD_PIN, LOW);
+  const uint32_t off = ARM_DWT_CYCCNT;
+  __asm__ volatile ("dsb\n nop\n nop\n nop\n nop" ::: "memory");
+  const uint32_t low = GPIO7_PSR;
+  const uint32_t down = off - down_start;
+  interrupt_photons_launch_guard_exit(prior_basepri);
+
+  GPIO7_ISR = TTL;
+  __asm__ volatile ("dsb" ::: "memory");
+  flags.armed = ARM_DWT_CYCCNT - launch;
+  scope_trace(rise, launch, (phase >> 8) & 31u);
+  // Finish the latch windows even if a very fast loop filled the trace
+  // buffer early. Clock interrupts remain enabled throughout both waits.
+  while (ARM_DWT_CYCCNT - launch < THROUGH) {}
+  flags.early = (GPIO7_ISR & TTL) != 0;
+  flags.checked = ARM_DWT_CYCCNT - launch;
+  GPIO7_ISR = TTL;
+  __asm__ volatile ("dsb" ::: "memory");
+  flags.rearmed = ARM_DWT_CYCCNT - launch;
+  scope_trace(fall, off, (phase >> 16) & 31u);
+  while (ARM_DWT_CYCCNT - off < THROUGH) {}
+  flags.tail = (GPIO7_ISR & TTL) != 0;
+  flags.finished = ARM_DWT_CYCCNT - launch;
+  interrupt_photodiode_scope_leave(saved);
+  interrupt_photodiode_boundary_end();
+  g_photons_cadence_anchor_dwt = launch;
+  ++g_photons_cadence_launches_since_start;
+  ++g_photons_laser_launch_count;
+  photons_pd_out_finish_high(false, true);
+
+  const bool levels = !(idle & MOD) && (high & MOD) && !(low & MOD);
+  scope_run.observe(rise, launch, fall, off - launch, up > down ? up : down,
+                    levels, flags);
+  if (scope_run.probes == scope_run.goal) scope_active = false;
+  else scope_run.schedule();
+}
+
+static bool scope_allowed() {
+  return g_photons_campaign_state == photons_campaign_state_t::STOPPED &&
+      g_photons_cadence_running && g_photons_recovery.publication_started &&
+      !g_photons_recovery.proof_pending && g_nor14_enabled &&
+      F_CPU_ACTUAL == DWT_EXPECTED_PER_PPS &&
+      g_photons_applied_pulse_ns == PHOTONS_RACE_PULSE_NS &&
+      g_photons_requested_pulse_ns == PHOTONS_RACE_PULSE_NS;
+}
+
 static void photons_cadence_service(void*) {
   const photons_foreground_custody_t custody(
       photons_foreground_owner_t::FOREGROUND_SERVICE);
@@ -3305,6 +3268,11 @@ static void photons_cadence_service(void*) {
   // new timestamp/launch. CLOCKS retain their normal preemption rights.
   if (digitalRead(LASER_MOD_PIN) != LOW) __builtin_trap();
   const uint32_t low_vote = photons_pd_out_low_vote();
+  if (scope_active && !scope_allowed()) scope_active = false;
+  const bool probe = scope_active && !scope_run.wait;
+  // Borrow the input before the quiet check so switching banks never
+  // consumes any of the permitted decision-to-launch interval.
+  const uint32_t saved = probe ? interrupt_photodiode_scope_enter() : 0U;
   // Complete the decision, physical launch, and receive arming as one bounded
   // transaction. Priority-0 clocks remain live; lower-priority work cannot hold
   // an already-returned detector edge pending beyond its admitted horizon.
@@ -3333,9 +3301,14 @@ static void photons_cadence_service(void*) {
     if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_OCXO2) != 0U)
       g_photons_quiet_ocxo2_count++;
     if (g_photons_recovery.publication_started) race.skipped_not_quiet_count++;
+    if (probe) interrupt_photodiode_scope_leave(saved);
     // The previous shot has been settled and its capture permit withdrawn.
     // This opportunity emitted nothing: do not author an attempt or a miss.
     interrupt_photodiode_boundary_end();
+    return;
+  }
+  if (probe) {
+    scope_probe(prior_basepri, saved);
     return;
   }
   uint32_t before_mod_high_dwt, tx_cycles;
@@ -3374,11 +3347,16 @@ static void photons_cadence_service(void*) {
   }
   interrupt_photodiode_boundary_end();
   interrupt_photons_launch_guard_exit(prior_basepri);
+  if (scope_active) {
+    --scope_run.wait;
+    ++scope_run.controls;
+  }
   // A real launch can contribute a LOW vote even without an optical return.
   photons_pd_out_record_low(low_vote);
 }
 
 static void photons_cadence_stop(void) {
+  scope_active = false;
   g_photons_cadence_running = false;
   interrupt_photodiode_boundary_begin();
   photons_race_close_window();
@@ -3426,6 +3404,8 @@ static void photons_race_prepare(void) {
   photons_core_reset();
   g_race_live = {};
   g_pathology = {};
+  scope_active = false;
+  memset(&scope_run, 0, sizeof(scope_run)); // RAM2 is NOLOAD
   memset(&pilot,0,sizeof(pilot)); // RAM2 is NOLOAD
   pilot.targets = {photodiode_foreground_record_range(),
                    {uintptr_t(&g_photons_race_launch),sizeof(g_photons_race_launch)}};
@@ -4397,7 +4377,9 @@ static FLASHMEM void photons_payload_add_welford(
 }
 
 
-static void photons_payload_add_lap_value(
+// Keep foreground serialization in flash with the report and fragment
+// builders. Reserve tightly coupled instruction RAM for time-critical work.
+static FLASHMEM void photons_payload_add_lap_value(
     Payload& parent,
     const char* name,
     const photons_fragment_lap_value_snapshot_t& value) {
@@ -4410,7 +4392,7 @@ static void photons_payload_add_lap_value(
 }
 
 
-static void photons_payload_add_ppb_endpoint(
+static FLASHMEM void photons_payload_add_ppb_endpoint(
     Payload& parent,
     const char* name,
     const photons_fragment_ppb_endpoint_snapshot_t& endpoint) {
@@ -4422,7 +4404,7 @@ static void photons_payload_add_ppb_endpoint(
 }
 
 
-static void photons_payload_add_ppb_window_proof(
+static FLASHMEM void photons_payload_add_ppb_window_proof(
     Payload& parent,
     const char* name,
     const photons_fragment_ppb_window_proof_snapshot_t& proof) {
@@ -4437,7 +4419,7 @@ static void photons_payload_add_ppb_window_proof(
 
 
 // Serialize only frozen fragment values; ISR-owned counters never reach Payload.
-static void photons_payload_add_capture_gate(
+static FLASHMEM void photons_payload_add_capture_gate(
     Payload& p, const photons_fragment_snapshot_t& f, const char* prefix) {
   char key[80];
   auto add = [&](const char* name, uint64_t value) {
@@ -4468,7 +4450,7 @@ static void photons_payload_add_capture_gate(
 // stretched return completes an attempt but never enters EXCL or ACCEPT; a
 // stretched shot without a captured return remains in MISSED. Totals have the
 // same physical-ancestry scope as the other race counters.
-static void photons_payload_add_launch_timing(
+static FLASHMEM void photons_payload_add_launch_timing(
     Payload& p, const photons_fragment_snapshot_t& f, const char* prefix) {
   char key[80];
   auto add = [&](const char* name, uint64_t value) {
@@ -4485,7 +4467,7 @@ static void photons_payload_add_launch_timing(
 }
 
 // REPORT also exposes current totals from its own guarded diagnostic copy.
-static void photons_payload_add_capture_totals(
+static FLASHMEM void photons_payload_add_capture_totals(
     Payload& p, const interrupt_photodiode_diag_t& diag) {
   p.add("race_capture_gate", "EXPLICIT_WINDOW_V1");
   p.add("race_capture_policy", INTERRUPT_PHOTODIODE_CAPTURE_POLICY);
@@ -4509,7 +4491,7 @@ static FLASHMEM void photons_payload_add_core(Payload& parent, const char* name,
                                      const photons_core_snapshot_t& s) {
   Payload& p = g_photons_fragment_core;
   p.clear();
-  p.add("algorithm", PHOTONS_POOL_RACES ? "ALL_ADMITTED_V1" : "DRACONIAN_V3_THEN_MEDIAN_MAD");
+  p.add("algorithm", "DRACONIAN_V5_PEAK_DESCENT");
   p.add(PSTR("warmup_s"), (uint32_t)s.warmup_s);
   if (s.earlier_peak) p.add(PSTR("earlier_peak"), true);
   p.add("draconian", draconian_name(s.selection));
@@ -4532,18 +4514,6 @@ static FLASHMEM void photons_payload_add_core(Payload& parent, const char* name,
   p.add("rejected_late_count", s.rejected_late_count);
   p.add("rejected_count_total", s.rejected_count_total);
   p.add("exclusion_reason", "raw_cycle_excursion");
-  p.add("minimum_count", PHOTONS_CORE_MIN_COUNT);
-  p.add("minimum_radius_cycles", PHOTONS_CORE_MIN_RADIUS_CYCLES);
-  p.add("mad_multiplier", PHOTONS_CORE_MAD_MULTIPLIER);
-  p.add("minimum_retained_pct", PHOTONS_CORE_MIN_RETAINED_PERCENT);
-  if (s.state == photons_core_state_t::FILTERED ||
-      s.state == photons_core_state_t::BROAD_POPULATION) {
-    p.add("median_cycles", s.median_cycles);
-    p.add("mad_cycles", s.mad_cycles);
-    p.add("radius_cycles", s.radius_cycles);
-    p.add("gate_low_cycles", s.gate_low_cycles);
-    p.add("gate_high_cycles", s.gate_high_cycles);
-  }
   if (s.input_count != 0ULL) {
     if (s.dwt_cycles_per_second == 0U) __builtin_trap();
     const Double scale = (Double)PHOTONS_NS_PER_SECOND / s.dwt_cycles_per_second;
@@ -4595,6 +4565,115 @@ static FLASHMEM void pf_add_delay(Payload& out, const pf::Second& s) {
   p.add(PSTR("hi_r"), d.later.rise);
   p.add(PSTR("hi_f"), d.later.fall);
   out.add_object(PSTR("delay"), p);
+}
+
+// Volatile experiment. A read never starts or resets it. A zero request
+// cancels sampling while retaining the evidence accumulated so far.
+static FLASHMEM Payload cmd_scope(const Payload& args) {
+  const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
+  auto& store = g_photons_serialization_store;
+  Payload p(Payload::StorageMode::FIXED, store.root, sizeof(store.root));
+  auto& s = scope_run;
+  p.add("schema", PSTR("PHOTONS_SCOPE_V2"));
+  if (args.has("shots")) {
+    uint32_t n;
+    if (!args.tryGetUInt("shots", n) || n > pd_scope::MAX_PROBES)
+      p.add("error", "use shots=1..4096 or shots=0 to cancel");
+    else if (!n) scope_active = false;
+    else if (scope_active) p.add("error", "scope already running");
+    else if ((GPIO7_IMR | GPIO7_GDIR | IOMUXC_GPR_GPR27) & pd_scope::TTL)
+      p.add("error", "detector bank is not available");
+    else if (!scope_allowed())
+      p.add("error", "requires stopped campaign, recovered 600 MHz NOR14 4000 ns cadence");
+    else {
+      memset(&s, 0, sizeof(s));
+      s.goal = n;
+      s.skip_sequence = g_photons_race_foreground.sequence;
+      s.rng = ARM_DWT_CYCCNT | 1u;
+      s.schedule();
+      scope_active = true;
+    }
+  }
+  p.add("status", scope_active ? "RUNNING" : !s.goal ? "IDLE" :
+        s.probes == s.goal ? "DONE" : "CANCELLED");
+  p.add("goal", s.goal);
+  p.add("probes", s.probes);
+  p.add("controls", s.controls);
+  p.add("pairs", s.pairs);
+  p.add("usable", s.usable);
+  p.add("recross", s.recross);
+  p.add(PSTR("raw_recross"), s.raw_recross);
+  p.add(PSTR("early_windows"), s.early_windows);
+  p.add("early_fall_flag", s.early_fall_flag);
+  p.add("flag_only", s.flag_only);
+  p.add(PSTR("tail_windows"), s.tail_windows);
+  p.add("fall_flag", s.fall_flag);
+  p.add(PSTR("fall_usable"), s.fall_usable);
+  p.add("fall_bad", s.fall_bad);
+  p.add("mod_bad", s.mod_bad);
+  p.add("mod_slow", s.mod_slow);
+  p.add("tx_bad", s.tx_bad);
+  p.add("holes", s.holes);
+  p.add(PSTR("blind"), s.blind);
+  p.add(PSTR("wide_edge"), s.wide_edge);
+  p.add("already_high", s.already_high);
+  p.add("no_rise", s.no_rise);
+  p.add("ended_low", s.ended_low);
+  p.add("samples", s.samples);
+  p.add("sample_span", s.sample_span);
+  p.add(PSTR("start_min"), s.start_min);
+  p.add(PSTR("start_max"), s.start_max);
+  p.add(PSTR("end_min"), s.end_min);
+  p.add(PSTR("end_max"), s.end_max);
+  p.add(PSTR("best_gap"), s.best_gap);
+  p.add("max_gap", s.max_gap);
+  p.add("max_kept_gap", s.max_kept_gap);
+  p.add(PSTR("max_kept_span"), s.max_kept_span);
+  p.add(PSTR("v1_holes"), s.v1_holes);
+  p.add(PSTR("v1_late"), s.v1_late);
+  p.add(PSTR("v1_short"), s.v1_short);
+  p.add(PSTR("v1_gap"), s.v1_gap);
+  p.add(PSTR("v1_latch"), s.v1_latch);
+  p.add("min_mod_span", s.min_mod_span);
+  p.add("max_mod_span", s.max_mod_span);
+  p.add("min_tx", s.min_tx);
+  p.add("max_tx", s.max_tx);
+  p.add("units", PSTR("DWT cycles from MOD writes. Bins start at key, width 4. IRQ and pin on separate launches. rerise_gap = last minus first rise."));
+  p.add(PSTR("coverage"), PSTR("All rise samples. v1 reasons overlap. holes = blind + wide_edge. Max bracket 32. pad_high / pad_n uses one vote per probe per bin before trace cuts."));
+  if (s.recross) {
+    Payload e(Payload::StorageMode::FIXED, store.population, sizeof(store.population));
+    e.add("rise", s.example.rise);
+    e.add("dip", s.example.dip);
+    e.add("last_rise", s.example.again);
+    e.add("fall_from_mod_low", s.example.fall);
+    e.add("tx", s.example.tx);
+    e.add("max_gap", s.example.gap);
+    p.add_object("example", e);
+  }
+  auto hist = [&](const char* name, const auto& h) {
+    Payload b(Payload::StorageMode::FIXED, store.bins, sizeof(store.bins));
+    if (h.under) b.add("under", (uint32_t)h.under);
+    if (h.over) b.add("over", (uint32_t)h.over);
+    unsigned x = h.origin;
+    for (auto count : h.bins) {
+      if (count) {
+        char key[10];
+        snprintf(key, sizeof(key), "b%u", x);
+        b.add(key, (uint32_t)count);
+      }
+      x += pd_scope::STEP;
+    }
+    p.add_object(name, b);
+  };
+  hist("irq_rise", s.irq_rise);
+  hist("irq_fall", s.irq_fall);
+  hist("pin_first", s.pin_first);
+  hist("pin_last", s.pin_last);
+  hist("pin_fall", s.pin_fall);
+  hist("rerise_gap", s.rerise_gap);
+  hist(PSTR("pad_n"), s.pad_n);
+  hist(PSTR("pad_high"), s.pad_high);
+  return Payload(p);
 }
 
 static FLASHMEM Payload cmd_report_forensics(const Payload& args) {
@@ -4825,23 +4904,12 @@ static FLASHMEM Payload cmd_report_races(const Payload& args) {
 static FLASHMEM Payload cmd_draconian(const Payload& args) {
   const photons_foreground_custody_t custody(photons_foreground_owner_t::COMMAND);
   Payload out;
-  uint32_t restart;
   if (args.has("reacquire")) {
-    if constexpr (PHOTONS_POOL_RACES) {
-      out.add("error", "DRACONIAN is bypassed");
-      return out;
-    }
-    if (!args.tryGetUInt("reacquire", restart) || restart != 1U ||
-        g_photons_campaign_state != photons_campaign_state_t::STOPPED) {
-      out.add("error", "reacquire=1 requires a stopped campaign");
-      return out;
-    }
-    g_draconian.tracker.reset(true);
-    g_photons_envelope.next_center_cycles = 0;
+    out.add("error", "DRACONIAN V is stateless; no reacquisition required");
+    return out;
   }
   const auto& c = g_photons_core;
-  const auto& t = g_draconian.tracker;
-  out.add(PSTR("algorithm"), PHOTONS_POOL_RACES ? "BYPASS" : "DRACONIAN_V3");
+  out.add(PSTR("algorithm"), "DRACONIAN_V5");
   out.add(PSTR("fragments"), c.fragments);
   out.add(PSTR("held_fragments"), c.held);
   out.add(PSTR("rescued_fragments"), c.rescued);
@@ -4850,26 +4918,9 @@ static FLASHMEM Payload cmd_draconian(const Payload& args) {
   out.add(PSTR("last_cut"), c.fragments ? draconian_name(c.latest.selection) : "NONE");
   out.add(PSTR("last_before"), c.latest.before_count);
   out.add(PSTR("last_kept"), c.latest.retained_count);
-  if constexpr (PHOTONS_POOL_RACES) return out;
-  out.add(PSTR("locked"), t.acquired_q != 0);
-  out.add(PSTR("warmup_s"), t.acquired_q ? t.WINDOW : t.evidence.elapsed);
-  out.add(PSTR("window_s"), t.WINDOW);
-  out.add(PSTR("required_s"), t.REQUIRED);
-  out.add(PSTR("vote_min"), t.VOTE_MIN);
-  out.add(PSTR("keep_min"), t.KEEP_MIN);
-  out.add(PSTR("history_n"), t.HISTORY);
-  out.add(PSTR("radius_cycles"), t.RADIUS / t.UNIT);
-  out.add(PSTR("failed_windows"), t.failed_windows);
-  out.add(PSTR("earlier_threshold_cycles"), t.EARLIER / t.UNIT);
-  out.add(PSTR("earlier_peak"), t.earlier_q != 0);
-  if (t.acquired_q) {
-    out.add(PSTR("support_s"), t.support_s);
-    out.add(PSTR("acquired_cycles"), toFixedDecimal(Double(t.acquired_q) / t.UNIT, 6));
-    out.add(PSTR("tracking_cycles"), toFixedDecimal(Double(t.center_q()) / t.UNIT, 6));
-  }
-  if (t.earlier_q) {
-    out.add(PSTR("earlier_cycles"), toFixedDecimal(Double(t.earlier_q) / t.UNIT, 6));
-    out.add(PSTR("earlier_support_s"), t.earlier_s);
+  if (c.latest.selection == draconian_state_t::KEEP) {
+    out.add(PSTR("last_peak_low_cycles"), c.latest.peak_lo);
+    out.add(PSTR("last_peak_high_cycles"), c.latest.peak_hi);
   }
   return out;
 }
@@ -4881,11 +4932,11 @@ static FLASHMEM Payload cmd_report_core(const Payload& /*args*/) {
   auto& store = g_photons_serialization_store;
   Payload p(Payload::StorageMode::FIXED, store.root, sizeof(store.root));
   p.add("schema", "PHOTONS_CORE_REPORT_V1");
-  p.add("selection", PHOTONS_POOL_RACES ? "BYPASS" : "DRACONIAN_V3");
-  p.add("order", PHOTONS_POOL_RACES ? "before = input = retained" : "before -> DRACONIAN -> input -> CORE -> retained");
+  p.add("selection", "DRACONIAN_V5");
+  p.add("order", "before -> DRACONIAN V -> input = retained");
   p.add("scope", "LATEST_COMPLETED_FRAGMENT");
   p.add("canonical_policy", "RETAINED_RACES_FEED_LAP_AND_ALL_SCIENCE_AGGREGATES");
-  p.add("unfiltered_states", PHOTONS_POOL_RACES ? "NO_SAMPLES;BYPASS" : "NO_SAMPLES;LOW_SUPPORT;CENSORED;BROAD_POPULATION");
+  p.add("unfiltered_states", "NO_SAMPLES;BYPASS");
   p.add("history_scope", "PHYSICAL_ANCESTRY; survives STATS_RESET and campaigns");
   p.add("history_order", "OLDEST_TO_NEWEST; recent_0 onward");
   p.add("history_count", c.history_count);
@@ -4925,7 +4976,8 @@ static FLASHMEM Payload cmd_report_core(const Payload& /*args*/) {
     char key[24];
     snprintf(key, sizeof(key), "recent_%u", (unsigned)i);
     photons_payload_add_core(p, key, s);
-    if (s.state == photons_core_state_t::FILTERED) ++filtered_fragments;
+    if (s.selection == draconian_state_t::KEEP && s.before_count > s.retained_count)
+      ++filtered_fragments;
     if (s.input_count == 0ULL) continue;
     const Double scale = (Double)PHOTONS_NS_PER_SECOND / s.dwt_cycles_per_second;
     photons_welford_update(before_means, s.before_mean_cycles * scale);
@@ -6317,7 +6369,7 @@ static bool photons_recovery_get_u64(const Payload& args,
 }
 
 
-static void photons_ppb_export_add_endpoint(
+static FLASHMEM void photons_ppb_export_add_endpoint(
     Payload& p,
     const char* prefix,
     const photons_ppb_endpoint_t& endpoint) {
@@ -7443,6 +7495,7 @@ static FLASHMEM Payload cmd_start(const Payload& args) {
 
   safeCopy(g_photons_campaign_name, sizeof(g_photons_campaign_name), name);
   g_photons_campaign_start_request_count++;
+  scope_active = false;
   g_photons_campaign_state = photons_campaign_state_t::START_PENDING;
 
   Payload p;
@@ -7502,7 +7555,7 @@ static FLASHMEM Payload cmd_stop(const Payload& /*args*/) {
 }
 
 
-static void photons_payload_add_flat_lap_bucket(
+static FLASHMEM void photons_payload_add_flat_lap_bucket(
     Payload& p,
     const char* prefix,
     const photons_fragment_lap_value_snapshot_t& value) {
@@ -7803,7 +7856,7 @@ static FLASHMEM Payload cmd_inject_problem(const Payload& /*args*/) {
   return p;
 }
 
-static void photons_cadence_report(Payload& p);
+static FLASHMEM void photons_cadence_report(Payload& p);
 
 static FLASHMEM Payload cmd_report(const Payload& /*args*/) {
   const photons_foreground_custody_t custody(
@@ -8081,7 +8134,7 @@ static FLASHMEM Payload cmd_detector_activate(const Payload& /*args*/) {
   return p;
 }
 
-static void photons_cadence_report(Payload& p) {
+static FLASHMEM void photons_cadence_report(Payload& p) {
   p.add("laser_cadence_running", g_photons_cadence_running);
   p.add("requested_laps_per_second", g_photons_requested_laps_per_second);
   p.add("applied_laps_per_second", g_photons_applied_laps_per_second);
@@ -8667,6 +8720,7 @@ static FLASHMEM Payload cmd_off(const Payload& /*args*/) {
 // ============================================================================
 
 static const process_command_entry_t PHOTONS_COMMANDS[] = {
+  { "SCOPE",               cmd_scope               },
   { "REPORT_RACES",        cmd_report_races        },
   { "REPORT_FORENSICS",    cmd_report_forensics    },
   { "REPORT_HISTOGRAM",    cmd_report_histogram    },

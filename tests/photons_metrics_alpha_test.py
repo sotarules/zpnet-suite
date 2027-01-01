@@ -89,7 +89,8 @@ class AlphaMetrics(unittest.TestCase):
             lines = metrics.photons_detail_readout()
             self.assertEqual(metrics.advisory(row), ("green", "APPLIED"))
             self.assertNotIn("APPLIED", lines[-4])
-            self.assertNotIn("HIGH1", "\n".join(lines))
+            self.assertNotIn("HIGH1", lines[-5])
+            self.assertTrue(any(s.startswith("HIGH1 ") for s in lines))
             self.assertNotRegex("\n".join(lines), r"FIXED|INTERP|CLAMP|PROV|BRIDGE")
             self.assertEqual(row["nor12r"]["source"], "INTERPOLATED")
 
@@ -139,7 +140,7 @@ class AlphaMetrics(unittest.TestCase):
             self.assertIn("+0.250000 REV != PIN", lines[-1])
             rows.append(self.q_publication(26, "UNAVAILABLE", "NO_PAIRS"))
             lines = metrics.photons_detail_readout()
-            self.assertEqual(lines[3].split()[1:], ["---"] * 6)
+            self.assertEqual(lines[3].split()[1:7], ["---"] * 6)
             self.assertEqual(lines[-4].split(),
                              ["26", "---", "---", "---", "---", "0.315000", "---", "---", "---", "---",
                               "0/851", "5,141.000000"])
@@ -542,16 +543,17 @@ class AlphaMetrics(unittest.TestCase):
                 self.assertFalse(any(s.startswith(("NOR14-ALPHA", "q GRID", "wF GRID", "HIGH1 mV",
                                                    "MATCHED ", "NODES=", "SCORED=")) for s in lines))
                 self.assertEqual([s.split()[0] for s in lines[4:7]], ["LAP", "SD", "SE"])
-                self.assertEqual(lines[7], "")
-                self.assertTrue(lines[8].startswith("TEMP "))
-                for name in ("mV ", "HIGH1 ", "LOW1 ", "BARO hPa", "GNSS "):
+                self.assertIn("SCIENCE READY", lines[10])
+                self.assertEqual(lines[11], "")
+                self.assertTrue(lines[12].startswith("TEMP "))
+                for name in ("mV / Q ", "HIGH1 ", "LOW1 ", "Q ", "BARO hPa", "GNSS "):
                     self.assertTrue(any(s.startswith(name) for s in lines))
                 # 53 terminal rows, including the two reserved for the title.
                 visible = core._photons_visible_lines(lines, 51)
                 self.assertEqual(visible[-3:], lines[-3:])
                 header = next(i for i, s in enumerate(visible) if s.startswith("SEC "))
                 self.assertIn("NOR14-ALPHA", visible[header])
-                self.assertEqual([int(r.split()[0]) for r in visible[header+1:-3]], list(range(50, 72)))
+                self.assertEqual([int(r.split()[0]) for r in visible[header+1:-3]], list(range(55, 72)))
 
     def test_short_terminals_keep_newest_race_and_spacing(self):
         lines = self.render(dict(sensor="q", status="APPLIED", high1={}))

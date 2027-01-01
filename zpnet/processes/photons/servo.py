@@ -16,7 +16,7 @@ Q_BAND, Q_RESPONSE = .0025, .20
 DEFAULT_Q = .640
 RISE_Q = .430  # Default when arming without an explicit target.
 RISE_Q_MIN, RISE_Q_MAX = .380, .460
-RISE_MIN_CODE = 41943  # 1.600 V, nearest code from the Peninsula round trip
+RISE_MIN_CODE = 36700  # 1.400 V, nearest AD5693R code
 RISE_GAIN = 87.35  # mV/V, provisional HIGH1 slope (about 85..92 on the two legs)
 
 
@@ -80,7 +80,7 @@ class High1Servo(DriveOwner):
     def threshold_path(self):
         return self.hold_path.with_name("photons-comparator-mv")
 
-    def restore_hold(self):
+    def restore_hold(self, *, rise_only=False):
         # A stop, manual override or fault from the previous release still wins.
         with self.lock:
             self.threshold_mv = None
@@ -101,6 +101,28 @@ class High1Servo(DriveOwner):
             self.dac.set_threshold(threshold)
             self.last = self._decision(None, "WAITING", None, "STARTUP")
             super().restore_hold()
+            if self.owns_rise_drive and not rise_only:
+                self.fault("CONTROL")
+
+    def _restore_record(self, record):
+        if not record.startswith("Q "):
+            return super()._restore_record(record)
+        try:
+            _, threshold, target = record.split()
+            if self.threshold_mv not in (341, 375) or float(threshold) != self.threshold_mv:
+                raise ValueError("Saved Q comparator mismatch")
+            self._select_mode(self._q_target(target))
+        except ValueError:
+            return super()._restore_record("STORAGE")
+        self.last = self._decision(None, "WAITING", None, "STARTUP")
+
+    def _save_q(self, target):
+        _save(self.hold_path, f"Q {self.threshold_mv:g} {target}")
+
+    def _save_arm(self):
+        if self.target_q is None:
+            return super()._save_arm()
+        self._save_q(self.target_q)
 
     def _q_target(self, value):
         q = float(value)
@@ -135,21 +157,24 @@ class High1Servo(DriveOwner):
             default = RISE_Q if self.threshold_mv == 341 else DEFAULT_Q
             q = self._q_target(default if target_q is None else target_q) if mode == "Q" else None
             self._check_settings()
-            self.target_q = q
-            self.mode = "SERVO_Q" if q is not None else "SERVO"
-            self.minimum = MIN_CODE
-            if q is not None:
-                self.minimum = RISE_MIN_CODE if self.threshold_mv == 341 else Q_MIN_CODE
-            # Experimental Q requires explicit rearming after process restart.
-            self.explicit_restart = q is not None
-            self.pairs = deque(maxlen=Q_WINDOW if q is not None else NOR12_SECONDS)
+            self._select_mode(q)
             return super().start()
+
+    def _select_mode(self, q):
+        self.target_q = q
+        self.mode = "SERVO_Q" if q is not None else "SERVO"
+        self.minimum = MIN_CODE
+        if q is not None:
+            self.minimum = RISE_MIN_CODE if self.threshold_mv == 341 else Q_MIN_CODE
+        self.pairs = deque(maxlen=Q_WINDOW if q is not None else NOR12_SECONDS)
 
     def retarget_q(self, value):
         with self.lock:
             if not self.enabled or self.target_q is None:
                 raise ValueError("Start SERVO-Q first")
-            self.target_q = self._q_target(value)
+            q = self._q_target(value)
+            self._save_q(q)
+            self.target_q = q
             self.dac.set_automatic(True, target_q=self.target_q)
             self.settling = True
             return self._changed("TARGET")

@@ -18,6 +18,75 @@ struct photons_envelope_histogram_t {
   uint32_t overflow_min_cycles = 0U;  // meaningful only with overflow count
 };
 
+// DRACONIAN IV: choose by mass, never by position or previous seconds.
+// As in V3, two empty bins may occur inside a population; three separate it.
+// The window is only a representation of the distribution, not a time gate.
+inline __attribute__((always_inline)) draconian_state_t draconian_largest(
+    const photons_envelope_histogram_t& h, uint32_t& lo, uint32_t& hi) {
+  constexpr uint32_t BINS = PHOTONS_ENVELOPE_BINS;
+  lo = hi = 0U;
+  if (!h.count) return draconian_state_t::EMPTY;
+  uint64_t best = 0ULL;
+  uint64_t censored = h.underflow > h.overflow ? h.underflow : h.overflow;
+  for (uint32_t i = 0U; i < BINS;) {
+    if (!h.bins[i]) { ++i; continue; }
+    const uint32_t first = i;
+    uint32_t last = i;
+    uint64_t n = 0ULL;
+    for (; i < BINS && i <= last + 3U; ++i) {
+      if (!h.bins[i]) continue;
+      last = i;
+      n += h.bins[i];
+    }
+    // Conservative upper bound for a population that could continue outside
+    // the window. Do not claim a complete winner if that bound can beat it.
+    const uint64_t tails = (first < 3U ? h.underflow : 0ULL) +
+        (last + 3U >= BINS ? h.overflow : 0ULL);
+    if (tails && n + tails > censored) censored = n + tails;
+    // Exactly equal masses resolve to the first (earlier) population.
+    if (n > best) {
+      best = n;
+      lo = h.origin_cycles + first;
+      hi = h.origin_cycles + last;
+    }
+  }
+  if (!best || censored >= best) {
+    lo = hi = 0U;
+    return draconian_state_t::CLIPPED;
+  }
+  return draconian_state_t::KEEP;
+}
+
+// DRACONIAN V. Use IV's winning population and censoring decision, then
+// descend each side of its tallest bin. Equal maxima favor the earlier bin.
+inline __attribute__((always_inline)) draconian_state_t draconian_peak(
+    const photons_envelope_histogram_t& h, uint32_t& lo, uint32_t& hi) {
+  const auto state = draconian_largest(h, lo, hi);
+  if (state != draconian_state_t::KEEP) return state;
+  const int first = lo - h.origin_cycles, last = hi - h.origin_cycles;
+  int peak = first;
+  for (int i = first + 1; i <= last; ++i)
+    if (h.bins[i] > h.bins[peak]) peak = i;
+
+  const auto edge = [&](int step) {
+    int kept = peak, zeros = 0;
+    for (int i = peak + step; i >= first && i <= last; i += step) {
+      if (!h.bins[i]) {
+        if (++zeros == 2) break;
+        continue;
+      }
+      // Across a single hole compare with the last occupied bin.
+      if (h.bins[i] > h.bins[kept]) break;
+      kept = i;
+      zeros = 0;
+    }
+    return h.origin_cycles + uint32_t(kept);
+  };
+  lo = edge(-1);
+  hi = edge(1);
+  return state;
+}
+
 // One foreground decision per fragment. Only the decision uses fixed-point
 // centroids (1/256 DWT cycle). The science accumulators keep exact bin moments.
 struct draconian_tracker_t {

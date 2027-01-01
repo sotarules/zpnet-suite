@@ -4907,6 +4907,39 @@ void interrupt_photodiode_arm_window(uint32_t launch_dwt,
                    __ATOMIC_RELEASE);
 }
 
+// Diagnostic launches borrow only bit 29 of the fast bank. The normal
+// detector window is already withdrawn. Never clear the shared PPS vector.
+uint32_t interrupt_photodiode_scope_enter(void) {
+  constexpr uint32_t bit = PHOTODIODE_GPIO2_MASK;
+  constexpr uint32_t field = 3U << PHOTODIODE_GPIO2_ICR2_SHIFT;
+  if (!g_photodiode_boundary_open || g_photodiode_boundary_capturing ||
+      interrupt_nvic_enabled((uint32_t)PHOTODIODE_IRQ) ||
+      ((GPIO2_IMR | GPIO7_IMR | GPIO7_GDIR | IOMUXC_GPR_GPR27) & bit))
+    __builtin_trap();
+  const uint32_t saved = (GPIO7_ICR2 & field) | (GPIO7_EDGE_SEL & bit);
+  // Falling-edge status latches even with IMR closed. Use it to catch
+  // short dips between digital samples. No GPIO7 interrupt is enabled.
+  GPIO7_EDGE_SEL &= ~bit;
+  GPIO7_ICR2 = (GPIO7_ICR2 & ~field) | field;
+  IOMUXC_GPR_GPR27 |= bit;
+  __asm__ volatile ("dsb" ::: "memory");
+  return saved;
+}
+
+void interrupt_photodiode_scope_leave(uint32_t saved) {
+  constexpr uint32_t bit = PHOTODIODE_GPIO2_MASK;
+  constexpr uint32_t field = 3U << PHOTODIODE_GPIO2_ICR2_SHIFT;
+  IOMUXC_GPR_GPR27 &= ~bit;
+  GPIO7_ICR2 = (GPIO7_ICR2 & ~field) | (saved & field);
+  GPIO7_EDGE_SEL = (GPIO7_EDGE_SEL & ~bit) | (saved & bit);
+  GPIO7_ISR = bit;
+  GPIO2_ISR = bit;
+  __asm__ volatile ("dsb" ::: "memory");
+  NVIC_CLEAR_PENDING(PHOTODIODE_IRQ);
+  __asm__ volatile ("dsb" ::: "memory");
+  if (IOMUXC_GPR_GPR27 & bit) __builtin_trap();
+}
+
 void interrupt_photodiode_boundary_end(void) {
   if (interrupt_ipsr() != 0U || !g_photodiode_boundary_open ||
       g_photodiode_service_running) __builtin_trap();

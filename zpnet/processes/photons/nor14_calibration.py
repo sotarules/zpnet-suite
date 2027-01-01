@@ -938,7 +938,7 @@ class Run:
             if (not rise_drive_ok(row["laser_dac"]) or c["threshold_mv"] != 341
                     or capture(settings) != capture(model["settings"])
                     or (settings["pulse_ns"], settings["cadence"], settings["delay_ns"]) != (4000, 1000, 4700)):
-                raise ValueError("Expected 341 mV RISE_ONLY, matching capture and verified 1.600..1.850 V")
+                raise ValueError("Expected 341 mV RISE_ONLY, matching capture and verified 1.400..1.850 V")
         if epoch(row) != self.epoch or (not rise341 and not compatible(settings, model)):
             raise ValueError("acquisition, reset or drive changed")
         pair = row["sequence"], row["photons"]["stats"]["update_count"]

@@ -356,6 +356,30 @@ def test_rolling_high_and_low():
     assert after["3600"]["low1"]["mean_mv"] == last["photons"]["pd_out"]["low1_mv"]
 
 
+def test_rolling_q():
+    acc = core.TemperatureAccumulator()
+    samples = []
+    for seq in range(1, 62):
+        row = sample_with_low(seq, low_code=350 if seq % 2 else 300)
+        row["laser_dac"] = dict(threshold_mv=341 if seq % 2 else 349)
+        pd = row["photons"]["pd_out"]
+        q = (row["laser_dac"]["threshold_mv"] - pd["low1_mv"]) / (pd["high1_mv"] - pd["low1_mv"])
+        stats = row["temperature_stats"] = acc.ingest(row)
+        assert math.isclose(stats["observed"]["q"], q, abs_tol=5e-7)
+        samples.append(round(q, 6))
+    for span, lanes in stats["windows"].items():
+        tail = samples[-int(span):]
+        assert lanes["q"]["n"] == len(tail)
+        assert math.isclose(lanes["q"]["mean_q"], sum(tail) / len(tail))
+    restored = core.TemperatureAccumulator()
+    restored.restore(*json.loads(json.dumps([row, acc.rolling_checkpoint()])))
+    missing = sample_with_low(62, count=0)
+    missing["laser_dac"] = dict(threshold_mv=341)
+    result = restored.ingest(missing)
+    assert result == acc.ingest(missing)
+    assert result["observed"]["q"] is None and result["windows"]["60"]["q"]["n"] == 59
+
+
 def test_retire_checkpoint_voltage_populations():
     acc = core.TemperatureAccumulator()
     for seq in range(1, 66):
@@ -484,7 +508,7 @@ def test_sensor_sliding_edges():
     # Sparse points force a partial oldest minute in all three long windows.
     times = [1, 2, 60, 57601, 57602, 82801, 82802, 86399, 86400, 86401]
     for u in times:
-        values.update(pd=u % 100, low1=200 + u % 7, high1=350 + u % 9)
+        values.update(pd=u % 100, low1=200 + u % 7, high1=350 + u % 9, q=(u % 7) / 10)
         acc._append_rolling(u, u, 1, values)
         for span in (3600, 28800, 86400):
             lanes = acc._minute_surface(span)
@@ -493,6 +517,7 @@ def test_sensor_sliding_edges():
             assert lanes["pd"]["mean_c"] == sum(t % 100 for t in included) / len(included)
             assert lanes["low1"]["mean_mv"] == sum(200 + t % 7 for t in included) / len(included)
             assert lanes["high1"]["mean_mv"] == sum(350 + t % 9 for t in included) / len(included)
+            assert lanes["q"]["mean_q"] == sum(t % 7 for t in included) / (10 * len(included))
             assert lanes["out"]["mean_c"] is None and not lanes["pd"]["complete"]
     assert acc.short.summarize()["pd"]["n"] == 3
     # Before this upgrade there was no second detail for the outgoing minute.
@@ -582,6 +607,7 @@ def main(_argv):
     test_independent_cycle_witness()
     test_campaign_means_across_restart()
     test_rolling_high_and_low()
+    test_rolling_q()
     test_retire_checkpoint_voltage_populations()
     test_readout_history()
     test_rolling_temperature_minute()

@@ -105,13 +105,13 @@ class Production(unittest.TestCase):
         self.start()
         core._active_campaign["nor14_pin"].update(lap_policy=nor12r.RISE_ONLY,
             rise_drive="SERVO_Q", rise_target_q=.430)
-        for code in (41943, 45220, 48496):
+        for code in (36700, 41943, 45220, 48496):
             dac.update(commanded_code=code, readback_input_code=code)
             check()
         dac.update(servo_target_q=.400)
         self.assertIsNone(self.publish(1)["nor12r"]["lap_ns"])
         dac.update(servo_target_q=.430)
-        for code in (41942, 48497):
+        for code in (36699, 48497):
             dac.update(commanded_code=code, readback_input_code=code)
             self.assertIsNone(self.publish(1)["nor12r"]["lap_ns"])
         dac.update(commanded_code=45220, readback_input_code=45221)
@@ -142,7 +142,7 @@ class Production(unittest.TestCase):
         core._nor14_rise = True
         self.assertTrue(start()["success"])
         self.assertEqual(servo.info()["target_q"], .430)
-        self.assertEqual(servo.info()["min_code"], 41943)
+        self.assertEqual(servo.info()["min_code"], 36700)
         with self.assertRaises(ValueError):
             servo.set_threshold(375)
         with self.assertRaises(ValueError):
@@ -160,17 +160,25 @@ class Production(unittest.TestCase):
                 check_servo(decision, x["photons"]["pd_out"])
                 if decision["step_codes"]:
                     with self.assertRaises(ValueError):
-                        check_servo(dict(decision, next_code=41942), x["photons"]["pd_out"])
+                        check_servo(dict(decision, next_code=36699), x["photons"]["pd_out"])
             return decision
         self.assertEqual(tick(440, 30)["status"], "WARMUP")
         self.assertEqual(tick(440)["step_codes"], -80)
         self.assertEqual(tick(440)["action"], "WAIT")
-        for code, high, action in ((45220,420,"UP"), (41943,440,"LIMIT LOW"),
+        for code, high, action in ((45220,420,"UP"), (36700,440,"LIMIT LOW"),
                                    (48496,420,"LIMIT HIGH"), (45220,431,"BAND")):
             servo.stop()
             dac.set_code(code)
             servo.start("Q")
             self.assertEqual(tick(high, 31)["action"], action, servo.info())
+        # Cross the old 1.600 V floor and clip the final step at 1.400 V.
+        servo.stop()
+        dac.set_code(41943)
+        servo.start("Q", .380)
+        self.assertEqual(tick(433, 31, 288.5)["next_code"], 41863)
+        self.assertEqual(tick(433, 335, 288.5)["status"], "LIMIT LOW")
+        self.assertEqual(reg[0], 36700)
+        self.assertEqual(tick(420, 35, 288.5)["action"], "UP")
         # Simulate the Peninsula HIGH1 slope, starting at the previous manual ceiling.
         servo.stop()
         dac.set_code(48496)
@@ -180,7 +188,7 @@ class Production(unittest.TestCase):
         self.assertEqual(result["status"], "LOCKED")
         self.assertLessEqual(abs(result["mean_q"] - .430), .0025)
         self.assertTrue(41943 < reg[0] < 48496)
-        # Peninsula observed LOW1 ~279 and HIGH1 ~423 at the low rail.
+        # Peninsula observed LOW1 ~279 and HIGH1 ~423 at 1.600 V.
         servo.stop()
         dac.set_code(41943)
         servo.start("Q", .430)
@@ -207,10 +215,20 @@ class Production(unittest.TestCase):
         self.assertTrue(41943 < reg[0] < 48496)
         servo.stop()
         self.assertEqual(servo.start("Q", ".400")["target_q"], .400)
+        servo.retarget_q(.380)
+        servo.suspend("SHUTDOWN")
+        servo = loop()
+        servo.restore_hold(rise_only=True)
+        self.assertFalse(servo.enabled)
+        self.assertEqual(servo.info()["target_q"], .380)
+        self.assertEqual(tick(431, low=286)["status"], "WARMUP")
+        self.assertEqual(dac.snapshot()["servo_target_q"], .380)
+        self.assertEqual(tick(431, 30, 286)["samples"], 29)
+        self.assertEqual(tick(431, low=286)["status"], "LOCKED")
+        servo.suspend("SHUTDOWN")
         restarted = loop()
         restarted.restore_hold()
-        self.assertFalse(restarted.enabled)
-        self.assertEqual(restarted.info()["status"], "PAUSED")
+        self.assertEqual(restarted.info()["status"], "FAULT")
         servo.stop()
         dac.set_code(48496)
         servo.set_threshold(375)

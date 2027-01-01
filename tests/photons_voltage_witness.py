@@ -421,7 +421,7 @@ def check_servo(d, pd):
         if step:
             code = d['next_code']
             allowed = ((threshold == 375 and 46531 <= code <= 48496)
-                       or (threshold == 341 and .380 <= target <= .460 and 41943 <= code <= 48496))
+                       or (threshold == 341 and .380 <= target <= .460 and 36700 <= code <= 48496))
             if not allowed or step * (d['mean_q'] - target) <= 0:
                 raise ValueError('SERVO-Q movement mismatch')
     elif high is not None:

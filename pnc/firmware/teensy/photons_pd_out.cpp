@@ -85,7 +85,7 @@ void photons_pd_out_arm_high(uint32_t launch_dwt, uint32_t delay_gnss_ns) {
   g_pd_high_timeout_cycles = pd_cycles(delay_gnss_ns) + g_pd_conversion_timeout_cycles;
 }
 
-void photons_pd_out_finish_high(bool returned) {
+void photons_pd_out_finish_high(bool returned, bool probe) {
   if (g_pd_phase != pd_phase_t::SAMPLING_HIGH) return;
   // The TTL timestamp was captured independently. An early foreground
   // delivery can precede the conversion; leave interrupts live while waiting.
@@ -107,6 +107,11 @@ void photons_pd_out_finish_high(bool returned) {
   g_pd_phase = pd_phase_t::IDLE;
   const bool written = action.outcome == timepop_action_outcome_t::WRITTEN;
   if (written) ++g_pd_batch.high_start_count_total;
+  if (probe) {
+    if (!written) ++g_pd_batch.high_dma_miss_total;
+    pd_abort();
+    return;
+  }
   if (!returned) ++g_pd_batch.high_no_return_total;
   else if (!written) ++g_pd_batch.high_dma_miss_total;
   else if (!ready) ++g_pd_batch.high_timeout_total;

@@ -114,7 +114,9 @@ def apply(row):
 
 # Operational advisory only. This never admits/rejects a LAP or changes the pin.
 STABILITY_LIMIT_C = 0.20
-SCIENCE_Q_TOLERANCE = .0050  # Operational trial, independent of the actuator deadband.
+SCIENCE_Q_TOLERANCE = .0050
+RISE_Q_TOLERANCE = .0150
+RISE_RTD_RANGE_C = (31.5, 34.5)
 
 
 class RtdGrace:
@@ -173,7 +175,9 @@ def readiness(row, *, rtd_witness=None):
     label = status if active else "FIXED"
     ready = not servo.get("enabled")
     drive = drive_ok(dac)
-    if not pinned and c.get("mode") == "RISE_ONLY" and dac.get("threshold_mv") == 341:
+    rise341 = not pinned and c.get("mode") == "RISE_ONLY" and dac.get("threshold_mv") == 341
+    tolerance = RISE_Q_TOLERANCE if rise341 else SCIENCE_Q_TOLERANCE
+    if rise341:
         drive = rise_drive_ok(dac)
         if not active:
             label = "MANUAL"
@@ -194,7 +198,7 @@ def readiness(row, *, rtd_witness=None):
             mean = servo.get("mean_q")
             if servo.get("samples") != Q_WINDOW or mean is None:
                 label = "NO Q30"
-            elif abs(mean - dac["servo_target_q"]) <= SCIENCE_Q_TOLERANCE + 1e-12:
+            elif abs(mean - dac["servo_target_q"]) <= tolerance + 1e-12:
                 ready = True
             else:
                 label = "OUT OF BAND"
@@ -218,8 +222,8 @@ def readiness(row, *, rtd_witness=None):
              if edge.get("status") == "OK" else None)
         edge_ok = d is not None and abs(d) >= 1.
         rtd = temperature(row.get("rtd"))
-        # Peninsula 341 mV sweep uses the same thermal limits as Coyote.
-        lo, hi = (COYOTE["rtd_range_c"] if threshold in (341, 375)
+        lo, hi = (RISE_RTD_RANGE_C if rise341 else
+                  COYOTE["rtd_range_c"] if threshold in (341, 375)
                   else PIN["rtd_range_c"] if threshold == THRESHOLD else (None, None))
     measured = None not in (high, low)
     lamp("OPTICAL_SIGNAL", measured and threshold is not None and threshold == expected
@@ -278,8 +282,11 @@ def readiness(row, *, rtd_witness=None):
                if k != "THERMAL_STABILITY" and value["status"] != "NOMINAL"]
     if lap.get("lap_ns") is None and not blocked:
         blocked.append(lap.get("reason") or "NO_LAP")
-    lamp("SCIENCE_READY", not blocked, "READY", "HOLD")
+    filling = (rise341 and blocked == ["POPULATION"] and 0 < n == span < 600
+               and lap.get("lap_ns") is not None)
+    lamp("SCIENCE_READY", not blocked, "READY", "WARMUP" if filling else "HOLD",
+         "FILLING 10-MIN WINDOW" if filling else "", waiting=filling)
     return dict(status=checks["SCIENCE_READY"]["status"], checks=checks,
-                blockers=blocked, science_q_tolerance=SCIENCE_Q_TOLERANCE,
+                blockers=blocked, science_q_tolerance=tolerance,
                 stability_limit_c=STABILITY_LIMIT_C,
                 mean_60_minus_600_c=diffs)

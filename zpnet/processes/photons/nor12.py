@@ -28,7 +28,6 @@ class DriveOwner:
     """One owner for manual override, readback and live feedback decisions."""
 
     minimum = MIN_CODE
-    explicit_restart = False
 
     def __init__(self, dac, ready, latest, clock=time.monotonic, *, hold_path):
         self.dac = dac
@@ -47,7 +46,7 @@ class DriveOwner:
         return self.last["status"] in ("PAUSED", "FAULT")
 
     def restore_hold(self):
-        """Before opening the command socket; only absence means automatic."""
+        """Read the last drive instruction before opening the command socket."""
         with self.lock:
             try:
                 reason = self.hold_path.read_text().strip()
@@ -56,15 +55,23 @@ class DriveOwner:
             except (OSError, UnicodeError):
                 logging.exception("[photons/drive] cannot read hold; remaining disarmed")
                 reason = "STORAGE"
-            if reason not in ("OPERATOR", "MANUAL", "CONTROL", "NOT RAW", "DAC", "DAC RANGE"):
-                reason = "STORAGE"
-            self.last = self._inhibition(reason)
-            logging.warning("[photons/drive] restored %s: %s", self.last["status"], reason)
+            self._restore_record(reason)
+
+    def _restore_record(self, reason):
+        if reason not in ("OPERATOR", "MANUAL", "CONTROL", "NOT RAW", "DAC", "DAC RANGE"):
+            reason = "STORAGE"
+        self.last = self._inhibition(reason)
+        logging.warning("[photons/drive] restored %s: %s", self.last["status"], reason)
+
+    def _save_arm(self):
+        if self._inhibited or self.hold_path.exists():
+            self._save_hold(None)
 
     def startup_dac(self):
         """Adopt retained input. Never commission a zero input through a stop."""
         with self.lock:
-            state = self.dac.startup(commission=not self._inhibited, retain=self.retain)
+            state = self.dac.startup(commission=not self._inhibited, retain=self.retain,
+                                     minimum=self.minimum)
             if state["state"] == "FAULT":
                 self.fault("DAC")
 
@@ -73,8 +80,7 @@ class DriveOwner:
         return self._decision(seq, status, None, reason)
 
     def _save_hold(self, reason):
-        # The directory entry itself inhibits motion; even a truncated file
-        # means FAULT. Only a deliberate resume after readback may unlink it.
+        # A stop replaces any saved arm request. A truncated stop is a fault.
         path = self.hold_path
         if reason:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -121,10 +127,10 @@ class DriveOwner:
             except Exception:
                 self.fault("DAC")
                 raise
-        # An experimental session keeps a persistent stop across restarts.
-        if self.explicit_restart or self._inhibited:
+        # Persist explicit starts only, after readback. Live adoption never rewrites state.
+        if seq is None:
             try:
-                self._save_hold("OPERATOR" if self.explicit_restart else None)
+                self._save_arm()
             except OSError:
                 self.fault("STORAGE")
                 raise

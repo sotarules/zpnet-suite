@@ -47,7 +47,31 @@ class ServoQ(unittest.TestCase):
         self.assertEqual(self.feed(425, 130)["status"], "LIMIT HIGH")
         self.assertEqual(self.code, 48496)
         self.restart()
-        self.assertFalse(self.tick()["enabled"])
+        self.assertEqual(self.tick()["target_q"], .64)
+        self.assertEqual(self.dac.snapshot()["mode"], "SERVO_Q")
+        self.assertEqual(self.code, 48496)
+
+    def test_q_restart_and_overrides(self):
+        self.arm()
+        self.cmd("SERVO_TARGET", target_q=.625)
+        with patch("os.replace", side_effect=OSError("disk full")):
+            self.cmd("SERVO_TARGET", False, target_q=.63)
+        self.assertEqual(self.dac.snapshot()["servo_target_q"], .625)
+        self.code = 0
+        self.restart()
+        self.assertEqual(self.code, 46531)
+        self.assertEqual(self.tick()["target_q"], .625)
+        self.cmd("SERVO_STOP")
+        self.restart()
+        self.assertEqual(self.tick()["reason"], "OPERATOR")
+        self.arm()
+        self.cmd("SET_DAC", code=48496)
+        self.restart()
+        self.assertEqual(self.tick()["reason"], "MANUAL")
+        for record in ("Q 341 0.40", "Q 375 nan", "Q 375"):
+            self.path.write_text(record)
+            self.restart()
+            self.assertEqual(self.tick()["status"], "FAULT")
 
     def test_closed_loop(self):
         self.arm()

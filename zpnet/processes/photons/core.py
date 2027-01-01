@@ -612,7 +612,7 @@ class StabilityAccumulator:
 # ======================================================================
 
 TEMPERATURE_STATS_SCHEMA = "PI_PHOTONS_TEMPERATURE_STATS_V1"
-# HIGH1, LOW1 and BME pressure use the same one-second and minute rings as TEMP.
+# HIGH1, LOW1, Q and BME pressure use the same one-second and minute rings as TEMP.
 # They are readouts, not inputs to the thermal model or campaign Welfords.
 TEMPERATURE_SENSORS = (*THERMAL_SENSOR_PATHS, "adjustment")
 RAW_ADJUSTMENT_SOURCE = "TEENSY.PHOTONS.ADJ." + ACTIVE_LAP_MODEL
@@ -624,13 +624,14 @@ READOUT_SOURCES = {
     "low1": "TEENSY.PHOTONS.PD_OUT.LOW1.PRELAUNCH_MEDIAN3_V1",
     **{lane: THERMAL_SENSOR_PATHS[key][1] + ".pressure_hpa"
        for lane, key in PRESSURE_LANES.items()},
+    "q": "PI.PHOTONS.Q1.INGRESS_THRESHOLD_V1",
 }
 ROLLING_SENSORS = (*TEMPERATURE_SENSORS, *READOUT_SOURCES)
 SENSOR_UNITS = {**dict.fromkeys(THERMAL_SENSOR_PATHS, "C"),
-                "adjustment": "ns", "high1": "mV", "low1": "mV",
+                "adjustment": "ns", "high1": "mV", "low1": "mV", "q": "q",
                 **dict.fromkeys(PRESSURE_LANES, "hPa")}
 SUM_KEYS = {"ns": "sum_femtosecond", "mV": "sum_nanovolt",
-            "hPa": "sum_micro_hpa", "C": "sum_microdegree_c"}
+            "hPa": "sum_micro_hpa", "C": "sum_microdegree_c", "q": "sum_micro_q"}
 TEMPERATURE_WINDOWS = (60, 600, 3600, 28800, 86400)
 SHORT_LIMIT = 600
 MINUTE_LIMIT = 1440
@@ -1118,7 +1119,7 @@ class TemperatureAccumulator:
                 "sequence": sequence, "update_count": update_count, "gap": bool(gap),
                 "temperature_c": {key: values[key] for key in THERMAL_SENSOR_PATHS},
                 "adjustment_ns": values["adjustment"],
-                "high1_mv": values["high1"], "low1_mv": values["low1"],
+                "high1_mv": values["high1"], "low1_mv": values["low1"], "q": values["q"],
                 "pressure_hpa": {key: values[lane] for lane, key in PRESSURE_LANES.items()},
             })
         return {"sequence": self.last_rolling_sequence,
@@ -1146,6 +1147,8 @@ class TemperatureAccumulator:
             for lane in ("high1", "low1"):
                 if lane in sources:
                     readings[lane] = entry[lane + "_mv"]
+            if "q" in sources:
+                readings["q"] = entry["q"]
             for lane, key in PRESSURE_LANES.items():
                 if lane in sources:
                     readings[lane] = entry["pressure_hpa"][key]
@@ -1264,6 +1267,12 @@ class TemperatureAccumulator:
             values["high1"] = pd.get("high1_mv")
             low = _pd_low_statistics(pd)
         values["low1"] = low["mean"] if low is not None else None
+        # Average one measured crossing per second using its own comparator.
+        threshold = (canonical.get("laser_dac") or {}).get("threshold_mv")
+        lo, hi = pd.get("low1_mv"), pd.get("high1_mv")
+        values["q"] = ((threshold - lo) / (hi - lo)
+                       if None not in (lo, hi, threshold, values["high1"], values["low1"])
+                       and 0 < lo < threshold < hi else None)
         adjustment = canonical.get("nor12r", normalization)["adjustment_ns"]
         if adjustment is not None and not math.isfinite(adjustment):
             raise ValueError("PHOTONS applied adjustment must be finite")
@@ -13380,7 +13389,7 @@ def cmd_servo_start(args: Optional[dict]) -> Dict[str, Any]:
             if mode == "Q" and _servo.threshold_mv == 341:
                 if not _nor14_rise or _nor15_enabled:
                     raise ValueError("Select NOR14_RISE enable=1 before 341 mV SERVO-Q")
-            payload = _servo.start(mode, args.get("target_q"))
+            payload = _servo.start(mode, args.get("target_q")) if args else _servo.start()
         return {"success": True, "message": "SERVO enabled", "payload": payload}
     except Exception as exc:
         return {"success": False, "message": str(exc), "payload": _servo.info()}
@@ -13422,9 +13431,9 @@ def cmd_servo_target(args: Optional[dict]) -> Dict[str, Any]:
             if _active_campaign is not None or _closing_campaigns:
                 return dict(success=False, message="Stop LANTERN and wait for STOP to close")
             try:
-                return dict(success=True, message="Q target changed for this session",
+                return dict(success=True, message="Q target saved",
                             payload=_servo.retarget_q(args["target_q"]))
-            except (TypeError, ValueError, OverflowError) as exc:
+            except (TypeError, ValueError, OverflowError, OSError) as exc:
                 return dict(success=False, message=str(exc), payload=_servo.info())
     if not args or set(args) != {"target_mv"}:
         return dict(success=False, message="SERVO_TARGET requires target_mv=<mV> or target_q=<fraction>")
@@ -14214,8 +14223,8 @@ def _run() -> None:
     )
 
     # Commands may arrive before DAC adoption. Read any durable stop first.
-    _servo.restore_hold()
     _restore_nor14_rise()
+    _servo.restore_hold(rise_only=_nor14_rise and not _nor15_enabled)
     server_setup(
         subsystem=SUBSYSTEM,
         commands=COMMANDS,

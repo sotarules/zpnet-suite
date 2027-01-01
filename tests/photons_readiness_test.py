@@ -61,6 +61,31 @@ class Ready(unittest.TestCase):
                                  ["LASER_DRIVE", "EDGE_SEPARATION", "THERMAL_ENVELOPE"])
                 self.assertEqual(r["nor12r"]["lap_ns"], 5133.)
 
+    def test_rise341_annunciators(self):
+        r = sample()
+        r["nor12r"] = dict(model="NOR14-QFI", lap_ns=5130.65)
+        r["nor14_calibration"] = dict(mode="RISE_ONLY")
+        r["nor14_alpha"] = dict(status="OK", n=804, input=804, rise_ns=5130.65, fall_ns=5128.2)
+        r["laser_dac"].update(mode="SERVO_Q", threshold_mv=341, servo_target_q=.380)
+        r["servo"] = dict(enabled=True, status="TRACKING", samples=30, target_q=.380)
+        for temp, mean, blockers in ((31.5, .365, []), (34.5, .395, []),
+                                     (31.499, .380, ["THERMAL_ENVELOPE"]),
+                                     (34.501, .380, ["THERMAL_ENVELOPE"]),
+                                     (31.9316, .36499, ["LASER_DRIVE"]),
+                                     (31.9316, .36893, [])):
+            r["rtd"]["raw_temperature_c"] = temp
+            r["servo"]["mean_q"] = mean
+            self.assertEqual(nor15.readiness(r)["blockers"], blockers)
+        window = r["lap_scatter"]["windows"]["10_min"]
+        window.update(n=270, span_seconds=270)
+        r["science_ready"] = nor15.readiness(r)
+        lines = []
+        metrics._science_lamps(lines, r, False)
+        self.assertIn("● WARMUP", lines[-1])
+        self.assertEqual(lines[-1].spans[-1][2], "warning")
+        window["n"] -= 1
+        self.assertEqual(nor15.readiness(r)["status"], "HOLD")
+
     def test_rtd_grace(self):
         for model in ("NOR15", "NOR14-QFI"):
             with self.subTest(model=model):
