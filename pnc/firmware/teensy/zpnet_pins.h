@@ -124,7 +124,8 @@ Timer hardware binding summary:
 Interrupt priority / GPIO routing summary:
 
   Priority 0   →  PPS GPIO, OCXO1, OCXO2 sovereign CLOCKS capture
-  Priority 16  →  QTimer1 VCLOCK + TimePop shared vector
+  Priority 0   →  QTimer1 VCLOCK + TimePop shared vector
+  Priority 16  →  QTimer1 software follow-on + CH1 callbacks
   Priority 32  →  process_interrupt continuation/handoff
   Priority 0   →  PHOTODIODE_INT, pin 34 / GPIO2[29] / IRQ_GPIO2_16_31
 

@@ -155,9 +155,12 @@ static uint64_t g_photons_applied_pulse_ns = PHOTONS_RACE_PULSE_NS;
 static uint64_t g_photons_pulse_change_count = 0ULL;
 static uint64_t g_photons_fragment_pulse_start_ns = PHOTONS_RACE_PULSE_NS;
 static uint64_t g_last_fragment_pulse_change_count = 0ULL;
-// An actual launch normally anchors the next opportunity. A quiet-window skip
-// consumes one opportunity and anchors the next one at its admission check.
-static uint32_t g_photons_cadence_anchor_dwt = 0U;
+// Actual launches and one-second guard skips wait a full cadence. A nearby
+// QTimer1 compare only delays the next check of the already-due opportunity.
+static photons_cadence_wait_t g_photons_cadence_wait;
+static uint64_t g_photons_qtimer_retry_count = 0ULL;
+static uint64_t g_photons_vclock_retry_count = 0ULL;
+static uint64_t g_photons_timepop_retry_count = 0ULL;
 static uint64_t g_photons_cadence_launches_since_start = 0ULL;
 static uint64_t g_photons_laser_launch_count = 0ULL;
 // Foreground-owned, boot-lifetime testimony. Overlapping clock guards count
@@ -3134,6 +3137,9 @@ static void photons_cadence_apply_requested_rate(void) {
   if (cycles == 0ULL || cycles >= 0x80000000ULL) __builtin_trap();
   g_photons_cadence_ns = interval_ns;
   g_photons_cadence_cycles = (uint32_t)cycles;
+  // Recovery can install the saved rate while commissioning pulses are
+  // running. Honor it on the next check, preserving the existing anchor.
+  g_photons_cadence_wait.cycles = g_photons_cadence_cycles;
   const uint64_t pulse_ns = g_photons_requested_pulse_ns;
   if (pulse_ns < PHOTONS_RACE_PULSE_MIN_NS ||
       pulse_ns > PHOTONS_RACE_PULSE_NS) __builtin_trap();
@@ -3152,9 +3158,7 @@ static void photons_cadence_apply_requested_rate(void) {
 static bool photons_cadence_ready(void*) {
   // TIMEPOP checks this in SpinIdle and before foreground service. Unsigned
   // subtraction crosses DWT wrap without moving the deadline onto a timer grid.
-  return g_photons_cadence_running &&
-      (uint32_t)(ARM_DWT_CYCCNT - g_photons_cadence_anchor_dwt) >=
-          g_photons_cadence_cycles;
+  return g_photons_cadence_running && g_photons_cadence_wait.due(ARM_DWT_CYCCNT);
 }
 
 // Each group reads the DWT and both pad levels 16 times before testing
@@ -3227,7 +3231,7 @@ static __attribute__((noinline)) void scope_probe(uint32_t prior_basepri,
   flags.finished = ARM_DWT_CYCCNT - launch;
   interrupt_photodiode_scope_leave(saved);
   interrupt_photodiode_boundary_end();
-  g_photons_cadence_anchor_dwt = launch;
+  g_photons_cadence_wait = {launch, g_photons_cadence_cycles};
   ++g_photons_cadence_launches_since_start;
   ++g_photons_laser_launch_count;
   photons_pd_out_finish_high(false, true);
@@ -3253,9 +3257,8 @@ static void photons_cadence_service(void*) {
       photons_foreground_owner_t::FOREGROUND_SERVICE);
   if (!photons_cadence_ready(nullptr)) return;
 
-  // Service one due opportunity, however late. An admitted actual MOD-high or
-  // a rejected quiet-window opportunity anchors the next full interval. There
-  // is no catch-up burst when a clock guard clears.
+  // Service at most one due opportunity. A short retry returns through this
+  // same path, including a fresh LOW vote and both quiet-window checks.
   photons_histogram_acquire();
   interrupt_photodiode_boundary_begin();
   photons_race_close_window();
@@ -3279,7 +3282,6 @@ static void photons_cadence_service(void*) {
   // Complete the decision, physical launch, and receive arming as one bounded
   // transaction. Priority-0 clocks remain live; lower-priority work cannot hold
   // an already-returned detector edge pending beyond its admitted horizon.
-  const uint32_t prior_basepri = interrupt_photons_launch_guard_enter();
   const uint32_t receive_cycles =
       photons_receive_upper_cycles(g_photons_cadence_cycles - 1U);
   // Reserve through the latest permitted fall plus the ADC residence;
@@ -3288,22 +3290,36 @@ static void photons_cadence_service(void*) {
       receive_cycles + NOR14_RX_MAX + photons_pd_out_isr_budget_cycles();
   const uint32_t acquisition_cycles = receive_and_adc_cycles > g_photons_race_pulse_cycles
       ? receive_and_adc_cycles : g_photons_race_pulse_cycles;
-  const uint32_t blockers = interrupt_photons_quiet_blockers(
-      acquisition_cycles);
+  const uint32_t optical_cycles = photons_optical_window_cycles(
+      receive_cycles, race.reference_valid, race.reference_cycles,
+      race.reference_gate_cycles, NOR14_RX_MAX);
+  const uint32_t prior_basepri = interrupt_photons_launch_guard_enter();
+  const auto plan = interrupt_photons_launch_plan(acquisition_cycles, optical_cycles);
+  const uint32_t blockers = plan.skip_mask;
+  const uint32_t retry = plan.retry_cycles();
   g_photons_quiet_last_blocker_mask = blockers;
-  if (blockers != 0U) {
+  if (blockers || retry) {
     interrupt_photons_launch_guard_exit(prior_basepri);
-    g_photons_cadence_anchor_dwt = ARM_DWT_CYCCNT;
-    g_photons_cadence_deferred_count++;
-    if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_PPS) != 0U)
-      g_photons_quiet_pps_count++;
-    if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_QTIMER1) != 0U)
-      g_photons_quiet_vclock_count++;
-    if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_OCXO1) != 0U)
-      g_photons_quiet_ocxo1_count++;
-    if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_OCXO2) != 0U)
-      g_photons_quiet_ocxo2_count++;
-    if (g_photons_recovery.publication_started) race.skipped_not_quiet_count++;
+    if (retry) {
+      // Yield to P16, P32 and foreground TimePop. Waiting another full 1 ms
+      // here can put every following shot on the very same heartbeat.
+      g_photons_cadence_wait = {ARM_DWT_CYCCNT, retry};
+      ++g_photons_qtimer_retry_count;
+      if (plan.vclock_wait) ++g_photons_vclock_retry_count;
+      if (plan.timepop_wait) ++g_photons_timepop_retry_count;
+    } else {
+      g_photons_cadence_wait = {ARM_DWT_CYCCNT, g_photons_cadence_cycles};
+      g_photons_cadence_deferred_count++;
+      if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_PPS) != 0U)
+        g_photons_quiet_pps_count++;
+      if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_QTIMER1) != 0U)
+        g_photons_quiet_vclock_count++;
+      if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_OCXO1) != 0U)
+        g_photons_quiet_ocxo1_count++;
+      if ((blockers & INTERRUPT_DELAY_SOURCE_BIT_OCXO2) != 0U)
+        g_photons_quiet_ocxo2_count++;
+      if (g_photons_recovery.publication_started) race.skipped_not_quiet_count++;
+    }
     if (probe) interrupt_photodiode_scope_leave(saved);
     // The previous shot has been settled and its capture permit withdrawn.
     // This opportunity emitted nothing: do not author an attempt or a miss.
@@ -3321,7 +3337,7 @@ static void photons_cadence_service(void*) {
   interrupt_photons_launch_guard_allow_qtimer1(prior_basepri);
   if (g_photons_applied_pulse_ns != PHOTONS_RACE_PULSE_NS)
     photons_pd_out_arm_high(launch_dwt, g_high_delay_ns);
-  g_photons_cadence_anchor_dwt = launch_dwt;
+  g_photons_cadence_wait = {launch_dwt, g_photons_cadence_cycles};
   g_photons_cadence_launches_since_start++;
   g_photons_laser_launch_count++;
 
@@ -3376,7 +3392,7 @@ static void photons_cadence_start(void) {
   g_photons_race_foreground.active = g_photons_recovery.publication_started;
   // The first opportunity is due one interval after ENABLE. Admitted launches
   // use the actual MOD-high DWT; quiet skips consume a full cadence opportunity.
-  g_photons_cadence_anchor_dwt = ARM_DWT_CYCCNT;
+  g_photons_cadence_wait = {ARM_DWT_CYCCNT, g_photons_cadence_cycles};
   g_photons_cadence_running = true;
 }
 
@@ -8258,6 +8274,11 @@ static FLASHMEM Payload cmd_laps(const Payload& args) {
       (g_photons_requested_laps_per_second == g_photons_applied_laps_per_second
           ? "laps_configured" : "laps_pending"));
   photons_cadence_report(p);
+  // Boot totals. One check may encounter both compares. Keep these fields
+  // local to LAPS so ordinary fragments and the large REPORT do not grow.
+  p.add(PSTR("laser_qtimer_retry_count"), g_photons_qtimer_retry_count);
+  p.add(PSTR("laser_vclock_retry_count"), g_photons_vclock_retry_count);
+  p.add(PSTR("laser_timepop_retry_count"), g_photons_timepop_retry_count);
   return p;
 }
 

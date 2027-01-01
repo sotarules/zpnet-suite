@@ -256,8 +256,8 @@ static constexpr uint32_t QTIMER1_CH0_MASK = 0xFFFF;
 // may wake callbacks but must not author VCLOCK edge identity.
 //
 // Interrupt execution tiers:
-//   Priority 0  — PPS GPIO, OCXO1, OCXO2 and PHOTODIODE GPIO2[29] captures
-//   Priority 16 — shared QTimer1 vector: native VCLOCK CH0 + TimePop CH2
+//   Priority 0  — PPS, OCXO1/2, PHOTODIODE GPIO2[29] and QTimer1 capture
+//   Priority 16 — QTimer1 follow-on and optional CH1 callback
 //   Priority 32 — process_interrupt continuation/handoff
 //   Foreground  — TimePop scheduling policy and application callbacks
 //

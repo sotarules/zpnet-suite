@@ -82,13 +82,16 @@
 //     the old shot, and clears uncaptured pending GPIO state. Capture resumes
 //     BEFORE MOD HIGH; foreground delivery waits until the new launch record
 //     and receive window are complete, without clearing a new return.
-//     Priority 0 remains live. QTimer1 resumes after MOD LOW and receive arming,
-//     then Priority 32 after launch bookkeeping. Raw queue overflow traps.
+//     Priority 0 including QTimer1 remains live. Its Priority 16 follow-on
+//     resumes after MOD LOW and receive arming, then Priority 32 after launch
+//     bookkeeping. Raw queue overflow traps.
 //     The timestamp is sampled immediately after MOD HIGH;
 //   • readiness is polled by TimePop, including while idle; no recurring grid
 //     or cancellable one-shot appointment owns the next launch. Actual GPIO
 //     timing still includes foreground service and interrupt latency. No catch-up
-//     pulse burst. The legacy grid-deferral counter remains zero;
+//     pulse burst. One-second guards consume a slot. A nearby heartbeat or
+//     TimePop compare defers the launch to a fresh foreground check. Only
+//     emitted pulses contribute attempts, LOW votes or missed returns.
 //   • START/STOP retain campaign semantics. ENABLE/DISABLE own the subsystem
 //     lifecycle: disabled means MOD LOW, no detector acquisition, no races,
 //     no statistical advancement and no PHOTONS_FRAGMENT publication.

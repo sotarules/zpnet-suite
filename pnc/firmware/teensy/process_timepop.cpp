@@ -66,8 +66,8 @@
 //
 // Dispatch timing:
 //
-//   process_interrupt owns QTimer1 hardware.  Priority 16 captures/defuses the
-//   shared QTimer1 CH2 event, Priority 32 transfers its normalized fact into a
+//   process_interrupt captures and defuses CH2 at P0. P16 queues the packet
+//   in capture order, P32 transfers its normalized fact into a
 //   process_interrupt-owned foreground mailbox, and the ordinary loop then
 //   invokes TimePop with that immutable counter/DWT event identity.
 //   TimePop uses the foreground-delivered event fact to expire slots.
@@ -1058,7 +1058,7 @@ static bool timepop_should_queue_dispatch_mutation(void) {
 // These ownership helpers run only in foreground and never call a client or
 // yield. Interrupt capture does not write dispatch_depth or dispatch_phase.
 // Preserve compiler ordering at the ownership boundaries without masking
-// Priority-16 VCLOCK. Queue mutations and timer hardware retain their guards.
+// the Priority-16 follow-on. Queue mutations and timer hardware retain their guards.
 static void timepop_dispatch_enter(timepop_dispatch_phase_t phase) {
   __asm volatile("" ::: "memory");
   dispatch_depth++;
@@ -3052,8 +3052,8 @@ static uint32_t select_next_scheduled_callback_slot_by_priority(
 // QTimer1 CH2 foreground ingress — TimePop priority queue scheduler
 // ============================================================================
 //
-// Foreground scheduler pass called by process_interrupt after Priority 16 has
-// captured/defused CH2 and Priority 32 has transferred the immutable fact into
+// Foreground scheduler pass called by process_interrupt after P0 has captured
+// CH2, P16 has queued it and P32 has transferred the immutable fact into
 // foreground custody.  DWT and counter32 are already normalized.  TimePop
 // authors fire_gnss_ns from that counter identity; any GNSS value in the
 // interrupt payload remains diagnostic.  TimePop touches QTimer hardware only

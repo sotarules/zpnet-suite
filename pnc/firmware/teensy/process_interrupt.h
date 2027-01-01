@@ -7,8 +7,8 @@
 // one-second compare only after the target enters the safe programming window.
 //
 // Execution tiers:
-//   Priority 0  — PPS, OCXO1, OCXO2 and guarded PHOTODIODE capture
-//   Priority 16 — QTimer1 capture + opt-in CH1 callback
+//   Priority 0  — PPS, OCXO1/2, guarded PHOTODIODE and QTimer1 capture
+//   Priority 16 — QTimer1 follow-on + opt-in CH1 callback
 //   Priority 32 — CLOCKS continuation/handoff and compare rearm
 //   Priority 48 — reserved (ADC2 IRQ disabled; foreground collects HIGH)
 //   Foreground  — TimePop policy and all application callbacks, including PHOTONS
@@ -18,6 +18,7 @@
 
 #include "timepop.h"
 #include "photons_nor14.h"
+#include "photons_vclock_quiet.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -174,6 +175,7 @@ static constexpr uint32_t INTERRUPT_DELAY_SOURCE_BIT_PHOTODIODE = 1U << 5;
 static constexpr uint32_t INTERRUPT_DELAY_SOURCE_BIT_ADC_HIGH = 1U << 6;
 // Additional evidence for the VCLOCK CH0 compare on the shared QTimer1 vector.
 static constexpr uint32_t INTERRUPT_DELAY_SOURCE_BIT_VCLOCK_CH0 = 1U << 7;
+static constexpr uint32_t INTERRUPT_DELAY_SOURCE_BIT_QTIMER1_FOLLOWON = 1U << 8;
 
 // First-instruction testimony captured before handler work.  This is intentionally
 // scalar-only so Priority 0 can preserve it without allocation or borrowed state.
@@ -1306,8 +1308,8 @@ struct interrupt_photodiode_diag_t {
   uint32_t last_isr_entry_primask = 0;
   uint32_t last_isr_entry_ipsr = 0;
 
-  // Priority-0 entry-delay testimony. PPS/OCXO peers can serialize detector
-  // entry. QTimer1/continuation are lower-priority and can now be preempted.
+  // Priority-0 entry-delay testimony. PPS, OCXO and QTimer1 capture
+  // can serialize detector entry. Follow-on and continuation can be preempted.
   bool last_entry_delay_valid = false;
   interrupt_delay_verdict_t last_entry_delay_verdict =
       interrupt_delay_verdict_t::UNKNOWN;
@@ -1435,7 +1437,7 @@ static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_GUARD_NS = 5000U;
 static constexpr uint32_t INTERRUPT_PHOTONS_QUIET_LAUNCH_BUDGET_NS = 1000U;
 
 // Foreground cadence transaction. Enter holds P32 continuation so the selected
-// CH0 target and hardware-counter mapping stay coherent; P0/P16 capture can run.
+// CH0 target and hardware-counter mapping stay coherent; P0 capture and P16 follow-on can run.
 // The quiet check tightens to BASEPRI 16 before admitting a physical launch.
 // After receive arming, allow_qtimer1 restores P16 during shot bookkeeping.
 // Exit restores the original mask on every admission or rejection path.
@@ -1443,10 +1445,11 @@ uint32_t interrupt_photons_launch_guard_enter(void);
 void interrupt_photons_launch_guard_allow_qtimer1(uint32_t prior_basepri);
 void interrupt_photons_launch_guard_exit(uint32_t prior_basepri);
 
-// Zero admits the launch. PPS/OCXO use their measured one-second intervals;
-// QTIMER1 denotes the selected CH0 one-second VCLOCK compare. Protect the
-// entire acquisition plus the launch budget and guard on either side.
-uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles);
+// PPS, OCXOs and selected CH0 seconds protect the entire acquisition.
+// Other CH0 and TimePop compares protect the optical interval only. A
+// nonzero wait requires a fresh foreground decision with all guards live.
+photons_launch_plan_t interrupt_photons_launch_plan(
+    uint32_t acquisition_cycles, uint32_t optical_cycles);
 
 // Compatibility/synthetic custody boundary.  The installed physical pin-34 path
 // is GPIO2[29] on IRQ_GPIO2_16_31 at Priority 0 and enters through its dedicated
@@ -1585,11 +1588,9 @@ uint16_t interrupt_qtimer1_ch1_csctrl_now(void);
 uint32_t interrupt_vclock_counter32_observe_ambient(void);
 
 // Request the next TimePop CH2 deadline.  process_interrupt separates requested,
-// deferred, and physically armed identities.  The shared QTimer1 vector runs at
-// Priority 16 so Priority 0 PPS/OCXO science captures can preempt it.  On that
-// shared vector, a
-// CH2 status flag is accepted only when TCF1EN, software arm custody, programmed
-// COMP1 identity, and the no-outstanding-fact invariant all agree.
+// deferred, and physically armed identities.  The shared QTimer1 vector captures
+// at P0 before handing the event to P16. A CH2 flag requires TCF1EN,
+// software arm custody, matching COMP1 and no outstanding fire.
 void     interrupt_qtimer1_ch2_arm_compare(uint32_t target_counter32);
 
 // TimePop's separate short-deadline action. Hardware and ISR custody stay here.

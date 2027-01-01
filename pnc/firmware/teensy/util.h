@@ -81,15 +81,10 @@ static inline void write_basepri(uint32_t v) {
 // PPS Witness determinism: any such critical section that happens to span
 // a PPS edge delays counter32 capture by the full duration of the section.
 //
-// BASEPRI-based critical sections mask interrupts BELOW a priority
-// threshold while leaving higher-priority ISRs fully operational.  By
-// setting BASEPRI to mask priority level 1 and below, the PPS GPIO ISR
-// at level 0 remains sovereign and always preempts promptly.
-//
-// This requires that interrupt priorities are actually separated:
-//   IRQ_GPIO6789  → NVIC_SET_PRIORITY level 0  — PPS
-//   IRQ_QTIMER1   → NVIC_SET_PRIORITY level 1  — TimePop + VCLOCK cadence
-//   IRQ_QTIMER3   → NVIC_SET_PRIORITY level 2  — OCXO cadences
+// BASEPRI 16 masks both software stages. Physical capture stays live.
+//   Level 0 — PPS, QTimer1, OCXO1/2 and photodiode
+//   Level 1 — QTimer1 software follow-on and CH1 callbacks
+//   Level 2 — clock continuation and compare rearm
 //
 // On iMXRT1062 the NVIC priority field is 4 bits, stored in the upper
 // nibble of the 8-bit IPR byte.  The BASEPRI register uses the same

@@ -2,6 +2,7 @@
 #include "integer_only.h"
 #include "photons_pd_out.h"
 #include "photons_vclock_quiet.h"
+#include "qtimer1_followon.h"
 #include "double.h"
 // ============================================================================
 // process_interrupt.cpp
@@ -20,15 +21,17 @@
 //   * Teensy pin 34 is remapped from fast GPIO7[29] to ordinary GPIO2[29];
 //   * its dedicated vector shares science priority without sharing PPS dispatch;
 //   * foreground protects the one-second PPS, OCXO and selected VCLOCK edges;
+//   * shorter launch deferrals avoid intervening VCLOCK and TimePop compares;
 //   * unexpected equal-priority collisions remain attributed in both directions;
 //   * the ISR only queues raw evidence. CH1 starts HIGH separately;
 //     foreground owns flight admission and report serialization.
 //
-// Priority 16 owns the shared QTimer1 capture vector:
-//   * native VCLOCK CH0 and TimePop CH2 necessarily share one NVIC priority;
-//   * Priority 0 science captures may preempt this vector;
-//   * CH0/CH2 capture/defuse and pend Priority 32 continuation;
-//   * opt-in CH1 callbacks use bounded DWT landing; DMA writes need no ISR.
+// Priority 0 also captures the shared QTimer1 interrupt. CH0 and CH2
+// retain the entry DWT, authored target and capture order. CH1 callback
+// mode only records its wake. DMA writes have no interrupt.
+//
+// Priority 16 runs the software-pended QTimer1 follow-on. It handles any
+// bounded CH1 callback first, then publishes CH0/CH2 for Priority 32.
 //
 // Priority 32 owns continuation:
 //   * the native VCLOCK heartbeat extends all three 16-bit timer domains;
@@ -100,12 +103,17 @@ void clocks_watchdog_anomaly_payload(const char* reason,
 // ============================================================================
 
 static constexpr uint32_t INTERRUPT_PRIORITY_SCIENCE = 0U;
-static constexpr uint32_t INTERRUPT_PRIORITY_VCLOCK_TIMEPOP = 16U;
+static constexpr uint32_t INTERRUPT_PRIORITY_QTIMER1_FOLLOWON = 16U;
 static constexpr uint32_t INTERRUPT_PRIORITY_CONTINUATION = 32U;
 static constexpr uint32_t INTERRUPT_PRIORITY_PHOTODIODE = 0U;
 static constexpr uint32_t INTERRUPT_PRIORITY0_PRESERVING_BASEPRI =
-    INTERRUPT_PRIORITY_VCLOCK_TIMEPOP;
+    INTERRUPT_PRIORITY_QTIMER1_FOLLOWON;
 static constexpr uint32_t INTERRUPT_HANDOFF_IRQ_NUMBER = 71U;
+// Teensy 4.1 reserved NVIC slot 99, independent of IRQ_SOFTWARE and IRQ 71.
+static constexpr IRQ_NUMBER_t QTIMER1_FOLLOWON_IRQ = IRQ_Reserved3;
+static_assert((uint32_t)QTIMER1_FOLLOWON_IRQ == 99U &&
+              (uint32_t)QTIMER1_FOLLOWON_IRQ != INTERRUPT_HANDOFF_IRQ_NUMBER,
+              "QTimer1 follow-on requires its own software vector");
 static constexpr IRQ_NUMBER_t PHOTODIODE_IRQ = IRQ_GPIO2_16_31;
 static constexpr uint32_t PHOTODIODE_GPIO2_BIT = 29U;
 static constexpr uint32_t PHOTODIODE_GPIO2_MASK =
@@ -125,14 +133,14 @@ static_assert(CORE_PIN34_BIT == PHOTODIODE_GPIO2_BIT,
               "Teensy 4.1 pin 34 must be GPIO2/GPIO7 bit 29");
 
 static_assert(INTERRUPT_PRIORITY_SCIENCE <
-                  INTERRUPT_PRIORITY_VCLOCK_TIMEPOP &&
-              INTERRUPT_PRIORITY_VCLOCK_TIMEPOP <
+                  INTERRUPT_PRIORITY_QTIMER1_FOLLOWON &&
+              INTERRUPT_PRIORITY_QTIMER1_FOLLOWON <
                   INTERRUPT_PRIORITY_CONTINUATION &&
               INTERRUPT_PRIORITY_CONTINUATION < INTERRUPT_PRIORITY_ADC_HIGH &&
               INTERRUPT_PRIORITY_PHOTODIODE == INTERRUPT_PRIORITY_SCIENCE,
               "science and photodiode share 0, followed by 16 < 32 < 48");
 static_assert((INTERRUPT_PRIORITY_SCIENCE & 0x0FU) == 0U &&
-              (INTERRUPT_PRIORITY_VCLOCK_TIMEPOP & 0x0FU) == 0U &&
+              (INTERRUPT_PRIORITY_QTIMER1_FOLLOWON & 0x0FU) == 0U &&
               (INTERRUPT_PRIORITY_CONTINUATION & 0x0FU) == 0U &&
               (INTERRUPT_PRIORITY_PHOTODIODE & 0x0FU) == 0U &&
               (INTERRUPT_PRIORITY_ADC_HIGH & 0x0FU) == 0U,
@@ -237,6 +245,7 @@ struct interrupt_isr_runtime_diag_t {
 
 struct interrupt_priority_runtime_t {
   interrupt_isr_runtime_diag_t qtimer1{};
+  interrupt_isr_runtime_diag_t followon{};
   interrupt_isr_runtime_diag_t qtimer2{};
   interrupt_isr_runtime_diag_t qtimer3{};
   interrupt_isr_runtime_diag_t pps{};
@@ -333,9 +342,18 @@ static inline void interrupt_note_adc_preemption() {
   }
 }
 
+static inline void interrupt_note_followon_preemption() {
+  auto& diag = g_interrupt_priority_runtime.followon;
+  if (diag.active) {
+    diag.preempted_during_current_entry = true;
+    diag.preempted_by_higher_tier_count++;
+  }
+}
+
 static inline void interrupt_note_science_preemption(
     volatile uint32_t& qtimer1_counter) {
   interrupt_note_adc_preemption();
+  interrupt_note_followon_preemption();
   if (g_interrupt_priority_runtime.qtimer1.active) {
     g_interrupt_priority_runtime.qtimer1.preempted_during_current_entry = true;
     qtimer1_counter++;
@@ -882,22 +900,30 @@ void interrupt_photons_launch_guard_exit(uint32_t prior_basepri) {
 }
 
 static uint32_t interrupt_delay_pending_mask(bool pd_pending = false);
-static bool photons_vclock_selected_blocks(uint32_t acquisition_cycles);
+static bool photons_vclock_selected_blocks(uint32_t acquisition_cycles,
+                                           uint16_t& low);
+static void photons_qtimer1_schedule(photons_launch_plan_t& plan,
+                                     uint16_t low, uint32_t optical_cycles);
 
-uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles) {
+photons_launch_plan_t interrupt_photons_launch_plan(
+    uint32_t acquisition_cycles, uint32_t optical_cycles) {
+  photons_launch_plan_t plan;
+  uint16_t low = 0U;
   const photons_quiet_tick_snapshot_t pps =
       photons_quiet_tick_snapshot(g_photons_quiet_pps);
   const photons_quiet_tick_snapshot_t ocxo1 =
       photons_quiet_tick_snapshot(g_photons_quiet_ocxo1);
   const photons_quiet_tick_snapshot_t ocxo2 =
       photons_quiet_tick_snapshot(g_photons_quiet_ocxo2);
-  // Screen for the selected boundary with P16 capture live. Still report all
+  // Screen for the selected boundary with P0 capture live. Still report all
   // protected lanes that overlap this opportunity when VCLOCK already vetoes.
-  const bool vclock_blocked = photons_vclock_selected_blocks(acquisition_cycles);
+  const bool vclock_blocked = photons_vclock_selected_blocks(acquisition_cycles, low);
   if (!vclock_blocked) (void)interrupt_priority0_guard_enter();
+  const uint32_t entries = g_interrupt_priority_runtime.qtimer1.entry_count;
   const uint32_t now_ms = millis();
   const uint32_t now_dwt = ARM_DWT_CYCCNT;
-  uint32_t blockers = vclock_blocked ? INTERRUPT_DELAY_SOURCE_BIT_QTIMER1 : 0U;
+  uint32_t& blockers = plan.skip_mask;
+  if (vclock_blocked) blockers = INTERRUPT_DELAY_SOURCE_BIT_QTIMER1;
   if (photons_quiet_tick_blocks(pps, now_dwt, now_ms, acquisition_cycles,
           g_photons_quiet_guard_cycles, g_photons_quiet_launch_budget_cycles))
     blockers |= INTERRUPT_DELAY_SOURCE_BIT_PPS;
@@ -910,9 +936,9 @@ uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles) {
           g_photons_quiet_launch_budget_cycles))
     blockers |= INTERRUPT_DELAY_SOURCE_BIT_OCXO2;
   // Recheck CH0 inside the commit window: a capture can intervene between
-  // the precheck and tightening BASEPRI. Other CH0 beats/TimePop before that
-  // point consume none of the DWT launch budget measured above.
-  if (!vclock_blocked && photons_vclock_selected_blocks(acquisition_cycles))
+  // the precheck and tightening BASEPRI. P0 capture remains live throughout.
+  // The launch budget below includes any time spent in P0.
+  if (!vclock_blocked && photons_vclock_selected_blocks(acquisition_cycles, low))
     blockers |= INTERRUPT_DELAY_SOURCE_BIT_QTIMER1;
   // A priority-0 tick may have interrupted the snapshots or this arithmetic.
   // Retry on the next cadence opportunity with its newly published phase.
@@ -924,10 +950,18 @@ uint32_t interrupt_photons_quiet_blockers(uint32_t acquisition_cycles) {
     blockers |= INTERRUPT_DELAY_SOURCE_BIT_OCXO2;
   constexpr uint32_t tick_mask = INTERRUPT_DELAY_SOURCE_BIT_PPS |
       INTERRUPT_DELAY_SOURCE_BIT_OCXO1 | INTERRUPT_DELAY_SOURCE_BIT_OCXO2;
-  blockers |= interrupt_delay_pending_mask() & tick_mask;
-  if (!vclock_blocked && (uint32_t)(ARM_DWT_CYCCNT - now_dwt) >
-      g_photons_quiet_launch_budget_cycles) blockers |= tick_mask;
-  return blockers;
+  if (!blockers) photons_qtimer1_schedule(plan, low, optical_cycles);
+  const uint32_t pending = interrupt_delay_pending_mask();
+  blockers |= pending & tick_mask;
+  // P0 may have defused a compare during the snapshot. Yield and recheck
+  // instead of charging a shared-vector arrival to PPS and both OCXOs.
+  if ((pending & INTERRUPT_DELAY_SOURCE_BIT_QTIMER1) ||
+      entries != g_interrupt_priority_runtime.qtimer1.entry_count)
+    plan.vector_wait = g_photons_quiet_guard_cycles;
+  if (!blockers && !plan.retry_cycles() &&
+      (uint32_t)(ARM_DWT_CYCCNT - now_dwt) > g_photons_quiet_launch_budget_cycles)
+    blockers |= tick_mask;
+  return plan;
 }
 
 // ============================================================================
@@ -2865,7 +2899,8 @@ static volatile uint16_t g_vclock_heartbeat_target_low16 = 0U;
 static volatile uint32_t g_vclock_heartbeat_arm_count = 0U;
 // Called with continuation masked. Only CH0 physically armed for the selected
 // second can veto on its pending bit; the shared vector also carries other work.
-static bool photons_vclock_selected_blocks(uint32_t acquisition_cycles) {
+static bool photons_vclock_selected_blocks(uint32_t acquisition_cycles,
+                                           uint16_t& low) {
   if (!g_vclock_heartbeat_armed || !g_vclock_lane.one_second_grid_valid ||
       g_pps_rebootstrap_pending ||
       __atomic_load_n(&g_vclock_clock32.pending_zero, __ATOMIC_ACQUIRE))
@@ -2877,7 +2912,8 @@ static bool photons_vclock_selected_blocks(uint32_t acquisition_cycles) {
     if ((csctrl & TMR_CSCTRL_TCF1) || !(csctrl & TMR_CSCTRL_TCF1EN))
       return true;
   }
-  const uint32_t now = vclock_synthetic_from_hardware_low16(qtimer1_ch0_counter_now());
+  low = qtimer1_ch0_counter_now();
+  const uint32_t now = vclock_synthetic_from_hardware_low16(low);
   static_assert(DWT_EXPECTED_PER_PPS % VCLOCK_COUNTS_PER_SECOND == 0U,
                 "VCLOCK guard requires integral nominal DWT cycles per CH0 tick");
   return photons_vclock_target_blocks(selected, armed, now, VCLOCK_COUNTS_PER_SECOND,
@@ -2940,9 +2976,35 @@ static volatile timepop_action_state_t g_timepop_action_state =
 static timepop_action_callback_t g_timepop_action_callback = nullptr;
 static void* g_timepop_action_user_data = nullptr;
 static uint16_t g_timepop_action_compare = 0U;
+static qtimer1_one_shot_t<uint32_t> g_action_wake;
 // Protected by the existing Priority-0-preserving guard in foreground. Only
 // Priority 16 writes this record asynchronously; Priority 0 never accesses it.
 static timepop_action_snapshot_t g_timepop_action_diag;
+
+// Reuse the final selected-second sample. BASEPRI 16 freezes rearm, never
+// P0 capture. A disabled CH0 awaits P32. A fired CH2 needs foreground service
+// before a deferred request can become the next physical deadline.
+static void photons_qtimer1_schedule(photons_launch_plan_t& plan,
+                                     uint16_t low, uint32_t optical_cycles) {
+  const uint32_t guard = g_photons_quiet_guard_cycles;
+  const photons_compare_window_t window{
+      low, ACTION_CYCLES_PER_TICK,
+      optical_cycles + guard + g_photons_quiet_launch_budget_cycles, guard};
+  const auto wait = [&](uint8_t channel, uint16_t target) {
+    const uint16_t cs = IMXRT_TMR1.CH[channel].CSCTRL;
+    if ((cs & TMR_CSCTRL_TCF1) || !(cs & TMR_CSCTRL_TCF1EN)) return guard;
+    return window.wait(target);
+  };
+  plan.vclock_wait = wait(QTIMER1_VCLOCK_CH, g_vclock_heartbeat_target_low16);
+  if (g_qtimer1_ch2_compare_armed)
+    plan.timepop_wait = wait(QTIMER1_TIMEPOP_CH, g_qtimer1_ch2_armed_target_low16);
+  if (g_qtimer1_ch2_fact_outstanding) plan.timepop_wait = guard;
+  // Only callback mode raises a CH1 interrupt. WRITE_ARMED belongs to DMA.
+  if (g_timepop_action_state == timepop_action_state_t::ARMED) {
+    const uint32_t wake = wait(QTIMER1_ACTION_CH, g_timepop_action_compare);
+    if (wake > plan.timepop_wait) plan.timepop_wait = wake;
+  }
+}
 
 static void timepop_action_require_foreground(void) {
   if (interrupt_ipsr() != 0U) __builtin_trap();
@@ -2950,7 +3012,10 @@ static void timepop_action_require_foreground(void) {
 
 static void timepop_action_stop_locked(void) {
   qtimer_disable_compare(IMXRT_TMR1, QTIMER1_ACTION_CH);
-  // Never clear IRQ_QTIMER1 pending: CH0/CH2 share that vector.
+  // P0 can fire inside a BASEPRI=16 arm rollback or cancellation. Disable
+  // and read back first, then retire even a wake published during that race.
+  // P16 cannot run until the guard exits. Never clear either shared IRQ.
+  g_action_wake.discard();
 }
 
 // CH1 hardware action. Source 53 is the OR of CH1 CMPLD1 and CH0 CMPLD2;
@@ -3242,13 +3307,8 @@ void interrupt_timepop_action_snapshot(timepop_action_snapshot_t* out) {
 
 // Keep this opt-in body out of the ordinary CH0/CH2 ISR's register/stack frame.
 static __attribute__((noinline)) void timepop_action_service_priority16(uint32_t isr_entry_dwt) {
-  auto& ch = IMXRT_TMR1.CH[QTIMER1_ACTION_CH];
-  const uint16_t csctrl = ch.CSCTRL;
-  if ((csctrl & TMR_CSCTRL_TCF1) == 0U) return;
-  if ((csctrl & TMR_CSCTRL_TCF1EN) == 0U ||
-      ch.COMP1 != g_timepop_action_compare) __builtin_trap();
-  timepop_action_stop_locked();
-
+  // P0 already qualified and disabled CH1. Only the actual dispatch time
+  // is sampled here. The original interrupt timestamp belongs to the wake.
   auto& result = g_timepop_action_diag.last;
   auto& ctx = result.context;
   ctx.isr_entry_dwt = isr_entry_dwt;
@@ -3483,10 +3543,7 @@ static interrupt_handoff_source_diag_t g_handoff_ocxo2{};
 static interrupt_handoff_source_diag_t g_handoff_pps{};
 static uint32_t g_interrupt_capture_sequence = 0U;
 
-// Capture sequence is a cross-ring ordering token. Priority 0 may preempt
-// Priority 16 while both are publishing otherwise-SPSC rings, so allocation
-// itself must be one atomic operation. Ring publication ordering remains
-// governed separately by the existing DMB/head handoff.
+// Reserve cross-ring order at P0 even for packets published later by P16.
 static inline uint32_t interrupt_capture_sequence_next_isr(void) {
   return __atomic_add_fetch(
       &g_interrupt_capture_sequence, 1U, __ATOMIC_RELAXED);
@@ -3538,6 +3595,9 @@ struct ch2_capture_packet_t {
   uint32_t isr_entry_dwt_raw = 0;
   uint32_t target_counter32 = 0;
 };
+
+static qtimer1_one_shot_t<vclock_capture_packet_t> g_vclock_followon;
+static qtimer1_one_shot_t<ch2_capture_packet_t> g_ch2_followon;
 
 struct ocxo_capture_packet_t {
   uint32_t sequence = 0;
@@ -4158,9 +4218,8 @@ static uint32_t interrupt_delay_source_priority(
     case interrupt_execution_source_t::OCXO1:
     case interrupt_execution_source_t::OCXO2:
     case interrupt_execution_source_t::PPS:
-      return INTERRUPT_PRIORITY_SCIENCE;
     case interrupt_execution_source_t::QTIMER1:
-      return INTERRUPT_PRIORITY_VCLOCK_TIMEPOP;
+      return INTERRUPT_PRIORITY_SCIENCE;
     case interrupt_execution_source_t::CONTINUATION:
       return INTERRUPT_PRIORITY_CONTINUATION;
     case interrupt_execution_source_t::ADC_HIGH:
@@ -4267,9 +4326,9 @@ static uint32_t interrupt_delay_lower_active_mask(
     interrupt_execution_source_t source) {
   uint32_t mask = 0U;
   const uint32_t priority = interrupt_delay_source_priority(source);
-  if (priority < INTERRUPT_PRIORITY_VCLOCK_TIMEPOP &&
-      g_interrupt_priority_runtime.qtimer1.active) {
-    mask |= INTERRUPT_DELAY_SOURCE_BIT_QTIMER1;
+  if (priority < INTERRUPT_PRIORITY_QTIMER1_FOLLOWON &&
+      g_interrupt_priority_runtime.followon.active) {
+    mask |= INTERRUPT_DELAY_SOURCE_BIT_QTIMER1_FOLLOWON;
   }
   if (priority < INTERRUPT_PRIORITY_CONTINUATION &&
       g_interrupt_priority_runtime.continuation.active) {
@@ -4342,8 +4401,7 @@ static bool interrupt_delay_source_active(
 
 // Publish a predecessor only when the target was still pending at the
 // predecessor's exit and the predecessor's priority could actually have blocked
-// it.  Sequence-guarded publication keeps the lower-priority QTimer1 reader
-// coherent if another science ISR arrives while it is copying the latch.
+// it. QTimer1 is an equal-priority blocker for the other physical captures.
 static void interrupt_delay_publish_blocker(
     interrupt_execution_source_t blocker,
     interrupt_execution_source_t target,
@@ -4452,6 +4510,7 @@ static void interrupt_delay_note_isr_exit(
   // A target that appeared during the blocker is still attributed correctly,
   // but its duration remains unquantified without a request-time witness.
   const uint32_t pending_mask_at_exit = interrupt_delay_arrival_pending_mask();
+  if (source == interrupt_execution_source_t::QTIMER1 && !pending_mask_at_exit) return;
   const uint32_t exit_dwt = ARM_DWT_CYCCNT;
   const uint32_t blocker_wall_cycles = exit_dwt - entry_dwt;
 
@@ -4743,7 +4802,9 @@ static void interrupt_delay_attach_interval_history(
 static bool interrupt_priority_readback_all_match(void) {
   bool match =
       interrupt_nvic_priority_read((uint32_t)IRQ_QTIMER1) ==
-          INTERRUPT_PRIORITY_VCLOCK_TIMEPOP &&
+          INTERRUPT_PRIORITY_SCIENCE &&
+      interrupt_nvic_priority_read((uint32_t)QTIMER1_FOLLOWON_IRQ) ==
+          INTERRUPT_PRIORITY_QTIMER1_FOLLOWON &&
       interrupt_nvic_priority_read((uint32_t)IRQ_GPIO6789) ==
           INTERRUPT_PRIORITY_SCIENCE &&
       interrupt_nvic_priority_read(INTERRUPT_HANDOFF_IRQ_NUMBER) ==
@@ -4991,16 +5052,23 @@ static inline void capture_ring_commit_isr(interrupt_capture_ring_t<T, N>& ring,
 }
 
 template <typename T, uint32_t N>
-static bool capture_ring_push_isr(interrupt_capture_ring_t<T, N>& ring,
-                                  interrupt_handoff_source_diag_t& diag,
-                                  T packet) {
+static bool capture_ring_publish_isr(interrupt_capture_ring_t<T, N>& ring,
+                                     interrupt_handoff_source_diag_t& diag,
+                                     const T& packet) {
   uint32_t head;
   T* slot = capture_ring_acquire_isr(ring, diag, head);
   if (!slot) return false;
-  packet.sequence = interrupt_capture_sequence_next_isr();
   *slot = packet;
   capture_ring_commit_isr(ring, head);
   return true;
+}
+
+template <typename T, uint32_t N>
+static bool capture_ring_push_isr(interrupt_capture_ring_t<T, N>& ring,
+                                  interrupt_handoff_source_diag_t& diag,
+                                  T packet) {
+  packet.sequence = interrupt_capture_sequence_next_isr();
+  return capture_ring_publish_isr(ring, diag, packet);
 }
 
 template <typename T, uint32_t N>
@@ -6070,19 +6138,19 @@ static void interrupt_handoff_configure(void) {
 }
 
 // ============================================================================
-// Priority-16 shared QTimer1 capture and Priority-0 science capture
+// Priority-0 QTimer1 capture and its Priority-16 software follow-on
 // ============================================================================
 
 static __attribute__((always_inline)) inline void
-qtimer1_defuse_vclock_priority16(void) {
+qtimer1_defuse_vclock_priority0(void) {
   // Preserve the established QTimer1 disable/clear/readback sequence exactly;
-  // source defusing is Priority-16 work, but compare rearm is not.
+  // the compare remains disabled until P32 rearms it.
   IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].CSCTRL &= ~TMR_CSCTRL_TCF1EN;
   qtimer1_vclock_clear_compare_flag();
 }
 
 static __attribute__((always_inline)) inline void
-qtimer1_defuse_timepop_priority16(void) {
+qtimer1_defuse_timepop_priority0(void) {
   // CH2 is one-shot across the execution-class boundary.  Disable and double-
   // clear the source; foreground TimePop may choose the next target only after
   // the captured fact has completed custody.
@@ -6096,7 +6164,7 @@ qtimer_defuse_ocxo_priority0(IMXRT_TMR_t& module, uint8_t channel) {
 }
 
 static __attribute__((always_inline)) inline bool
-qtimer1_capture_vclock_priority16(
+qtimer1_capture_vclock_priority0(
     uint32_t isr_entry_dwt_raw,
     uint16_t service_low16,
     uint32_t counter_read_dwt,
@@ -6105,36 +6173,25 @@ qtimer1_capture_vclock_priority16(
   const uint32_t target = g_vclock_heartbeat_next_counter32;
   const uint16_t target_low16 = g_vclock_heartbeat_target_low16;
   const uint16_t compare_low16 = IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].COMP1;
-  qtimer1_defuse_vclock_priority16();
+  qtimer1_defuse_vclock_priority0();
 
-  // Every member is assigned explicitly; avoid a compiler-generated packet
-  // memset in the Priority-16 capture path.
-  vclock_capture_packet_t packet;
-  packet.sequence = 0U;
+  auto& packet = g_vclock_followon.packet;
+  packet.sequence = interrupt_capture_sequence_next_isr();
   packet.isr_entry_dwt_raw = isr_entry_dwt_raw;
   packet.arrival = arrival;
-  packet.preempted_after_entry =
-      g_interrupt_priority_runtime.qtimer1.preempted_during_current_entry;
+  packet.preempted_after_entry = false; // All physical captures share P0.
   packet.target_counter32 = target;
   packet.target_low16 = target_low16;
   packet.service_low16 = service_low16;
   packet.compare_low16 = compare_low16;
   packet.entry_to_counter_cycles = counter_read_dwt - isr_entry_dwt_raw;
   packet.ch2_compare_pending = ch2_compare_pending;
-  if (capture_ring_push_isr(g_vclock_capture_ring,
-                                  g_handoff_vclock,
-                                  packet)) {
-    return true;
-  }
-
-  // Keepalive recovery is requested at Priority 16 and executed at Priority 32.
-  g_vclock_capture_overrun_rearm_request_count++;
+  g_vclock_followon.publish();
   return true;
 }
 
 static __attribute__((always_inline)) inline bool
-qtimer1_service_ch2_flag_priority16(uint32_t isr_entry_dwt_raw,
-                                   uint32_t ch2_csctrl) {
+qtimer1_capture_ch2_priority0(uint32_t isr_entry_dwt_raw, uint16_t ch2_csctrl) {
   const bool interrupt_enabled =
       (ch2_csctrl & TMR_CSCTRL_TCF1EN) != 0U;
   const bool software_armed = g_qtimer1_ch2_compare_armed;
@@ -6168,7 +6225,7 @@ qtimer1_service_ch2_flag_priority16(uint32_t isr_entry_dwt_raw,
       g_qtimer1_ch2_armed_target_counter32 = 0U;
       g_qtimer1_ch2_armed_target_low16 = 0U;
     }
-    qtimer1_defuse_timepop_priority16();
+    qtimer1_defuse_timepop_priority0();
     return false;
   }
 
@@ -6182,69 +6239,97 @@ qtimer1_service_ch2_flag_priority16(uint32_t isr_entry_dwt_raw,
   g_qtimer1_ch2_armed_target_low16 = 0U;
   g_qtimer1_ch2_fact_outstanding = true;
   dmb_barrier();
-  qtimer1_defuse_timepop_priority16();
+  qtimer1_defuse_timepop_priority0();
   g_qtimer1_ch2_valid_capture_count++;
 
-  ch2_capture_packet_t packet{};
+  auto& packet = g_ch2_followon.packet;
+  packet.sequence = interrupt_capture_sequence_next_isr();
   packet.isr_entry_dwt_raw = isr_entry_dwt_raw;
   packet.target_counter32 = target_counter32;
-  if (!capture_ring_push_isr(g_ch2_capture_ring,
-                                   g_handoff_ch2,
-                                   packet)) {
-    // The hardware rail remains defused.  Priority 32/foreground will recover
-    // scheduler custody rather than inventing or repeating the lost edge.
-    g_timepop_foreground_rearm_requested = true;
-    g_process_interrupt_foreground_pending = true;
-  }
+  g_ch2_followon.publish();
   return true;
+}
+
+static void qtimer1_followon_isr(void) {
+  const uint32_t entry = ARM_DWT_CYCCNT;
+  auto& diag = g_interrupt_priority_runtime.followon;
+  interrupt_isr_diag_enter(diag, entry);
+  interrupt_note_adc_preemption();
+
+  // CH1 has a short wake-to-deadline budget. Never spin or call a client in P0.
+  g_action_wake.deliver(timepop_action_service_priority16);
+
+  // Every channel is independent. An arrival during this pass pends another
+  // pass even if we have already inspected that channel. P32 merges by the
+  // original P0 sequence, including across a later PPS/OCXO interrupt.
+  g_vclock_followon.deliver([](const vclock_capture_packet_t& packet) {
+    if (!capture_ring_publish_isr(g_vclock_capture_ring, g_handoff_vclock, packet))
+      ++g_vclock_capture_overrun_rearm_request_count;
+    interrupt_handoff_request_isr(packet.isr_entry_dwt_raw);
+  });
+  g_ch2_followon.deliver([](const ch2_capture_packet_t& packet) {
+    if (!capture_ring_publish_isr(g_ch2_capture_ring, g_handoff_ch2, packet)) {
+      g_timepop_foreground_rearm_requested = true;
+      g_process_interrupt_foreground_pending = true;
+    }
+    interrupt_handoff_request_isr(packet.isr_entry_dwt_raw);
+  });
+  interrupt_isr_diag_exit(diag, entry);
 }
 
 static void qtimer1_isr(void) {
   const uint32_t isr_entry_dwt_raw = ARM_DWT_CYCCNT;
-  interrupt_isr_diag_enter(
-      g_interrupt_priority_runtime.qtimer1, isr_entry_dwt_raw);
-  const interrupt_arrival_capture_t arrival =
-      interrupt_delay_capture_entry_fast(
-          interrupt_execution_source_t::QTIMER1);
+  // Snapshot causes at entry. A disabled CH0 can still show a stale match
+  // during reprogramming. CH1 in WRITE_ARMED belongs to DMA, including TCF1.
+  const uint16_t ch0 = IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].CSCTRL;
+  const uint16_t ch2 = IMXRT_TMR1.CH[QTIMER1_TIMEPOP_CH].CSCTRL;
+  const bool heartbeat =
+      qtimer1_interrupt_match(ch0, TMR_CSCTRL_TCF1, TMR_CSCTRL_TCF1EN);
+  const bool action = g_timepop_action_state == timepop_action_state_t::ARMED &&
+      qtimer1_interrupt_match(IMXRT_TMR1.CH[QTIMER1_ACTION_CH].CSCTRL,
+                              TMR_CSCTRL_TCF1, TMR_CSCTRL_TCF1EN);
+  // CH0 service witness only, never used as the timestamp.
+  const uint16_t service = heartbeat ? qtimer1_ch0_counter_now() : 0U;
+  const uint32_t counter_dwt = heartbeat ? ARM_DWT_CYCCNT : 0U;
+  auto& diag = g_interrupt_priority_runtime.qtimer1;
+  interrupt_isr_diag_enter(diag, isr_entry_dwt_raw);
   interrupt_note_adc_preemption();
+  interrupt_note_followon_preemption();
   if (g_interrupt_priority_runtime.continuation.active) {
     g_interrupt_priority_runtime.qtimer1_preempted_continuation_count++;
-    g_interrupt_priority_runtime.continuation
-        .preempted_by_higher_tier_count++;
+    g_interrupt_priority_runtime.continuation.preempted_by_higher_tier_count++;
   }
 
-  const uint32_t vclock_csctrl =
-      IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].CSCTRL;
-  const uint32_t ch2_csctrl =
-      IMXRT_TMR1.CH[QTIMER1_TIMEPOP_CH].CSCTRL;
-  bool handoff_needed = false;
-
-  // Same-vector matches share one entry coordinate and one Priority-32 pend.
-  if ((vclock_csctrl & TMR_CSCTRL_TCF1) != 0U) {
-    const uint16_t service_low16 =
-        IMXRT_TMR1.CH[QTIMER1_VCLOCK_CH].CNTR;
-    const uint32_t counter_read_dwt = ARM_DWT_CYCCNT;
-    constexpr uint16_t enabled_match = TMR_CSCTRL_TCF1 | TMR_CSCTRL_TCF1EN;
-    handoff_needed |= qtimer1_capture_vclock_priority16(
-        isr_entry_dwt_raw, service_low16, counter_read_dwt,
-        (ch2_csctrl & enabled_match) == enabled_match, arrival);
+  interrupt_arrival_capture_t arrival;
+  bool followon = false;
+  if (heartbeat) {
+    arrival = interrupt_delay_capture_entry_fast(interrupt_execution_source_t::QTIMER1);
+    followon = qtimer1_capture_vclock_priority0(
+        isr_entry_dwt_raw, service, counter_dwt,
+        qtimer1_interrupt_match(ch2, TMR_CSCTRL_TCF1, TMR_CSCTRL_TCF1EN), arrival);
+  } else {
+    // TimePop-only entry: retain blocker evidence without consuming VCLOCK's
+    // arrival latch. No later timer read can supply an event coordinate.
+    arrival.pending_mask_at_entry = interrupt_delay_arrival_pending_mask();
   }
-  if ((ch2_csctrl & TMR_CSCTRL_TCF1) != 0U) {
-    handoff_needed |=
-        qtimer1_service_ch2_flag_priority16(isr_entry_dwt_raw, ch2_csctrl);
+  if ((ch2 & TMR_CSCTRL_TCF1) != 0U) {
+    followon |= qtimer1_capture_ch2_priority0(isr_entry_dwt_raw, ch2);
   }
-  // Capture existing CH0/CH2 facts first. The new lane cannot consume or clear
-  // either source. With no action armed, no CH1 register is read here.
-  if (g_timepop_action_state == timepop_action_state_t::ARMED) {
-    timepop_action_service_priority16(isr_entry_dwt_raw);
+  if (action) {
+    if (IMXRT_TMR1.CH[QTIMER1_ACTION_CH].COMP1 != g_timepop_action_compare)
+      __builtin_trap();
+    qtimer_disable_compare(IMXRT_TMR1, QTIMER1_ACTION_CH);
+    g_action_wake.packet = isr_entry_dwt_raw;
+    g_action_wake.publish();
+    followon = true;
   }
-  if (handoff_needed) {
-    interrupt_handoff_request_isr(isr_entry_dwt_raw);
+  if (followon) {
+    NVIC_SET_PENDING(QTIMER1_FOLLOWON_IRQ);
   }
-  interrupt_isr_diag_exit(
-      g_interrupt_priority_runtime.qtimer1, isr_entry_dwt_raw);
+  interrupt_isr_diag_exit(diag, isr_entry_dwt_raw);
   interrupt_delay_note_isr_exit(
       interrupt_execution_source_t::QTIMER1, isr_entry_dwt_raw, arrival);
+  __asm__ volatile ("dsb" ::: "memory");
 }
 
 template <uint8_t CHANNEL>
@@ -7688,7 +7773,7 @@ static void interrupt_features_foreground_flush(void) {
   uint8_t observed_edge_authority = 0U;
   uint32_t generation = 0U;
 
-  // BASEPRI=16 masks QTimer1 and continuation while preserving Priority 0 science.
+  // BASEPRI=16 masks both software stages while leaving P0 capture live.
   const uint32_t prior = interrupt_priority0_guard_enter();
   if (!g_interrupt_feature_pending.dirty) {
     interrupt_priority0_guard_exit(prior);
@@ -8077,9 +8162,17 @@ void process_interrupt_enable_irqs(void) {
 
   interrupt_handoff_configure();
 
-  // Priority 16: shared native VCLOCK CH0 + TimePop CH2 vector.
+  // Install both consumers before opening the shared hardware vector.
+  NVIC_DISABLE_IRQ(QTIMER1_FOLLOWON_IRQ);
+  attachInterruptVector(QTIMER1_FOLLOWON_IRQ, qtimer1_followon_isr);
+  NVIC_SET_PRIORITY(QTIMER1_FOLLOWON_IRQ, INTERRUPT_PRIORITY_QTIMER1_FOLLOWON);
+  NVIC_CLEAR_PENDING(QTIMER1_FOLLOWON_IRQ);
+  NVIC_ENABLE_IRQ(QTIMER1_FOLLOWON_IRQ);
+  interrupt_handoff_barrier();
+
+  // Priority 0: shared VCLOCK CH0 + TimePop CH1/CH2 capture.
   attachInterruptVector(IRQ_QTIMER1, qtimer1_isr);
-  NVIC_SET_PRIORITY(IRQ_QTIMER1, INTERRUPT_PRIORITY_VCLOCK_TIMEPOP);
+  NVIC_SET_PRIORITY(IRQ_QTIMER1, INTERRUPT_PRIORITY_SCIENCE);
   NVIC_ENABLE_IRQ(IRQ_QTIMER1);
 
   // Priority 0: sparse sovereign science captures.
@@ -8560,7 +8653,7 @@ static FLASHMEM Payload cmd_report_priorities(const Payload&) {
   Payload payload;
   payload.add("report", "INTERRUPT_PRIORITIES");
   payload.add("topology",
-              "P0_SCIENCE_AND_PHOTODIODE__P16_QTIMER1__P32_CONTINUATION__P48_ADC_HIGH");
+              "P0_SCIENCE_PHOTODIODE_QTIMER1__P16_FOLLOWON__P32_CONTINUATION__P48_ADC_HIGH");
   payload.add("basepri_mask_threshold",
               INTERRUPT_PRIORITY0_PRESERVING_BASEPRI);
   payload.add("current_ipsr", interrupt_ipsr());
@@ -8577,8 +8670,12 @@ static FLASHMEM Payload cmd_report_priorities(const Payload&) {
 
   add_irq_priority_report(
       payload, "qtimer1", (uint32_t)IRQ_QTIMER1,
-      INTERRUPT_PRIORITY_VCLOCK_TIMEPOP,
+      INTERRUPT_PRIORITY_SCIENCE,
       g_interrupt_priority_runtime.qtimer1);
+  add_irq_priority_report(
+      payload, "followon", (uint32_t)QTIMER1_FOLLOWON_IRQ,
+      INTERRUPT_PRIORITY_QTIMER1_FOLLOWON,
+      g_interrupt_priority_runtime.followon);
   add_irq_priority_report(
       payload, "ocxo1", (uint32_t)IRQ_QTIMER2,
       INTERRUPT_PRIORITY_SCIENCE,
@@ -8636,7 +8733,7 @@ static FLASHMEM Payload cmd_report_priorities(const Payload&) {
   payload.add("science_preempted_continuation_count",
               (uint32_t)g_interrupt_priority_runtime
                   .science_preempted_continuation_count);
-  payload.add("vclock_dwt_capture_class", "PRIORITY16_OBSERVED");
+  payload.add("vclock_dwt_capture_class", "PRIORITY0_OBSERVED");
   payload.add("ocxo_dwt_capture_class", "PRIORITY0_SOVEREIGN");
   return payload;
 }
@@ -8673,10 +8770,13 @@ static FLASHMEM Payload cmd_report_status(const Payload&) {
   payload.add("ocxo_rollover_owner", "VCLOCK_HEARTBEAT");
   payload.add("ocxo_boundary_period_ticks", OCXO_ONE_SECOND_TICKS);
   payload.add("priority_topology",
-              "SCIENCE_0_PHOTODIODE_0_QTIMER1_16_CONTINUATION_32_ADC_HIGH_48");
+              "SCIENCE_0_PHOTODIODE_0_QTIMER1_0_FOLLOWON_16_CONTINUATION_32_ADC_HIGH_48");
   payload.add("priority0_science", INTERRUPT_PRIORITY_SCIENCE);
+  payload.add("priority0_qtimer1", INTERRUPT_PRIORITY_SCIENCE);
+  payload.add("priority16_qtimer1_followon", INTERRUPT_PRIORITY_QTIMER1_FOLLOWON);
+  // Retain the legacy field for clients that report the P16 service tier.
   payload.add("priority16_vclock_timepop",
-              INTERRUPT_PRIORITY_VCLOCK_TIMEPOP);
+              INTERRUPT_PRIORITY_QTIMER1_FOLLOWON);
   payload.add("priority32_continuation",
               INTERRUPT_PRIORITY_CONTINUATION);
   payload.add("priority0_photodiode", INTERRUPT_PRIORITY_PHOTODIODE);
@@ -8767,8 +8867,8 @@ static FLASHMEM Payload cmd_report_cadence(const Payload&) {
   payload.add("ocxo_boundary_period_ticks", OCXO_ONE_SECOND_TICKS);
   payload.add("ocxo_arm_window_ticks", OCXO_ARM_WINDOW_TICKS);
   payload.add("ocxo_min_arm_lead_ticks", OCXO_MIN_ARM_LEAD_TICKS);
-  payload.add("rollover_owner", "VCLOCK_PRIORITY16_HEARTBEAT");
-  payload.add("vclock_rearm_context", "PRIORITY16_HANDOFF");
+  payload.add("rollover_owner", "VCLOCK_PRIORITY0_HEARTBEAT");
+  payload.add("vclock_rearm_context", "PRIORITY32_HANDOFF");
   payload.add("counter_authority", "AUTHORED_COMPARE_TARGET");
   payload.add("ambient_counter_role", "WITNESS_ONLY");
   add_ocxo_lane_report(payload, "ocxo1", OCXO1_BINDING);
