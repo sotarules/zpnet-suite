@@ -4,6 +4,7 @@
 #include "photons_pd_out.h"
 #include "photons_nor14.h"
 #include "photons_forensics.h"
+#include "photons_draconian.h"
 #include <stdint.h>
 
 // ============================================================================
@@ -266,13 +267,14 @@ enum class photons_core_state_t : uint8_t {
   LOW_SUPPORT,
   CENSORED,
   BROAD_POPULATION,
-  FILTERED
+  FILTERED,
+  BYPASS
 };
-
-enum class draconian_state_t : uint8_t { EMPTY, THIN, CLIPPED, WIDE, JUMP, SPLIT, KEEP };
 
 struct photons_core_snapshot_t {
   draconian_state_t selection = draconian_state_t::EMPTY;
+  uint8_t warmup_s = 0;
+  bool earlier_peak = false;
   uint32_t before_count = 0, peak_lo = 0, peak_hi = 0;
   Double before_mean_cycles = 0_D;
   photons_core_state_t state = photons_core_state_t::NO_SAMPLES;

@@ -198,7 +198,7 @@ def _timing(lap, width):
     else:
         role = "warning" if source == "FIXED" else "error"
         reason = _REASONS.get(lap["reason"], lap["reason"].replace("_", " "))
-        label = ("FIXED 0.33" if source == "FIXED" else "UNAVAILABLE") + "  " + reason
+        label = (f"FIXED {lap['fall_weight']:.2f}" if source == "FIXED" else "UNAVAILABLE") + "  " + reason
     value = "-" if lap["lap_ns"] is None else f"{lap['lap_ns']:,.6f} ns"
     lines = [PanelLine(("title", f"LAP NOW  {value}   "), (role, label))]
     hour = lap.get("lap_buckets", {}).get("60_min")
@@ -424,6 +424,8 @@ class WeightPage:
         if not row or stale:
             return [title, "Waiting for live PHOTONS data."]
         c = row.get("nor14_calibration")
+        if c and c.get("mode") == "RISE_ONLY":
+            return _rise_panel(row, width)
         if c and c.get("mode") == "NOR15":
             return _nor15_panel(row, width)
         if not c or c.get("sensor") not in ("q", "high1") or not c.get("gate"):
@@ -623,6 +625,11 @@ def _visits(grids):
     return rows
 
 
+def _rise_panel(row, width):
+    return [_title("NOR14   RISE ONLY"), "Temporary paired rise. Learning paused.",
+            "", *_timing(row["nor12r"], width)]
+
+
 def _nor15_panel(row, width):
     c = row["nor14_calibration"]
     dac = row.get("laser_dac") or {}
@@ -641,6 +648,8 @@ def render(row, stale, cache, width=120):
                 PanelLine(("warning", "Waiting for live PHOTONS data." if not row
                            else "PHOTONS feed paused. Waiting for fresh readings."))]
     c = row.get("nor14_calibration")
+    if c and c.get("mode") == "RISE_ONLY":
+        return _rise_panel(row, width)
     if c and c.get("mode") == "NOR15":
         return _nor15_panel(row, width)
     if not c or c.get("sensor") not in ("q", "high1") or not c.get("gate"):

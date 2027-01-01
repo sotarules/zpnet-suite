@@ -103,6 +103,8 @@ def watch(stream, count, override):
                 primary = f"{model} LAP" if canonical else "q lap" if is_q else "TEMP lap"
                 status = f"{'source/reason':29}" if canonical else f"{'status':12}"
                 note = "FIXED uses wF 0.33." if canonical else "Lookup values and predictions only."
+                if cal["mode"] == "RISE_ONLY":
+                    note = "Paired rise only, wF and b both zero."
                 if cal.get("lookup"):
                     note = "Continuous lookup."
                 print(f"PI {cal['mode']} {cal['profile']}   {note} Laps in ns.")
@@ -144,14 +146,65 @@ def watch(stream, count, override):
     return 0
 
 
+def rise_check(rows):
+    """Compare the same accepted seconds, newest first, up to the mode boundary."""
+    from statistics import mean, stdev
+    rises, falls = [], []
+    last = first = None
+    for row in rows:
+        lap = row["lap"] or {}
+        if lap.get("policy") != nor12r.RISE_ONLY:
+            break
+        seq = int(row["seq"])
+        if first is not None and seq != first - 1:
+            raise ValueError(f"PHOTONS sequence gap at {seq}")
+        if last is None:
+            last = seq
+        first = seq
+        if lap["source"] == "UNAVAILABLE":
+            if lap["lap_ns"] is not None or lap["n"]:
+                raise ValueError(f"Held LAP at {seq} has data")
+            continue
+        p = row["pair"]
+        if (lap["source"] != "FIXED" or lap["reason"] != "RISE_ONLY" or
+                lap["fall_weight"] != 0 or lap["b_ns"] != 0 or not p["n"] or lap["n"] != p["n"]):
+            raise ValueError(f"Invalid rise-only decision at {seq}")
+        tick = 1e9 / p["cps"]
+        rise = tick * p["r"] / p["n"]
+        if abs(lap["lap_ns"] - rise) > 1e-9:
+            raise ValueError(f"Saved LAP differs from paired rise at {seq}")
+        rises.append(rise)
+        falls.append(tick * p["f2"] / (2*p["n"]))
+    if last is None:
+        raise ValueError("Latest saved second is not RISE_ONLY")
+    print(f"SEQ {first}..{last}   verified LAP = RL {len(rises)}/{last-first+1} seconds")
+    if len(rises) < 2:
+        raise ValueError("Need at least two accepted seconds for scatter")
+    for name, data in (("RISE", rises), ("FALL", falls)):
+        print(f"{name}  mean {mean(data):.6f} ns   SD {1000*stdev(data):.1f} ps")
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", type=int, default=10, metavar="N", help="number of PHOTONS rows")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live", type=int, default=10, metavar="N", help="number of PHOTONS rows")
+    mode.add_argument("--rise-check", type=int, metavar="N", help="verify up to N saved rise-only seconds")
     parser.add_argument("--fall-weight", type=alpha.weight, help="LOCAL override in [0, 1]")
     args = parser.parse_args(argv[1:])
     if args.live < 1:
         parser.error("--live requires a positive count")
     try:
+        if args.rise_check is not None:
+            if args.rise_check < 2 or args.fall_weight is not None:
+                parser.error("--rise-check requires N >= 2 and no local override")
+            from types import SimpleNamespace
+            from zpnet.shared.report_db import campaign_rows
+            opts = SimpleNamespace(fast=False, batch_size=32, batch_pause=.5, read_backoff=4)
+            sql = """SELECT id, schema #>> '{}' AS report_schema, sequence #>> '{}' AS seq,
+                     nor12r - 'lap_buckets' AS lap, photons->'nor14' AS pair"""
+            return rise_check(campaign_rows(None, sql, opts, descending=True,
+                                            include_nor12=True, limit=args.rise_check))
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(8)
             sock.connect("/tmp/zpnet_pubsub_tap.sock")

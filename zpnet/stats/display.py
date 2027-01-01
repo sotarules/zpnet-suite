@@ -37,6 +37,7 @@ LAP_HOLDS = {
 }
 FIXED_NOTES = {f"FIXED 0.33 {reason}" for reason in
                ("WARMUP", "NO_DIRECTION", "NO_COVERAGE", "ADC", "THRESHOLD")}
+FIXED_NOTES.add("FIXED 0.00 RISE_ONLY")
 UNAVAILABLE_NOTES = {"UNAVAILABLE " + reason for reason in LAP_HOLDS}
 CONTROL_REASONS = (
     "STARTUP", "HARD FAILURE", "RECOVERY", "STATS RESET", "REPAIR", "SHUTDOWN",
@@ -76,7 +77,7 @@ def photons_section(frame):
             if grade not in ("PRIOR", "ENDPOINT", "BRIDGE", "WEAK", "LEGACY",
                               "DIRECT", "SINGLE", "REPEATED"):
                 grade = "---"
-            if nominal:
+            if nominal or frame.get("lap_reason") == "RISE_ONLY":
                 grade = "FIXED"
             high = frame["lap_model"] in (HIGH1_MODEL, "NOR15")
             axis = "HIGH1" if high else "q"
@@ -105,6 +106,10 @@ def photons_section(frame):
     status = frame.get("photons_cal_status")
     revision = frame.get("lap_revision")
     rev = f" · REV {revision}" if type(revision) is int else ""
+    if mode == "RISE_ONLY":
+        if frame.get("lap_source") == "FIXED":
+            return panel("RISE ONLY", "amber", "PAIRS", frame.get("photons_pairs"), "pairs")
+        return panel("RISE ONLY · HOLD", "red", LAP_HOLDS.get(frame.get("lap_reason"), "NO LAP"))
     if mode == "NOR15":
         ready = frame.get("science_ready") == "NOMINAL"
         source = frame.get("lap_source")

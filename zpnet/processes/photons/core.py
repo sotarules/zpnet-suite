@@ -1840,6 +1840,8 @@ class AnalysisState:
             nor15.apply(row)
         else:
             calibration.apply(row)
+            if campaign is None and _nor14_rise:
+                nor12r.select_rise_only(row)
         if campaign is None or campaign.get("lap_model") in nor12r.PAIRED_MODELS:
             # A live QFI4 row owns one population. Discard the provisional
             # admission, including RAW scatter, before counting these pairs.
@@ -2009,6 +2011,7 @@ _checkpoint_store = CheckpointStore(open_db)
 _state_lock = threading.Lock()
 _calibration = Automatic(open_db)
 _nor15_enabled = False
+_nor14_rise = False  # Session only. Never restore the switch from a persisted row.
 
 _campaign_lock = threading.Lock()
 _recovery_lock = threading.RLock()
@@ -11170,6 +11173,8 @@ def cmd_start(args: Optional[dict]) -> dict:
         return {"success": False, "message": "Wait for a current RAW LAP before START"}
 
     with _campaign_lock:
+        if _nor14_rise or latest_lap.get("policy") == nor12r.RISE_ONLY:
+            return dict(success=False, message="Disable NOR14_RISE and wait for the next normal fragment")
         if use15 != _nor15_enabled:
             return dict(success=False, message="Wait for the selected LAP model to publish")
         if not _current_drive_receipt(latest_photons):
@@ -13417,6 +13422,10 @@ def cmd_nor14_cal_info(args: Optional[dict]) -> Dict[str, Any]:
                 lap = (_latest_photons or {}).get("nor12r")
                 if not lap or lap.get("profile") in (None, payload.get("profile")):
                     payload["lap"] = copy.deepcopy(lap)
+                    if lap and lap.get("policy") == nor12r.RISE_ONLY:
+                        trial = copy.deepcopy(_latest_photons["nor14_calibration"])
+                        payload.update(mode=trial["mode"], policy=trial["policy"], seed=trial["seed"],
+                                       latest=trial, gate=trial["gate"])
         return dict(success=True, message="OK", payload=payload)
     except Exception as exc:
         return dict(success=False, message=str(exc))
@@ -13532,6 +13541,31 @@ def cmd_temperature_target(args: Optional[dict]) -> Dict[str, Any]:
     return {"success": True, "message": "OK", "payload": settings}
 
 
+def cmd_nor14_rise(args):
+    """Switch only ambient paired LAP. The last published row records actual use."""
+    global _nor14_rise
+    if args:
+        if set(args) != {"enable"} or str(args["enable"]) not in ("0", "1"):
+            return dict(success=False, message="Use NOR14_RISE enable=1 or enable=0")
+        busy = _campaign_control_gate("NOR14_RISE")
+        if busy is not None:
+            return busy
+        with _campaign_lock:
+            if _active_campaign is not None or _closing_campaigns:
+                return dict(success=False, message="Stop LANTERN and wait for STOP to close")
+            if _nor15_enabled and str(args["enable"]) == "1":
+                return dict(success=False, message="Stop NOR15 before selecting NOR14_RISE")
+            _nor14_rise = str(args["enable"]) == "1"
+    with _state_lock:
+        row = _latest_photons or {}
+        lap = row.get("nor12r") or {}
+        return dict(success=True, message="Session only. Changes apply on the next fragment.",
+                    payload=dict(requested=_nor14_rise, published=lap.get("policy") == nor12r.RISE_ONLY,
+                                 sequence=row.get("sequence"), reason=lap.get("reason"),
+                                 fall_weight=lap.get("fall_weight"), lap_ns=lap.get("lap_ns"),
+                                 rise_ns=(row.get("nor14_alpha") or {}).get("rise_ns")))
+
+
 def _select_nor15(enabled, args):
     global _nor15_enabled
     busy = _campaign_control_gate("NOR15")
@@ -13541,6 +13575,8 @@ def _select_nor15(enabled, args):
         if _active_campaign is not None or _closing_campaigns:
             return dict(success=False, message="Stop LANTERN and wait for STOP to close")
         if enabled:
+            if _nor14_rise:
+                return dict(success=False, message="Disable NOR14_RISE before selecting NOR15")
             dac = _laser_dac.snapshot()
             threshold = nor15.pin(dac)["threshold_mv"]
             if dac.get("threshold_mv") != threshold:
@@ -13559,6 +13595,7 @@ def _select_nor15(enabled, args):
 
 
 COMMANDS = {
+    "NOR14_RISE": cmd_nor14_rise,
     "NOR15_START": lambda args: _select_nor15(True, args),
     "NOR15_STOP": lambda args: _select_nor15(False, args),
     "TEMPERATURE_TARGET": cmd_temperature_target,

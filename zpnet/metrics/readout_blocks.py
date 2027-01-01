@@ -2106,9 +2106,11 @@ def _photons_rolling_rows(payloads: list[dict]) -> list[dict]:
         # Keep older q decisions out of the HIGH1 voltage column and vice versa.
         last_lap = payloads[-1].get("nor12r") or {}
         schema, lap_model = last_lap.get("schema"), last_lap.get("model")
+        policy = last_lap.get("policy")
         while (start and payloads[start - 1]["photons"]["voltage_normalization"]["model_id"] == model
                and (payloads[start - 1].get("nor12r") or {}).get("schema") == schema
                and (payloads[start - 1].get("nor12r") or {}).get("model") == lap_model
+               and (payloads[start - 1].get("nor12r") or {}).get("policy") == policy
                and (payloads[start - 1].get("laser_dac") or {}).get("threshold_mv") == threshold
                and (payloads[start - 1].get("servo") or {}).get("target_q") == target_q
                and bool((payloads[start - 1].get("servo") or {}).get("enabled")) == tracking

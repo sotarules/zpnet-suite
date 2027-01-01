@@ -718,6 +718,7 @@ def live_status():
               f"minute pending {'yes' if gate['pending'] else 'no'}")
     lap = info.get('lap') or {}
     if lap.get('model') in nor12r.Q_MODELS:
+        fixed = 'FIXED 0.00' if lap.get('policy') == nor12r.RISE_ONLY else 'FIXED 0.33'
         reason = '' if lap['source'] in PREDICTIONS else f" ({lap['reason']})"
         print(f"{lap['model']}  seq {lap['sequence']}  revision {lap['revision']}  {lap.get('application',lap['source'])}{reason}"
               f"  wF {fmt(lap['fall_weight'],6)}  LAP {fmt(lap['lap_ns'],6)} ns  RAW {fmt(lap['raw_ns'],6)} ns")
@@ -725,7 +726,7 @@ def live_status():
         if hour:
             print(f"Instrument 1 h  APPLIED {hour['applied_seconds']} s  INTERPOLATED {hour.get('interpolated_seconds',0)} s"
                   f"  CLAMPED {hour.get('clamped_seconds',0)} s  PROVISIONAL {hour.get('provisional_seconds',0)} s"
-                  f"  FIXED 0.33 {hour['fixed_seconds']} s"
+                  f"  {fixed} {hour['fixed_seconds']} s"
                   f"  unavailable {hour['unavailable_seconds']} s  missing {hour['missing_seconds']} s"
                   f"\n  all {fmt(hour['mean_lap_ns'],6)} ns  APPLIED only {fmt(hour['applied_mean_lap_ns'],6)} ns"
                   f"  applied revision {hour['applied_revision'] if hour.get('applied_revision') is not None else 'n/a'}")

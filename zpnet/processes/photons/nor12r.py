@@ -28,6 +28,25 @@ def raw_result(row):
 # A missing optical index can still leave a sound pair of edges. A failed
 # acquisition, lost pin or model mismatch cannot be repaired by changing wF.
 _FIXED_REASONS = {"WARMUP", "NO_DIRECTION", "NO_COVERAGE", "ADC", "THRESHOLD"}
+_PREDICTIONS = ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL")
+RISE_ONLY = "RISE_ONLY_V1"
+
+
+def select_rise_only(row):
+    """Use the paired rise on admitted ambient seconds. Keep AUTO's objects private."""
+    auto = row["nor14_calibration"]
+    edge = row["nor14_alpha"]
+    rise = edge["rise_ns"]
+    row["nor14_alpha"] = dict(edge, fall_weight=0., lap_ns=rise)
+    # Tag holds too. Neither the live learner nor archived discovery owns these rows.
+    trial = row["nor14_calibration"] = dict(
+        auto, mode="RISE_ONLY", policy=RISE_ONLY, auto_status=auto["status"],
+        gate=dict(auto["gate"], reason="RISE_ONLY", pending=False),
+        seed=0., fixed_ns=rise, weight_sd=None, weight_se=None)
+    for key in ("application", "quality", "lookup", "b_ns"):
+        trial.pop(key, None)
+    if auto["status"] in _PREDICTIONS or auto["status"] in _FIXED_REASONS:
+        trial.update(status="RISE_ONLY", fall_weight=0., b_ns=0., lap_ns=rise)
 
 
 def q_result(row, *, model=None):
@@ -48,9 +67,9 @@ def q_result(row, *, model=None):
         reason = edge["status"]
     elif raw is None:
         reason = "NO_ACCEPTED_RACES"
-    elif reason in ("APPLIED", "INTERPOLATED", "CLAMPED", "PROVISIONAL"):
+    elif reason in _PREDICTIONS:
         source = reason
-    elif reason in _FIXED_REASONS:
+    elif reason in _FIXED_REASONS or reason == "RISE_ONLY":
         source = "FIXED"
     lap = weight = flight = None
     n = 0

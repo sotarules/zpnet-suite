@@ -68,6 +68,29 @@ class Production(unittest.TestCase):
             start_after_sequence=len(self.counts), nor14_pin=self.rig.svc.pin(),
             lap_bookend_window="60_min", lap_model=model)
 
+    def test_temporary_rise_only(self):
+        from tests.photons_nor14_alpha import sample, rise_check
+        switch = core.COMMANDS["NOR14_RISE"]
+        with patch.multiple(core, _nor14_rise=False, _nor15_enabled=False,
+                            _campaign_control_gate=lambda name: None):
+            normal = self.publish(1)["nor12r"]
+            self.assertTrue(switch(dict(enable="1"))["success"])
+            a, hold, b = self.publish(1), self.publish(1, off=True), self.publish(1)
+            self.assertIsNone(hold["nor12r"]["lap_ns"])
+            for x in (a, b):
+                lap = x["nor12r"]
+                self.assertEqual(sample(x, None)[1]["rise_ns"], lap["lap_ns"])
+                self.assertEqual((lap["fall_weight"], lap["b_ns"]), (0., 0.))
+                self.assertEqual(x["nor14_calibration"]["mode"], "RISE_ONLY")
+            self.assertEqual(b["lap_scatter"]["windows"]["60_sec"]["n"], 2)
+            self.assertEqual(rise_check(dict(seq=x["sequence"], lap=x["nor12r"],
+                                             pair=x["photons"].get("nor14")) for x in (b, hold, a)), 0)
+            self.assertTrue(switch(dict(enable="0"))["success"])
+            back = self.publish(1)
+            self.assertEqual(back["nor12r"]["lap_ns"], normal["lap_ns"])
+            self.assertEqual(back["lap_scatter"]["windows"]["60_sec"]["n"], 1)
+
+
     def test_same_weight_distinct_sources_and_unavailable(self):
         first = self.publish(1)
         lap = first["nor12r"]

@@ -25,7 +25,7 @@ NOR12R and NOR13-B record their Pi corrections separately from RAW timing.
 R500 and QFI4 preserve RAW. NOR14-Q, NOR14-QFI and NOR14-HIGH1 combine measured
 pairs using the recorded coefficient and applied offset. INTERPOLATED bridges
 missing levels. CLAMPED identifies endpoint use. PROVISIONAL marks a fast QFI
-estimate pending a precision visit. FIXED marks the 0.33 fallback.
+estimate pending a precision visit. FIXED marks the 0.33 fallback or a tagged rise-only trial.
 NOR-H adds a linear adjustment from the same fragment's HIGH1 mean.
 NOR-H10T adds a second term from the BME PD sample recorded by the producer.
 NOR11 and NOR-H variants verify raw LAP from the retained cycle mean and fragment DWT rate.
@@ -50,7 +50,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from zpnet.processes.photons import nor14_alpha as alpha
-from zpnet.processes.photons.nor12r import PAIRED_MODELS, Q_SCHEMA
+from zpnet.processes.photons.nor12r import PAIRED_MODELS, Q_SCHEMA, RISE_ONLY
 from zpnet.processes.photons.nor14_calibration import BRACKET_PROFILE, MIN_SEPARATION_NS
 from zpnet.shared.report_db import add_read_arguments, validate_read_arguments, campaign_rows
 
@@ -328,7 +328,12 @@ def check_nor14q(photons, raw, result, threshold=270):
     if qfi:
         check_qfi_capture(photons)
     w = finite(result['fall_weight'], f'{model} wF')
-    if source == 'FIXED':
+    trial = result.get('policy') == RISE_ONLY
+    if trial:
+        if (not qfi or model == NOR15_MODEL or source != 'FIXED' or result['reason'] != 'RISE_ONLY'
+                or w != 0 or result.get('b_ns') != 0):
+            raise ValueError('Invalid rise-only LAP')
+    elif source == 'FIXED':
         if w != .33 or result['reason'] not in ('WARMUP', 'NO_DIRECTION', 'NO_COVERAGE', 'ADC', 'THRESHOLD'):
             raise ValueError(f'{model} fixed fallback must use 0.33 with a recorded reason')
     elif (source not in Q_PREDICTIONS or (source == 'PROVISIONAL' and not qfi)
@@ -356,7 +361,7 @@ def check_nor14q(photons, raw, result, threshold=270):
             elif (result['revision'] not in (1, 2) or threshold != SERVO_THRESHOLD_MV
                   or result['n'] != inputs or result['delta_ns'] < 1 or result.get('b_ns', 0.)):
                 raise ValueError('Legacy NOR15 mismatch')
-    elif result['reason'] not in ('ADC', 'THRESHOLD'):
+    elif result['reason'] not in ('ADC', 'THRESHOLD') and not (trial and result['q'] is None):
         low, high = pd['low1_mv'], pd['high1_mv']
         if not (pd_low_statistics(pd)['count'] and low < threshold < high):
             raise ValueError(f'{model} requires an observed threshold crossing')
@@ -846,7 +851,7 @@ def print_report(args, rows, older, failures, no_pd=0, checked_windows=None):
     print('Models: NOR1=fragment HIGH; NOR2=HeatCool1 HIGH60; NOR3=HighLow1 linear; NOR4=HighLow2 quadratic HIGH60; NOR5=HighLow3 quadratic HIGH5; NOR6=unfitted zero baseline at 440 mV; NOR7=NOR6-1 linear residual; NONE=raw timing; NOR8=synthetic temperature; NOR9=NOR8 plus bounded RTD; NOR9.1=NOR8 plus uncapped RTD; NOR10=directional prototype; NOR11=raw timing with HIGH1 telemetry')
     print('R500 (NOR14-Q) and QFI4 (NOR14-QFI or NOR14-HIGH1) preserve firmware RAW and use paired edges. INTERPOLATED bridges missing levels. '
           'CLAMPED identifies endpoint use. '
-          'PROVISIONAL uses a fast QFI estimate pending a precision visit. FIXED uses 0.33.')
+          'PROVISIONAL uses a fast QFI estimate pending a precision visit. FIXED uses 0.33 or 0 for RISE_ONLY.')
     print('Historical NOR13-B: Pi LAP = RAW + 39.89854 * (MID - 270) / (HIGH5 - LOW5) at fixed drive.')
     print('RAW, ADJUSTMENT and PUBLISHED below are firmware values, before any Pi correction.')
     print('NOR10 and NOR11 record the completed fragment HIGH1 mean for voltage diagnostics. Archived rows use their recorded source.')
