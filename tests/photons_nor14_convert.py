@@ -21,7 +21,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from zpnet.processes.photons import nor14_calibration as cal, nor14_history
-from zpnet.processes.photons.nor14_auto import DEFAULT_SEED
+from zpnet.processes.photons.nor14_auto import DEFAULT_SEED, require_learned_341
 
 
 def require_stopped():
@@ -70,6 +70,8 @@ def prepare(db, names, all_profiles, weights_only):
             continue
         print(f"{name}   candidate revision {old['revision']} -> {old['revision'] + 1}", flush=True)
         new = cal.to_high1(old)
+        if new["settings"].get("drive") == "SERVO_Q" and new["q_settings"]["threshold_mv"] == 341:
+            require_learned_341(new)
         seconds = 0
         if old["reference"] and not weights_only:
             if old["schema"] == cal.Q_SCHEMA:

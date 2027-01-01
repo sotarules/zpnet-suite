@@ -639,7 +639,7 @@ struct photodiode_early_window_t {
 };
 static photodiode_early_window_t g_photodiode_early_window{};
 
-static constexpr uint32_t PHOTODIODE_EARLY_TRACE_CAPACITY = 8U;
+static constexpr uint32_t PHOTODIODE_EARLY_TRACE_CAPACITY = 4U;
 struct photodiode_early_record_t {
   photodiode_window_t window;
   photodiode_early_window_t edges;
@@ -672,7 +672,7 @@ bool interrupt_photodiode_early_miss(uint32_t launch_dwt, int32_t& rise,
   return true;
 }
 
-static constexpr uint32_t PHOTODIODE_LAUNCH_TRACE_CAPACITY = 8U;
+static constexpr uint32_t PHOTODIODE_LAUNCH_TRACE_CAPACITY = 4U;
 struct photodiode_launch_trace_t {
   uint64_t bracket_bins[INTERRUPT_PHOTODIODE_LAUNCH_BRACKET_MAX_CYCLES + 1U];
   uint64_t over_limit_armed_windows;
@@ -1157,9 +1157,10 @@ static_assert(DESCRIPTORS[INTERRUPT_SUBSCRIBER_INDEX_OCXO2].kind ==
                   interrupt_subscriber_kind_t::OCXO2,
               "OCXO2 descriptor index changed");
 
-static interrupt_subscriber_runtime_t g_subscribers[MAX_INTERRUPT_SUBSCRIBERS]{};
-static_assert(INTERRUPT_SUBSCRIBER_INDEX_OCXO2 < MAX_INTERRUPT_SUBSCRIBERS,
-              "subscriber runtime array cannot hold the static OCXO bindings");
+// Each runtime owns a dispatch queue. Allocate only the statically bound lanes.
+static_assert(INTERRUPT_SUBSCRIBER_COUNT <= MAX_INTERRUPT_SUBSCRIBERS,
+              "interrupt subscriber count exceeds configured limit");
+static interrupt_subscriber_runtime_t g_subscribers[INTERRUPT_SUBSCRIBER_COUNT]{};
 static uint32_t g_subscriber_count = 0;
 
 static interrupt_subscriber_runtime_t* runtime_at_exact(

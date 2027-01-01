@@ -85,4 +85,29 @@ int main() {
   assert(row.r0_changes==1 && row.lr_changes==1 && row.last.lr==0x2020);
   assert(page.edge[1].rows[0].launch_n==1 && !page.edge[1].rows[0].r0_changes);
   assert(!c.targets.launch.contains(0x2038) && !c.targets.foreground.contains(0xfff));
+
+  // Same PC with different exceptions forces a full linear probe. Saturating
+  // the optional PC table must leave every timing bin and the other edge intact.
+  f.pc=0x1234;
+  for (unsigned i=0; i<128; ++i) {
+    f.exception=i;
+    c.pair(0,f,ELIGIBLE,3100,i);
+    c.select(i);
+  }
+  f.exception=0;
+  c.pair(0,f,DELAYED,3110,127); // existing PC still updates when full
+  c.pair(1,f,ON_TIME,3080,127);
+  c.cut(s,6,true);
+  const auto& full=c.pages[c.active^1];
+  assert(full.edge[0].overflow==128-Table::SLOTS && !full.edge[1].overflow);
+  unsigned hits=0;
+  for (const auto& entry:full.edge[0].rows) {
+    assert(entry.timing.n && entry.last.pc==f.pc);
+    hits+=entry.timing.n;
+    if (!entry.last.exception) assert(entry.delayed==1 && entry.high==3110);
+  }
+  assert(hits==Table::SLOTS+1 && s.edge[0].peak[ELIGIBLE]==128);
+  assert(s.edge[1].pairs[ON_TIME].n==1 && !c.pages[c.active].edge[0].overflow);
+  c.select(127);
+  assert(!c.live.edge[0].peak[DELAYED] && !c.live.edge[1].peak[ON_TIME]);
 }

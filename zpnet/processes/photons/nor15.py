@@ -1,8 +1,8 @@
 """NOR15 paired LAP. The fixed weight never operates the drive."""
-from zpnet.processes.photons import nor14_alpha, nor14_calibration as cal
-from zpnet.processes.photons.servo import MIN_CODE, Q_MIN_CODE, Q_WINDOW, QFI341_TARGET, rise_drive_ok
+from zpnet.processes.photons import nor12r, nor14_alpha, nor14_calibration as cal
+from zpnet.processes.photons.servo import MIN_CODE, Q_MIN_CODE, Q_WINDOW, rise_drive_ok
 from zpnet.shared.photons_voltage import (
-    NOR15_MODEL, Q_MODEL, QFI4_ACQUISITION_ID, NOR11_MODEL, photons_race_health, SERVO_THRESHOLD_MV,
+    NOR15_MODEL, QFI4_ACQUISITION_ID, NOR11_MODEL, photons_race_health, SERVO_THRESHOLD_MV,
 )
 
 # Prior 1.85 V step 1 only. Threshold is an operator-confirmed physical setting.
@@ -175,11 +175,13 @@ def readiness(row, *, rtd_witness=None):
     label = status if active else "FIXED"
     ready = not servo.get("enabled")
     drive = drive_ok(dac)
-    # QFI and paired rise share the same physical envelope at this operating point.
-    qfi341 = (lap.get("model") == Q_MODEL and c.get("mode") in ("AUTO", "FROZEN")
-              and c.get("sensor") == "q" and c.get("threshold_mv") == dac.get("threshold_mv") == 341
-              and dac.get("mode") == "SERVO_Q" and dac.get("servo_target_q") == QFI341_TARGET)
-    paired341 = qfi341 or (not pinned and c.get("mode") == "RISE_ONLY" and dac.get("threshold_mv") == 341)
+    # Both NOR14 axes use the same SERVO-Q envelope as paired rise.
+    auto341 = (not pinned and c.get("mode") in ("AUTO", "FROZEN")
+               and c.get("threshold_mv") == dac.get("threshold_mv") == 341
+               and dac.get("mode") == "SERVO_Q"
+               # Older applied rows predate the profile target witness and required 0.380.
+               and dac.get("servo_target_q") == c.get("target_q", .380))
+    paired341 = auto341 or (not pinned and c.get("mode") == "RISE_ONLY" and dac.get("threshold_mv") == 341)
     tolerance = RISE_Q_TOLERANCE if paired341 else SCIENCE_Q_TOLERANCE
     if paired341:
         drive = rise_drive_ok(dac)
@@ -287,11 +289,14 @@ def readiness(row, *, rtd_witness=None):
     if lap.get("lap_ns") is None and not blocked:
         blocked.append(lap.get("reason") or "NO_LAP")
     # The source can be PROVISIONAL even when a learned weight was applied.
-    if qfi341 and lap.get("lap_ns") is not None:
-        if lap.get("application") != "APPLIED":
-            blocked.append("QFI_NOT_APPLIED")
+    if auto341 and lap.get("lap_ns") is not None:
+        model = nor12r.NOR14_MODELS.get(c.get("sensor"))
+        if not model or lap.get("model") != model:
+            blocked.append("NOR14_AXIS_MISMATCH")
+        elif lap.get("application") != "APPLIED":
+            blocked.append(model.removeprefix("NOR14-") + "_NOT_APPLIED")
         elif lap.get("quality") == "PRIOR":
-            blocked.append("QFI_PRIOR_ONLY")
+            blocked.append(model.removeprefix("NOR14-") + "_PRIOR_ONLY")
     filling = (paired341 and blocked == ["POPULATION"] and 0 < n == span < 600
                and lap.get("lap_ns") is not None)
     lamp("SCIENCE_READY", not blocked, "READY", "WARMUP" if filling else "HOLD",

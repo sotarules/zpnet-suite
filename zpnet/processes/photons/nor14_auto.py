@@ -14,7 +14,7 @@ import uuid
 
 from zpnet.processes.photons import nor12r, nor14_calibration as cal, nor14_history
 from zpnet.processes.photons.nor14_site import MAX_CONTEXT_MS, MAX_MPH, RADIUS_M, evidence
-from zpnet.processes.photons.servo import QFI341_TARGET
+from zpnet.processes.photons.servo import RISE_Q_MIN, RISE_Q_MAX
 
 
 SITE = "Peninsula"
@@ -68,16 +68,22 @@ def _matches_profile(row, model):
                  or model["core_algorithm"] == row["photons"]["core"].get("algorithm")))
 
 
-def _require_qfi341(model):
-    """Only a measured local Q curve can take over from paired rise."""
-    if (not model or model["schema"] != cal.POOLED_SCHEMA or model["sensor"] != "q"
+def require_learned_341(model):
+    """The publication axis must have its own measured evidence. Q still owns the drive."""
+    if (not model or model["schema"] != cal.POOLED_SCHEMA or model["sensor"] not in nor12r.NOR14_MODELS
             or model.get("reference_policy") != cal.FIRST_PAIRED or not model.get("core_algorithm")
             or model["q_settings"]["threshold_mv"] != 341
-            or model["settings"]["drive"] != "SERVO_Q"
-            or model["settings"].get("target_q") != QFI341_TARGET):
-        raise ValueError("Select a 341 mV FIRST_PAIRED QFI profile trained with SERVO-Q at 0.380")
-    if not model["reference"] or not (model["curves"][cal.POOLED] or model.get("provisional")):
-        raise ValueError("Wait for a paired reference and a learned QFI coefficient in RISE_ONLY")
+            or model["settings"]["drive"] != "SERVO_Q"):
+        raise ValueError("Select a 341 mV FIRST_PAIRED NOR14 profile trained with SERVO-Q")
+    target = model["settings"].get("target_q")
+    if target is None or not RISE_Q_MIN <= target <= RISE_Q_MAX:
+        raise ValueError(f"Expected a profile target_q in {RISE_Q_MIN:.3f}..{RISE_Q_MAX:.3f}")
+    sensor = model["sensor"]
+    curve = model["high1"] if sensor == "high1" else model
+    if not model["reference"] or not (curve["curves"][cal.POOLED] or curve.get("provisional")):
+        raise ValueError(f"Wait for a paired reference and a learned {nor12r.NOR14_MODELS[sensor]} "
+                         "coefficient in RISE_ONLY")
+    return target
 
 
 class Parking:
@@ -244,20 +250,24 @@ class Automatic:
             logging.exception("[photons/nor14] cannot look up %s", self.parking.name)
         self.gate = self.parking.check({}, self.site, "WAITING_FOR_PHOTONS")
 
-    def require_qfi341(self, row=None):
+    def require_nor14_341(self, row=None):
         """Check the committed selection without resetting either learner."""
         with self.lock:
             if self.error:
                 raise ValueError(self.error)
             model = self.ambient.snapshot[0] if self.ambient else self.loaded
-            _require_qfi341(model)
+            target = require_learned_341(model)
             if row is not None:
                 self._boundary(row)
-                if row["nor14_calibration"]["q"] is None:
-                    raise ValueError("Wait for a measured Q before switching to 341 mV QFI")
+                c = row["nor14_calibration"]
+                if c["q"] is None:
+                    raise ValueError("Wait for a measured Q before switching to 341 mV NOR14")
+                if model["sensor"] == "high1" and c["high1"]["high1_mv"] is None:
+                    raise ValueError("Wait for a measured HIGH1 before switching to NOR14-HIGH1")
                 cal.require_rise_capture(row, cal.configuration(row))
                 if not _matches_profile(row, model):
                     raise ValueError(f"Current acquisition, algorithm or drive differs from {self.profile}")
+            return target
 
     def pin(self):
         """Command boundary. Capture a *committed* version, never a pending fit."""
@@ -373,7 +383,7 @@ class Automatic:
             )
         elif threshold == 341 and settings["drive"] == "SERVO_Q":
             # Validate the actual publication revision, including restored pins.
-            _require_qfi341(model)
+            require_learned_341(model)
         if cal.epoch(row) != run.epoch:
             run.reset_live()
             run.epoch = cal.epoch(row)

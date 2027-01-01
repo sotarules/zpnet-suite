@@ -2498,6 +2498,14 @@ def photons_detail_readout() -> list[str]:
     threshold = (live.get("laser_dac") or {}).get("threshold_mv")
     if threshold is not None and not stale:
         line += f"  THRESHOLD: {threshold:g} mV"
+    # Same one-second HIGH1 as the mV table, independent of the active LAP model.
+    high1 = _to_float(_path_get(live, "photons.pd_out.high1_mv"))
+    if stale:
+        line += "  HIGH1: STALE"
+    elif high1 is None or not math.isfinite(high1):
+        line += "  HIGH1: --- mV"
+    else:
+        line += f"  HIGH1: {high1:.3f} mV"
     tone, note = ("idle", "STALE") if stale else advisory(live)
     line = NormalizationLine(line, tone, note)
     raw = normalization == "RAW"

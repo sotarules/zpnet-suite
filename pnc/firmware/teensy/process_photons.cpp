@@ -2019,10 +2019,13 @@ struct race_row_t {
   race_example_t shortest, longest;
   uint32_t high_uv, low_uv;
 };
-static constexpr uint32_t RACE_HISTORY = 60U, RACE_PAGE = 12U;
+// REPORT_RACES keeps two diagnostic pages. Acquisition and CORE keep their own data.
+static constexpr uint32_t RACE_PAGE = 12U;
+static constexpr uint32_t RACE_HISTORY = 2U * RACE_PAGE;
 static race_row_t g_race_live{};
 static photons_pathology_t g_pathology{};
 static_assert(PHOTONS_ENVELOPE_BINS == 128);
+static_assert(sizeof(pf::Collector) <= 10240U, "PHOTONS forensic RAM2 budget");
 alignas(32) static pf::Collector pilot DMAMEM;
 static bool pf_requested = false;
 
@@ -2073,7 +2076,7 @@ struct alignas(PHOTONS_RAM2_CACHE_LINE_BYTES) race_history_t {
   race_row_t rows[RACE_HISTORY];
 };
 static race_history_t g_race_history DMAMEM;
-static_assert(sizeof(race_history_t) <= 16384U, "PHOTONS race history RAM2 budget");
+static_assert(sizeof(race_history_t) <= 6656U, "PHOTONS race history RAM2 budget");
 static uint32_t g_race_next, g_race_count;
 
 // Nearest ranks over ALL CORE inputs, including seed replay and unpaired
@@ -3861,8 +3864,8 @@ static const photons_fragment_snapshot_t& photons_report_fragment_snapshot(void)
 
 // PHOTONS_FRAGMENT is a bounded, single-owner foreground serializer. Every
 // schema node that can exceed Payload's inline store is explicitly FIXED; the
-// few proven-inline leaves remain ordinary local Payloads. Dedicated canonical
-// and nested byte stores live in cache-line-aligned RAM2. Every Payload control block --
+// few proven-inline leaves remain ordinary local Payloads. Canonical and nested
+// fixed byte stores live in cache-line-aligned RAM2. Every Payload control block --
 // pointer/capacity guards, mutation generation, and contract fingerprint -- lives
 // in ordinary RAM1 with its sole foreground owner.  A RAM2 backing-store injury
 // therefore cannot silently rewrite the ownership metadata that is meant to
@@ -3929,31 +3932,15 @@ static Payload g_photons_fragment_root(
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_envelope, 2048U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_core, 2048U);
 
-// LANTERN V1.0 adds autonomous-race rejection/reference testimony to the
-// PHOTONS_RACE object.  The old 1536-byte store was sized for the 25-field
-// cadence-era object. Include cadence and pending-return witnesses plus
-// the nested flight_ns Welford. Keep explicit fixed custody with schema headroom.
-// Explicit acquisition bounds and four uint64 rejection reasons (total/delta).
-// Include live-width provenance without reducing the existing numeric headroom.
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_race, 4608U);
-// Allow for the CH1 target, origin and loss counters as well as the two
-// ADC populations. The directory and values share this fixed allocation.
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_pd_out, 1536U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_voltage_normalization, 2048U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_raw_cycles, 1024U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_projection, 1024U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_science, 3072U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_science_accepted, 768U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_science_excluded, 768U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_science_reasons, 512U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_stats, 4096U);
+// FRAGMENT has a single foreground owner. add_object copies the serialized
+// child before returning, then the builder clears it for the next sibling.
+// Each live depth has its own fixed Payload and backing store. The largest
+// section is race, the largest child is the rolling checkpoint. Welford
+// can be nested inside a child (science -> accepted -> raw_cycles).
+// Envelope and CORE are also used outside FRAGMENT and stay independent.
+PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_section, 4608U);
+PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_child, 2048U);
 PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_welford, 512U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_ppb_buckets, 1024U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_ppb_checkpoint, 2048U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_campaign, 768U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_campaign_stats, 512U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_recovery, 1024U);
-PHOTONS_FRAGMENT_FIXED_RAM2(g_photons_fragment_interrupt, 1280U);
 
 #undef PHOTONS_FRAGMENT_FIXED_RAM2
 
@@ -5119,46 +5106,17 @@ static Payload& photons_fragment_payload(
     const photons_fragment_snapshot_t& f) {
   photons_foreground_owner_assert(photons_foreground_owner_t::FRAGMENT);
   Payload& root = g_photons_fragment_root;
-  Payload& race = g_photons_fragment_race;
-  Payload& pd_out = g_photons_fragment_pd_out;
-  Payload& voltage_normalization = g_photons_fragment_voltage_normalization;
-  Payload& raw = g_photons_fragment_raw_cycles;
-  Payload& projection = g_photons_fragment_projection;
-  Payload& science = g_photons_fragment_science;
-  Payload& accepted = g_photons_fragment_science_accepted;
-  Payload& excluded = g_photons_fragment_science_excluded;
-  Payload& reasons = g_photons_fragment_science_reasons;
-  Payload& stats = g_photons_fragment_stats;
-  Payload& ppb_buckets = g_photons_fragment_ppb_buckets;
-  Payload& ppb_checkpoint = g_photons_fragment_ppb_checkpoint;
-  Payload& campaign = g_photons_fragment_campaign;
-  Payload& campaign_stats = g_photons_fragment_campaign_stats;
-  Payload& recovery = g_photons_fragment_recovery;
-  Payload& interrupt = g_photons_fragment_interrupt;
 
   photons_fragment_root_verify_quiescent(f.sequence);
   root.clear();
-  race.clear();
-  voltage_normalization.clear();
-  raw.clear();
-  projection.clear();
-  science.clear();
-  accepted.clear();
-  excluded.clear();
-  reasons.clear();
-  stats.clear();
-  ppb_buckets.clear();
-  ppb_checkpoint.clear();
-  campaign.clear();
-  campaign_stats.clear();
-  recovery.clear();
-  interrupt.clear();
+  g_photons_fragment_section.clear();
+  g_photons_fragment_child.clear();
 
   root.add("schema", "PHOTONS_FRAGMENT_V1");
   root.add("sequence", f.sequence);
   root.add("publish_count", f.publish_count);
 
-  pd_out.clear();
+  Payload& pd_out = g_photons_fragment_section;
   pd_out.add("pin", PHOTODIODE_ANALOG_PIN);
   pd_out.add("adc_bits", 12U);
   pd_out.add("acquisition", "HIGH1_QT1_CH1_DMA");
@@ -5258,6 +5216,7 @@ static Payload& photons_fragment_payload(
   instrument.add("projected_laps_this_fragment",
                  f.projected_laps_this_fragment);
 
+  Payload& race = g_photons_fragment_section;
   race.add("schema", "PHOTONS_RACE_V1");
   race.add("accounting", "TIMEPOP_CADENCE_V1");
   race.add("pending_return_count", f.race_pending_return_count);
@@ -5334,6 +5293,7 @@ static Payload& photons_fragment_payload(
       race, "flight_ns", f.race_flight_this_fragment);
   instrument.add_object("race", race);
   race.clear();
+  Payload& voltage_normalization = g_photons_fragment_section;
   voltage_normalization.add("schema", "PHOTONS_VOLTAGE_NORMALIZATION_V1");
   voltage_normalization.add("model_id", PHOTONS_LAP_MODEL);
   voltage_normalization.add("application", PHOTONS_LAP_APPLICATION);
@@ -5356,6 +5316,7 @@ static Payload& photons_fragment_payload(
   photons_payload_add_envelope(instrument, "envelope", f.envelope);
   photons_payload_add_core(instrument, "core", f.core);
 
+  Payload& raw = g_photons_fragment_section;
   raw.add("valid", f.raw_cycles.valid);
   raw.add("completed_lap_count", f.raw_cycles.completed_lap_count);
   raw.add("static_prediction_valid",
@@ -5385,6 +5346,7 @@ static Payload& photons_fragment_payload(
   instrument.add_object("raw_cycles", raw);
   raw.clear();
 
+  Payload& projection = g_photons_fragment_section;
   projection.add("anchor_cache_valid",
                  f.projection.anchor_cache_valid);
   projection.add("anchor_pps_count",
@@ -5413,12 +5375,14 @@ static Payload& photons_fragment_payload(
   instrument.add_object("projection", projection);
   projection.clear();
 
+  Payload& science = g_photons_fragment_section;
   science.add("schema", "PHOTONS_SCIENCE_V2");
   science.add("valid", f.science.valid);
   science.add("candidate_count", f.science.candidate_count);
   science.add("candidates_this_fragment",
               f.science.candidates_this_fragment);
 
+  Payload& accepted = g_photons_fragment_child;
   accepted.add("count", f.science.accepted.count);
   accepted.add("count_this_fragment",
                f.science.accepted.count_this_fragment);
@@ -5431,6 +5395,7 @@ static Payload& photons_fragment_payload(
 
   // Re-derive on the wire boundary as well: even the convenience fields in the
   // immutable snapshot are not granted exclusion-population authority.
+  Payload& excluded = g_photons_fragment_child;
   excluded.add(
       "count",
       photons_lap_science_excluded_count_from_reasons(
@@ -5446,6 +5411,7 @@ static Payload& photons_fragment_payload(
   science.add_object("excluded", excluded);
   excluded.clear();
 
+  Payload& reasons = g_photons_fragment_child;
   reasons.add("projection_invalid",
               f.science.exclusion_reasons.projection_invalid);
   reasons.add("seed_disagreement",
@@ -5509,6 +5475,7 @@ static Payload& photons_fragment_payload(
   instrument.add_object("science", science);
   science.clear();
 
+  Payload& stats = g_photons_fragment_section;
   stats.add("schema", "PHOTONS_INSTRUMENT_STATS_V1");
   stats.add("lap_semantics", "MEAN_LAP_NS_V1");
   stats.add("acquisition_id", PHOTONS_ACQUISITION_ID);
@@ -5526,6 +5493,7 @@ static Payload& photons_fragment_payload(
   photons_payload_add_welford(
       stats, "lap_time", f.stats.lap_time_welford);
 
+  Payload& ppb_buckets = g_photons_fragment_child;
   photons_payload_add_lap_value(
       ppb_buckets, "60_sec", f.stats.lap_buckets.second_60);
   photons_payload_add_lap_value(
@@ -5550,6 +5518,7 @@ static Payload& photons_fragment_payload(
 
   const photons_fragment_ppb_checkpoint_delta_snapshot_t& checkpoint =
       f.stats.rolling_ppb_checkpoint;
+  Payload& ppb_checkpoint = g_photons_fragment_child;
   ppb_checkpoint.add("schema", "PHOTONS_PPB_CHECKPOINT_DELTA_V1");
   ppb_checkpoint.add("valid", checkpoint.valid);
   ppb_checkpoint.add("rolling_sequence", checkpoint.rolling_sequence);
@@ -5592,6 +5561,7 @@ static Payload& photons_fragment_payload(
   stats.clear();
 
 
+  Payload& recovery = g_photons_fragment_section;
   recovery.add("restored", f.recovery.restored);
   recovery.add("proof_pending", f.recovery.proof_pending);
   recovery.add("proof_advanced", f.recovery.proof_advanced);
@@ -5624,6 +5594,7 @@ static Payload& photons_fragment_payload(
   instrument.add_object("recovery", recovery);
   recovery.clear();
 
+  Payload& interrupt = g_photons_fragment_section;
   interrupt.add("subscribed", f.interrupt_subscribed);
   interrupt.add("active", f.interrupt_active);
   interrupt.add("irq_count", f.interrupt_irq_count);
@@ -5666,6 +5637,7 @@ static Payload& photons_fragment_payload(
   instrument.clear();
 
   if (f.campaign.present) {
+    Payload& campaign = g_photons_fragment_section;
     campaign.add("schema", "LANTERN_FRAGMENT_V1");
     campaign.add("campaign", f.campaign.campaign);
     campaign.add("start_after_sequence", f.campaign.start_after_sequence);
@@ -5675,6 +5647,7 @@ static Payload& photons_fragment_payload(
       campaign.add("stop_after_sequence", f.campaign.stop_after_sequence);
     }
 
+    Payload& campaign_stats = g_photons_fragment_child;
     campaign_stats.add("lap_count", f.campaign.lap_count);
     campaign_stats.add("total_lap_gnss_ns", f.campaign.total_lap_gnss_ns);
     if (f.campaign.lap_count != 0ULL) {

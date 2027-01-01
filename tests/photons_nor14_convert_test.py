@@ -39,6 +39,35 @@ class Conversion(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown"):
             cli.profiles(self.selection, [cal.BRACKET_PROFILE], False)
 
+    def test_servo_q_341_requires_evidence_on_the_publication_axis(self):
+        m = model()
+        m.update(reference_policy=cal.FIRST_PAIRED, core_algorithm="DRACONIAN_V5_PEAK_DESCENT")
+        m["settings"].update(drive="SERVO_Q", dac=None, threshold_mv=341, target_q=.380)
+        m["q_settings"]["threshold_mv"] = 341
+        with patch.object(cal.Store, "selection", return_value=self.selection), \
+             patch.object(cal.Store, "load", return_value=m):
+            # A populated HIGH1 curve is sufficient even if Q has no learned nodes.
+            _, plans = cli.prepare(MagicMock(), [], False, True)
+            _, new, seconds = plans["Peninsula3"]
+            self.assertEqual((new["sensor"], new["high1_from_revision"], seconds), ("high1", 7, 0))
+            for key in ("settings", "reference", "curves", "q_settings"):
+                self.assertEqual(new[key], m[key])
+            for key in ("curves", "provisional"):
+                self.assertEqual(new["high1"][key], m["high1"][key])
+            m["settings"]["target_q"] = .415
+            _, plans = cli.prepare(MagicMock(), [], False, True)
+            self.assertEqual(plans["Peninsula3"][1]["settings"]["target_q"], .415)
+            m["settings"]["target_q"] = .470
+            with self.assertRaisesRegex(ValueError, "0.460"):
+                cli.prepare(MagicMock(), [], False, True)
+            m["settings"]["target_q"] = .380
+            m["high1"]["curves"][cal.POOLED].clear()
+            cli.prepare(MagicMock(), [], False, True)  # Local provisional evidence.
+            m["high1"]["provisional"].clear()
+            m["provisional"] = {"76": dict(current_wf=.30)}
+            with self.assertRaisesRegex(ValueError, "NOR14-HIGH1"):
+                cli.prepare(MagicMock(), [], False, True)
+
     def test_apply_rechecks_owner_and_revision(self):
         db = MagicMock()
         with patch.object(cli.subprocess, "check_output", return_value="active\n"), \

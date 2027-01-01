@@ -226,7 +226,143 @@ class Production(unittest.TestCase):
         self.assertEqual(resumed["background"]["blocks"], 0)
         self.assertEqual(select(args)["payload"]["lap_ns"], ref["lap_ns"])
 
+    def test_commission_415_restart_and_preserve_341(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from tests import photons_commission_415 as commissioning
+        from tests.photons_nor14_calibration_test import set_high1
+        from zpnet.processes.photons.laser_dac import LaserDac
+
+        self.enterContext(redirect_stdout(StringIO()))
+        root = Path(self.enterContext(TemporaryDirectory()))
+        now = 0
+
+        def drive():
+            dac = LaserDac()
+            dac._read = lambda: 42000
+            dac._write = lambda cmd, value: None
+            servo = core.High1Servo(dac, lambda: True, lambda: now, lambda: now, hold_path=root/"hold")
+            return dac, servo
+
+        dac, servo = drive()
+        dac.set_code(42000)
+        servo.set_threshold(341)
+        servo.start("Q", .380)
+        self.enterContext(patch.multiple(core, _servo=servo, _laser_dac=dac, _nor14_rise=True,
+            _nor15_enabled=False, _NOR14_RISE_PATH=root/"rise", _campaign_control_gate=lambda _: None))
+
+        def capture(seq, temp):
+            nonlocal now
+            now = seq
+            x = automatic.row(seq, temp)
+            x["photons"]["core"]["algorithm"] = "DRACONIAN_V5_PEAK_DESCENT"
+            x.update(schema=core.PHOTONS_SCHEMA, laser_dac=dac.snapshot())
+            high = 427 if servo.target_q == .380 else 421
+            set_high1(x, high)
+            set_low1(x, (341 - high * servo.target_q) / (1 - servo.target_q))
+            x["pd_out_statistics"] = core._pd_out_statistics(x["photons"])
+            x["servo"] = servo.step(x, now)
+            return x
+
+        self.enterContext(patch(__name__ + ".row", capture))
+        self.publish(35)
+        at_retarget = []
+        def call(name, **args):
+            if name == "SERVO_TARGET":
+                at_retarget.append(self.rig.store.load("DracV_341"))
+            if name == "REPORT":
+                return dict(campaign_control_ready=True, latest_photons=core._latest_photons,
+                            lantern=dict(active=bool(core._active_campaign), closing_window_count=0))
+            result = core.COMMANDS[name](args)
+            self.assertTrue(result["success"], (name, result["message"]))
+            return result["payload"]
+
+        call("SET_CALIBRATION", profile="DracV_341", site="Peninsula", sensor="high1", lap="FIRST_PAIRED")
+        self.publish(425)
+        call("NOR14_RISE", enable=0)
+        self.publish(1)
+        old = self.rig.store.load("DracV_341")
+        def advance(seconds):
+            self.assertLess(now, 1300)
+            self.publish(seconds)
+
+        def restart():
+            nonlocal dac, servo
+            servo.suspend("SHUTDOWN")
+            self.rig.svc.close()
+            dac, servo = drive()
+            core._laser_dac, core._servo = dac, servo
+            saved = core._restore_nor14_rise()
+            servo.restore_hold(rise_only=core._nor14_rise, nor14_341=saved == "0")
+            self.rig.boot()
+            core._calibration = self.rig.svc
+            core._startup_photons_dac()
+
+        commissioning.commission("check", call, advance)
+        with patch.object(core, "_active_campaign", dict(campaign="Field")):
+            with self.assertRaisesRegex(RuntimeError, "LANTERN"):
+                commissioning.commission("apply", call, advance)
+        self.assertFalse(core._nor14_rise)
+        self.assertFalse(core.cmd_servo_target(dict(target_q=.415))["success"])
+
+        def interrupt(seconds):
+            advance(seconds)
+            if self.rig.svc.profile == "DracV_415":
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            commissioning.commission("apply", call, interrupt)
+        self.assertFalse(core.cmd_nor14_rise(dict(enable=0))["success"])
+        restart()
+        self.assertTrue(core._nor14_rise)
+        self.assertEqual(servo.target_q, .415)
+        self.publish(35)
+        commissioning.commission("apply", call, advance)
+        new = self.rig.store.load("DracV_415")
+        self.assertEqual((new["sensor"], new["settings"]["target_q"]), ("high1", .415))
+        self.assertTrue(new["curves"]["ALL"] and new["high1"]["curves"]["ALL"])
+        self.assertNotEqual(old["reference"]["sequence"], new["reference"]["sequence"])
+        self.assertEqual(self.rig.store.load("DracV_341", old["revision"]), old)
+        self.assertEqual(at_retarget, [self.rig.store.load("DracV_341")])
+        self.assertEqual(core._restore_nor14_rise(), "0")
+        restart()
+        self.publish(35)
+        self.assertTrue(servo.enabled)
+        self.assertEqual((servo.target_q, servo.info()["status"]), (.415, "LOCKED"))
+        commissioning.commission("verify", call, advance)
+        commissioning.commission("apply", call, advance)
+        self.assertEqual(self.rig.store.load("DracV_415", new["revision"]), new)
+        self.assertFalse(core.cmd_servo_target(dict(target_q=.380))["success"])
+        self.start(nor12r.HIGH1_MODEL)
+        pin = core._active_campaign["nor14_pin"]
+        self.assertEqual((pin["profile"], pin["sensor"]), ("DracV_415", "high1"))
+        frozen = self.publish(1)
+        self.assertEqual(frozen["nor14_calibration"]["mode"], "FROZEN")
+        self.assertEqual(frozen["nor14_calibration"]["target_q"], .415)
+        self.assertEqual(frozen["nor12r"]["revision"], pin["revision"])
+        self.assertEqual(frozen["nor12r"]["application"], "APPLIED")
+        core._active_campaign = None
+        servo.stop()
+        with self.assertLogs(level="WARNING"):
+            restart()
+        self.assertEqual(servo.info()["status"], "PAUSED")
+        self.assertFalse(core.cmd_servo_start(dict(mode="Q", target_q=.380))["success"])
+        self.assertEqual(call("SERVO_START", mode="Q")["target_q"], .415)
+        servo._save_q(.380)
+        with self.assertLogs(level="ERROR"):
+            restart()
+        self.assertEqual((servo.info()["status"], servo.info()["reason"]), ("FAULT", "CONTROL"))
+        self.assertFalse(servo.enabled)
+        self.assertEqual(self.rig.store.load("DracV_341", old["revision"]), old)
+        self.assertEqual(at_retarget, [self.rig.store.load("DracV_341")])
+
     def test_qfi341_apply_learn_pin_and_recover(self):
+        self._exercise_341("q", nor12r.Q_MODEL)
+
+    def test_high1_341_apply_learn_pin_and_recover(self):
+        self._exercise_341("high1", nor12r.HIGH1_MODEL)
+
+    def _exercise_341(self, sensor, model_name):
         from tests.photons_nor14_calibration_test import set_high1
         from zpnet.processes.photons.laser_dac import LaserDac
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -260,7 +396,10 @@ class Production(unittest.TestCase):
         def applied(x, mode):
             lap, c, edge = x["nor12r"], x["nor14_calibration"], x["nor14_alpha"]
             self.assertEqual((c["mode"], lap["model"], lap.get("application")),
-                             (mode, nor12r.Q_MODEL, "APPLIED"), c)
+                             (mode, model_name, "APPLIED"), c)
+            if sensor == "high1":
+                self.assertEqual(lap["fall_weight"], c["high1"]["fall_weight"])
+                self.assertIsNotNone(c["q_prediction"]["fall_weight"])
             self.assertNotEqual(lap["quality"], "PRIOR")
             self.assertGreater(lap["fall_weight"], 0)
             self.assertAlmostEqual(lap["lap_ns"], edge["rise_ns"] +
@@ -288,9 +427,31 @@ class Production(unittest.TestCase):
         self.assertFalse(core.cmd_nor14_cal_reset({})["success"])
         self.assertFalse(core.cmd_start(dict(campaign="Field"))["success"])  # Still a rise row.
         db.assert_not_called()
+        if sensor == "high1":
+            # Promote an active QFI profile offline, keeping the persisted AUTO selection.
+            self.assertEqual(self.publish(1)["nor12r"]["model"], nor12r.Q_MODEL)
+            self.rig.svc.close()
+            old = self.rig.store.load("DracV_341")
+            new = automatic.cal.to_high1(old)
+            run = SimpleNamespace(profile="DracV_341", token="convert", campaign=[None, 0, None],
+                                  mode="HIGH1_CONVERSION")
+            self.rig.store.record(run, new, {}, detail=0, changed=True)
+            self.rig.boot()
+            core._calibration = self.rig.svc
+            self.assertFalse(core.cmd_start(dict(campaign="StaleQ"))["success"])
+            db.assert_not_called()
         first = self.publish(1)
         applied(first, "AUTO")
+        if sensor == "high1":
+            self.assertEqual(first["nor12r"]["revision"], old["revision"] + 1)
+            self.assertEqual(self.rig.store.load("DracV_341", old["revision"]), old)
+            before = self.rig.svc.info()
         self.assertEqual(first["lap_scatter"]["windows"]["60_sec"]["n"], 1)
+        if sensor == "high1":
+            with patch.dict(first["nor14_calibration"]["high1"], high1_mv=None):
+                self.assertFalse(switch(dict(enable=0))["success"])
+            self.assertTrue(switch(dict(enable=0))["success"])
+            self.publish(300)  # Fresh service dwell after the offline conversion.
         prior = self.publish(179, 30.1)
         lap = applied(prior, "AUTO")
         self.assertNotAlmostEqual(lap["fall_weight"], .33)
@@ -302,7 +463,7 @@ class Production(unittest.TestCase):
         self.assertTrue(reply["success"], reply)
         master = json.loads(cur.execute.call_args.args[1][-1])
         pin = master["nor14_pin"]
-        self.assertEqual((pin["sensor"], pin["revision"]), ("q", report["revision"]))
+        self.assertEqual((pin["sensor"], pin["revision"]), (sensor, report["revision"]))
         self.assertEqual(set(pin["endpoint_medians"]), {"q", "high1_mv"})
         self.assertFalse(switch(dict(enable=1))["success"])
         core._active_campaign.pop("temperature_monitor")
@@ -465,7 +626,7 @@ class Production(unittest.TestCase):
         self.assertEqual(tick(431, low=286)["status"], "LOCKED")
         servo.suspend("SHUTDOWN")
         servo = loop()
-        servo.restore_hold(qfi341=True)
+        servo.restore_hold(nor14_341=True)
         self.assertTrue(servo.owns_rise_drive)
         self.assertEqual(tick(431, low=286)["status"], "WARMUP")
         self.assertEqual(dac.snapshot()["servo_target_q"], .380)
@@ -476,7 +637,11 @@ class Production(unittest.TestCase):
         servo.start("Q", .430)
         servo.suspend("SHUTDOWN")
         restarted = loop()
-        restarted.restore_hold(qfi341=True)
+        restarted.restore_hold(nor14_341=True)
+        with patch.multiple(core, _servo=restarted, _nor14_rise=False), \
+             patch.object(core._calibration, "require_nor14_341", return_value=.380), \
+             self.assertLogs(level="ERROR"):
+            core._startup_photons_dac()
         self.assertEqual(restarted.info()["status"], "FAULT")
         servo.stop()
         dac.set_code(48496)

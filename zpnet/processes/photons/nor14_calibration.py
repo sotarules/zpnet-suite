@@ -920,6 +920,9 @@ class Run:
                  weight_sd=None, weight_se=None,
                  segment=self.segment, fall_weight=None, lap_ns=None, policy=POLICY,
                  status="FAULT", fixed_ns=p["lap_ns"], seed=model["seed"], **_counts(model))
+        # Record the target of this revision independently of the live DAC.
+        if model["settings"].get("drive") == "SERVO_Q":
+            c["target_q"] = model["settings"]["target_q"]
         c["comparison"] = report["comparison"]
         c["matched_seconds"] = report["comparison_seconds"]["n"]
         h = c["high1"] = dict(status="FAULT", raw_mv=None, high1_mv=None, direction=POOLED if pooled else "STEADY",

@@ -157,7 +157,7 @@
 //                           shot replaces the prior report; rejections preserve it.
 //   • REPORT_PHOTONS      — compact always-on instrument + current CAMP report
 //   • REPORT_STATS        — detailed statistical/court/Better-Buckets report
-//   • REPORT_RACES       — last 60 completed fragments, 12 per page, oldest first.
+//   • REPORT_RACES       — last 24 completed fragments, 12 per page, oldest first.
 //                           Optional end=<sequence> is inclusive. Follow older_end.
 //                           Pre-CORE ranks, paired extrema and physical early misses.
 //                           Resets on physical recovery, survives STATS_RESET.

@@ -35,20 +35,21 @@ def score(row):
     return row["science_ready"]
 
 
-def qfi341(mode, *, learned=True):
+def paired341(mode, *, learned=True, sensor="q", target=.380):
     r = sample()
     set_high1(r, 427)
-    set_low1(r, (341 - .380 * 427) / .620)
+    set_low1(r, (341 - target * 427) / (1 - target))
     r["rtd"]["raw_temperature_c"] = 31.6
-    r["laser_dac"].update(mode="SERVO_Q", threshold_mv=341, servo_target_q=.380,
+    r["laser_dac"].update(mode="SERVO_Q", threshold_mv=341, servo_target_q=target,
                           commanded_code=40347, readback_input_code=40347, commanded_dac_v=1.539)
-    r["servo"] = dict(enabled=True, status="TRACKING", samples=30, target_q=.380, mean_q=.370)
+    r["servo"] = dict(enabled=True, status="TRACKING", samples=30, target_q=target, mean_q=target - .010)
     r["nor12r"].update(model="RAW", adjustment_ns=0.)
     r["nor14_alpha"] = nor14_alpha.preview(r["photons"], .33)
-    model = cal.initial("q", r, .33, pooled=True)
+    model = cal.initial(sensor, r, .33, pooled=True)
     model["revision"] = 3
     if learned:
-        model["provisional"] = {str(round(.380 * cal.Q.scale)): dict(current_wf=.30, sum_dd=35.)}
+        model["provisional"] = {str(round(target * cal.Q.scale)): dict(current_wf=.30, sum_dd=35.)}
+        model["high1"]["provisional"] = {"427": dict(current_wf=.45, sum_dd=35.)}
     if mode == "FROZEN":
         r["campaign"] = dict(nor14_pin=dict(lookup=cal.nor14_grid.POLICY))
     cal.Run(mode, "Q341", model, r).decorate(r)
@@ -111,7 +112,7 @@ class Ready(unittest.TestCase):
     def test_qfi341_applied_and_pinned(self):
         for mode in ("AUTO", "FROZEN"):
             with self.subTest(mode=mode):
-                r = qfi341(mode)
+                r = paired341(mode)
                 lap = r["nor12r"]
                 self.assertEqual((lap["model"], lap["application"], lap["source"]),
                                  ("NOR14-QFI", "APPLIED", "PROVISIONAL"))
@@ -132,8 +133,41 @@ class Ready(unittest.TestCase):
                 self.assertEqual(nor15.readiness(r)["status"], "NOMINAL")
                 self.assertEqual(lap["fall_weight"], .30)
 
+    def test_high1_341_applied_and_pinned(self):
+        for mode in ("AUTO", "FROZEN"):
+            with self.subTest(mode=mode):
+                r = paired341(mode, sensor="high1")
+                lap = r["nor12r"]
+                self.assertEqual((lap["model"], lap["application"], lap["fall_weight"]),
+                                 ("NOR14-HIGH1", "APPLIED", .45))
+                self.assertEqual(nor15.readiness(r)["status"], "NOMINAL")
+                r["servo"]["status"] = "LIMIT HIGH"
+                self.assertEqual(nor15.readiness(r)["blockers"], ["LASER_DRIVE"])
+                r["servo"]["status"] = "TRACKING"
+                lap["model"] = "NOR14-QFI"
+                self.assertEqual(nor15.readiness(r)["blockers"], ["NOR14_AXIS_MISMATCH"])
+                r = paired341(mode, learned=False, sensor="high1")
+                self.assertEqual(nor15.readiness(r)["blockers"], ["HIGH1_PRIOR_ONLY"])
+                r["nor12r"].pop("application")
+                self.assertEqual(nor15.readiness(r)["blockers"], ["HIGH1_NOT_APPLIED"])
+
+    def test_341_readiness_tracks_the_published_profile_target(self):
+        for mode in ("AUTO", "FROZEN"):
+            r = paired341(mode, sensor="high1", target=.415)
+            self.assertEqual(r["nor14_calibration"]["target_q"], .415)
+            r["servo"]["mean_q"] = .430
+            self.assertEqual(nor15.readiness(r)["status"], "NOMINAL")
+            r["servo"]["mean_q"] = .43001
+            self.assertIn("LASER_DRIVE", nor15.readiness(r)["blockers"])
+            r["servo"].update(target_q=.380, mean_q=.380)
+            r["laser_dac"]["servo_target_q"] = .380
+            self.assertIn("LASER_DRIVE", nor15.readiness(r)["blockers"])
+            legacy = paired341(mode, sensor="high1")
+            legacy["nor14_calibration"].pop("target_q")
+            self.assertEqual(nor15.readiness(legacy)["status"], "NOMINAL")
+
     def test_qfi341_holds(self):
-        r = qfi341("AUTO", learned=False)
+        r = paired341("AUTO", learned=False)
         self.assertEqual(r["nor12r"]["quality"], "PRIOR")
         self.assertEqual(nor15.readiness(r)["blockers"], ["QFI_PRIOR_ONLY"])
         r["nor14_alpha"] = nor14_alpha.preview(r["photons"], .33)
@@ -143,19 +177,19 @@ class Ready(unittest.TestCase):
         self.assertEqual(nor15.readiness(r)["blockers"], ["QFI_NOT_APPLIED"])
         for changes in (dict(status="LIMIT LOW"), dict(status="FAULT"), dict(samples=29),
                         dict(target_q=.400), dict(enabled=False)):
-            r = qfi341("AUTO")
+            r = paired341("AUTO")
             r["servo"].update(changes)
             self.assertEqual(nor15.readiness(r)["blockers"], ["LASER_DRIVE"])
         for changes in (dict(readback_input_code=0), dict(last_error="DAC"),
                         dict(commanded_code=36699, readback_input_code=36699)):
-            r = qfi341("FROZEN")
+            r = paired341("FROZEN")
             r["laser_dac"].update(changes)
             self.assertEqual(nor15.readiness(r)["blockers"], ["LASER_DRIVE"])
-        r = qfi341("AUTO")
+        r = paired341("AUTO")
         r["laser_dac"]["servo_target_q"] = .400
         r["servo"].update(target_q=.400, mean_q=.400)
         self.assertIn("LASER_DRIVE", nor15.readiness(r)["blockers"])
-        r = qfi341("FROZEN")
+        r = paired341("FROZEN")
         r["nor14_calibration"].update(status="FAULT", revision=None)
         r["nor12r"] = nor12r.q_result(r)
         self.assertEqual(nor15.readiness(r)["status"], "HOLD")

@@ -954,31 +954,22 @@ static void clocks_fragment_publication_queue_reset(void) {
 // Canonical parents. Conservative max-width schema sizing leaves explicit
 // headroom over the currently observed mature rows.
 CLOCKS_FRAGMENT_FIXED_RAM2(g_clocks_fragment_root_payload, 16384U);
-CLOCKS_FRAGMENT_FIXED_RAM2(g_clocks_fragment_campaign_payload, 6144U);
-CLOCKS_FRAGMENT_FIXED_RAM2(g_clocks_fragment_clocks_payload, 12288U);
+// add_object serializes the child into its parent before returning. Campaign
+// is copied and cleared before clocks starts. Stats can overlap clocks.
+CLOCKS_FRAGMENT_FIXED_RAM2(g_clocks_fragment_section_payload, 12288U);
 CLOCKS_FRAGMENT_FIXED_RAM2(g_clocks_fragment_stats_payload, 8192U);
 
-// Nested fragment scratch that can exceed Payload's inline store.
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_features_teensy_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_features_root_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_welford_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_ppb_endpoint_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_ppb_window_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_ppb_checkpoint_payload, 3072U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_ppb_second_append_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_ppb_minute_append_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_stats_clock_payload, 1024U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_tau_state_payload, 1280U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_aux_welford_payload, 512U);
-// Up to 805 bytes for VCLOCK with its service transcript and full-width labels.
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_raw_lane_payload, 832U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_raw_payload, 3072U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_science_payload, 768U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_candidate_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_candidates_payload, 1536U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_campaign_ocxo_payload, 2048U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_campaign_disposition_payload, 512U);
-CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_campaign_recovery_payload, 512U);
+// One fixed Payload per live nesting level, sized for the largest sibling.
+//   block        -> child             -> leaf
+//   checkpoint   -> window or append  -> endpoint
+//   campaign OCXO -> candidates       -> candidate
+//   raw cycles   -> lane (up to 805 bytes with the service transcript)
+//   stats clock or auxiliary -> Welford, features root -> Teensy
+// Each builder clears its own slot on entry. Consume a returned Payload
+// before starting the next sibling. Retries rebuild from the typed snapshot.
+CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_block_payload, 3072U);
+CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_child_payload, 1536U);
+CLOCKS_FRAGMENT_FIXED_RAM1(g_clocks_fragment_leaf_payload, 512U);
 
 #undef CLOCKS_FRAGMENT_FIXED_RAM1
 #undef CLOCKS_FRAGMENT_FIXED_RAM2
@@ -1054,12 +1045,12 @@ static FLASHMEM Payload& clocks_fragment_features_payload(
     interrupt.add("QTIMER_COUNTER_CUSTODY",
                   system_feature_status_str(snapshot.qtimer_counter_custody.status));
 
-  Payload& teensy = g_clocks_fragment_features_teensy_payload;
+  Payload& teensy = g_clocks_fragment_child_payload;
   teensy.clear();
   if (!clocks.empty()) teensy.add_object("CLOCKS", clocks);
   if (!interrupt.empty()) teensy.add_object("INTERRUPT", interrupt);
 
-  Payload& root = g_clocks_fragment_features_root_payload;
+  Payload& root = g_clocks_fragment_block_payload;
   root.clear();
   root.add_object("TEENSY", teensy);
   return root;
@@ -1105,7 +1096,7 @@ static void clocks_fragment_add_welford(
     const char* key,
     const clocks_fragment_welford_snapshot_t& sample) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& value = g_clocks_fragment_welford_payload;
+  Payload& value = g_clocks_fragment_child_payload;
   value.clear();
   value.add("n", sample.n);
   value.add("mean", toFixedDecimal(sample.mean, 12));
@@ -1145,7 +1136,7 @@ static void clocks_fragment_add_ppb_endpoint(
     const char* key,
     const clocks_fragment_ppb_endpoint_snapshot_t& endpoint) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& value = g_clocks_fragment_ppb_endpoint_payload;
+  Payload& value = g_clocks_fragment_leaf_payload;
   value.clear();
   value.add("reference_ns", endpoint.reference_ns);
   value.add("dwt_error_cycles", toFixedDecimal(endpoint.dwt_error_cycles, 12));
@@ -1161,7 +1152,7 @@ static void clocks_fragment_add_ppb_window_proof(
     const char* key,
     const clocks_fragment_ppb_window_proof_snapshot_t& proof) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& value = g_clocks_fragment_ppb_window_payload;
+  Payload& value = g_clocks_fragment_child_payload;
   value.clear();
   value.add("valid", proof.valid);
   value.add("sample_count", proof.sample_count);
@@ -1175,7 +1166,7 @@ static void clocks_fragment_add_ppb_checkpoint(
     Payload& parent,
     const clocks_fragment_ppb_checkpoint_delta_snapshot_t& checkpoint) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& value = g_clocks_fragment_ppb_checkpoint_payload;
+  Payload& value = g_clocks_fragment_block_payload;
   value.clear();
   value.add("schema", "CLOCKS_PPB_CHECKPOINT_DELTA_V1");
   value.add("valid", checkpoint.valid);
@@ -1205,7 +1196,7 @@ static void clocks_fragment_add_ppb_checkpoint(
   clocks_fragment_add_ppb_window_proof(
       value, "24_hour", checkpoint.hour_24);
 
-  Payload& second_append = g_clocks_fragment_ppb_second_append_payload;
+  Payload& second_append = g_clocks_fragment_child_payload;
   second_append.clear();
   second_append.add("valid", checkpoint.second_append_valid);
   if (checkpoint.second_append_valid) {
@@ -1214,7 +1205,7 @@ static void clocks_fragment_add_ppb_checkpoint(
   }
   value.add_object("second_append", second_append);
 
-  Payload& minute_append = g_clocks_fragment_ppb_minute_append_payload;
+  Payload& minute_append = g_clocks_fragment_child_payload;
   minute_append.clear();
   minute_append.add("valid", checkpoint.minute_append_valid);
   if (checkpoint.minute_append_valid) {
@@ -1231,7 +1222,7 @@ static void clocks_fragment_add_stats_clock(
     const char* key,
     const clocks_fragment_stats_clock_snapshot_t& clock) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& value = g_clocks_fragment_stats_clock_payload;
+  Payload& value = g_clocks_fragment_block_payload;
   value.clear();
   clocks_fragment_add_welford(value, "welford", clock.welford);
   if (clock.frequency_present) {
@@ -1249,7 +1240,7 @@ static FLASHMEM void clocks_fragment_add_tau_state(
     const char* key,
     const clocks_fragment_tau_recovery_snapshot_t& state) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& value = g_clocks_fragment_tau_state_payload;
+  Payload& value = g_clocks_fragment_block_payload;
   value.clear();
   value.add("valid", state.valid);
   value.add("reset_count", state.reset_count);
@@ -1313,7 +1304,7 @@ static void clocks_fragment_add_stats(
   clocks_fragment_add_tau_state(
       stats, "ocxo2_tau_state", snapshot.ocxo2_tau_state);
 
-  Payload& auxiliary_welford = g_clocks_fragment_aux_welford_payload;
+  Payload& auxiliary_welford = g_clocks_fragment_block_payload;
   auxiliary_welford.clear();
   clocks_fragment_add_welford(
       auxiliary_welford, "pps_witness", snapshot.pps_witness.welford);
@@ -1329,7 +1320,7 @@ static void clocks_fragment_add_raw_cycles_lane(
     const clocks_fragment_raw_cycles_lane_t& sample,
     const interrupt_vclock_service_t* service = nullptr) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& lane = g_clocks_fragment_raw_lane_payload;
+  Payload& lane = g_clocks_fragment_child_payload;
   lane.clear();
   lane.add("snapshot_ok", sample.snapshot_ok);
   lane.add("forensics_snapshot_ok", sample.forensics_snapshot_ok);
@@ -1366,7 +1357,7 @@ static void clocks_fragment_add_raw_cycles(
     Payload& parent,
     const clocks_fragment_raw_cycles_snapshot_t& snapshot) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& raw = g_clocks_fragment_raw_payload;
+  Payload& raw = g_clocks_fragment_block_payload;
   raw.clear();
   clocks_fragment_add_raw_cycles_lane(raw, "pps", snapshot.pps);
   clocks_fragment_add_raw_cycles_lane(raw, "vclock", snapshot.vclock,
@@ -1380,7 +1371,7 @@ static void clocks_fragment_add_science(
     Payload& parent,
     const clocks_fragment_science_snapshot_t& science) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& value = g_clocks_fragment_science_payload;
+  Payload& value = g_clocks_fragment_child_payload;
   value.clear();
   value.add("valid", science.valid);
   value.add("science_worthy", science.science_worthy);
@@ -1403,7 +1394,7 @@ static void clocks_fragment_add_science(
 static FLASHMEM Payload& clocks_fragment_clocks_payload(
     const clocks_fragment_live_snapshot_t& snapshot) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& clocks = g_clocks_fragment_clocks_payload;
+  Payload& clocks = g_clocks_fragment_section_payload;
   clocks.clear();
   clocks.add("schema", "CLOCKS_INSTRUMENT_V1");
   clocks.add("snapshot_ok", snapshot.snapshot_ok);
@@ -1457,7 +1448,7 @@ static void clocks_fragment_add_clock_candidate(
     const char* key,
     const clocks_fragment_clock_candidate_t& candidate) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& out = g_clocks_fragment_candidate_payload;
+  Payload& out = g_clocks_fragment_leaf_payload;
   out.clear();
   out.add("available", candidate.available);
   out.add("continuity_valid", candidate.continuity_valid);
@@ -1480,7 +1471,7 @@ static void clocks_fragment_add_clock_candidates(
     Payload& parent,
     const clocks_fragment_clock_candidates_snapshot_t& snapshot) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& candidates = g_clocks_fragment_candidates_payload;
+  Payload& candidates = g_clocks_fragment_child_payload;
   candidates.clear();
   candidates.add("schema", "OCXO_CLOCK_CANDIDATES_V1");
   candidates.add("published_source", snapshot.published_source);
@@ -1505,7 +1496,7 @@ static FLASHMEM void clocks_fragment_add_campaign_ocxo(
     const clocks_fragment_clock_candidates_snapshot_t& clock_candidates,
     const clocks_fragment_science_snapshot_t& science) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& lane = g_clocks_fragment_campaign_ocxo_payload;
+  Payload& lane = g_clocks_fragment_block_payload;
   lane.clear();
   clocks_fragment_add_clock_candidates(lane, clock_candidates);
   clocks_fragment_add_science(lane, science);
@@ -1550,7 +1541,7 @@ static FLASHMEM void clocks_fragment_add_ratio(Payload& parent, const char* key,
 static FLASHMEM Payload& clocks_fragment_campaign_payload(
     const clocks_fragment_campaign_snapshot_t& snapshot) {
   clocks_payload_owner_assert(clocks_payload_owner_t::FRAGMENT);
-  Payload& campaign = g_clocks_fragment_campaign_payload;
+  Payload& campaign = g_clocks_fragment_section_payload;
   campaign.clear();
   campaign.add("schema", "TEMPEST_FRAGMENT_V1");
   campaign.add("name", snapshot.campaign);
@@ -1573,7 +1564,7 @@ static FLASHMEM Payload& clocks_fragment_campaign_payload(
   status.add("ocxo_science_valid", snapshot.ocxo_science_valid);
   campaign.add_object("status", status);
 
-  Payload& disposition = g_clocks_fragment_campaign_disposition_payload;
+  Payload& disposition = g_clocks_fragment_block_payload;
   disposition.clear();
   disposition.add("status", snapshot.disposition);
   disposition.add("use", snapshot.control_eligible ? "SCIENCE_AND_CONTROL" : "SCIENCE_ONLY");
@@ -1588,7 +1579,7 @@ static FLASHMEM Payload& clocks_fragment_campaign_payload(
   campaign.add_object("disposition", disposition);
 
   if (snapshot.recovery.present) {
-    Payload& recovery = g_clocks_fragment_campaign_recovery_payload;
+    Payload& recovery = g_clocks_fragment_block_payload;
     recovery.clear();
     recovery.add("generation", snapshot.recovery.generation);
     recovery.add("transition_active", snapshot.recovery.transition_active);

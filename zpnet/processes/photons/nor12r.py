@@ -13,6 +13,7 @@ RAW_SCHEMA = "PI_PHOTONS_RAW_V1"
 RAW_MODEL = "RAW"
 Q_SCHEMA = "PI_PHOTONS_NOR14Q_V1"
 # Both axes use the existing paired population and checkpoint format.
+NOR14_MODELS = {"q": Q_MODEL, "high1": HIGH1_MODEL}
 PAIRED_MODELS = (Q_MODEL, HIGH1_MODEL, NOR15_MODEL)
 
 

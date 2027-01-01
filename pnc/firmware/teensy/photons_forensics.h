@@ -86,12 +86,15 @@ struct Row {
 // Fixed RAM2. A full table or probe run increments overflow, never replaces
 // a counter or changes a science decision. Track each polarity independently.
 struct Table {
-  Row rows[128];
+  // Limit only the optional PC breakdown, independently of the 128 time bins.
+  static constexpr unsigned SLOT_BITS = 4;
+  static constexpr unsigned SLOTS = 1U << SLOT_BITS;
+  Row rows[SLOTS];
   uint32_t overflow;
   void add(const Frame& f, uint32_t cycles, Verdict v, const Targets& targets) {
-    const unsigned start = ((f.pc >> 1)*2654435761U) >> 25;
-    for (unsigned j=0; j<12; ++j) {
-      auto& r = rows[(start+j)&127];
+    const unsigned start = ((f.pc >> 1)*2654435761U) >> (32U - SLOT_BITS);
+    for (unsigned j=0; j<SLOTS; ++j) {
+      auto& r = rows[(start+j) & (SLOTS-1U)];
       if (r.timing.n && (r.last.pc != f.pc || r.last.exception != f.exception)) continue;
       if (!r.timing.n || cycles < r.low) r.low = cycles;
       if (!r.timing.n || cycles > r.high) r.high = cycles;
