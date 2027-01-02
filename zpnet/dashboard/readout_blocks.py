@@ -294,13 +294,18 @@ def _servo_mode(report: dict) -> str:
     mode = str(_field(report, "control.servo_mode", default="OFF") or "OFF").strip().upper()
     return "IDLE" if mode in {"OFF", "NONE", "IDLE"} else mode
 
-def _dither_label(code) -> str:
+def _dither_label(code, gain=2) -> str:
     value = _to_float(code)
     if value is None:
         return "---"
+    # Convert the 5 V equivalent target to the lane's physical register steps.
+    value *= 2 / gain
     low = int(value)
-    high = min(65535, low + 1)
-    high_ms = max(0, min(1000, int(round((value - low) * 1000.0))))
+    high_ms = int((value - low) * 1000.0 + 0.5)
+    if high_ms == 1000:
+        low += 1
+        high_ms = 0
+    high = low + 1 if high_ms else low
     return f"{low}:{1000-high_ms:03d}/{high}:{high_ms:03d}"
 
 
@@ -394,7 +399,8 @@ def clocks_servo_readout() -> Generator[str, None, None]:
         yield f"{label:<6}{_num(code):>10}{_num(volts, 6):>9}{_integer(residual, False, True):>9}{_num(ppb, 3, True):>9}"
         dither_enabled = _to_bool(_field(report, "control.dither_operator_enabled"))
         realization = str(_field(report, "control.realization_mode", default="") or "").upper()
-        dither = "OFF" if dither_enabled is False or realization == "STATIC_ROUNDED" else _dither_label(code)
+        gain = _field(report, f"control.{lane}.output_gain", default=2)
+        dither = "OFF" if dither_enabled is False or realization == "STATIC_ROUNDED" else _dither_label(code, gain)
         yield f"  DITHER: {dither}"
 
 

@@ -143,10 +143,12 @@ def run_dac_steps(
         state = calibration_dac_info()[lane]
         center = Decimal(str(state["desired"]))
         low, high = center - step_codes, center + step_codes
-        if low < 0 or high > state["safe_max_hw_code"]:
+        # The ceiling and dither slots are in register units. SET_DAC uses 5 V units.
+        scale = 2 / Decimal(str(state.get("output_gain", 2)))
+        if low < 0 or high * scale > state["safe_max_hw_code"]:
             raise RuntimeError(f"{lane.upper()} step would exceed the CLOCKS DAC limits")
-        low = low.quantize(DITHER_CODE_RESOLUTION)
-        high = high.quantize(DITHER_CODE_RESOLUTION)
+        low = (low * scale).quantize(DITHER_CODE_RESOLUTION) / scale
+        high = (high * scale).quantize(DITHER_CODE_RESOLUTION) / scale
         targets = (low, high, low, high, low, high, low)
         span_uv = (high - low) * UV_PER_CODE
         print(

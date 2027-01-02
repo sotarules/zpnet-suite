@@ -1045,7 +1045,9 @@ class _DacLaneState:
 
 
 _dac_lock = threading.RLock()
-_dac_actuator_lock = threading.Lock()
+# Serialize frame service with operator release. Individual writes take
+# this same lock, so an in-progress frame can finish before we freeze it.
+_dac_actuator_lock = threading.RLock()
 # DAC Welford statistics belong to the Teensy CLOCKS statistics epoch.  This
 # lock serializes epoch transitions against the row consumer so a Teensy reset
 # cannot leave Pi-owned DAC ancestry attached to a new Alpha epoch.
@@ -1061,7 +1063,10 @@ _stats_reset_in_progress = threading.Event()
 _dac_control_wakeup = threading.Event()
 _dac_control_thread_started = threading.Event()
 _dac_hardware_initialized = False
+# A plan freezes actuation during legacy experiments and commissioning.
+# A commissioned profile selects register units without locking the operator.
 _dac_gain_plan: Optional[clocks_gain.GainPlan] = None
+_dac_profile: Optional[clocks_gain.GainPlan] = None
 _dac_startup_writes = 0
 _dac_dither_operator_enabled = DAC_DITHER_DEFAULT_ENABLED
 _dac_servo_mode = "OFF"
@@ -1132,19 +1137,33 @@ _dac_lanes: Dict[str, _DacLaneState] = {
 }
 
 
+def _dac_scale() -> int:
+    """Register steps per 5 V equivalent code on the normal actuator path."""
+    return 2 if _dac_profile else 1
+
+
+def _dac_max_hw() -> int:
+    return 65535 if _dac_profile else AD5693R_SAFE_MAX_HW_CODE
+
+
+def _dac_max_target() -> float:
+    return _dac_max_hw() / _dac_scale()
+
+
 def _dac_clamp_target(value: float) -> float:
     value = float(value)
     if not math.isfinite(value):
         raise ValueError("DAC target must be finite")
-    return min(float(AD5693R_SAFE_MAX_HW_CODE), max(0.0, value))
+    return min(_dac_max_target(), max(0.0, value))
 
 
 def _dac_rounded_hw_code(value: float) -> int:
-    return int(_dac_clamp_target(value) + 0.5)
+    return int(_dac_scale() * _dac_clamp_target(value) + 0.5)
 
 
 def _dac_voltage_from_code(value: float) -> float:
-    return (_dac_clamp_target(value) / AD5693R_CODE_SCALE) * AD5693R_OUTPUT_FULL_SCALE_VOLTAGE
+    # Historical baselines can exceed today's actuator range.
+    return (value / AD5693R_CODE_SCALE) * AD5693R_OUTPUT_FULL_SCALE_VOLTAGE
 
 
 def _dac_baseline_snapshot() -> Optional[Dict[str, Any]]:
@@ -1217,7 +1236,7 @@ def _dac_configure_lane(lane: _DacLaneState) -> bool:
         _ad5693r_write_24(
             lane.address,
             AD5693R_CMD_WRITE_CONTROL,
-            AD5693R_CTRL_INTERNAL_VREF_2X,
+            AD5693R_CTRL_INTERNAL_VREF_1X if _dac_profile else AD5693R_CTRL_INTERNAL_VREF_2X,
         )
     except Exception:
         with _dac_lock:
@@ -1254,7 +1273,7 @@ def _dac_read_and_adopt_lane(lane: _DacLaneState) -> bool:
         lane.readback_code = int(code)
         lane.hw_code = int(code)
         lane.reset_signature = int(code) == 0
-        lane.target_code = _dac_clamp_target(float(code))
+        lane.target_code = _dac_clamp_target(code / _dac_scale())
         lane.adopt_count += 1
         lane.last_author_source = DAC_AUTHOR_STARTUP_OBSERVED
         lane.last_write_ok = True
@@ -1264,12 +1283,14 @@ def _dac_read_and_adopt_lane(lane: _DacLaneState) -> bool:
 
 
 def _dac_gain_fields(lane: _DacLaneState) -> Dict[str, Any]:
-    gain = _dac_gain_plan.gain(lane.name) if _dac_gain_plan else 2
+    profile = _dac_gain_plan or _dac_profile
+    gain = profile.gain(lane.name) if profile else 2
     span = AD5693R_INTERNAL_REF_VOLTAGE * gain
     return {
         "output_gain": gain,
         "output_full_scale_voltage": span,
         "safe_max_hw_code": 65535 if gain == 1 else AD5693R_SAFE_MAX_HW_CODE,
+        "max_target_code": 32767.5 if gain == 1 else AD5693R_SAFE_MAX_HW_CODE,
         "nominal_v": span * lane.hw_code / AD5693R_CODE_SCALE,
     }
 
@@ -1333,30 +1354,49 @@ def _dac_apply_gain_plan(plan: clocks_gain.GainPlan, *, startup: bool) -> None:
 
 
 def _dac_startup() -> None:
-    global _dac_gain_plan, _dac_hardware_initialized, _dac_startup_writes
+    global _dac_gain_plan, _dac_profile, _dac_hardware_initialized, _dac_startup_writes
     # Load before ANY control word. A retained register may already be doubled.
     with open_db() as db:
         plan = clocks_gain.load(db)
-    if plan is not None:
-        _dac_gain_plan = plan
+    _dac_profile = plan if plan and plan.mode == clocks_gain.BOTH else None
+    _dac_gain_plan = None if _dac_profile else plan
+    if plan:
         _dac_set_dither_enabled(False)
         _dac_set_servo_mode("OFF")
+    if _dac_gain_plan:
         _dac_apply_gain_plan(plan, startup=True)
         _dac_startup_writes = sum(lane.write_successes for lane in _dac_lanes.values())
         _dac_hardware_initialized = True
     else:
+        # Production always adopts the surviving registers. Never replay the
+        # commissioning values over subsequent servo or operator adjustments.
+        if not _dac_profile:
+            # A missing profile must never raise a retained high code to 2x.
+            for lane in _dac_lanes.values():
+                if _ad5693r_read_input(lane.address) > AD5693R_SAFE_MAX_HW_CODE:
+                    raise RuntimeError(f"{lane.name} register exceeds 2x limit without a gain profile")
         _dac_initialize_hardware()
-    if _dac_gain_plan is None:
-        _dac_start_control_thread()
+        if not _dac_hardware_initialized:
+            raise RuntimeError("CLOCKS could not configure and read both DACs")
+        if not _dac_profile:
+            _dac_start_control_thread()
 
 
 def _dac_finish_return() -> None:
-    """Keep OFF in force until recovery has finished with its older checkpoints."""
-    global _dac_gain_plan
-    if _dac_gain_plan is not None and _dac_gain_plan.mode == clocks_gain.RETURN:
+    """Release the commissioning lock only after startup control recovery."""
+    global _dac_gain_plan, _dac_profile
+    plan = _dac_gain_plan
+    if plan:
+        if plan.mode == clocks_gain.MIXED:
+            return
+        profile = (clocks_gain.GainPlan(clocks_gain.BOTH, plan.ocxo1, plan.ocxo2)
+                   if plan.mode == clocks_gain.CONVERT else None)
         with open_db() as db:
-            clocks_gain.replace(db, _dac_gain_plan, None)
+            clocks_gain.replace(db, plan, profile)
+        _dac_profile = profile
         _dac_gain_plan = None
+    # Wait for retained-code adoption before the first 1x dither frame.
+    if plan or _dac_profile:
         _dac_start_control_thread()
 
 
@@ -1401,7 +1441,7 @@ def _dac_write_hw_code(
 ) -> bool:
     if _dac_gain_plan is not None:
         raise RuntimeError("Normal DAC writes disabled during the static gain test")
-    code = max(0, min(AD5693R_SAFE_MAX_HW_CODE, int(hw_code)))
+    code = max(0, min(_dac_max_hw(), int(hw_code)))
     with _dac_actuator_lock:
         with _dac_lock:
             lane.last_attempted_hw_code = code
@@ -1539,9 +1579,9 @@ def _dac_set_target_explicit(lane: _DacLaneState, value: float) -> bool:
 
 
 def _dac_program_dither_lane_locked(lane: _DacLaneState, frame_start: float) -> int:
-    target = _dac_clamp_target(lane.target_code)
+    target = _dac_scale() * _dac_clamp_target(lane.target_code)
     low = int(math.floor(target))
-    high = min(AD5693R_SAFE_MAX_HW_CODE, low + 1)
+    high = min(_dac_max_hw(), low + 1)
     frac = min(1.0, max(0.0, target - float(low)))
     high_ms = int(frac * DAC_DITHER_SLOTS_PER_FRAME + 0.5)
     if high_ms >= DAC_DITHER_SLOTS_PER_FRAME:
@@ -1664,16 +1704,17 @@ def _dac_control_loop() -> None:
             dither = _dac_dither_operator_enabled
             next_frame = _dac_next_frame_monotonic
 
-        if dither:
-            if next_frame <= 0.0 or now >= next_frame:
-                frame_start = now
-                _dac_begin_dither_frame(frame_start)
-                with _dac_lock:
-                    _dac_next_frame_monotonic = frame_start + DAC_DITHER_FRAME_S
-                now = time.monotonic()
-            _dac_service_dither_transitions(now)
-        else:
-            _dac_service_static_servo(now)
+        with _dac_actuator_lock:
+            if dither:
+                if next_frame <= 0.0 or now >= next_frame:
+                    frame_start = now
+                    _dac_begin_dither_frame(frame_start)
+                    with _dac_lock:
+                        _dac_next_frame_monotonic = frame_start + DAC_DITHER_FRAME_S
+                    now = time.monotonic()
+                _dac_service_dither_transitions(now)
+            else:
+                _dac_service_static_servo(now)
 
         with _dac_lock:
             deadlines: List[float] = []
@@ -1706,7 +1747,8 @@ def _dac_start_control_thread() -> None:
 
 def _dac_set_dither_enabled(enabled: bool) -> None:
     global _dac_dither_operator_enabled, _dac_next_frame_monotonic
-    with _dac_lock:
+    with _dac_actuator_lock, _dac_lock:
+        was_enabled = _dac_dither_operator_enabled
         _dac_dither_operator_enabled = bool(enabled)
         if enabled:
             _dac_next_frame_monotonic = time.monotonic()
@@ -1716,6 +1758,10 @@ def _dac_set_dither_enabled(enabled: bool) -> None:
         else:
             _dac_next_frame_monotonic = 0.0
             for lane in _dac_lanes.values():
+                if was_enabled and _dac_profile and lane.readback_valid:
+                    # DITHER_DISABLE holds the last endpoint without writing.
+                    # Keep VOUT, the next servo step and cold recovery on it.
+                    lane.target_code = lane.hw_code / _dac_scale()
                 lane.dither_enabled = False
                 lane.dither_active_this_frame = False
                 lane.dither_current_phase_high = False
@@ -2331,6 +2377,7 @@ def _dac_control_snapshot() -> Dict[str, Any]:
         return {
             "schema": "CLOCKS_CONTROL_V1",
             "gain_test": _dac_gain_plan.mode if _dac_gain_plan else None,
+            "gain_profile": _dac_profile.mode if _dac_profile else None,
             "target_code_full_scale_v": 5.0,
             "servo_mode": _dac_servo_mode,
             "servo_target_ppb": float(SERVO_TARGET_PPB),
@@ -2378,6 +2425,22 @@ def _dac_resume_target(saved_target: float, observed_code: int, dither: bool) ->
     return float(observed_code)
 
 
+def _dac_adopted_target(saved: float, observed: int, dither: bool) -> float:
+    # Compare adjacent endpoints in physical LSBs, return a 5 V equivalent.
+    scale = _dac_scale()
+    if _dac_profile and not dither and not observed:
+        return _dac_rounded_hw_code(saved) / scale
+    return _dac_resume_target(saved * scale, observed, dither) / scale
+
+
+def _dac_fixed_plan(control: Dict[str, Any]) -> Optional[clocks_gain.GainPlan]:
+    # Power can fail between committing the 1x profile and recording its
+    # first detail. A checkpoint from the experiment must never arm steering.
+    if _dac_profile and control.get("gain_profile") != clocks_gain.BOTH:
+        return _dac_profile
+    return _dac_gain_plan
+
+
 def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -> Dict[str, Any]:
     control = clocks.get("control") if isinstance(clocks, dict) else None
     stats = clocks.get("stats") if isinstance(clocks, dict) else None
@@ -2393,7 +2456,8 @@ def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -
     if mode not in SERVO_MODES:
         raise ValueError(f"invalid restored servo mode {mode!r}")
     dither = bool(control.get("dither_operator_enabled"))
-    if _dac_gain_plan is not None:
+    fixed = _dac_fixed_plan(control)
+    if fixed:
         mode, dither = "OFF", False
 
     restore_reset_count = _as_int(stats.get("reset_count"))
@@ -2422,8 +2486,9 @@ def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -
                 saved = saved if isinstance(saved, dict) else {}
                 servo = saved.get("servo")
                 servo = servo if isinstance(servo, dict) else {}
-                if _dac_gain_plan is not None:
-                    lane.target_code = float(_dac_gain_plan.base(lane_name))
+                if fixed:
+                    servo = {}
+                    lane.target_code = float(fixed.base(lane_name))
                 else:
                     lane.target_code = _dac_clamp_target(float(saved.get("target_code") or 0.0))
                 lane.servo_last_step = float(servo.get("last_step") or 0.0)
@@ -2462,7 +2527,7 @@ def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -
             # Read the actual surviving device *after* the durable control image
             # has been loaded. Pi process lifetimes do not own DAC power cycles.
             observed_code = _ad5693r_read_input(lane.address)
-            if not 0 <= observed_code <= AD5693R_SAFE_MAX_HW_CODE:
+            if not 0 <= observed_code <= _dac_max_hw():
                 raise RuntimeError(
                     f"{lane.name} DAC live code {observed_code} outside safe hardware envelope"
                 )
@@ -2472,7 +2537,7 @@ def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -
                 lane.readback_code = observed_code
                 lane.readback_valid = True
                 lane.reset_signature = observed_code == 0
-                lane.target_code = _dac_resume_target(saved_target, observed_code, dither)
+                lane.target_code = _dac_adopted_target(saved_target, observed_code, dither)
                 lane.last_good_hw_code = observed_code
             if observed_code:
                 logging.info(
@@ -2547,6 +2612,7 @@ def _dac_info_payload() -> Dict[str, Any]:
             "initialization_authored_output": bool(_dac_startup_writes),
             "startup_code_writes": _dac_startup_writes,
             "gain_test": _dac_gain_plan.mode if _dac_gain_plan else None,
+            "gain_profile": _dac_profile.mode if _dac_profile else None,
             "target_code_full_scale_v": 5.0,
             "dac_baseline": _dac_baseline_snapshot(),
             "decay": _decay_snapshot(),
@@ -8670,6 +8736,20 @@ def _holistic_restore_expected_probe(
         expected["dither_operator_enabled"] = bool(control.get("dither_operator_enabled"))
         expected["ocxo1_dac"] = _first_float(_path_get(control, "ocxo1.target_code"))
         expected["ocxo2_dac"] = _first_float(_path_get(control, "ocxo2.target_code"))
+    elif _dac_profile:
+        # This proof can be armed before cold recovery has restored a reset
+        # register. Predict the same target that the actuator will adopt.
+        fixed = _dac_fixed_plan(_clocks_payload(detail).get("control") or {})
+        if fixed:
+            expected["servo_mode"] = "OFF"
+            expected["dither_operator_enabled"] = False
+        with _dac_lock:
+            for name, lane in _dac_lanes.items():
+                key = f"{name}_dac"
+                saved = fixed.base(name) if fixed else expected[key]
+                expected[key] = _dac_adopted_target(
+                    saved, lane.hw_code, expected["dither_operator_enabled"]
+                )
     return expected
 
 
@@ -10178,8 +10258,9 @@ def _adopt_surviving_clocks_producer_pi_state(
         "gap_count": int(ppb_snapshot.get("gap_count") or 0),
     }
     pi_control = _dac_restore_control_from_clocks(clocks, realize=True)
-    if (_dac_gain_plan is None and campaign_source_detail is not None
-            and campaign_source_detail["_db_detail_id"] > snapshot_detail["_db_detail_id"]):
+    if (campaign_source_detail is not None
+            and campaign_source_detail["_db_detail_id"] > snapshot_detail["_db_detail_id"]
+            and not _dac_fixed_plan(_clocks_payload(campaign_source_detail)["control"])):
         # The complete Alpha checkpoint can predate the active Beta campaign.
         # Its exact, independently validated durable boundary then owns the newer
         # operator servo mode. Startup CLOCKS_FRAGMENT rows cannot supply it:
@@ -19960,8 +20041,8 @@ def _parse_dac_arg(args: Dict[str, Any], label: str, *aliases: str) -> Tuple[boo
     except (ValueError, TypeError):
         raise ValueError(f"Invalid {label} value for '{matched}': {raw!r}")
 
-    if value < 0.0 or value > 65535.0:
-        raise ValueError(f"{label} value {value} out of range (0–65535)")
+    if not 0.0 <= value <= _dac_max_target():
+        raise ValueError(f"{label} out of range (0–{_dac_max_target()} in 5 V units)")
 
     return True, value, matched
 
@@ -20019,21 +20100,24 @@ def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
             "ocxo2_dac_last_write_ok": bool(lane2.last_write_ok),
             "ocxo1_dac_hw_code": int(lane1.hw_code),
             "ocxo2_dac_hw_code": int(lane2.hw_code),
-            "ocxo1_dac_voltage": _dac_voltage_from_code(lane1.hw_code),
-            "ocxo2_dac_voltage": _dac_voltage_from_code(lane2.hw_code),
+            "ocxo1_dac_voltage": _dac_gain_fields(lane1)["nominal_v"],
+            "ocxo2_dac_voltage": _dac_gain_fields(lane2)["nominal_v"],
             "realization_mode": (
                 "ONE_SECOND_FRACTIONAL_DITHER"
                 if _dac_dither_operator_enabled
                 else "STATIC_ROUNDED"
             ),
-            "reference_mode": "INTERNAL_VREF_2X",
+            "reference_mode": "INTERNAL_VREF_1X" if _dac_profile else "INTERNAL_VREF_2X",
+            "target_code_full_scale_v": AD5693R_OUTPUT_FULL_SCALE_VOLTAGE,
+            "max_target_code": _dac_max_target(),
             "external_vref_used": False,
             "internal_ref_voltage": AD5693R_INTERNAL_REF_VOLTAGE,
-            "output_gain": AD5693R_OUTPUT_GAIN,
-            "output_full_scale_voltage": AD5693R_OUTPUT_FULL_SCALE_VOLTAGE,
+            "output_gain": AD5693R_OUTPUT_GAIN / _dac_scale(),
+            "output_full_scale_voltage": AD5693R_OUTPUT_FULL_SCALE_VOLTAGE / _dac_scale(),
             "dac_code_scale": AD5693R_CODE_SCALE,
-            "safe_max_output_voltage": AD5693R_SAFE_MAX_OUTPUT_VOLTAGE,
-            "safe_max_hw_code": AD5693R_SAFE_MAX_HW_CODE,
+            "safe_max_output_voltage": (AD5693R_INTERNAL_REF_VOLTAGE if _dac_profile
+                                        else AD5693R_SAFE_MAX_OUTPUT_VOLTAGE),
+            "safe_max_hw_code": _dac_max_hw(),
             "static_rounded_only": not _dac_dither_operator_enabled,
             "fractional_stream_possible": bool(_dac_dither_operator_enabled),
             "recurring_timer_possible": bool(_dac_dither_operator_enabled),
@@ -20408,9 +20492,9 @@ def _hard_failure_guard_command(
 
 def _disabled_guard_command(command: str, handler):
     def guarded(args: Optional[dict]) -> Dict[str, Any]:
-        if (not _dac_hardware_initialized and _startup_reconciliation_active.is_set()
+        if (_startup_reconciliation_active.is_set()
                 and command in {"SET_DAC", "SERVOS", "DITHER", "DITHER_ENABLE", "DITHER_DISABLE"}):
-            return {"success": False, "message": "DAC initialization incomplete"}
+            return {"success": False, "message": "Wait for CLOCKS startup to finish"}
         if (
             not _clocks_subsystem_enabled.is_set()
             and command not in _DISABLED_ALLOWED_COMMANDS

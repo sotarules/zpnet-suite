@@ -1445,10 +1445,11 @@ def check_row_internal(audit: Audit, row: Row) -> None:
         readback = row.dac_readback[lane]
         if readback is not None and readback != row.dac_hw[lane]:
             audit.problem("dac_readback", row, f"{lane} hw={row.dac_hw[lane]} readback={readback}")
+        # Targets stay in 5 V units. Compare in the register units of this row.
+        gain = row.payload["clocks"]["control"][lane].get("output_gain", 2)
+        raw_target = row.dac_target[lane] * 2 / gain
         if not row.dither_enabled:
-            # Statistics stay in 5 V units. Static hardware can use a 2.5 V span.
-            gain = row.payload["clocks"]["control"][lane].get("output_gain", 2)
-            rounded = int(math.floor(row.dac_target[lane] * 2 / gain + 0.5))
+            rounded = int(math.floor(raw_target + 0.5))
             if row.dac_hw[lane] != rounded:
                 audit.problem(
                     "dac_static_target",
@@ -1456,8 +1457,8 @@ def check_row_internal(audit: Audit, row: Row) -> None:
                     f"{lane} target={row.dac_target[lane]} hw={row.dac_hw[lane]} rounded={rounded}",
                 )
         else:
-            lo = int(math.floor(row.dac_target[lane]))
-            hi = int(math.ceil(row.dac_target[lane]))
+            lo = math.floor(raw_target)
+            hi = math.ceil(raw_target)
             if row.dac_hw[lane] not in {lo, hi}:
                 audit.problem(
                     "dac_dither_target",

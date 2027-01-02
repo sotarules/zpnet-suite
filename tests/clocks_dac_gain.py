@@ -1,13 +1,12 @@
-"""Static CLOCKS gain trial. Preview by default. All measurements go to stdout.
+"""Commission both CLOCKS DACs at 1x. Preview by default. All measurements go to stdout.
 
 zt clocks_dac_gain
 sudo -v
 zt clocks_dac_gain --apply
 zt clocks_dac_gain --verify
 zt clocks_dac_gain --restart-check
-zt clocks_dac_gain --rollback
 
-Only the three mutating actions stop and start zpnet-clocks.service. Keep
+Only --apply and --restart-check stop and start zpnet-clocks.service. Keep
 other operators off campaign controls during the change. CLOCKS alone
 writes the converters. Changing gain and code is not atomic, so exclude
 the transition and the next ten minutes from rate comparisons.
@@ -56,20 +55,26 @@ def running(idle):
         raise RuntimeError(f"Leave TEMPEST idle first ({report.get('campaign')})")
 
 
-def static(info):
-    if (info["servo_mode"] != "OFF" or info["dither_operator_enabled"] is not False
-            or info["realization_mode"] != "STATIC_ROUNDED"):
-        raise RuntimeError("Need static CLOCKS with servo and dither already OFF")
+def inputs(info):
     if info["i2c_bus"] != I2C_BUS_LEGACY or info["owner"] != "PI.CLOCKS":
         raise RuntimeError("Unexpected DAC ownership")
     codes = {}
     for name, address in ADDRESSES.items():
         lane = info[name]
-        if (int(lane["address"], 16) != address or lane["request_pending"]
-                or not lane["readback_valid"] or lane["readback_code"] != lane["hw_code"]):
+        if (int(lane["address"], 16) != address or not lane["readback_valid"]
+                or lane["readback_code"] != lane["hw_code"]
+                or lane["input_code_now"] != lane["hw_code"]):
             raise RuntimeError(f"Check {name} address, write state and readback")
         codes[name] = lane["hw_code"]
     return codes
+
+
+def static(info):
+    if (info["servo_mode"] != "OFF" or info["dither_operator_enabled"] is not False
+            or info["realization_mode"] != "STATIC_ROUNDED"
+            or any(info[name]["request_pending"] for name in cg.LANES)):
+        raise RuntimeError("Need static CLOCKS with servo and dither already OFF")
+    return inputs(info)
 
 
 def no_campaign(db):
@@ -87,29 +92,33 @@ def show(plan):
              f"{5 * plan.base(name) / 65536:.9f} V")
 
 
-def verify(plan, *, restart=False):
+def verify(profile, *, expected=None, restart=False):
     with open_db() as db:
-        durable = cg.load(db)
-    expected = plan if plan.mode == cg.MIXED else None
-    if durable != expected:
-        raise RuntimeError("Unexpected stored CLOCKS gain request")
+        if not profile or profile.mode != cg.BOTH or cg.load(db) != profile:
+            raise RuntimeError("Both DACs must be commissioned at 1x first. Use --apply.")
     info = rpc("DAC_INFO", {"read_inputs": True})
-    codes = static(info)
-    if info["gain_test"] != (expected.mode if expected else None):
-        raise RuntimeError("The running gain profile differs from the persistent request")
-    show(plan)
+    if info.get("gain_profile") != cg.BOTH or info["gain_test"] is not None:
+        raise RuntimeError("CLOCKS has not released the gain lock at 1x")
+    # Once commissioned the operator owns the targets. Never compare a live
+    # servo to the initial conversion codes or replay them on --restart-check.
+    codes = static(info) if expected is not None else inputs(info)
+    if expected is not None and codes != expected:
+        raise RuntimeError(f"DAC inputs {codes} differ from expected {expected}")
+    emit(f"CLOCKS 1x/1x   Servo {info['servo_mode']}   {info['realization_mode']}")
     for name in cg.LANES:
         lane = info[name]
-        if (lane["output_gain"] != plan.gain(name) or lane["desired"] != plan.base(name)
-                or codes[name] != plan.raw(name) or lane["input_code_now"] != plan.raw(name)
-                or lane["nominal_v"] != 5 * plan.base(name) / 65536
-                or lane["write_failures"]):
+        if (lane["output_gain"] != 1 or lane["output_full_scale_voltage"] != 2.5
+                or (expected is not None and int(2 * lane["desired"] + 0.5) != codes[name])
+                or lane["safe_max_hw_code"] != 65535 or lane["max_target_code"] != 32767.5
+                or not 0 <= lane["desired"] <= 32767.5 or lane["write_failures"]
+                or lane["nominal_v"] != 2.5 * codes[name] / 65536):
             raise RuntimeError(f"{name} verification failed: {lane}")
-        emit(f"{name.upper()}   input register {lane['input_code_now']}   "
+        emit(f"{name.upper()}   input register {codes[name]}   nominal {lane['nominal_v']:.9f} V   "
              f"successful code writes since launch {lane['write_successes']}")
         if restart and lane["write_attempts"]:
             raise RuntimeError(f"{name} needed a code write on the powered restart")
-    emit("Verified stored settings and live input registers. Gain is commanded, VOUT is calculated.")
+    emit("Verified stored profile and live input registers. Gain is commanded, VOUT is calculated.")
+    return info
 
 
 def system(action):
@@ -136,55 +145,66 @@ def wait_ready():
 def execute(action):
     with open_db() as db:
         old = cg.load(db)
-    if action == "verify":
-        if old is None or old.mode != cg.MIXED:
-            raise RuntimeError("No mixed gain trial is installed")
+    installed = old is not None and old.mode == cg.BOTH
+    if action == "verify" or (installed and action == "preview"):
         running(False)
         return verify(old)
 
+    stopped = service_state() in ("failed", "inactive")
+    if installed and action == "apply" and not stopped:
+        running(False)
+        return verify(old)
+    if action == "restart_check" and (not installed or stopped):
+        raise RuntimeError("Need running CLOCKS with both DACs commissioned at 1x")
+    if old and old.mode == cg.RETURN:
+        raise RuntimeError("Finish the pending legacy return by starting CLOCKS first")
     with open_db() as db:
         no_campaign(db)
-    stopped = service_state() in ("failed", "inactive")
-    # Allow recovery of a staged request after an interrupted service startup.
-    if stopped and old and action in ("apply", "rollback"):
+
+    if stopped:
+        if not old or old.mode not in (cg.MIXED, cg.CONVERT) or action != "apply":
+            raise RuntimeError("Start CLOCKS to establish the current settings first")
+        # An interrupted conversion can be retried from its durable absolute codes.
         codes = None
     else:
         running(True)
-        info = rpc("DAC_INFO")
-        codes = static(info)
-        if (info.get("gain_test") or None) != (old.mode if old else None):
-            raise RuntimeError("Stored and running gain modes disagree. Inspect CLOCKS startup.")
-        if old:
-            if any(codes[name] != old.raw(name) for name in cg.LANES):
-                raise RuntimeError("Running register codes differ from the gain request")
-        elif any(info[name].get("output_gain", 2) != 2 for name in cg.LANES):
-            raise RuntimeError("Expected original 2x service")
+        if installed:
+            codes = static(verify(old))
+        else:
+            info = rpc("DAC_INFO", {"read_inputs": True})
+            codes = static(info)
+            if info.get("gain_profile") or info.get("gain_test") != (old.mode if old else None):
+                raise RuntimeError("Stored and running gain modes disagree")
+            for name in cg.LANES:
+                if (info[name]["output_gain"] != (old.gain(name) if old else 2)
+                        or (old and codes[name] != old.raw(name))):
+                    raise RuntimeError(f"Unexpected gain or code on {name}")
 
-    if action in ("rollback", "restart_check") and not old:
-        raise RuntimeError("No mixed gain trial is installed")
-    if old and old.mode == cg.RETURN and action != "rollback":
-        raise RuntimeError("A return to 2x is pending. Use --rollback.")
-    plan = old or cg.GainPlan(cg.MIXED, **codes)
-    if action == "rollback":
-        plan = cg.GainPlan(cg.RETURN, old.ocxo1, old.ocxo2)
-    if action == "preview":
+    if installed:
+        plan = profile = old
+        expected = codes
+    else:
+        bases = {name: old.base(name) for name in cg.LANES} if old else codes
+        plan = cg.GainPlan(cg.CONVERT, **bases)
+        profile = cg.GainPlan(cg.BOTH, **bases)
+        expected = {name: plan.raw(name) for name in cg.LANES}
         show(plan)
-        emit("Already installed." if old else "Preview only. Use --apply to commission.")
+        emit("Gain changes before the code write. Expect a temporary voltage dip.")
+    if action == "preview":
+        emit("Preview only. Use --apply to commission.")
         return
-    if action == "apply" and old and not stopped:
-        return verify(plan)
 
-    show(plan)
-    emit("Checking stopped hardware and durable state before commissioning.")
+    emit("Checking stopped hardware and durable state.")
     try:
         if not stopped:
             system("stop")
         if service_state() not in ("inactive", "failed"):
             raise RuntimeError("CLOCKS service is not stopped")
-        inputs = {name: read_input(I2C_BUS_LEGACY, addr) for name, addr in ADDRESSES.items()}
-        if codes is not None and inputs != codes:
-            raise RuntimeError(f"Physical inputs {inputs} differ from CLOCKS {codes}. No request saved.")
-        plan.check_retained(inputs)
+        observed = {name: read_input(I2C_BUS_LEGACY, addr) for name, addr in ADDRESSES.items()}
+        if codes is not None and observed != codes:
+            raise RuntimeError(f"Physical inputs {observed} differ from CLOCKS {codes}. No request saved.")
+        if not installed:
+            plan.check_retained(observed)
         with open_db() as db:
             no_campaign(db)
             if cg.load(db) != old:
@@ -193,15 +213,18 @@ def execute(action):
                 cg.replace(db, old, plan)
         emit("Persistent request confirmed. Starting CLOCKS.")
     finally:
+        if not stopped:
+            system("start")
+    if stopped:
         system("start")
     wait_ready()
-    verify(plan, restart=(action == "restart_check"))
+    verify(profile, expected=expected, restart=(action == "restart_check"))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options = parser.add_mutually_exclusive_group()
-    for name in ("apply", "restart-check", "verify", "rollback"):
+    for name in ("apply", "restart-check", "verify"):
         options.add_argument("--" + name, dest="action", action="store_const", const=name.replace("-", "_"))
     action = parser.parse_args().action or "preview"
     with ExitStack() as stack:
