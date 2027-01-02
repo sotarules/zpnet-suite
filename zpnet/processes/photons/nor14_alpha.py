@@ -12,6 +12,7 @@ LOSSES = ("low_first", "timeout", "wide", "tx_outlier")
 QFI_SCHEMA = "NOR14_GPIO_FALL_IRQ_V1"
 QFI_PULSE_NS = 4000
 QFI_LOSSES = ("missing_fall", "delayed_fall", "width_outlier", "tx_outlier")
+MIN_PAIR_PCT = 99
 
 # A recorded bracket can still be previewed or replayed. Select the wire
 # contract by acquisition identity, never by the presence of a counter.
@@ -19,6 +20,14 @@ PROTOCOLS = {
     RAW500_ACQUISITION_ID: (BRACKET_SCHEMA, 500, LOSSES),
     QFI4_ACQUISITION_ID: (QFI_SCHEMA, QFI_PULSE_NS, QFI_LOSSES),
 }
+
+
+def meets_pair_yield(edge, minimum_pct=MIN_PAIR_PCT):
+    """Check one second's selected pair counts without rounding or replacing lost pairs."""
+    if edge.get("status") != "OK":
+        return False
+    n, inputs = edge["n"], edge["input"]
+    return 0 < n <= inputs and 100 * n >= minimum_pct * inputs
 
 
 def weight(value):

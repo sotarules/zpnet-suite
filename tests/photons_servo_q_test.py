@@ -100,6 +100,34 @@ class ServoQ(unittest.TestCase):
         self.cmd("SERVO_START")
         self.assertEqual(self.dac.snapshot()["mode"], "SERVO")
 
+    def test_341_pair_yield(self):
+        self.cmd("SET_COMPARATOR", threshold_mv=341)
+        self.loop.start("Q", .415)
+        self.assertEqual(self.tick()["status"], "SETTLING")
+        self.assertEqual(self.feed(427, 29, 280)["samples"], 29)
+        writes = self.writes.copy()
+        # Feed the eight observed HIGH_PIN count pairs as consecutive test seconds.
+        for n, inputs, samples in ((822, 823, 30), (635, 639, 30), (773, 775, 30),
+                                   (813, 818, 30), (761, 776, 0), (713, 728, 0),
+                                   (769, 772, 1), (805, 806, 2)):
+            with self.subTest(pairs=n, inputs=inputs):
+                d = self.tick(427, 280, change=lambda x: x["nor14_alpha"].update(n=n, input=inputs))
+                self.assertEqual(d["samples"], samples)
+                self.assertEqual(d["reason"] == "PAIRS", samples == 0)
+        self.assertEqual(self.writes, writes)
+
+    def test_375_pair_boundary_and_hold(self):
+        self.arm()
+        self.feed(440, 29)
+        d = self.tick(440, change=lambda x: x["nor14_alpha"].update(n=792))
+        self.assertEqual((d["samples"], d["step_codes"]), (30, -80))
+        # 791/799 would round to 99.00% on a display but must still hold.
+        for change in (dict(n=791), dict(n=791, input=799), dict(n=801),
+                       dict(n=0, input=0), dict(status="TRANSITION")):
+            d = self.tick(440, change=lambda x: x["nor14_alpha"].update(change))
+            self.assertEqual((d["reason"], d["samples"], d["step_codes"]), ("PAIRS", 0, 0))
+            self.assertEqual(self.tick(440)["samples"], 1)
+
     def test_guards(self):
         self.cmd("SET_COMPARATOR", threshold_mv=349)
         self.cmd("SERVO_START", False, mode="Q")

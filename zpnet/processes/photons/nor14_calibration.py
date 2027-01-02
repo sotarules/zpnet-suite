@@ -972,7 +972,7 @@ class Run:
         health = photons_race_health(dict(n=race["flight_ns"]["n"],
             missed=race["missed_this_fragment"], spurious=race.get("spurious_this_fragment"),
             excluded=ph["science"]["excluded"]["count_this_fragment"]), race)
-        pair_loss = p["status"] != "OK" or p["n"] < .99 * p["input"]
+        pair_loss = not nor14_alpha.meets_pair_yield(p)
         if pair_loss or health != "NOMINAL":
             c["status"] = "PAIRS" if pair_loss else "HEALTH"
             h["status"] = q_item["status"] = c["status"]

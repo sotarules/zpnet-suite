@@ -82,7 +82,7 @@ def reason(row, edge, high, low, delta, cfg):
             or ph["pd_out"].get("high_delay_target_ns") != cfg["high_delay_ns"]
             or race.get("applied_laps_per_second") != cfg["cadence_hz"]):
         return "CONFIGURATION"
-    if edge["status"] != "OK" or 100 * edge["n"] < cfg.get("min_pair_pct", 100) * edge["input"]:
+    if not nor14_alpha.meets_pair_yield(edge, cfg.get("min_pair_pct", 100)):
         return "PAIRS"
     if race_health(ph) != "NOMINAL":
         return "HEALTH"
@@ -259,11 +259,13 @@ def readiness(row, *, rtd_witness=None):
         if retained_ms is not None:
             detail += f"  AGE {retained_ms / 1000:.1f} s"
         lamp("THERMAL_ENVELOPE", inside, label, bad_rtd, detail)
-    pairs = (edge.get("status") == "OK" and (edge.get("n") or 0) > 0
-             and edge["n"] == edge["input"])
+    # Keep the original NOR15 pins at 100%. Coyote carries its own minimum.
+    min_pair_pct = c.get("min_pair_pct", 100) if pinned else nor14_alpha.MIN_PAIR_PCT
+    pairs = nor14_alpha.meets_pair_yield(edge, min_pair_pct)
+    pair_label = "COMPLETE" if edge.get("n") == edge.get("input") else "ACCEPTED"
     health = race_health(row["photons"])
     fault = lap.get("reason") in ("PIN_MISMATCH", "CONFIGURATION", "NO_ACCEPTED_RACES")
-    lamp("PAIR_ACQUISITION", pairs and not fault and health == "NOMINAL", "COMPLETE",
+    lamp("PAIR_ACQUISITION", pairs and not fault and health == "NOMINAL", pair_label,
          lap["reason"] if fault else "PAIR LOSS" if not pairs else health,
          f"{edge.get('n') or 0}/{edge.get('input') or 0}")
 

@@ -36,8 +36,11 @@ def score(row):
     return row["science_ready"]
 
 
-def paired341(mode, *, learned=True, sensor="q", target=.380):
+def paired341(mode, *, learned=True, sensor="q", target=.380, delayed=0):
     r = sample()
+    if delayed:
+        n = 800 - delayed
+        r["photons"]["nor14"].update(n=n, delayed_fall=delayed, r=3084*n, f2=6174*n)
     set_high1(r, 427)
     set_low1(r, (341 - target * 427) / (1 - target))
     r["rtd"]["raw_temperature_c"] = 31.6
@@ -358,6 +361,34 @@ class Ready(unittest.TestCase):
         self.assertEqual(r["nor12r"]["source"], "PROVISIONAL")
         self.assertEqual(a["blockers"], [])
 
+    def test_341_high1_pair_boundary(self):
+        for mode in ("AUTO", "FROZEN"):
+            for lost, label in ((0, "COMPLETE"), (1, "ACCEPTED"), (8, "ACCEPTED"), (9, "PAIR LOSS")):
+                with self.subTest(mode=mode, lost=lost):
+                    r = paired341(mode, sensor="high1", target=.415, delayed=lost)
+                    a = r["science_ready"] = nor15.readiness(r)
+                    check = a["checks"]["PAIR_ACQUISITION"]
+                    self.assertEqual((check["label"], check["detail"]), (label, f"{800-lost}/800"))
+                    self.assertEqual(a["blockers"], ["PAIR_ACQUISITION"] if lost > 8 else [])
+                    self.assertEqual(a["status"], "HOLD" if lost > 8 else "NOMINAL")
+                    self.assertEqual(r["nor12r"]["n"], 0 if lost > 8 else 800-lost)
+                    self.assertEqual(r["photons"]["nor14"]["delayed_fall"], lost)
+                    lines = []
+                    metrics._science_lamps(lines, r, False)
+                    line = next(s for s in lines if "PAIR ACQUISITION" in s)
+                    self.assertIn(label, line)
+                    self.assertIn(check["detail"], line)
+
+    def test_accepted_pairs_do_not_override_other_holds(self):
+        r = paired341("AUTO", sensor="high1", target=.415, delayed=1)
+        r["servo"]["samples"] = 29
+        r["lap_scatter"]["windows"]["10_min"]["n"] = 599
+        self.assertEqual(nor15.readiness(r)["blockers"], ["LASER_DRIVE", "POPULATION"])
+        r["photons"]["race"]["missed_this_fragment"] = 100
+        a = nor15.readiness(r)
+        self.assertEqual(a["checks"]["PAIR_ACQUISITION"]["label"], "MISSED RETURNS")
+        self.assertIn("PAIR_ACQUISITION", a["blockers"])
+
     def test_coyote_pair_boundary(self):
         r = sample()
         r["laser_dac"]["threshold_mv"] = 375
@@ -367,7 +398,7 @@ class Ready(unittest.TestCase):
         for lost in (0, 8, 9):
             n = 800 - lost
             edge.update(n=n, delayed_fall=lost, r=3090*n, f2=6150*n)
-            self.assertEqual(score(r)["blockers"], ["PAIR_ACQUISITION"] if lost else [])
+            self.assertEqual(score(r)["blockers"], ["PAIR_ACQUISITION"] if lost > 8 else [])
             self.assertEqual(r["nor12r"]["lap_ns"] is None, lost > 8)
 
     def test_simultaneous_faults(self):

@@ -3,6 +3,7 @@ from collections import deque
 import math
 import os
 
+from zpnet.processes.photons import nor14_alpha
 from zpnet.processes.photons.laser_dac import CODE_SCALE, MAX_CODE, REFERENCE_V
 from zpnet.processes.photons.nor12 import (
     DriveOwner, NOR12_SECONDS, MIN_CODE, STEP_CODES, RESPONSE,
@@ -302,7 +303,9 @@ class High1Servo(DriveOwner):
                     (ph.get("pd_out") or {}).get("high_delay_target_ns")) != (1000, 4000, 4700):
                 return hold("ACQUISITION")
         edge = row.get("nor14_alpha") or {}
-        if edge.get("status") != "OK" or not edge["n"] or edge["n"] != edge["input"]:
+        # SERVO-Q shares NOR14's minimum. The millivolt servo still requires every pair.
+        min_pair_pct = nor14_alpha.MIN_PAIR_PCT if self.target_q is not None else 100
+        if not nor14_alpha.meets_pair_yield(edge, min_pair_pct):
             return hold("PAIRS")
         pd = row["photons"].get("pd_out") or {}
         low, high = (row["pd_out_statistics"][k] for k in ("low", "high"))
