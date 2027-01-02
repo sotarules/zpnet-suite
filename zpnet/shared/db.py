@@ -164,6 +164,8 @@ def truncate_campaign_tables(cur, lock_timeout):
     cur.execute(sql.SQL("TRUNCATE TABLE {} RESTART IDENTITY").format(
         sql.SQL(", ").join(map(sql.Identifier, tables))
     ))
+    from zpnet.shared import ocxo_checkpoint
+    ocxo_checkpoint.clear(cur)
     return tables
 
 

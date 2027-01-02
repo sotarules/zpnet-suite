@@ -731,13 +731,20 @@ def _load_minute_edges(minutes):
         return
     with open_db(row_dict=True) as conn:
         cur = conn.cursor()
-        cur.execute("SELECT config_key, payload FROM config WHERE config_key = ANY(%s)",
+        # A full day exceeds a million readings. Read text and verify the
+        # sealed form directly instead of decoding and copying every value.
+        cur.execute("SELECT config_key, payload::text AS payload FROM config WHERE config_key = ANY(%s)",
                     (list(pending),))
         for row in cur.fetchall():
             minute = pending.pop(row["config_key"])
-            detail = json.dumps(_payload(row["payload"]), separators=(",", ":"))
+            # The minute is arrays of fixed sensor names and integers only.
+            # Remove jsonb's separator padding. If formatting differs, use
+            # the original JSON canonicalization and require the same digest.
+            detail = row["payload"].replace(", ", ",")
             if _minute_digest(detail) != minute["digest"]:
-                raise ValueError("PHOTONS rolling minute does not match checkpoint")
+                detail = json.dumps(json.loads(row["payload"]), separators=(",", ":"))
+                if _minute_digest(detail) != minute["digest"]:
+                    raise ValueError("PHOTONS rolling minute does not match checkpoint")
             minute["detail"] = detail
     if pending:
         raise ValueError("PHOTONS rolling minute missing from checkpoint")
@@ -1381,7 +1388,10 @@ def _literal(checkpoint):
     transformation defines the statistical state. Unwrap both without changing
     any retained endpoints, integer sums, or Welford accumulator values.
     """
-    saved = copy.deepcopy(checkpoint)
+    # A DB read already owns its rings. Detach the top level even when no
+    # conversion is needed: binding an embedded legacy image to its canonical
+    # row in place would create a circular reference.
+    saved = dict(checkpoint)
     signature = saved.get("last_delta_signature")
     if isinstance(signature, str):
         saved["last_delta_signature"] = json.loads(signature)
@@ -1405,7 +1415,7 @@ def source_row(checkpoint):
         "pps_count": canonical.get("pps_count"),
         # Private transport between the source selector and projection. It is
         # not embedded in canonical PHOTONS and cannot form a recursive image.
-        "_recovery_checkpoint": copy.deepcopy(checkpoint),
+        "_recovery_checkpoint": checkpoint,
     }
 
 
@@ -1425,9 +1435,9 @@ class CheckpointStore:
         # Control transitions are always full checkpoints.
         self._writer.put(cur, saved)
 
-    def read(self):
+    def read(self, *, lock=False):
         with self.open_db(row_dict=True) as conn:
-            saved = self._read(conn.cursor())
+            saved = self._read(conn.cursor(), lock=lock)
         return None if saved is None else _literal(saved)
 
     def load_source(self):
@@ -4625,9 +4635,9 @@ def _write_photons_recovery_config(
     )
 
 
-def _read_photons_recovery_config() -> Optional[Dict[str, Any]]:
+def _read_photons_recovery_config(*, lock=False) -> Optional[Dict[str, Any]]:
     """Read one current-state singleton without losing Pi-owned extensions."""
-    return _checkpoint_store.read()
+    return _checkpoint_store.read(lock=lock)
 
 
 def _retire_orphaned_photons_recovery_config_if_domain_empty() -> Dict[str, Any]:
@@ -5020,7 +5030,8 @@ def _recovery_checkpoint_for_selected_row(
 ) -> Dict[str, Any]:
     """Use the exact checkpoint loaded with this source, not a newer second read."""
     if "_recovery_checkpoint" in row:
-        return copy.deepcopy(row["_recovery_checkpoint"])
+        # The row owns the detached DB image until the snapshot takes it.
+        return row["_recovery_checkpoint"]
     checkpoint = _read_photons_recovery_config()
     if checkpoint is None:
         payload = row.get("payload")
@@ -5472,10 +5483,9 @@ def _state_transaction_rollback(saved):
         _active_campaign, _closing_campaigns = saved[2], saved[3]
 
 
-def _active_lantern_has_committed_state(master):
+def _active_lantern_has_committed_state(master, saved):
     if master is None:
         return False
-    saved = _read_photons_recovery_config()
     if saved is not None and "canonical" in saved:
         campaign = saved["canonical"].get("campaign") or {}
         return (campaign.get("campaign_id") == master["campaign_id"]
@@ -6245,7 +6255,7 @@ def _photons_recovery_snapshot_from_row(
         source_sequence=int(source["sequence"]),
         source_campaign=source_campaign,
         canonical=copy.deepcopy(canonical),
-        ppb_restore_checkpoint=copy.deepcopy(checkpoint),
+        ppb_restore_checkpoint=checkpoint,
         campaign=copy.deepcopy(campaign_raw) if isinstance(campaign_raw, dict) else None,
         prepared_restore=copy.deepcopy(source),
     )
@@ -6285,7 +6295,9 @@ def _project_photons_recovery_snapshot(
         "restore_source": source,
         "producer_restore_args": copy.deepcopy(restore_args),
         "campaign": copy.deepcopy(snapshot.campaign),
-        "ppb_restore_checkpoint": copy.deepcopy(snapshot.ppb_restore_checkpoint),
+        # restore_source() already detached the complete checkpoint from the
+        # read-only snapshot. Both projected views describe that same copy.
+        "ppb_restore_checkpoint": source["ppb_restore_checkpoint"],
     }
 
 
@@ -6517,6 +6529,7 @@ def _load_newest_recovery_or_empty_heartbeat(
     *,
     active_master: Optional[Dict[str, Any]],
     require_active_campaign: bool,
+    saved_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[
     Optional[_PhotonsRecoverySnapshot],
     List[Dict[str, Any]],
@@ -6526,6 +6539,7 @@ def _load_newest_recovery_or_empty_heartbeat(
     """Zero races do not make existing temperature/chronology state disposable."""
     snapshot, skipped, rows_scanned = _load_newest_recoverable_photons_state(
         active_master=active_master, require_active_campaign=require_active_campaign,
+        saved_state=saved_state,
     )
     return snapshot, skipped, rows_scanned, None
 
@@ -6534,9 +6548,13 @@ def _load_newest_recoverable_photons_state(
     *,
     active_master: Optional[Dict[str, Any]],
     require_active_campaign: bool,
+    saved_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[_PhotonsRecoverySnapshot], List[Dict[str, Any]], int]:
     """Read the complete current state, without a campaign/history predicate."""
-    row = _checkpoint_store.load_source()
+    # Pass the same committed image from classification to projection.
+    # Empty and legacy installations still need load_source's locked lookup.
+    row = (source_row(saved_state) if saved_state is not None and "canonical" in saved_state
+           else _checkpoint_store.load_source())
     if row is None:
         return None, [], 0
 
@@ -8927,7 +8945,8 @@ def _perform_phase5_recovery(
     try:
         # Classify the producer using read-only testimony. A live producer must
         # never receive a restore mutation merely because the Pi restarted.
-        saved_state = _read_photons_recovery_config()
+        load_started = time.monotonic()
+        saved_state = _read_photons_recovery_config(lock=True)
         empty_domain = ({"domain_empty": False}
                         if saved_state is not None and "canonical" in saved_state else
                         _retire_orphaned_photons_recovery_config_if_domain_empty())
@@ -8965,12 +8984,13 @@ def _perform_phase5_recovery(
                 rows_seen=migration["historical_detail_rows_preserved"],
                 source_epoch_migration=migration,
             )
-        active_detail_present = _active_lantern_has_committed_state(active_master)
+        active_detail_present = _active_lantern_has_committed_state(active_master, saved_state)
         require_active_campaign = active_master is not None and active_detail_present
         snapshot, skipped, rows_scanned, empty_heartbeat_epoch = (
             _load_newest_recovery_or_empty_heartbeat(
                 active_master=active_master,
                 require_active_campaign=require_active_campaign,
+                saved_state=saved_state,
             )
         )
 
@@ -9008,7 +9028,7 @@ def _perform_phase5_recovery(
             else None
         )
         source = (
-            copy.deepcopy(desired_state["restore_source"])
+            desired_state["restore_source"]
             if isinstance(desired_state, dict)
             else None
         )
@@ -9041,6 +9061,10 @@ def _perform_phase5_recovery(
                 snapshot.ppb_restore_checkpoint,
                 source_db_detail_id=int(snapshot.source_detail_id),
             )
+            elapsed = time.monotonic() - load_started
+            log = logging.warning if elapsed >= 5.0 else logging.info
+            log("[photons/recovery] Pi checkpoint loaded in %.3fs detail=%d sequence=%d",
+                elapsed, snapshot.source_detail_id, snapshot.source_sequence)
 
         # CLOCKS parity: a healthy surviving producer proves itself through the
         # normal canonical stream.  Only a fragment that physically entered this
@@ -10564,10 +10588,12 @@ def _runtime_reconcile_teensy_generation(previous_generation: int,
         # can simply release the hold with zero Teensy RPC.
         survival_barrier = time.monotonic()
         active_master = _load_active_lantern_master()
-        active_detail_present = _active_lantern_has_committed_state(active_master)
+        saved_state = _read_photons_recovery_config(lock=True)
+        active_detail_present = _active_lantern_has_committed_state(active_master, saved_state)
         snapshot, _skipped, _rows_scanned, _empty_heartbeat_epoch = (
             _load_newest_recovery_or_empty_heartbeat(
                 active_master=active_master,
+                saved_state=saved_state,
                 require_active_campaign=bool(
                     active_master is not None and active_detail_present
                 ),

@@ -86,6 +86,8 @@ from fractions import Fraction
 from logging.handlers import RotatingFileHandler
 from typing import Dict, Any, List, Optional, Tuple
 
+from psycopg.errors import SerializationFailure
+
 from zpnet.shared.ocxo_servo_modes import SERVO_MODES, SERVO_WINDOWS
 from zpnet.shared.ocxo_means import IntervalHistory, OcxoSource, RecoveredOcxoMeans
 from zpnet.shared.clocks_decay import DecayProfiler, rational, fraction
@@ -98,7 +100,7 @@ from zpnet.shared.temperature_monitor import (
 )
 
 from zpnet.shared.ad5693r import read_input, write_register
-from zpnet.shared import clocks_gain
+from zpnet.shared import clocks_gain, ocxo_checkpoint
 from zpnet.shared.i2c_identity import I2C_BUS_LEGACY
 
 from zpnet.processes.processes import (
@@ -3929,6 +3931,8 @@ def _finalize_recovery_clocks_custody(
                         ),
                     )
                     promoted = int(cur.rowcount or 0)
+                if promoted:
+                    ocxo_checkpoint.rewind(cur, int(source_detail_id) + 1)
                 classification_update_s = (
                     time.monotonic() - classification_update_started
                 )
@@ -6343,6 +6347,7 @@ def _retire_orphaned_clocks_recovery_config_if_domain_empty() -> Dict[str, Any]:
             raise RuntimeError(
                 f"config.{CLOCKS_RECOVERY_CONFIG_KEY} is not a singleton: rows={deleted}"
             )
+        ocxo_checkpoint.clear(cur)
         # External truncation can reset detail IDs without invoking CLOCKS.TRUNCATE.
         # The old exclusive ranges must not exclude observations in the new epoch.
         cur.execute(
@@ -6784,7 +6789,10 @@ def _read_alpha_lineage_cutoff_config() -> Optional[Dict[str, Any]]:
         row = cur.fetchone()
     if row is None:
         return None
-    payload = row["payload"]
+    return _decode_alpha_lineage_cutoff(row["payload"])
+
+
+def _decode_alpha_lineage_cutoff(payload):
     if isinstance(payload, str):
         payload = json.loads(payload)
     if not isinstance(payload, dict) or payload.get("schema") != CLOCKS_ALPHA_LINEAGE_CUTOFF_SCHEMA:
@@ -6841,14 +6849,15 @@ def _read_clocks_restore_superseded_ranges() -> list[tuple[int, int]]:
     return _decode_clocks_restore_superseded_ranges(row["payload"]) if row else []
 
 
-def _clocks_restore_superseded_sql() -> tuple[str, tuple[int, ...]]:
+def _clocks_restore_superseded_sql(ranges=None) -> tuple[str, tuple[int, ...]]:
     """SQL predicate for restore-authority readers, applied before LIMIT.
 
     A restored source and the first recovered boundary are both legitimate
     observations. Only rows strictly between them lack restore authority. The
     explicit payload marker continues to cover pre-migration quarantines.
     """
-    ranges = _read_clocks_restore_superseded_ranges()
+    if ranges is None:
+        ranges = _read_clocks_restore_superseded_ranges()
     predicate = "".join(
         "\n              AND NOT (id > %s AND id < %s)" for _ in ranges
     )
@@ -9724,6 +9733,8 @@ def _finalize_live_recovery_custody_without_campaign(
                         ),
                     )
                     promoted = int(cur.rowcount or 0)
+                    if promoted:
+                        ocxo_checkpoint.rewind(cur, int(source_detail_id) + 1)
 
                     routed_reset = _as_int(routed_checkpoint.get("reset_count"))
                     routed_update = _as_int(routed_checkpoint.get("update_count"))
@@ -14633,6 +14644,7 @@ def _persist_clocks_state(
             detail_id = int(
                 merged_row["id"] if isinstance(merged_row, dict) else merged_row[0]
             )
+            ocxo_checkpoint.rewind(cur, detail_id)
             _persist_tempest_endpoints(cur, state)
             if persist_recovery:
                 _set_clocks_persistence_worker_phase(
@@ -15111,27 +15123,34 @@ def _load_ocxo_history(source, ceiling):
     while source is _ocxo_history_source:
         try:
             started = time.monotonic()
-            source.history = _read_ocxo_history(ceiling)
-            logging.info("[clocks] OCXO interval history loaded in %.1fs", time.monotonic() - started)
+            try:
+                source.history = _restore_ocxo_history(ceiling)
+            except SerializationFailure:
+                logging.info("[clocks] interval history changed during restore, retrying")
+                continue
+            except Exception:
+                logging.exception("[clocks] interval checkpoint unavailable, using archive")
+                source.history = _read_ocxo_history(ceiling)
+            elapsed = time.monotonic() - started
+            log = logging.warning if elapsed >= 5.0 else logging.info
+            log("[clocks] OCXO interval history loaded in %.3fs", elapsed)
             return
         except Exception:
             logging.exception("[clocks] OCXO sample read failed; retrying in five seconds")
             time.sleep(5)
 
 
-def _read_ocxo_history(ceiling):
-    history = IntervalHistory()
-    cutoff = _alpha_lineage_cutoff_detail_id()
-    exclude, bounds = _clocks_restore_superseded_sql()
+def _ocxo_rows(conn, since, after, ceiling, exclude, bounds):
     upper = " AND id <= %s" if ceiling is not None else ""
-    with open_db() as conn, conn.cursor(name="ocxo_samples") as cur:
+    with conn.cursor(name="ocxo_samples") as cur:
         # A server-side ORDER BY id can force the first FETCH to decode and
         # sort the entire day before returning even one sample.
         cur.itersize = 256
         cur.execute("""
             SELECT id, COALESCE(c.ocxo_sample_second,
                             floor(extract(epoch FROM (payload->>'published_at_utc')::timestamptz))::bigint),
-                   sequence, c.ocxo1_interval_ns, c.ocxo2_interval_ns, c.ocxo_segment
+                   sequence, c.ocxo1_interval_ns, c.ocxo2_interval_ns, c.ocxo_segment,
+                   floor(extract(epoch FROM ts))::bigint
             FROM campaign_detail
             CROSS JOIN LATERAL jsonb_to_record(payload->'clocks') AS c(
                 ocxo_sample_second bigint, ocxo1_interval_ns bigint,
@@ -15143,16 +15162,74 @@ def _read_ocxo_history(ceiling):
               AND NOT (payload @> '{"startup_lifetime_unclassified":true}')
               AND id > %s
             """ + upper + exclude,
-            (int(time.time()) - 86401, cutoff,
+            (since, after,
              *((ceiling,) if ceiling is not None else ()), *bounds))
         rows = list(cur)
 
-    # Replay in unique detail-ID order across all batches. Publication time
-    # can move backwards and the PPS sequence can restart between segments.
+    # Replay in detail order even if host time went backwards.
     rows.sort()
+    return rows
+
+
+def _read_ocxo_history(ceiling):
+    """Independent archive path, also used by clocks_ocxo_plan."""
+    cutoff = _alpha_lineage_cutoff_detail_id()
+    exclude, bounds = _clocks_restore_superseded_sql()
+    with open_db() as conn:
+        rows = _ocxo_rows(conn, int(time.time()) - 86401, cutoff, ceiling, exclude, bounds)
+    history = IntervalHistory()
     for row in rows:
-        history.observe(*row[1:])
+        history.observe(*row[1:6])
     return history
+
+
+_ocxo_checkpoint_lock = threading.Lock()
+
+
+def _restore_ocxo_history(ceiling, *, materialize=True):
+    # Keep IO out of the live state and persistence workers. A concurrent
+    # mutation of the cut aborts this snapshot instead of losing its rewind.
+    with _ocxo_checkpoint_lock, open_db() as conn:
+        through = ocxo_checkpoint.begin(conn)
+        if ceiling is not None:
+            through = min(through, ceiling)
+        # Authority, archive and checkpoint must describe the same snapshot.
+        keys = (CLOCKS_ALPHA_LINEAGE_CUTOFF_CONFIG_KEY, CLOCKS_RESTORE_SUPERSEDED_RANGES_CONFIG_KEY)
+        policy = dict(conn.execute("SELECT config_key, payload FROM config WHERE config_key IN (%s, %s)", keys))
+        cutoff = _decode_alpha_lineage_cutoff(policy[keys[0]])["cutoff_detail_id"] if keys[0] in policy else 0
+        ranges = _decode_clocks_restore_superseded_ranges(policy[keys[1]]) if keys[1] in policy else []
+        exclude, bounds = _clocks_restore_superseded_sql(ranges)
+        since = int(time.time()) - 86401
+
+        def read_rows(after):
+            return _ocxo_rows(conn, since, after, through, exclude, bounds)
+
+        rows = ocxo_checkpoint.refresh(conn, read_rows, since, cutoff, bounds, ceiling,
+                                       materialize=materialize)
+    if materialize:
+        return IntervalHistory.from_archive(rows)
+
+
+def _ocxo_checkpoint_loop():
+    delay = ocxo_checkpoint.PERIOD
+    while True:
+        time.sleep(delay)
+        delay = ocxo_checkpoint.PERIOD
+        if not _clocks_persistence_enabled.is_set():
+            continue
+        try:
+            started = time.monotonic()
+            _restore_ocxo_history(None, materialize=False)
+            elapsed = time.monotonic() - started
+            if elapsed >= 5.0:
+                logging.warning("[clocks] interval checkpoint took %.3fs", elapsed)
+            else:
+                delay = max(0.1, ocxo_checkpoint.PERIOD - elapsed)
+        except SerializationFailure:
+            logging.info("[clocks] interval checkpoint raced an archive change, retrying next tick")
+        except Exception:
+            logging.exception("[clocks] interval checkpoint deferred, archive intact")
+            delay = 30
 
 
 def _clocks_state_loop(active_master=None) -> None:
@@ -17177,6 +17254,7 @@ def _destructive_repair_lineage_reset() -> Dict[str, Any]:
         state_drained = _drain_clocks_persistence_queue()
         with open_db() as conn:
             cur = conn.cursor()
+            ocxo_checkpoint.clear(cur)
             cur.execute(
                 "DELETE FROM campaign_detail WHERE campaign_type = %s",
                 (CAMPAIGN_TYPE_TEMPEST,),
@@ -17739,6 +17817,7 @@ def cmd_clear(_: Optional[dict]) -> dict:
             state_drained = _drain_clocks_persistence_queue()
             with open_db() as conn:
                 cur = conn.cursor()
+                ocxo_checkpoint.clear(cur)
                 cur.execute(
                     "DELETE FROM campaign_detail WHERE campaign_type = %s",
                     (CAMPAIGN_TYPE_TEMPEST,),
@@ -19550,6 +19629,8 @@ def cmd_delete(args: Optional[dict]) -> Dict[str, Any]:
                 (CAMPAIGN_TYPE_TEMPEST, campaign_name),
             )
             detail_count = cur.rowcount
+            if detail_count:
+                ocxo_checkpoint.clear(cur)
             cur.execute(
                 """
                 DELETE FROM campaign_master
@@ -20785,6 +20866,8 @@ def run() -> None:
                 _hard_failure_active(),
                 _startup_control_ready.is_set(),
             )
+
+    threading.Thread(target=_ocxo_checkpoint_loop, daemon=True, name="ocxo-checkpoint").start()
 
     if proved_surviving_alpha and _startup_control_ready.is_set():
         # Startup's zero-RPC adoption remains untouched. A proved survivor

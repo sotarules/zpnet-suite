@@ -39,6 +39,24 @@ class IntervalHistory:
         self.sequence = None
         self.segment = None
 
+    @classmethod
+    def from_archive(cls, rows):
+        # Walk the original PPS placement rule once. Only the last day is
+        # needed to populate the five independent rolling windows.
+        history = cls()
+        windows = history.windows
+        history.windows = {"24_hour": windows["24_hour"]}
+        for row in rows:
+            history.observe(*row[1:6])
+        history.windows = windows
+        day = windows["24_hour"].rows
+        for key, length in WINDOWS[:-1]:
+            window = windows[key]
+            for row in day:
+                if row[0] > history.second - length:
+                    window.append(row)
+        return history
+
     def append(self, second, sequence, one, two):
         # Archive rows already carry their assigned PPS second. A duplicate
         # cannot contribute twice, including at the archive/live handoff.

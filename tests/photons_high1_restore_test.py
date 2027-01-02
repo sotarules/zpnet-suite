@@ -543,13 +543,70 @@ def test_sensor_minute_storage():
         assert key == core._minute_key(0) == core._minute_key(1440)
         core._store_minute_edges(cur, later)
         assert cur.execute.call_count == 2 and "detail" not in later["minutes"][0]
-        cur.fetchall.return_value = [{"config_key": key, "payload": json.loads(encoded)}]
         resumed = core.TemperatureAccumulator()
-        resumed.restore(row, later)
-        assert resumed.rolling_checkpoint() == acc.rolling_checkpoint()
-        cur.fetchall.return_value = [{"config_key": key, "payload": []}]
+        # Exercise PostgreSQL's comma spacing and the general JSON reader.
+        for indent in (None, 2):
+            cur.fetchall.return_value = [{"config_key": key,
+                                          "payload": json.dumps(json.loads(encoded), indent=indent)}]
+            resumed.restore(row, later)
+            assert resumed.rolling_checkpoint() == acc.rolling_checkpoint()
+        cur.fetchall.return_value = [{"config_key": key, "payload": "[]"}]
         with TestCase().assertRaisesRegex(ValueError, "does not match checkpoint"):
             resumed.restore(row, later)
+        cur.fetchall.return_value = []
+        with TestCase().assertRaisesRegex(ValueError, "minute missing"):
+            resumed.restore(row, later)
+
+
+def test_embedded_checkpoint_can_bind_its_owner():
+    canonical = {"ppb_restore_checkpoint": {"second_history": []}}
+    saved = core._literal(canonical["ppb_restore_checkpoint"])
+    saved["canonical"] = canonical
+    assert json.loads(json.dumps(saved))["canonical"] == {"ppb_restore_checkpoint": {"second_history": []}}
+
+
+def test_single_checkpoint_startup():
+    """A live campaign and all Pi populations come from the same locked read."""
+    row = current_row(1, 0)
+    row["publish_count"] = 1
+    stats = dict(lap_count=0, total_lap_gnss_ns=0)
+    row["photons"]["stats"].update(stats, custody_lap_count=0, custody_total_lap_gnss_ns=0)
+    empty = dict(count=0, raw_cycles=dict(n=0), projected_lap_ns=dict(n=0))
+    row["photons"]["science"].update(accepted=empty, excluded=empty, seed_pending=0,
+        exclusion_reasons=dict(projection_invalid=0, seed_disagreement=0, raw_cycle_excursion=0, isr_delay=0))
+    row["campaign"].update(start_after_sequence=0, stats=stats)
+    row["measurement"] = core.Normalizer().measure(row)
+    acc = core.TemperatureAccumulator()
+    row["temperature_stats"] = acc.ingest(row)
+    endpoint = dict(sequence=1, **stats)
+    runtime = core._ppb_checkpoint_new_runtime(reason="TEST")
+    runtime.update(reset_count=7, last_update_count=1, rolling_sequence=1, current_sequence=1,
+                   expected_second_count=1, expected_minute_count=1, last_minute_key=1,
+                   origin_valid=True, current=endpoint, second_history=[endpoint], minute_history=[endpoint])
+    saved = core._ppb_checkpoint_snapshot_locked(runtime)
+    saved.update(canonical=row, durable_source_detail_id=41, temperature_rolling=acc.rolling_checkpoint())
+    analysis = core.AnalysisState()
+    with (patch.multiple(core, _analysis=analysis, _latest_photons=None, _ppb_checkpoint_runtime=None,
+                         _recovery_attempt_count=0, _recovery_failure_count=0),
+          patch.object(core, "_recovery_status_set"),
+          patch.object(core, "_calibration"),
+          patch.object(core, "_checkpoint_store") as store,
+          patch.object(core, "_load_active_lantern_master", return_value=row["campaign"]),
+          patch.object(core, "_wait_for_current_session_photons_fragment", return_value=({}, 0., "now")),
+          patch.object(core, "_live_fragment_recovery_witness", return_value={}) as witness,
+          patch.object(core, "_startup_adopt_live_producer") as adopt):
+        store.read.return_value = saved
+        core._perform_phase5_recovery(transport_generation=2, survival_ingress_barrier_monotonic=1.)
+        store.read.assert_called_once_with(lock=True)
+        store.load_source.assert_not_called()
+        assert witness.call_args.kwargs["active_detail_present"]
+        assert core._ppb_checkpoint_runtime["seed_source_db_detail_id"] == 41
+        assert analysis.temperature.rolling_checkpoint() == saved["temperature_rolling"]
+        source = adopt.call_args.kwargs["source"]
+        assert source["ppb_restore_checkpoint"] == saved
+        assert source["campaign_restore"]["public_count"] == 1
+        source["ppb_restore_checkpoint"]["second_history"].clear()
+        assert saved["second_history"] == [endpoint]
 
 
 def test_pi_first_cutover():
@@ -613,6 +670,8 @@ def main(_argv):
     test_rolling_temperature_minute()
     test_sensor_sliding_edges()
     test_sensor_minute_storage()
+    test_embedded_checkpoint_can_bind_its_owner()
+    test_single_checkpoint_startup()
     test_pi_first_cutover()
     test_cutover_old_campaign()
     print("PHOTONS RAW acquisition, rolling recovery and legacy campaign replay PASS")
