@@ -1446,7 +1446,9 @@ def check_row_internal(audit: Audit, row: Row) -> None:
         if readback is not None and readback != row.dac_hw[lane]:
             audit.problem("dac_readback", row, f"{lane} hw={row.dac_hw[lane]} readback={readback}")
         if not row.dither_enabled:
-            rounded = int(math.floor(row.dac_target[lane] + 0.5))
+            # Statistics stay in 5 V units. Static hardware can use a 2.5 V span.
+            gain = row.payload["clocks"]["control"][lane].get("output_gain", 2)
+            rounded = int(math.floor(row.dac_target[lane] * 2 / gain + 0.5))
             if row.dac_hw[lane] != rounded:
                 audit.problem(
                     "dac_static_target",

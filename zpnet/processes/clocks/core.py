@@ -98,6 +98,7 @@ from zpnet.shared.temperature_monitor import (
 )
 
 from zpnet.shared.ad5693r import read_input, write_register
+from zpnet.shared import clocks_gain
 from zpnet.shared.i2c_identity import I2C_BUS_LEGACY
 
 from zpnet.processes.processes import (
@@ -124,7 +125,10 @@ AD5693R_ADDR_OCXO1 = 0x4E
 AD5693R_ADDR_OCXO2 = 0x4C
 AD5693R_CMD_WRITE_DAC_AND_INPUT = 0x30
 AD5693R_CMD_WRITE_CONTROL = 0x40
+AD5693R_CTRL_INTERNAL_VREF_1X = 0x0000
 AD5693R_CTRL_INTERNAL_VREF_2X = 0x0800
+# Statistics, historical baselines and target_code always use 5 V equivalent
+# units. Only the physical register and its readback change units at 1x.
 AD5693R_INTERNAL_REF_VOLTAGE = 2.5
 AD5693R_OUTPUT_GAIN = 2.0
 AD5693R_OUTPUT_FULL_SCALE_VOLTAGE = 5.0
@@ -876,6 +880,7 @@ DAC_AUTHOR_NONE = 0
 DAC_AUTHOR_STARTUP_OBSERVED = 1
 DAC_AUTHOR_EXPLICIT_COMMAND = 2
 DAC_AUTHOR_SERVO = 3
+DAC_AUTHOR_GAIN_TEST = 4
 
 SERVO_HOLD_NONE = 0
 SERVO_HOLD_PENDING_COMMIT = 1
@@ -1054,6 +1059,8 @@ _stats_reset_in_progress = threading.Event()
 _dac_control_wakeup = threading.Event()
 _dac_control_thread_started = threading.Event()
 _dac_hardware_initialized = False
+_dac_gain_plan: Optional[clocks_gain.GainPlan] = None
+_dac_startup_writes = 0
 _dac_dither_operator_enabled = DAC_DITHER_DEFAULT_ENABLED
 _dac_servo_mode = "OFF"
 _dac_next_frame_monotonic = 0.0
@@ -1254,6 +1261,103 @@ def _dac_read_and_adopt_lane(lane: _DacLaneState) -> bool:
     return True
 
 
+def _dac_gain_fields(lane: _DacLaneState) -> Dict[str, Any]:
+    gain = _dac_gain_plan.gain(lane.name) if _dac_gain_plan else 2
+    span = AD5693R_INTERNAL_REF_VOLTAGE * gain
+    return {
+        "output_gain": gain,
+        "output_full_scale_voltage": span,
+        "safe_max_hw_code": 65535 if gain == 1 else AD5693R_SAFE_MAX_HW_CODE,
+        "nominal_v": span * lane.hw_code / AD5693R_CODE_SCALE,
+    }
+
+
+def _dac_apply_gain_plan(plan: clocks_gain.GainPlan, *, startup: bool) -> None:
+    """Replay absolute setpoints. Control words have no analog readback.
+
+    On entry reduce gain before increasing the register. On return prove
+    the smaller register BEFORE increasing gain. Never toggle gain to
+    detect it. Reasserting the requested gain is safe after either cut.
+    """
+    with _dac_actuator_lock:
+        before = {name: _ad5693r_read_input(lane.address)
+                  for name, lane in _dac_lanes.items()}
+        for name, lane in _dac_lanes.items():
+            if before[name] != plan.raw(name):
+                with _dac_lock:
+                    lane.readback_valid = False
+        plan.check_retained(before)
+        for name, lane in _dac_lanes.items():
+            wanted = plan.raw(name)
+            if not startup and before[name] == wanted and lane.readback_valid:
+                continue
+            if not startup and before[name] not in (0, wanted):
+                raise RuntimeError(f"{name} changed during static CLOCKS gain test")
+            if plan.gain(name) == 1:
+                _ad5693r_write_24(lane.address, AD5693R_CMD_WRITE_CONTROL,
+                                   AD5693R_CTRL_INTERNAL_VREF_1X)
+            changed = before[name] != wanted
+            if changed:
+                with _dac_lock:
+                    lane.write_attempts += 1
+                    lane.last_attempted_hw_code = wanted
+                try:
+                    _ad5693r_write_24(lane.address, AD5693R_CMD_WRITE_DAC_AND_INPUT, wanted)
+                except Exception:
+                    with _dac_lock:
+                        lane.write_failures += 1
+                    raise
+                with _dac_lock:
+                    lane.write_successes += 1
+            if plan.gain(name) == 2:
+                if _ad5693r_read_input(lane.address) != wanted:
+                    raise RuntimeError(f"{name} did not confirm its 2x-safe code")
+                _ad5693r_write_24(lane.address, AD5693R_CMD_WRITE_CONTROL,
+                                   AD5693R_CTRL_INTERNAL_VREF_2X)
+            observed = _ad5693r_read_input(lane.address)
+            if observed != wanted:
+                raise RuntimeError(f"{name} DAC input {observed} != requested {wanted}")
+            with _dac_lock:
+                lane.configured = lane.readback_valid = lane.last_write_ok = True
+                lane.readback_count += 1
+                lane.hw_code = lane.last_good_hw_code = lane.readback_code = observed
+                lane.target_code = float(plan.base(name))
+                lane.reset_signature = False
+                lane.adopt_count += 1
+                lane.last_author_source = (DAC_AUTHOR_GAIN_TEST if changed
+                                           else DAC_AUTHOR_STARTUP_OBSERVED)
+            logging.info("[clocks/dac] %s %s gain=%dx register=%d equivalent=%d",
+                         plan.mode, name, plan.gain(name), observed, plan.base(name))
+
+
+def _dac_startup() -> None:
+    global _dac_gain_plan, _dac_hardware_initialized, _dac_startup_writes
+    # Load before ANY control word. A retained register may already be doubled.
+    with open_db() as db:
+        plan = clocks_gain.load(db)
+    if plan is not None:
+        _dac_gain_plan = plan
+        _dac_set_dither_enabled(False)
+        _dac_set_servo_mode("OFF")
+        _dac_apply_gain_plan(plan, startup=True)
+        _dac_startup_writes = sum(lane.write_successes for lane in _dac_lanes.values())
+        _dac_hardware_initialized = True
+    else:
+        _dac_initialize_hardware()
+    if _dac_gain_plan is None:
+        _dac_start_control_thread()
+
+
+def _dac_finish_return() -> None:
+    """Keep OFF in force until recovery has finished with its older checkpoints."""
+    global _dac_gain_plan
+    if _dac_gain_plan is not None and _dac_gain_plan.mode == clocks_gain.RETURN:
+        with open_db() as db:
+            clocks_gain.replace(db, _dac_gain_plan, None)
+        _dac_gain_plan = None
+        _dac_start_control_thread()
+
+
 def _dac_initialize_hardware() -> Dict[str, Any]:
     """Configure AD5693R control registers and adopt surviving input codes.
 
@@ -1293,6 +1397,8 @@ def _dac_write_hw_code(
     author_source: int,
     latch_fault: bool = False,
 ) -> bool:
+    if _dac_gain_plan is not None:
+        raise RuntimeError("Normal DAC writes disabled during the static gain test")
     code = max(0, min(AD5693R_SAFE_MAX_HW_CODE, int(hw_code)))
     with _dac_actuator_lock:
         with _dac_lock:
@@ -2199,6 +2305,7 @@ def _dac_process_completed_row(
 def _dac_control_lane_snapshot(lane: _DacLaneState) -> Dict[str, Any]:
     return {
         "target_code": round(float(lane.target_code), 6),
+        **_dac_gain_fields(lane),
         "hw_code": int(lane.hw_code),
         "readback_valid": bool(lane.readback_valid),
         "readback_code": int(lane.readback_code),
@@ -2221,6 +2328,8 @@ def _dac_control_snapshot() -> Dict[str, Any]:
     with _dac_lock:
         return {
             "schema": "CLOCKS_CONTROL_V1",
+            "gain_test": _dac_gain_plan.mode if _dac_gain_plan else None,
+            "target_code_full_scale_v": 5.0,
             "servo_mode": _dac_servo_mode,
             "servo_target_ppb": float(SERVO_TARGET_PPB),
             "servo_active": _dac_servo_mode != "OFF",
@@ -2282,6 +2391,8 @@ def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -
     if mode not in SERVO_MODES:
         raise ValueError(f"invalid restored servo mode {mode!r}")
     dither = bool(control.get("dither_operator_enabled"))
+    if _dac_gain_plan is not None:
+        mode, dither = "OFF", False
 
     restore_reset_count = _as_int(stats.get("reset_count"))
     restore_update_count = _as_int(stats.get("update_count"))
@@ -2309,7 +2420,10 @@ def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -
                 saved = saved if isinstance(saved, dict) else {}
                 servo = saved.get("servo")
                 servo = servo if isinstance(servo, dict) else {}
-                lane.target_code = _dac_clamp_target(float(saved.get("target_code") or 0.0))
+                if _dac_gain_plan is not None:
+                    lane.target_code = float(_dac_gain_plan.base(lane_name))
+                else:
+                    lane.target_code = _dac_clamp_target(float(saved.get("target_code") or 0.0))
                 lane.servo_last_step = float(servo.get("last_step") or 0.0)
                 lane.servo_last_residual = float(servo.get("last_residual") or 0.0)
                 lane.servo_settle_count = int(servo.get("settle_count") or 0)
@@ -2339,7 +2453,9 @@ def _dac_restore_control_from_clocks(clocks: Dict[str, Any], *, realize: bool) -
             _dac_stats_last_sequence = int(restore_sequence)
             _dac_stats_reset_fence_count = None
 
-    if realize:
+    if realize and _dac_gain_plan is not None:
+        _dac_apply_gain_plan(_dac_gain_plan, startup=False)
+    elif realize:
         for lane in _dac_lanes.values():
             # Read the actual surviving device *after* the durable control image
             # has been loaded. Pi process lifetimes do not own DAC power cycles.
@@ -2395,7 +2511,7 @@ def _dac_info_payload() -> Dict[str, Any]:
                 "reset_signature": bool(lane.reset_signature),
                 "desired": float(lane.target_code),
                 "hw_code": int(lane.hw_code),
-                "safe_max_hw_code": int(AD5693R_SAFE_MAX_HW_CODE),
+                **_dac_gain_fields(lane),
                 "request_pending": bool(lane.pacing_pending),
                 "pending_target": float(lane.pacing_pending_target),
                 "last_author_source": int(lane.last_author_source),
@@ -2426,7 +2542,10 @@ def _dac_info_payload() -> Dict[str, Any]:
                 if _dac_dither_operator_enabled
                 else "STATIC_ROUNDED"
             ),
-            "initialization_authored_output": False,
+            "initialization_authored_output": bool(_dac_startup_writes),
+            "startup_code_writes": _dac_startup_writes,
+            "gain_test": _dac_gain_plan.mode if _dac_gain_plan else None,
+            "target_code_full_scale_v": 5.0,
             "dac_baseline": _dac_baseline_snapshot(),
             "decay": _decay_snapshot(),
             **lanes,
@@ -8536,7 +8655,7 @@ def _holistic_restore_expected_probe(
 ) -> Dict[str, Any]:
     """Return restore expectations, optionally preserving surviving Pi control custody."""
     expected = _holistic_restore_probe(detail)
-    if preserve_live_pi_control:
+    if preserve_live_pi_control or _dac_gain_plan is not None:
         control = _dac_control_snapshot()
         expected["servo_mode"] = str(control.get("servo_mode") or "OFF").upper()
         expected["dither_operator_enabled"] = bool(control.get("dither_operator_enabled"))
@@ -10048,7 +10167,7 @@ def _adopt_surviving_clocks_producer_pi_state(
         "gap_count": int(ppb_snapshot.get("gap_count") or 0),
     }
     pi_control = _dac_restore_control_from_clocks(clocks, realize=True)
-    if (campaign_source_detail is not None
+    if (_dac_gain_plan is None and campaign_source_detail is not None
             and campaign_source_detail["_db_detail_id"] > snapshot_detail["_db_detail_id"]):
         # The complete Alpha checkpoint can predate the active Beta campaign.
         # Its exact, independently validated durable boundary then owns the newer
@@ -17111,6 +17230,7 @@ def _release_after_repair(
             }
             snapshot = copy.deepcopy(_operational_state)
 
+    _dac_finish_return()
     _startup_control_ready.set()
     _diag["startup_control_ready"] = True
     _clocks_persistence_enabled.set()
@@ -19771,6 +19891,8 @@ def _parse_dac_arg(args: Dict[str, Any], label: str, *aliases: str) -> Tuple[boo
 
 def cmd_set_dac(args: Optional[dict]) -> Dict[str, Any]:
     """Set Pi-owned OCXO DAC target(s); Teensy is not involved."""
+    if _dac_gain_plan is not None:
+        return {"success": False, "message": "SET_DAC locked during static DAC gain test"}
     if not args:
         return {"success": False, "message": "SET_DAC requires DAC1 and/or DAC2"}
     if "campaign" in args:
@@ -19877,6 +19999,8 @@ def cmd_servos(args: Optional[dict]) -> Dict[str, Any]:
         return {"success": False,
                 "message": "CAMP servo was retired; select an always-on population or OFF",
                 "payload": {"servo_mode": _dac_servo_mode}}
+    if _dac_gain_plan is not None and str(raw).strip().upper() != "OFF":
+        return {"success": False, "message": "Servo locked OFF during static DAC gain test"}
     try:
         previous, requested = _dac_set_servo_mode(str(raw))
     except ValueError as exc:
@@ -19897,6 +20021,8 @@ def cmd_servos(args: Optional[dict]) -> Dict[str, Any]:
 
 
 def cmd_dither_enable(_: Optional[dict] = None) -> Dict[str, Any]:
+    if _dac_gain_plan is not None:
+        return {"success": False, "message": "Dither locked OFF during static DAC gain test"}
     _dac_set_dither_enabled(True)
     payload = {
         "status": "dither_enabled",
@@ -19953,8 +20079,20 @@ def cmd_set_dither(args: Optional[dict]) -> Dict[str, Any]:
     return response
 
 
-def cmd_dac_info(_: Optional[dict] = None) -> Dict[str, Any]:
-    return {"success": True, "message": "OK", "payload": _dac_info_payload()}
+def cmd_dac_info(args: Optional[dict] = None) -> Dict[str, Any]:
+    if not _dac_hardware_initialized and _startup_reconciliation_active.is_set():
+        return {"success": False, "message": "DAC initialization incomplete"}
+    if (args or {}).get("read_inputs") in (True, "1"):
+        with _dac_actuator_lock:
+            payload = _dac_info_payload()
+            try:
+                for name, lane in _dac_lanes.items():
+                    payload[name]["input_code_now"] = _ad5693r_read_input(lane.address)
+            except OSError as exc:
+                return {"success": False, "message": f"DAC input read failed: {exc}"}
+    else:
+        payload = _dac_info_payload()
+    return {"success": True, "message": "OK", "payload": payload}
 
 
 def cmd_set_dac_baseline(args: Optional[dict]) -> Dict[str, Any]:
@@ -20189,6 +20327,9 @@ def _hard_failure_guard_command(
 
 def _disabled_guard_command(command: str, handler):
     def guarded(args: Optional[dict]) -> Dict[str, Any]:
+        if (not _dac_hardware_initialized and _startup_reconciliation_active.is_set()
+                and command in {"SET_DAC", "SERVOS", "DITHER", "DITHER_ENABLE", "DITHER_DISABLE"}):
+            return {"success": False, "message": "DAC initialization incomplete"}
         if (
             not _clocks_subsystem_enabled.is_set()
             and command not in _DISABLED_ALLOWED_COMMANDS
@@ -20402,9 +20543,6 @@ def run() -> None:
     _startup_survival_ingress_barrier_monotonic = None
     _diag["startup_control_ready"] = False
 
-    _dac_start_control_thread()
-    _dac_initialize_hardware()
-
     # Expose CLOCKS command/publication ingress before any potentially slow
     # durable-state read.  PUBSUB topology is already static code truth; the
     # state worker below has not started yet, so arriving CLOCKS_FRAGMENT rows
@@ -20420,6 +20558,7 @@ def run() -> None:
     # CLOCKS_FRAGMENT ingress open while waiting, but do not touch PostgreSQL or
     # issue Teensy RPC until those exact planes have been proved usable.
     _wait_for_startup_infrastructure()
+    _dac_startup()
 
     # Upgrade campaign references before the state worker seeds any active run.
     with open_db() as conn:
@@ -20623,6 +20762,7 @@ def run() -> None:
                     source="RUN_HOLISTIC_RESTORE_FINALIZER",
                 )
             else:
+                _dac_finish_return()
                 _clocks_persistence_enabled.set()
                 _startup_control_ready.set()
                 _diag["startup_control_ready"] = True
